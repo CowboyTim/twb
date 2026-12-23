@@ -1,0 +1,243 @@
+# TWB plan
+
+Status: draft. Items marked **(proposed)** are choices the original brief left
+open; see [Open decisions](#open-decisions).
+
+## 1. Scope
+
+| Area | From scratch | From a library |
+|---|---|---|
+| HTML, DOM, CSS, layout | all of it | |
+| JavaScript | parser, bytecode VM, GC, builtins | |
+| Drawing | display lists, rasteriser, compositor on Vulkan | Vulkan loader |
+| Text | line layout, glyph atlas | FreeType, HarfBuzz, fontconfig; ICU for bidi and line breaking (proposed) |
+| Network | fetch logic, cookies, HTTP cache, CORS, CSP | libcurl |
+| Images | animation scheduling, SVG | libpng, libjpeg-turbo, giflib, libwebp, libavif |
+| Audio and video | media element, A/V sync | FFmpeg |
+| Window, input, clipboard, IME, audio out | | SDL3 (proposed) |
+| Storage | schemas, quotas, partitioning | SQLite (proposed) |
+
+First target: Linux x86-64 (proposed). Platform code stays behind an interface
+so that other systems remain possible.
+
+Not in the first version: extensions, sync, DRM, WebRTC, WebGL/WebGPU, service
+workers, WebAssembly, a JavaScript JIT, printing and devtools beyond a console.
+
+## 2. Process architecture
+
+```
+                 +---------------------------+
+                 | browser (trusted)         |
+                 | windows, tabs, bookmarks, |
+                 | settings, permissions     |
+                 +--+--------+--------+------+
+                    |        |        |
+         +----------+   +----+----+   +-----------+
+         | network  |   | gpu     |   | renderer  |  one or more per tab
+         | curl,    |   | Vulkan, |   | HTML, CSS,|
+         | cookies, |   | raster, |   | JS, layout|
+         | cache    |   | present |   +-----+-----+
+         +----------+   +---------+         |
+                                      +-----+-----+
+                                      | decoder   |  images, audio, video
+                                      +-----------+
+```
+
+- **Browser** owns all policy and persistent profile data, including
+  localStorage. It never parses web content.
+- **Network** is the only process with internet access.
+- **GPU** is the only process with a Vulkan device. Renderers send display
+  lists, which it validates as untrusted input.
+- **Renderer** has no file, network or GPU access. Tabs never share a renderer.
+- **Decoder** contains the third-party media codecs, the likeliest source of
+  memory-safety bugs. One per renderer.
+
+**One process per tab is not enough.** Navigating a tab to another site, or
+embedding a cross-site iframe, would otherwise put two sites in one address
+space. The rule is therefore one process per *(tab, site)*:
+
+1. A cross-site navigation always starts a new renderer.
+2. Cross-site iframes get their own renderer (M9). Until that lands, they are
+   **not loaded**, rather than loaded into the parent's process.
+
+`window.opener` and `postMessage` between tabs go through the browser process.
+
+**IPC:** Unix `SOCK_SEQPACKET` socketpairs, with memfd shared memory for bulk
+data. Messages are described in a small IDL that generates bounds-checked
+serialisers. The browser binds each channel to its process's site and derives
+the origin from that, never from what a renderer claims.
+
+**Sandbox (Linux):** `no_new_privs`, seccomp-bpf, Landlock, and user, PID and
+network namespaces. Some distributions, including Ubuntu 24.04, restrict
+unprivileged user namespaces, so an AppArmor profile is needed there. If a
+required layer is unavailable, TWB refuses to start unless `--no-sandbox` is
+given.
+
+## 3. Engines
+
+### HTML and DOM
+WHATWG tokenizer and tree builder with full error recovery, incremental
+parsing, encoding detection, `document.write`, fragment parsing for
+`innerHTML`, events, and shadow DOM later.
+
+### CSS and layout
+Syntax parser, selectors, cascade, custom properties, computed styles and style
+invalidation. Layout order: block and inline, positioning, floats, flexbox,
+tables, grid. Transforms, animations and transitions follow.
+
+### JavaScript
+Lexer and parser to AST, then bytecode, run by a register-based interpreter.
+Precise mark-sweep GC covering both JS and DOM objects, so cycles between them
+are collected. Object shapes and inline caches. Then generators, async,
+modules, `Proxy`, `Intl` basics and an own regex engine with a step limit.
+WebIDL files generate the DOM bindings.
+
+There is no JIT in this plan. It is a large attack surface, and its absence
+allows forbidding executable memory in renderers.
+
+### Rendering
+Style tree -> layout tree -> display list -> GPU process -> tiles -> compositor.
+Vulkan 1.3 with dynamic rendering. Primitives: rectangles, rounded rectangles,
+borders, gradients, shadows, images, clips, glyphs and paths. Scrolling and
+compositor animations do not wait for the renderer's main thread. The browser's
+own UI uses the same drawing library with a small widget toolkit.
+
+### Media
+FFmpeg does demuxing and decoding; frames reach the GPU process through shared
+memory first and Vulkan Video later. Autoplay with sound is blocked until the
+user interacts. Media Source Extensions come after plain `<video>`.
+
+## 4. Networking
+
+HTTP/1.1, HTTP/2, and HTTP/3 with fallback when UDP is blocked. `Alt-Svc`
+discovers HTTP/3. WebSocket also goes through libcurl.
+
+**Distribution curl cannot be assumed to have HTTP/3:** Ubuntu 24.04's 8.5.0
+does not. The build pins and compiles curl, ngtcp2 (1.12+), nghttp3 and OpenSSL
+(3.5+). The build fails if the resulting curl lacks `HTTP2` or `HTTP3`.
+
+curl does transport only. TWB owns, above it and behind a `Transport` interface
+so curl can be replaced later:
+
+- **Redirects**, because each hop needs cookie, CORS, CSP and mixed-content
+  checks.
+- **Cookies**: `HttpOnly`, `Secure`, `SameSite` (default `Lax`), `__Host-` and
+  `__Secure-` prefixes, `Partitioned`, and the Public Suffix List.
+  Third-party cookies are blocked by default (proposed).
+- **HTTP cache** (RFC 9111): memory and disk tiers, validation, `Vary`, range
+  requests, size-limited LRU, partitioned by top-level site.
+- **HSTS**, certificate error pages, and HTTPS-first navigation.
+
+## 5. Storage and incognito
+
+The profile lives in `$XDG_DATA_HOME/twb` and the cache in
+`$XDG_CACHE_HOME/twb`.
+
+| Data | Key | Notes |
+|---|---|---|
+| Cookies | partition, domain, path, name | values never sent to renderers if `HttpOnly` |
+| localStorage | top-level site, origin | quota about 5 MiB per origin; `storage` events across tabs |
+| sessionStorage | tab, origin | memory only |
+| HTTP cache | top-level site, URL | clearable separately |
+| Bookmarks | id | folders, ordering, HTML import and export |
+| History, settings | | settings have typed defaults and a schema version |
+
+**Incognito** is a separate in-memory profile with its own network process,
+cookies, cache, HSTS state and TLS sessions. All incognito windows share it and
+it is discarded when the last one closes. Nothing is written to disk except
+downloads and bookmarks the user explicitly saves. The new-tab page says that
+incognito does not hide traffic from the network or from sites.
+
+## 6. Web security
+
+A browser cannot stop a site from having an XSS bug. It can enforce the
+policies that prevent or contain one. Heuristic XSS filters are deliberately
+excluded: other browsers removed theirs because they were bypassable and
+introduced leaks of their own.
+
+- **Same-origin policy** in DOM, storage and fetch, plus CORS with preflight
+- **Content Security Policy** level 3: nonces, hashes, `strict-dynamic`,
+  `frame-ancestors`, reporting
+- **Trusted Types**, and a built-in HTML sanitizer behind `setHTML()`
+- `HttpOnly` cookies that never enter a renderer
+- `<script>` inserted through `innerHTML` does not run; `javascript:` URLs are
+  subject to CSP and blocked when pasted into the address bar
+- `X-Content-Type-Options`, script MIME checks, `X-Frame-Options`, iframe
+  `sandbox`, Referrer-Policy, Subresource Integrity, mixed-content blocking
+- Cross-origin responses withheld from renderers (ORB), so that a compromised
+  renderer cannot read them
+- Internal `twb:` pages run in their own process, with a strict CSP, and web
+  content cannot navigate to them
+
+## 7. Code and tooling (proposed)
+
+C++20, CMake and Ninja, GCC and Clang. No exceptions or RTTI in engine code.
+
+```
+src/base      strings, containers, event loop, logging
+src/ipc       IDL compiler, channels, shared memory
+src/sandbox   process launch and confinement
+src/net       transport, cookies, cache, fetch policy
+src/html src/dom src/css src/layout
+src/js        parser, VM, GC, builtins
+src/gfx       display lists, Vulkan rasteriser, text
+src/media     decoder process
+src/browser   tabs, UI, bookmarks, settings, profiles
+tests/  fuzz/  third_party/
+```
+
+Dependencies are pinned by version and hash in `third_party/`. Memory safety
+comes from bounds-checked containers in all builds, GC handles, sanitizer runs
+in CI, and a fuzz target required with every parser and IPC interface.
+
+**Testing**
+
+- html5lib-tests for the parser, test262 for JavaScript, Web Platform Tests for
+  the rest. Pass lists are checked in, and a regression fails the build.
+- Reference-image tests on Mesa's software Vulkan driver, needing no GPU.
+- A local server offering HTTP/1.1, 2 and 3 with broken and slow responses.
+- Sandbox tests that try forbidden operations from inside each process type.
+
+## 8. Milestones
+
+Each one ends with something that runs. M3 and M4 can proceed in parallel.
+
+| | Deliverable | Done when |
+|---|---|---|
+| **M0** | Build, CI, pinned dependencies, `base`, test and fuzz harness | A clean checkout builds, and a test program fetches over HTTP/1.1, 2 and 3 |
+| **M1** | Processes, IPC, sandbox; window and Vulkan rectangles, images and text | A sandboxed renderer's display list shows on screen, and killing it leaves the browser running |
+| **M2** | HTML parser, DOM, basic CSS, block and inline layout, PNG and JPEG | html5lib tree tests pass, and a static article page is readable with working links and scrolling |
+| **M3** | Tabs, address bar, history, bookmarks, settings, incognito; cookies and HTTP cache | Tabs crash independently, and an incognito session leaves no trace in the profile directory |
+| **M4** | JavaScript core: parser, VM, GC, ES2015+ builtins, promises | An agreed share of test262 passes, and the GC survives stress mode |
+| **M5** | DOM bindings, events, timers, `fetch`, localStorage, forms | A login form and a small JS app work, including `storage` events between tabs |
+| **M6** | CSP, CORS, Trusted Types, SRI, sandboxed frames, ORB | The matching WPT directories pass, and an XSS test corpus is blocked as each policy demands |
+| **M7** | Flexbox, grid, tables, transforms, animations, `<canvas>` 2D, SVG, GIF, WebP, AVIF | A chosen list of real sites renders acceptably |
+| **M8** | `<video>` and `<audio>` | MP4 and WebM play in sync, with seeking |
+| **M9** | Cross-site iframes in their own processes | A cross-site embed has its own PID, with input and drawing working |
+| **M10** | Performance, accessibility, packaging | Budgets for load time, memory and scrolling are set and met |
+
+JavaScript is not enabled for web pages in released builds before M6.
+
+## 9. Main risks
+
+- **Size.** Web standards are far larger than one project can finish. The list
+  of target sites decides what gets built; the specifications decide how.
+- **Security.** New engines in C++ will have memory-safety bugs. The sandbox and
+  process split limit the damage, but TWB should not be used for sensitive
+  accounts until it has had outside review.
+- **JavaScript speed.** Without a JIT, heavy web apps will be slow.
+- **Bot checks.** Some sites may reject an unfamiliar browser.
+- **Licensing.** TWB is MIT, but FFmpeg is LGPL (GPL with some options), so it
+  is linked dynamically and built without GPL parts. H.264, H.265 and AAC may
+  need patent licences when distributing binaries.
+
+## Open decisions
+
+1. **Language.** Proposed: C++20, which fits the C libraries, Vulkan and a
+   custom GC. Rust would remove many memory-safety bugs in the parsers and IPC
+   but makes the DOM and GC harder to express. This must be settled before M0.
+2. **SDL3** for windowing, or direct Wayland and X11 code. Direct code is more
+   work and gives finer control over IME, clipboard and frame timing.
+3. **SQLite and ICU** as libraries, or written here.
+4. **Platforms.** Linux first; are Windows, macOS or Android goals later?
+5. **Third-party cookies** blocked by default.

@@ -1,0 +1,52 @@
+# Build output
+/build/
+/build-*/
+/out/
+*.o
+*.a
+*.so
+*.so.*
+*.spv
+
+# CMake
+CMakeCache.txt
+CMakeFiles/
+CMakeUserPresets.json
+compile_commands.json
+
+# Dependency sources and builds
+/.deps/
+
+# Test, fuzzing, coverage and profiling output
+/test-results/
+crash-*
+leak-*
+oom-*
+timeout-*
+*.gcda
+*.gcno
+*.profraw
+*.profdata
+perf.data*
+core
+core.*
+
+# Runtime data and captures
+/profile/
+*.pcap
+*.pcapng
+*.log
+
+# Secrets
+.env
+.env.*
+sslkeylog*
+
+# Editors, OS, local tooling
+.cache/
+.idea/
+.vscode/
+*.swp
+*~
+.DS_Store
+.claude/settings.local.json
