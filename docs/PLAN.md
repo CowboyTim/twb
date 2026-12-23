@@ -47,9 +47,13 @@ workers, IndexedDB, WebAssembly, a JavaScript JIT, printing and devtools beyond 
   never parses web content.
 - **Network** is the only process with internet access. It owns the cookie and
   HTTP cache files.
-- **GPU** is the only process with a Vulkan device. Renderers send display
-  lists, which it validates as untrusted input.
+- **GPU** is the only process with a Vulkan device, and therefore owns the
+  window: a Wayland surface cannot be presented to from another process. It
+  passes input on to the browser. Renderers send it display lists directly,
+  which it validates as untrusted input.
 - **Renderer** has no file, network or GPU access. Tabs never share a renderer.
+  It parses and rasterises fonts itself, since web fonts are untrusted, and
+  sends only glyph bitmaps.
 - **Decoder** contains the third-party media codecs, the likeliest source of
   memory-safety bugs. One per renderer.
 
@@ -64,15 +68,21 @@ space. The rule is therefore one process per *(tab, site)*:
 `window.opener` and `postMessage` between tabs go through the browser process.
 
 **IPC:** Unix `SOCK_SEQPACKET` socketpairs, with memfd shared memory for bulk
-data. Messages are described in a small IDL that generates bounds-checked
-serialisers. The browser binds each channel to its process's site and derives
+data. Messages are plain structs that list their fields once; templates derive
+bounds-checked encoding and decoding from that (`src/ipc/serialize.h`). Shared
+memory is sealed before it is sent, so it cannot change while it is being
+validated. The browser binds each channel to its process's site and derives
 the origin from that, never from what a renderer claims.
 
-**Sandbox (Linux):** `no_new_privs`, seccomp-bpf, Landlock, and user, PID and
-network namespaces. Some distributions, including Ubuntu 24.04, restrict
-unprivileged user namespaces, so an AppArmor profile is needed there. If a
-required layer is unavailable, TWB refuses to start unless `--no-sandbox` is
-given.
+**Sandbox (Linux):** `no_new_privs`, seccomp-bpf and Landlock everywhere. The
+renderer also gets its own user, PID, network, IPC and UTS namespaces, a short
+list of allowed system calls, and no executable memory. The GPU process keeps
+access to drivers and the display server, so its filter lists what is forbidden
+instead: user files, the network, and starting programs. Some distributions,
+including Ubuntu 24.04, restrict unprivileged user namespaces, so an AppArmor
+profile is needed there. If a required layer is unavailable, TWB refuses to
+start unless `--no-sandbox` is given, or `--allow-partial-sandbox` when only
+namespaces are missing.
 
 ## 3. Engines
 
@@ -193,13 +203,15 @@ C++20, CMake and Ninja, GCC and Clang. No exceptions or RTTI in engine code.
 
 ```
 src/base      strings, containers, event loop, logging
-src/ipc       IDL compiler, channels, shared memory
+src/ipc       messages, channels, shared memory
 src/sandbox   process launch and confinement
 src/storage   atomic files, record log
 src/net       transport, cookies, cache, fetch policy
 src/html src/dom src/css src/layout
 src/js        parser, VM, GC, builtins
-src/gfx       display lists, Vulkan rasteriser, text
+src/gfx       display lists, text
+src/gpu       compositor, Vulkan painter, window
+src/renderer  the renderer process
 src/media     decoder process
 src/browser   tabs, UI, bookmarks, settings, profiles
 tests/  fuzz/  third_party/
@@ -219,14 +231,14 @@ in CI, and a fuzz target required with every parser and IPC interface.
 
 ## 8. Milestones
 
-M0 is done. Each one ends with something that runs. M3 and M4 can proceed in parallel.
+M0 and M1 are done. Each one ends with something that runs. M3 and M4 can proceed in parallel.
 
 | | Deliverable | Done when |
 |---|---|---|
 | **M0** | Build, CI, pinned dependencies, `base`, test and fuzz harness | A clean checkout builds, and a test program fetches over HTTP/1.1, 2 and 3 |
 | **M1** | Processes, IPC, sandbox; window and Vulkan rectangles, images and text | A sandboxed renderer's display list shows on screen, and killing it leaves the browser running |
-| **M2** | HTML parser, DOM, basic CSS, block and inline layout, PNG and JPEG | html5lib tree tests pass, and a static article page is readable with working links and scrolling |
-| **M3** | Tabs, address bar, history, bookmarks, settings, incognito; cookies and HTTP cache | Tabs crash independently, and an incognito session leaves no trace in the profile directory |
+| **M2** | Network process, fontconfig, HTML parser, DOM, basic CSS, block and inline layout, PNG and JPEG | html5lib tree tests pass, and a static article page is readable with working links and scrolling |
+| **M3** | Restarting a crashed GPU process, tabs, address bar, history, bookmarks, settings, incognito; cookies and HTTP cache | Tabs crash independently, and an incognito session leaves no trace in the profile directory |
 | **M4** | JavaScript core: parser, VM, GC, ES2015+ builtins, promises | An agreed share of test262 passes, and the GC survives stress mode |
 | **M5** | DOM bindings, events, timers, `fetch`, localStorage, forms | A login form and a small JS app work, including `storage` events between tabs |
 | **M6** | CSP, CORS, Trusted Types, SRI, sandboxed frames, ORB | The matching WPT directories pass, and an XSS test corpus is blocked as each policy demands |

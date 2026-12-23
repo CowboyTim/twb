@@ -20,3 +20,5 @@ function(twb_fuzz name library)
 endfunction()
 
 twb_fuzz(alt_svc twb_net)
+twb_fuzz(messages twb_gfx)
+twb_fuzz(frame twb_compositor)

@@ -35,6 +35,12 @@ class EventLoop {
   void run();
   void quit();
 
+  // For embedding in another loop: fd() becomes readable when posted tasks or
+  // watches are ready, and runPending() handles those without blocking. It
+  // returns false once quit() was called. Timers do not make fd() readable.
+  int fd() const { return epoll_.get(); }
+  bool runPending() { return iterate(0); }
+
   // Runs the task on a later iteration, in posting order. Thread-safe.
   void post(Task task);
 
@@ -52,6 +58,7 @@ class EventLoop {
     std::shared_ptr<FdCallback> callback;
   };
 
+  bool iterate(int timeoutMs);
   void wake();
   void runPosted();
   void runTimers();

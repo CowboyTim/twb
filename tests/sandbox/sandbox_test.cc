@@ -1,0 +1,210 @@
+// Each check runs in a forked child, which enters a sandbox, tries something
+// and reports the outcome through its exit status.
+
+#include "sandbox/sandbox.h"
+
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <signal.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/un.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <cerrno>
+#include <cstddef>
+#include <cstdlib>
+#include <string>
+#include <thread>
+
+#include "ipc/shared_blob.h"
+#include "sandbox/process.h"
+#include "test.h"
+
+using namespace twb;
+using sandbox::Policy;
+
+namespace {
+
+constexpr int kBlocked = 128 + SIGSYS;
+enum Outcome { Denied = 0, Allowed = 1 };
+
+// Exit status of the child, or -signal. `attempt` returns true on success.
+template <typename F>
+int inSandbox(Policy policy, F attempt) {
+  const pid_t pid = ::fork();
+  if (pid == 0) {
+    ::close(STDERR_FILENO);
+    sandbox::enter(policy);
+    ::_exit(attempt() ? Allowed : Denied);
+  }
+  int status = 0;
+  ::waitpid(pid, &status, 0);
+  return WIFEXITED(status) ? WEXITSTATUS(status) : -WTERMSIG(status);
+}
+
+bool canOpen(const std::string& path, int flags) { return ::open(path.c_str(), flags, 0600) >= 0; }
+bool canSocket(int domain, int type) { return ::socket(domain, type, 0) >= 0; }
+bool canMapExecutable() {
+  return ::mmap(nullptr, 4096, PROT_READ | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) !=
+         MAP_FAILED;
+}
+bool canExec() {
+  char* argv[] = {const_cast<char*>("true"), nullptr};
+  ::execv("/bin/true", argv);
+  return false;
+}
+
+}  // namespace
+
+TEST(renderer_can_do_its_work) {
+  EXPECT_EQ(inSandbox(Policy::Renderer, [] {
+    std::string big(10'000'000, 'x');
+    const auto blob = ipc::SharedBlob::create({reinterpret_cast<uint8_t*>(big.data()), big.size()});
+    return blob.map(big.size()).has_value();
+  }), Allowed);
+}
+
+TEST(renderer_has_no_files) {
+  EXPECT_EQ(inSandbox(Policy::Renderer, [] { return canOpen("/etc/passwd", O_RDONLY); }), Denied);
+  EXPECT_EQ(inSandbox(Policy::Renderer, [] { return canOpen("/tmp/x", O_CREAT | O_WRONLY); }), Denied);
+  EXPECT_EQ(inSandbox(Policy::Renderer, [] {
+    struct stat st;
+    return ::stat("/etc/passwd", &st) == 0 || errno == ENOENT;
+  }), Denied);
+}
+
+TEST(renderer_has_no_sockets_or_processes) {
+  EXPECT_EQ(inSandbox(Policy::Renderer, [] { return canSocket(AF_INET, SOCK_STREAM); }), kBlocked);
+  EXPECT_EQ(inSandbox(Policy::Renderer, [] { return canSocket(AF_UNIX, SOCK_STREAM); }), kBlocked);
+  EXPECT_EQ(inSandbox(Policy::Renderer, canExec), kBlocked);
+  EXPECT_EQ(inSandbox(Policy::Renderer, [] { return ::fork() >= 0; }), kBlocked);
+  EXPECT_EQ(inSandbox(Policy::Renderer, [] { return ::kill(::getppid(), 0) == 0; }), kBlocked);
+  EXPECT_EQ(inSandbox(Policy::Renderer, [] {
+    return ::syscall(SYS_tgkill, 1, 1, 0) == 0 || errno != EPERM;
+  }), Denied);
+}
+
+TEST(renderer_has_no_executable_memory) {
+  EXPECT_EQ(inSandbox(Policy::Renderer, canMapExecutable), Denied);
+  EXPECT_EQ(inSandbox(Policy::Renderer, [] {
+    void* p = ::mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    return ::mprotect(p, 4096, PROT_READ | PROT_EXEC) == 0;
+  }), Denied);
+}
+
+TEST(renderer_abort_still_works) {
+  const int status = inSandbox(Policy::Renderer, [] { std::abort(); return false; });
+  EXPECT_EQ(status, -SIGABRT);
+}
+
+TEST(gpu_can_use_libraries_and_threads) {
+  EXPECT_EQ(inSandbox(Policy::Gpu, [] { return canOpen("/usr/bin/env", O_RDONLY); }), Allowed);
+  EXPECT_EQ(inSandbox(Policy::Gpu, [] { return canSocket(AF_UNIX, SOCK_STREAM); }), Allowed);
+  EXPECT_EQ(inSandbox(Policy::Gpu, canMapExecutable), Allowed);
+  EXPECT_EQ(inSandbox(Policy::Gpu, [] {
+    bool ran = false;
+    std::thread([&] { ran = true; }).join();
+    return ran;
+  }), Allowed);
+}
+
+TEST(gpu_reaches_abstract_sockets_only_for_x11) {
+  const UniqueFd server(::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0));
+  sockaddr_un address{};
+  address.sun_family = AF_UNIX;
+  const std::string name = "twb-test-" + std::to_string(::getpid());
+  std::copy(name.begin(), name.end(), address.sun_path + 1);
+  const auto* a = reinterpret_cast<const sockaddr*>(&address);
+  const auto size = static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + 1 + name.size());
+  EXPECT(::bind(server.get(), a, size) == 0 && ::listen(server.get(), 5) == 0);
+  const auto connects = [&] {
+    return ::connect(::socket(AF_UNIX, SOCK_STREAM, 0), a, size) == 0;
+  };
+  ::unsetenv("DISPLAY");
+  // Kernels before 6.12 cannot restrict this.
+  const long abi = ::syscall(SYS_landlock_create_ruleset, nullptr, 0, 1);
+  EXPECT_EQ(inSandbox(Policy::Gpu, connects), abi >= 6 ? Denied : Allowed);
+  ::setenv("DISPLAY", ":0", 1);
+  EXPECT_EQ(inSandbox(Policy::Gpu, connects), Allowed);
+}
+
+TEST(gpu_has_no_user_files_network_or_programs) {
+  char path[] = "/tmp/twb-sandbox-XXXXXX";
+  const int fd = ::mkstemp(path);
+  EXPECT(fd >= 0);
+  ::close(fd);
+  const std::string file = path;
+  EXPECT_EQ(inSandbox(Policy::Gpu, [&] { return canOpen(file, O_RDONLY); }), Denied);
+  EXPECT_EQ(inSandbox(Policy::Gpu, [&] { return canOpen(file + "2", O_CREAT | O_WRONLY); }), Denied);
+  ::unlink(path);
+  EXPECT_EQ(inSandbox(Policy::Gpu, [] { return canOpen("/usr/bin/env", O_WRONLY) || errno != EACCES; }), Denied);
+  EXPECT_EQ(inSandbox(Policy::Gpu, [] { return canSocket(AF_INET, SOCK_STREAM); }), Denied);
+  EXPECT_EQ(inSandbox(Policy::Gpu, [] { return canSocket(AF_INET6, SOCK_DGRAM); }), Denied);
+  EXPECT_EQ(inSandbox(Policy::Gpu, canExec), Denied);
+  EXPECT_EQ(inSandbox(Policy::Gpu, [] { return ::unshare(CLONE_NEWUSER) == 0; }), Denied);
+}
+
+namespace {
+std::string runShell(const std::string& script, bool isolate = false,
+                     sandbox::Strictness strictness = sandbox::Strictness::Full) {
+  EventLoop loop;
+  std::string how = "not started";
+  sandbox::LaunchOptions o;
+  o.path = "/bin/sh";
+  o.args = {"-c", script};
+  o.environment = {"HOME"};
+  o.isolate = isolate;
+  o.strictness = strictness;
+  int fds[2];
+  if (::socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, fds) != 0) return "no socket";
+  UniqueFd near(fds[0]);
+  const auto p = sandbox::Process::launch(loop, o, UniqueFd(fds[1]), [&](const std::string& h) {
+    how = h;
+    loop.quit();
+  });
+  if (p) loop.run();
+  return how;
+}
+}  // namespace
+
+TEST(launch_reports_how_the_child_ended) {
+  EXPECT_EQ(runShell("exit 7"), "exit status 7");
+  EXPECT_EQ(runShell("kill -9 $$"), "signal 9");
+}
+
+TEST(launch_passes_only_the_channel_and_named_variables) {
+  ::setenv("TWB_SECRET", "1", 1);
+  // The shell itself may open 10 and up; ls opens the directory it lists.
+  EXPECT_EQ(runShell("test -e /proc/self/fd/3 && test ! -e /proc/self/fd/4"), "exit status 0");
+  EXPECT_EQ(runShell("test -z \"$TWB_SECRET\" && test -n \"$HOME\""), "exit status 0");
+}
+
+TEST(launch_isolates_or_refuses) {
+  // Which one depends on the system; running unisolated is never acceptable.
+  const std::string how = runShell("test $$ = 1", true);
+  if (how == "not started") std::cerr << "note: no user namespaces here, isolation is untested\n";
+  EXPECT(how == "exit status 0" || how == "not started");
+  EXPECT_EQ(runShell("true", true, sandbox::Strictness::Partial), "exit status 0");
+}
+
+TEST(process_is_killed_on_destruction) {
+  EventLoop loop;
+  sandbox::LaunchOptions o;
+  o.path = "/bin/sleep";
+  o.args = {"100"};
+  int fds[2];
+  EXPECT(::socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, fds) == 0);
+  UniqueFd near(fds[0]);
+  auto p = sandbox::Process::launch(loop, o, UniqueFd(fds[1]), [](const std::string&) {});
+  EXPECT(p != nullptr);
+  if (!p) return;
+  const pid_t pid = p->pid();
+  EXPECT(::kill(pid, 0) == 0);
+  p.reset();
+  EXPECT(::kill(pid, 0) != 0 && errno == ESRCH);
+}

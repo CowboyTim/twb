@@ -1,0 +1,60 @@
+#pragma once
+
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "base/unique_fd.h"
+
+namespace twb::gfx {
+
+struct ShapedGlyph {
+  uint32_t id = 0;
+  float x = 0, y = 0;  // offset from the start of the text, y down
+};
+
+struct ShapedText {
+  std::vector<ShapedGlyph> glyphs;
+  float width = 0;
+};
+
+struct GlyphBitmap {
+  int left = 0, top = 0;  // from the pen position to the bitmap's top left, y down
+  uint16_t width = 0, height = 0;
+  std::vector<uint8_t> coverage;
+};
+
+// One font file, shaped with HarfBuzz and rasterised with FreeType. Works on
+// data in memory, so it can be used inside the renderer sandbox.
+class Font {
+ public:
+  // Returns null if the file is not a scalable font.
+  static std::unique_ptr<Font> create(const UniqueFd& file);
+  ~Font();
+  Font(const Font&) = delete;
+  Font& operator=(const Font&) = delete;
+
+  uint32_t id() const { return id_; }  // unique within the process
+
+  // A single line in a single direction. Invalid UTF-8 becomes U+FFFD.
+  ShapedText shape(std::string_view utf8, float size) const;
+  // Rasterises with the glyph moved right by `subpixel` pixels, in [0, 1).
+  std::optional<GlyphBitmap> rasterize(uint32_t glyph, float size, float subpixel) const;
+
+  float ascent(float size) const;
+  float lineHeight(float size) const;
+
+ private:
+  struct Impl;
+  explicit Font(std::unique_ptr<Impl> impl);
+  std::unique_ptr<Impl> impl_;
+  uint32_t id_;
+};
+
+// Opens a font installed on the system. For the browser process.
+UniqueFd openSystemFont();
+
+}  // namespace twb::gfx

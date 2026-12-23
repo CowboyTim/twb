@@ -104,3 +104,26 @@ ExternalProject_Add_Step(curl check_features
   COMMAND ${CMAKE_COMMAND} -DCURL_CONFIG=${PREFIX}/bin/curl-config
     -P ${CMAKE_SOURCE_DIR}/check_curl.cmake
   DEPENDEES install)
+
+# Upstream signs this archive but publishes no checksum.
+dep(freetype
+  URL https://downloads.sourceforge.net/project/freetype/freetype2/2.15.0/freetype-2.15.0.tar.xz
+  SHA256 93cd47eb719c325107f2d3cf087d06299e944c3b48a40b55537302304dea1dd5
+  ARGS -DFT_DISABLE_ZLIB=ON -DFT_DISABLE_BZIP2=ON -DFT_DISABLE_PNG=ON
+    -DFT_DISABLE_HARFBUZZ=ON -DFT_DISABLE_BROTLI=ON)
+
+dep(harfbuzz
+  URL https://github.com/harfbuzz/harfbuzz/releases/download/15.2.0/harfbuzz-15.2.0.tar.xz
+  SHA256 e2ec49090744383cdbe7df808c1cedaafba06a97be8dc4211fe546ba585f12cb
+  ARGS -DHB_HAVE_FREETYPE=OFF -DHB_HAVE_GLIB=OFF -DHB_HAVE_ICU=OFF
+    -DHB_BUILD_SUBSET=OFF -DHB_BUILD_UTILS=OFF)
+
+# Window and input only. X11 and Wayland libraries are loaded at run time.
+dep(sdl3
+  URL https://github.com/libsdl-org/SDL/releases/download/release-3.4.22/SDL3-3.4.22.tar.gz
+  SHA256 60311d7eb782ba4db8dcf29c01c25e04071973a464a31dd96016dcdbe3ec9427
+  ARGS -DSDL_SHARED=OFF -DSDL_STATIC=ON -DSDL_TEST_LIBRARY=OFF -DSDL_TESTS=OFF
+    -DSDL_AUDIO=OFF -DSDL_CAMERA=OFF -DSDL_JOYSTICK=OFF -DSDL_HAPTIC=OFF
+    -DSDL_HIDAPI=OFF -DSDL_SENSOR=OFF -DSDL_GPU=OFF -DSDL_RENDER=OFF
+    -DSDL_OPENGL=OFF -DSDL_OPENGLES=OFF -DSDL_KMSDRM=OFF -DSDL_IBUS=ON
+    -DSDL_X11=ON -DSDL_WAYLAND=ON -DSDL_VULKAN=ON)

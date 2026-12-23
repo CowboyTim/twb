@@ -121,36 +121,40 @@ int EventLoop::nextTimeoutMs() {
   return static_cast<int>(std::clamp<int64_t>(ms, 0, std::numeric_limits<int>::max()));
 }
 
-void EventLoop::run() {
+bool EventLoop::iterate(int timeoutMs) {
+  {
+    std::lock_guard lock(mutex_);
+    if (quit_) {
+      quit_ = false;
+      return false;
+    }
+  }
   std::array<epoll_event, 64> events;
-  for (;;) {
-    {
-      std::lock_guard lock(mutex_);
-      if (quit_) {
-        quit_ = false;
-        return;
-      }
+  const int n =
+      ::epoll_wait(epoll_.get(), events.data(), static_cast<int>(events.size()), timeoutMs);
+  TWB_CHECK(n >= 0 || errno == EINTR) << std::strerror(errno);
+  for (int i = 0; i < n; ++i) {
+    // epoll_event is packed, so copy its fields instead of referring to them.
+    const uint64_t id = events[static_cast<size_t>(i)].data.u64;
+    const uint32_t ready = events[static_cast<size_t>(i)].events;
+    if (id == 0) {
+      uint64_t count;
+      [[maybe_unused]] ssize_t r = ::read(wake_.get(), &count, sizeof count);
+      continue;
     }
-    const int n = ::epoll_wait(epoll_.get(), events.data(), static_cast<int>(events.size()),
-                               nextTimeoutMs());
-    TWB_CHECK(n >= 0 || errno == EINTR) << std::strerror(errno);
-    for (int i = 0; i < n; ++i) {
-      // epoll_event is packed, so copy its fields instead of referring to them.
-      const uint64_t id = events[static_cast<size_t>(i)].data.u64;
-      const uint32_t ready = events[static_cast<size_t>(i)].events;
-      if (id == 0) {
-        uint64_t count;
-        [[maybe_unused]] ssize_t r = ::read(wake_.get(), &count, sizeof count);
-        continue;
-      }
-      const auto fd = watchFds_.find(id);
-      if (fd == watchFds_.end()) continue;
-      // Keeps the callback alive if it removes its own watch.
-      const auto callback = watches_.at(fd->second).callback;
-      (*callback)(ready);
-    }
-    runTimers();
-    runPosted();
+    const auto fd = watchFds_.find(id);
+    if (fd == watchFds_.end()) continue;
+    // Keeps the callback alive if it removes its own watch.
+    const auto callback = watches_.at(fd->second).callback;
+    (*callback)(ready);
+  }
+  runTimers();
+  runPosted();
+  return true;
+}
+
+void EventLoop::run() {
+  while (iterate(nextTimeoutMs())) {
   }
 }
 
