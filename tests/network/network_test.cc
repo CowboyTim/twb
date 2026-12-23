@@ -2,8 +2,11 @@
 // and of renderers. Runs under server.py, which provides the TWB_TEST_*
 // variables.
 
+#include <stdlib.h>
+
 #include <algorithm>
 #include <cstdlib>
+#include <filesystem>
 #include <functional>
 #include <map>
 #include <memory>
@@ -128,14 +131,18 @@ struct Fixture {
   std::map<NavigationId, NavigationFailed> failed;
   std::vector<ClientId> misbehaved;
   std::string exited;
+  bool cleared = false;
   ClientId lastClient = 0;
   NavigationId lastNavigation = 0;
 
-  Fixture() {
+  explicit Fixture(const std::string& directory = "") {
     auto [ours, theirs] = createSocketPair();
     sandbox::LaunchOptions options;
     options.path = TWB_NETWORK_PATH;
     options.args = {"--ca-file", env("TWB_TEST_CA")};
+    if (!directory.empty()) {
+      options.args.insert(options.args.end(), {"--data-dir", directory, "--cache-dir", directory});
+    }
     process = sandbox::Process::launch(loop, options, std::move(theirs),
                                        [this](const std::string& how) { exited = how; });
     TWB_CHECK(process);
@@ -150,13 +157,15 @@ struct Fixture {
 
   void on(NavigationReady m) { ready[m.navigation] = std::move(m); }
   void on(NavigationFailed m) { failed[m.navigation] = std::move(m); }
+  void on(DataCleared) { cleared = true; }
   void on(ClientMisbehaved m) { misbehaved.push_back(m.client); }
 
   bool wait(const std::function<bool()>& condition) { return waitFor(loop, condition); }
 
-  NavigationId navigate(const std::string& url) {
+  NavigationId navigate(const std::string& url, const std::string& initiator = "",
+                        CacheMode mode = CacheMode::Normal) {
     const NavigationId id = ++lastNavigation;
-    channel->send(Navigate{id, url});
+    channel->send(Navigate{id, url, initiator, mode});
     EXPECT(wait([&] { return ready.contains(id) || failed.contains(id); }));
     EXPECT(!(ready.contains(id) && failed.contains(id)));
     return id;
@@ -174,8 +183,9 @@ struct Fixture {
     return std::make_unique<Renderer>(loop, std::move(ours));
   }
   // A renderer that has this page.
-  std::unique_ptr<Renderer> open(const std::string& url) {
-    const NavigationId id = navigate(url);
+  std::unique_ptr<Renderer> open(const std::string& url, const std::string& initiator = "",
+                                 CacheMode mode = CacheMode::Normal) {
+    const NavigationId id = navigate(url, initiator, mode);
     EXPECT(ready.contains(id));
     auto r = addRenderer();
     channel->send(Deliver{id, lastClient});
@@ -188,7 +198,10 @@ struct Fixture {
   const Renderer::Result& fetch(Renderer& r, FetchKind kind, const std::string& url) {
     return finish(r, r.start(kind, url));
   }
-  std::string body(const std::string& url) { return finish(*open(url), 0).body; }
+  std::string body(const std::string& url, const std::string& initiator = "",
+                   CacheMode mode = CacheMode::Normal) {
+    return finish(*open(url, initiator, mode), 0).body;
+  }
   // Waits until this many /endless responses with this key run on the server.
   bool waitActive(const std::string& key, int count) {
     for (int i = 0; i < 100; ++i) {
@@ -344,7 +357,7 @@ TEST(navigation_headers) {
   EXPECT(contains(echo, R"(["user-agent", "Mozilla/5.0 (X11; Linux x86_64) TWB/0.1"])"));
   EXPECT(contains(echo, R"(["sec-fetch-mode", "navigate"])"));
   EXPECT(contains(echo, R"(["sec-fetch-dest", "document"])"));
-  EXPECT(contains(echo, R"(["sec-fetch-site", "cross-site"])"));
+  EXPECT(contains(echo, R"(["sec-fetch-site", "none"])"));  // the user chose it
   EXPECT(echo.find("referer") == std::string::npos);
 }
 
@@ -669,4 +682,157 @@ TEST(ends_with_the_browser) {
   EXPECT(f.wait([&] { return !f.exited.empty(); }));
   EXPECT_EQ(f.exited, "exit status 0");
   f.exited.clear();
+}
+
+// ---- Cookies, HSTS and the cache ----
+
+namespace {
+
+struct Directory {
+  std::string path;
+  Directory() {
+    char name[] = "/tmp/twb-network-test-XXXXXX";
+    TWB_CHECK(::mkdtemp(name));
+    path = name;
+  }
+  ~Directory() { std::filesystem::remove_all(path); }
+};
+
+std::string withHeaders(const std::string& headers) {
+  return content("text/html", "x", "&headers=" + escape(headers));
+}
+std::string image(const std::string& headers) {
+  return content("image/png", kPng, "&headers=" + escape(headers));
+}
+
+}  // namespace
+
+TEST(cookies_are_kept_and_sent) {
+  Fixture f;
+  f.body(https(withHeaders("set-cookie: a=1; Secure|set-cookie: b=2; HttpOnly|set-cookie: c=3; Domain=com")));
+  EXPECT(contains(f.body(https("/echo")), "\"a=1; b=2\""));
+  // Another host has its own, and an insecure one does not get secure ones; but
+  // 127.0.0.1 counts as secure.
+  EXPECT(f.body(elsewhere(https("/echo"))).find("cookie") == std::string::npos);
+}
+
+TEST(cookies_are_set_by_redirects) {
+  Fixture f;
+  f.finalUrl(https("/content?status=302&headers=" + escape("set-cookie: hop=1|location: /hello")));
+  EXPECT(contains(f.body(https("/echo")), "hop=1"));
+}
+
+TEST(third_party_cookies_are_blocked_unless_allowed) {
+  Fixture f;
+  const std::string other = elsewhere(https(""));
+  f.body(other + withHeaders("set-cookie: own=1; SameSite=None; Secure"));
+  const auto fetchThere = [&] {
+    const auto r = f.open(https("/hello"));
+    f.fetch(*r, FetchKind::Image, other + image("set-cookie: sneaky=1; SameSite=None; Secure"));
+    return f.fetch(*r, FetchKind::Stylesheet, other + "/echo?type=text/css").body;
+  };
+  EXPECT(fetchThere().find("own=1") == std::string::npos);
+  EXPECT(f.body(other + "/echo").find("sneaky") == std::string::npos);
+  f.channel->send(SetCookiePolicy{true});
+  const std::string allowed = fetchThere();
+  EXPECT(contains(allowed, "own=1"));
+  EXPECT(contains(allowed, "sneaky=1"));
+}
+
+TEST(same_site_cookies_depend_on_the_initiator) {
+  Fixture f;
+  f.body(https(withHeaders("set-cookie: strict=1; SameSite=Strict|set-cookie: lax=1")));
+  const std::string own = f.body(https("/echo"), https("/hello"));
+  EXPECT(contains(own, "strict=1; lax=1"));
+  EXPECT(contains(own, "same-origin"));
+  const std::string other = f.body(https("/echo"), elsewhere(https("/hello")));
+  EXPECT(contains(other, "\"lax=1\""));
+  EXPECT(contains(other, "cross-site"));
+  EXPECT(contains(f.body(https("/echo")), "\"none\""));
+}
+
+TEST(hsts_upgrades_http) {
+  Fixture f;
+  const std::string there = elsewhere(https(""));
+  f.body(there + withHeaders("strict-transport-security: max-age=1000"));
+  EXPECT_EQ(f.finalUrl("http" + there.substr(5) + "/hello"), there + "/hello");
+  // Not for addresses.
+  f.body(https(withHeaders("strict-transport-security: max-age=1000")));
+  EXPECT(f.navigationError("http" + https("/hello").substr(5)) != "");
+}
+
+TEST(cache_answers_while_fresh) {
+  Fixture f;
+  const std::string fresh = https("/counted?key=fresh&type=text/plain&control=max-age%3D1000");
+  EXPECT_EQ(f.body(fresh), "1");
+  EXPECT_EQ(f.body(fresh), "1");
+  EXPECT_EQ(f.body(fresh, "", CacheMode::Validate), "2");  // it has nothing to ask with
+  EXPECT_EQ(f.body(fresh), "2");
+  EXPECT_EQ(f.body(fresh, "", CacheMode::Bypass), "3");
+  const std::string stale = https("/counted?key=stale&type=text/plain&control=max-age%3D0");
+  EXPECT_EQ(f.body(stale), "1");
+  EXPECT_EQ(f.body(stale), "2");
+  EXPECT_EQ(f.body(stale, "", CacheMode::PreferCache), "2");
+  const std::string never = https("/counted?key=never&type=text/plain&control=no-store,max-age%3D1000");
+  EXPECT_EQ(f.body(never), "1");
+  EXPECT_EQ(f.body(never, "", CacheMode::PreferCache), "2");
+}
+
+TEST(cache_validates_when_stale) {
+  Fixture f;
+  const std::string url = https("/counted?key=tag&type=text/plain&control=no-cache&etag");
+  EXPECT_EQ(f.body(url), "1");
+  EXPECT_EQ(f.body(url), "1");
+  EXPECT_EQ(f.body(https("/count?key=tag")), "2");  // so it did ask
+  EXPECT(contains(f.body(https("/echo")), "confirmed=1"));
+  EXPECT_EQ(f.body(url, "", CacheMode::Bypass), "3");
+}
+
+TEST(cache_is_separate_for_each_site) {
+  Fixture f;
+  const std::string css = https("/counted?key=css&type=text/css&control=max-age%3D1000");
+  const auto here = f.open(https("/hello")), there = f.open(elsewhere(https("/hello")));
+  EXPECT_EQ(f.fetch(*here, FetchKind::Stylesheet, css).body, "1");
+  EXPECT_EQ(f.fetch(*here, FetchKind::Stylesheet, css).body, "1");
+  EXPECT_EQ(f.fetch(*there, FetchKind::Stylesheet, css).body, "2");
+}
+
+TEST(large_cached_responses_obey_flow_control) {
+  Fixture f;
+  const std::string url = https(content("text/css", std::string(1000, 'x'), "&headers=" + escape("cache-control: max-age=1000")));
+  const std::string big = https("/bytes?n=5000000&type=text/css");
+  const auto page = f.open(https("/hello"));
+  EXPECT_EQ(f.fetch(*page, FetchKind::Stylesheet, big).body.size(), 5000000u);
+  const auto again = f.open(https("/hello"), "", CacheMode::PreferCache);
+  f.finish(*again, 0);
+  again->acknowledge = false;
+  const FetchId id = again->start(FetchKind::Stylesheet, big);
+  auto& result = again->results[id];
+  EXPECT(f.wait([&] { return result.body.size() > 1024 * 1024; }));
+  pass(f.loop, 200ms);
+  EXPECT(result.body.size() < 1500 * 1024);
+  again->acknowledge = true;
+  again->channel.send(DataUsed{id, static_cast<uint32_t>(result.body.size())});
+  EXPECT_EQ(f.finish(*again, id).body.size(), 5000000u);
+  EXPECT_EQ(f.body(url).size(), 1000u);
+}
+
+TEST(profile_survives_the_process) {
+  const Directory d;
+  const std::string url = https("/counted?key=disk&type=text/plain&control=max-age%3D1000");
+  {
+    Fixture f(d.path);
+    f.body(https(withHeaders("set-cookie: kept=1; Max-Age=1000|set-cookie: session=1")));
+    EXPECT_EQ(f.body(url), "1");
+  }
+  {
+    Fixture f(d.path);
+    const std::string echo = f.body(https("/echo"));
+    EXPECT(contains(echo, "\"kept=1\""));
+    EXPECT_EQ(f.body(url), "1");
+    f.channel->send(ClearData{true, true});
+    EXPECT(f.wait([&] { return f.cleared; }));
+    EXPECT(f.body(https("/echo")).find("kept") == std::string::npos);
+    EXPECT_EQ(f.body(url), "2");
+  }
 }

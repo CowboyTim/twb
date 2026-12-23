@@ -3,9 +3,10 @@
 TWB (working name: *Tim's WebBrowser*) is a web browser with its own HTML, CSS
 and JavaScript engines and its own Vulkan renderer.
 
-**Status:** early. It loads a web page over HTTP(S) and shows its text, images and
-basic CSS, with links and scrolling. There are no tabs, no address bar, no cookies
-and no JavaScript yet, and tables, flexbox and grid are laid out as plain blocks.
+**Status:** early. It shows the text, images and basic CSS of web pages, in tabs and
+incognito windows, with history, bookmarks, cookies and a cache. There is no
+JavaScript yet, forms do not work, and tables, flexbox and grid are laid out as
+plain blocks.
 [docs/PLAN.md](docs/PLAN.md) has the design and the milestones.
 
 ## Goals
@@ -46,6 +47,25 @@ It needs Vulkan 1.3 and Landlock (Linux 5.13 or later). It refuses to start if
 the system denies unprivileged user namespaces, as Ubuntu 24.04 does by default;
 `--allow-partial-sandbox` then runs it with the remaining layers. `--headless`
 runs without a window and takes commands on standard input; see `--help`.
+
+The profile is in `~/.local/share/twb` and the cache in `~/.cache/twb`, or where the
+XDG variables say. `--profile DIR` keeps both in another directory, and `--incognito`
+starts with an incognito window. Third-party cookies are blocked; the settings page
+can allow them.
+
+| Keys | |
+|---|---|
+| Ctrl+T, Ctrl+W, Ctrl+Shift+T | open, close and reopen a tab |
+| Ctrl+Tab, Ctrl+PageUp/PageDown, Ctrl+1 to 9 | switch tabs |
+| Ctrl+N, Ctrl+Shift+N | new window, new incognito window |
+| Ctrl+L, Alt+D, F6 | go to the address bar; Alt+Enter there opens a new tab |
+| Alt+Left, Alt+Right, Alt+Home | back, forward, new tab page |
+| F5 or Ctrl+R, with Ctrl or Shift | reload, without the cache |
+| Escape | stop loading |
+| Ctrl+D, Ctrl+Shift+O, Ctrl+H | bookmark this page, bookmarks, history |
+| Ctrl+Q | quit |
+
+Ctrl+click or a middle click opens a link in a background tab.
 
 To fetch a page over a given HTTP version:
 

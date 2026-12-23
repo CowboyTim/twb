@@ -36,7 +36,9 @@ struct PointerEvent {
   PointerAction action = PointerAction::Move;
   PointerButton button = PointerButton::None;  // for Press and Release
   float x = 0, y = 0;
-  template <typename V> void visit(V& v) { v(action, button, x, y); }
+  bool ctrl = false, shift = false;
+  uint8_t clicks = 1;  // for Press: 2 for a double click, and so on
+  template <typename V> void visit(V& v) { v(action, button, x, y, ctrl, shift, clicks); }
 };
 
 struct WheelEvent {
@@ -46,12 +48,21 @@ struct WheelEvent {
 };
 
 enum class Key : uint8_t {
-  Reload, Up, Down, Left, Right, PageUp, PageDown, Home, End, Space, ShiftSpace, kLast = ShiftSpace
+  Character, Space, Enter, Escape, Tab, Backspace, Delete, Up, Down, Left, Right, PageUp, PageDown,
+  Home, End, F5, F6, kLast = F6
 };
 
+// For shortcuts and navigation. Text comes as TextInput, also for these keys.
 struct KeyPressed {
-  Key key = Key::Reload;
-  template <typename V> void visit(V& v) { v(key); }
+  Key key = Key::Character;
+  uint32_t character = 0;  // for Key::Character: what the key gives without modifiers, in lower case
+  bool ctrl = false, shift = false, alt = false;
+  template <typename V> void visit(V& v) { v(key, character, ctrl, shift, alt); }
+};
+
+struct TextInput {
+  std::string text;
+  template <typename V> void visit(V& v) { v(text); }
 };
 
 enum class Cursor : uint8_t { Default, Pointer, Text, kLast = Text };
@@ -92,8 +103,26 @@ struct SetCursor {
   template <typename V> void visit(V& v) { v(cursor); }
 };
 
+// Whether the user is typing into a text field, and where it is, for input
+// methods. There is no TextInput while they are not.
+struct SetTextInput {
+  bool enabled = false;
+  gfx::Rect field;  // device pixels
+  template <typename V> void visit(V& v) { v(enabled, field); }
+};
+
+struct SetClipboard {
+  std::string text;
+  template <typename V> void visit(V& v) { v(text); }
+};
+
+// Asks for one ClipboardText.
+struct ReadClipboard {
+  template <typename V> void visit(V&) {}
+};
+
 using BrowserToGpu = std::variant<OpenWindow, AddSurface, SubmitFrame, TakeScreenshot, ResizeHeadless,
-                                  SetTitle, SetCursor>;
+                                  SetTitle, SetCursor, SetTextInput, SetClipboard, ReadClipboard>;
 
 // Sent once after OpenWindow, and after every change.
 struct WindowResized {
@@ -103,6 +132,11 @@ struct WindowResized {
 
 struct WindowClosed {
   template <typename V> void visit(V&) {}
+};
+
+struct ClipboardText {
+  std::string text;
+  template <typename V> void visit(V& v) { v(text); }
 };
 
 struct Screenshot {
@@ -117,8 +151,8 @@ struct SurfaceMisbehaved {
   template <typename V> void visit(V& v) { v(surface); }
 };
 
-using GpuToBrowser = std::variant<WindowResized, WindowClosed, KeyPressed, PointerEvent, WheelEvent,
-                                  Screenshot, SurfaceMisbehaved>;
+using GpuToBrowser = std::variant<WindowResized, WindowClosed, KeyPressed, TextInput, PointerEvent, WheelEvent,
+                                  ClipboardText, Screenshot, SurfaceMisbehaved>;
 
 // ---- Renderer and GPU process ----
 
@@ -139,7 +173,21 @@ struct Start {
   UniqueFd gpu;  // channels to other processes
   UniqueFd network;
   UniqueFd decoder;
-  template <typename V> void visit(V& v) { v(viewport, gpu, network, decoder); }
+  float scrollX = 0, scrollY = 0;  // where to be once the page is long enough; CSS pixels
+  template <typename V> void visit(V& v) { v(viewport, gpu, network, decoder, scrollX, scrollY); }
+};
+
+// The GPU process has ended and there is a new one, which knows nothing yet.
+struct ReplaceGpu {
+  UniqueFd gpu;
+  template <typename V> void visit(V& v) { v(gpu); }
+};
+
+// Goes to a place in the document that the user has been at before.
+struct ReturnTo {
+  std::string url;  // of the document, with that place's fragment
+  float scrollX = 0, scrollY = 0;
+  template <typename V> void visit(V& v) { v(url, scrollX, scrollY); }
 };
 
 struct Resize {
@@ -162,12 +210,13 @@ struct FontMissing {
 };
 
 using BrowserToRenderer =
-    std::variant<Start, Resize, FontFound, FontMissing, PointerEvent, WheelEvent, KeyPressed>;
+    std::variant<Start, Resize, ReplaceGpu, ReturnTo, FontFound, FontMissing, PointerEvent, WheelEvent, KeyPressed>;
 
 // The surface shows a frame for this viewport.
 struct Painted {
   uint32_t width = 0, height = 0;
-  template <typename V> void visit(V& v) { v(width, height); }
+  float scrollX = 0, scrollY = 0;  // CSS pixels
+  template <typename V> void visit(V& v) { v(width, height, scrollX, scrollY); }
 };
 
 // The page and all it refers to have been loaded and painted. Sent once.
@@ -180,9 +229,18 @@ struct TitleChanged {
   template <typename V> void visit(V& v) { v(title); }
 };
 
+enum class LinkTarget : uint8_t { Current, NewTab, BackgroundTab, kLast = BackgroundTab };
+
 // The user followed a link. The browser decides whether to go there.
 struct FollowLink {
   std::string url;
+  LinkTarget target = LinkTarget::Current;
+  template <typename V> void visit(V& v) { v(url, target); }
+};
+
+// The user followed a link to a part of the same document, which is shown.
+struct WentToPart {
+  std::string url;  // differs from the old one in the fragment only
   template <typename V> void visit(V& v) { v(url); }
 };
 
@@ -198,6 +256,6 @@ struct RequestFont {
 };
 
 using RendererToBrowser =
-    std::variant<Painted, Loaded, TitleChanged, FollowLink, SetCursor, RequestFont>;
+    std::variant<Painted, Loaded, TitleChanged, FollowLink, WentToPart, SetCursor, RequestFont>;
 
 }  // namespace twb::ipc

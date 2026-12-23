@@ -18,6 +18,10 @@ bool equalsIgnoreAsciiCase(std::string_view a, std::string_view b);
 // Strips spaces and tabs, the optional whitespace of HTTP headers.
 std::string_view trimHttpSpace(std::string_view s);
 
+// Replaces invalid UTF-8 with U+FFFD and control characters with spaces, and cuts
+// the text after `maxBytes` at most, but not within a character.
+std::string cleanText(std::string_view s, size_t maxBytes);
+
 // RFC 9110 token: a method or header field name.
 bool isHttpToken(std::string_view s);
 

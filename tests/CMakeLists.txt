@@ -9,6 +9,8 @@ endfunction()
 
 twb_test(base_test twb_base base/base_test.cc)
 add_test(NAME base COMMAND base_test)
+twb_test(storage_test twb_storage storage/storage_test.cc)
+add_test(NAME storage COMMAND storage_test)
 twb_test(alt_svc_test twb_net net/alt_svc_test.cc)
 add_test(NAME alt_svc COMMAND alt_svc_test)
 twb_test(ipc_test twb_ipc ipc/ipc_test.cc)
@@ -30,6 +32,9 @@ set_tests_properties(painter PROPERTIES
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 
 if(TWB_ALL_MODULES)
+  twb_test(browser_model_test twb_browser browser/browser_model_test.cc)
+  add_test(NAME browser_model COMMAND browser_model_test)
+
   # One ctest entry per test method, so that they run in parallel.
   set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS browser/browser_test.py)
   file(STRINGS browser/browser_test.py cases REGEX "^    def test_")

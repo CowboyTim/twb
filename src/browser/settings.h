@@ -1,0 +1,47 @@
+#pragma once
+
+#include <string>
+#include <string_view>
+
+#include "storage/json.h"
+
+namespace twb::browser {
+
+struct SearchEngine {
+  const char* id;
+  const char* name;
+  const char* prefix;  // of the URL that searches for the words after it
+};
+inline constexpr SearchEngine kSearchEngines[] = {
+    {"duckduckgo", "DuckDuckGo", "https://duckduckgo.com/?q="},
+    {"google", "Google", "https://www.google.com/search?q="},
+    {"bing", "Bing", "https://www.bing.com/search?q="},
+    {"wikipedia", "Wikipedia", "https://en.wikipedia.org/w/index.php?search="},
+    {"none", "None", ""},
+};
+
+class Settings {
+ public:
+  // Kept in this file, or only in memory if the path is empty.
+  explicit Settings(std::string path);
+
+  const SearchEngine& searchEngine() const { return *searchEngine_; }
+  bool allowsThirdPartyCookies() const { return thirdPartyCookies_; }
+  bool keepsHistory() const { return keepsHistory_; }
+
+  // Changes one by its name in the file. Returns false if there is no such
+  // setting or value.
+  bool set(std::string_view name, std::string_view value);
+
+ private:
+  bool apply(std::string_view name, std::string_view value);
+
+  const std::string path_;
+  // Everything in the file, also what this version does not know.
+  storage::Json::Object all_;
+  const SearchEngine* searchEngine_ = &kSearchEngines[0];
+  bool thirdPartyCookies_ = false;
+  bool keepsHistory_ = true;
+};
+
+}  // namespace twb::browser

@@ -28,12 +28,6 @@ url::Url upgradeToHttps(const url::Url& url) {
   return std::move(*upgraded);
 }
 
-bool isLoopback(const url::Url& url) {
-  const std::string host = url.host();
-  return host == "localhost" || host.ends_with(".localhost") || host == "[::1]" ||
-         (host.starts_with("127.") && url::registrableDomain(host).empty());
-}
-
 // The policy strict-origin-when-cross-origin. Empty for no referrer.
 std::string referrer(const url::Url& page, const url::Url& target) {
   if (!page.isHttp()) return "";
@@ -49,26 +43,26 @@ std::string referrer(const url::Url& page, const url::Url& target) {
 
 }  // namespace
 
-Loader::Loader(EventLoop& loop, net::Transport& transport, LoadKind kind, url::Url url,
-               std::optional<url::Url> page, Delegate* delegate)
-    : loop_(loop),
-      transport_(transport),
-      kind_(kind),
-      url_(std::move(url)),
-      page_(std::move(page)),
+Loader::Loader(Session& session, LoadRequest request, Delegate* delegate)
+    : session_(session),
+      kind_(request.kind),
+      url_(std::move(request.url)),
+      page_(std::move(request.page)),
+      cacheMode_(request.cacheMode),
       delegate_(delegate) {
-  TWB_CHECK(url_.isHttp() && (kind == LoadKind::Navigation) == !page_);
+  TWB_CHECK(url_.isHttp() && (kind_ == LoadKind::Navigation || page_));
   send();
 }
 
 Loader::~Loader() {
-  loop_.cancelTimer(sniffTimer_);
-  transport_.cancel(request_);
+  session_.loop.cancelTimer(sniffTimer_);
+  session_.http.cancel(request_);
 }
 
 void Loader::send() {
   // Images and stylesheets of secure pages are never fetched insecurely.
-  if (page_ && page_->scheme() == "https" && url_.scheme() == "http") url_ = upgradeToHttps(url_);
+  const bool isMixed = kind_ != LoadKind::Navigation && page_->scheme() == "https";
+  if (url_.scheme() == "http" && (isMixed || session_.hsts.mustUpgrade(url_))) url_ = upgradeToHttps(url_);
   if (page_ && url_.origin() != page_->origin()) {
     distance_ = std::max(distance_, url_.site() == page_->site() ? Distance::SameSite
                                                                  : Distance::CrossSite);
@@ -76,11 +70,28 @@ void Loader::send() {
   net::Request request;
   request.url = url_.href(false);
   request.headers = requestHeaders();
-  request_ = transport_.start(std::move(request), this);
+  // Every site has a cache of its own.
+  request_ = session_.http.start(std::move(request), cookieContext().topSite, cacheMode_, this);
+}
+
+CookieContext Loader::cookieContext() const {
+  CookieContext c;
+  c.isNavigation = kind_ == LoadKind::Navigation;
+  c.topSite = c.isNavigation ? url_.site() : page_->site();
+  c.isCrossSite = page_ && url_.site() != page_->site();
+  return c;
+}
+
+void Loader::takeCookies(const net::ResponseHead& head) {
+  for (const net::Header& h : head.headers) {
+    if (equalsIgnoreAsciiCase(h.name, "Set-Cookie")) session_.cookies.set(url_, h.value, cookieContext());
+  }
+  if (const std::string* sts = head.find("Strict-Transport-Security")) session_.hsts.update(url_, *sts);
 }
 
 std::vector<net::Header> Loader::requestHeaders() const {
   std::vector<net::Header> headers;
+  const bool isNavigation = kind_ == LoadKind::Navigation;
   switch (kind_) {
     case LoadKind::Navigation:
       headers = {{"Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"},
@@ -99,17 +110,19 @@ std::vector<net::Header> Loader::requestHeaders() const {
       headers.push_back({"Referer", std::move(value)});
     }
   }
-  if (url_.scheme() == "https" || isLoopback(url_)) {
-    const char* site = "cross-site";
-    // Only the browser knows whether the user or a page started a navigation.
-    // "none" would tell the server that it was the user, so do not claim it.
-    if (page_ && distance_ == Distance::SameOrigin) site = "same-origin";
-    if (page_ && distance_ == Distance::SameSite) site = "same-site";
+  if (std::string value = session_.cookies.header(url_, cookieContext()); !value.empty()) {
+    headers.push_back({"Cookie", std::move(value)});
+  }
+  if (isTrustworthy(url_)) {
+    const char* site = !page_                               ? "none"
+                       : distance_ == Distance::SameOrigin ? "same-origin"
+                       : distance_ == Distance::SameSite   ? "same-site"
+                                                           : "cross-site";
     headers.push_back({"Sec-Fetch-Site", site});
-    headers.push_back({"Sec-Fetch-Mode", page_ ? "no-cors" : "navigate"});
-    headers.push_back({"Sec-Fetch-Dest", kind_ == LoadKind::Navigation ? "document"
-                                         : kind_ == LoadKind::Image    ? "image"
-                                                                       : "style"});
+    headers.push_back({"Sec-Fetch-Mode", isNavigation ? "navigate" : "no-cors"});
+    headers.push_back({"Sec-Fetch-Dest", isNavigation                ? "document"
+                                         : kind_ == LoadKind::Image ? "image"
+                                                                    : "style"});
   }
   return headers;
 }
@@ -126,12 +139,13 @@ void Loader::followRedirect(std::string_view location) {
     TWB_CHECK(target);
   }
   if (target->href().size() > kMaxUrlLength) return fail("invalid redirect", "the URL is too long");
-  transport_.cancel(request_);
+  session_.http.cancel(request_);
   url_ = std::move(*target);
   send();
 }
 
 void Loader::onHead(const net::ResponseHead& head) {
+  takeCookies(head);
   if (const std::string* location = head.find("Location"); location && isRedirect(head.status)) {
     return followRedirect(*location);
   }
@@ -144,7 +158,7 @@ void Loader::onHead(const net::ResponseHead& head) {
     case LoadKind::Navigation:
       if (!response_.mimeType.empty()) return respond();
       phase_ = Phase::Sniffing;
-      sniffTimer_ = loop_.addTimer(kSniffTime, [this] { sniff(); });
+      sniffTimer_ = session_.loop.addTimer(kSniffTime, [this] { sniff(); });
       return;
     case LoadKind::Stylesheet:
       if (response_.mimeType != "text/css") return fail("blocked", "not a stylesheet");
@@ -210,7 +224,7 @@ bool Loader::decideType() {
 }
 
 void Loader::respond() {
-  loop_.cancelTimer(sniffTimer_);
+  session_.loop.cancelTimer(sniffTimer_);
   if (kind_ == LoadKind::Navigation) {
     phase_ = Phase::Held;
     pause();
@@ -231,7 +245,7 @@ void Loader::release(Delegate* delegate) {
 }
 
 void Loader::fail(const std::string& error, const std::string& detail) {
-  transport_.cancel(std::exchange(request_, 0));
+  session_.http.cancel(std::exchange(request_, 0));
   delegate_->onEnd(error, detail);
 }
 

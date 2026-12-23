@@ -15,13 +15,15 @@ enum class Policy {
   Gpu,
   // Connects to the internet. Reads only what that takes: libraries, among them
   // the modules for name resolution, system configuration and certificates. It
-  // writes no files, starts no processes and accepts no connections.
+  // writes only the files it is given, starts no processes and accepts no connections.
   Network,
 };
 
 // Confines the calling process for good. Call it before starting threads and
 // before reading any input. Ends the process if a layer cannot be applied.
-// Files in `readable` may be read in addition to what the policy allows.
-void enter(Policy policy, const std::vector<std::string>& readable = {});
+// In addition to what the policy allows, files in `readable` may be read, and
+// those in the directories in `writable` created, changed and removed.
+void enter(Policy policy, const std::vector<std::string>& readable = {},
+           const std::vector<std::string>& writable = {});
 
 }  // namespace twb::sandbox

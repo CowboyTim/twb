@@ -62,8 +62,8 @@ inline int runAll(int argc, char** argv) {
 
 #define EXPECT_EQ(a, b)                                                     \
   do {                                                                      \
-    const auto& va = (a);                                                   \
-    const auto& vb = (b);                                                   \
+    const auto va = (a);                                                    \
+    const auto vb = (b);                                                    \
     if (!(va == vb))                                                        \
       ::twb::test::fail(__FILE__, __LINE__)                                 \
           << "expected " #a " == " #b "\n  left:  " << va << "\n  right: " << vb << '\n'; \

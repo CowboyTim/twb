@@ -10,11 +10,10 @@ namespace twb::network {
 
 class Service::Navigation final : public Loader::Delegate {
  public:
-  Navigation(Service& service, ipc::NavigationId id, url::Url url)
+  Navigation(Service& service, ipc::NavigationId id, LoadRequest request)
       : service_(service),
         id_(id),
-        loader_(std::make_unique<Loader>(service.loop_, service.transport_, LoadKind::Navigation,
-                                         std::move(url), std::nullopt, this)) {}
+        loader_(std::make_unique<Loader>(service.session_, std::move(request), this)) {}
 
   bool isReady() const { return ready_; }
   std::unique_ptr<Loader> takeLoader() { return std::move(loader_); }
@@ -36,12 +35,10 @@ class Service::Navigation final : public Loader::Delegate {
   bool ready_ = false;
 };
 
-Service::Service(EventLoop& loop, net::Transport& transport, UniqueFd browser,
-                 std::function<void()> onBrowserGone)
-    : loop_(loop),
-      transport_(transport),
+Service::Service(Session& session, UniqueFd browser, std::function<void()> onBrowserGone)
+    : session_(session),
       browser_(
-          loop, std::move(browser),
+          session.loop, std::move(browser),
           [this](ipc::BrowserToNetwork m) {
             std::visit([this](auto&& message) { on(std::move(message)); }, std::move(m));
           },
@@ -52,7 +49,7 @@ Service::~Service() = default;
 void Service::on(ipc::AddClient m) {
   const ipc::ClientId id = m.client;
   clients_.insert_or_assign(
-      id, std::make_unique<Client>(loop_, transport_, std::move(m.channel), [this, id](bool misbehaved) {
+      id, std::make_unique<Client>(session_, std::move(m.channel), [this, id](bool misbehaved) {
         if (misbehaved) browser_.send(ipc::ClientMisbehaved{id});
         clients_.erase(id);
       }));
@@ -65,7 +62,10 @@ void Service::on(ipc::Navigate m) {
     return browser_.send(ipc::NavigationFailed{m.navigation, std::move(m.url), "invalid URL", ""});
   }
   navigations_.insert_or_assign(m.navigation,
-                                std::make_unique<Navigation>(*this, m.navigation, std::move(*url)));
+                                std::make_unique<Navigation>(
+                                    *this, m.navigation,
+                                    LoadRequest{LoadKind::Navigation, std::move(*url),
+                                                url::Url::parse(m.initiator), m.cacheMode}));
 }
 
 void Service::on(ipc::Deliver m) {
@@ -83,5 +83,17 @@ void Service::on(ipc::Deliver m) {
 }
 
 void Service::on(ipc::CancelNavigation m) { navigations_.erase(m.navigation); }
+
+void Service::on(ipc::SetCookiePolicy m) { session_.cookies.setThirdPartyAllowed(m.allowThirdParty); }
+
+void Service::on(ipc::ClearData m) {
+  if (m.cookies) {
+    session_.cookies.clear();
+    // Sites could recognise someone by these, too.
+    session_.hsts.clear();
+  }
+  if (m.cache) session_.cache.clear();
+  browser_.send(ipc::DataCleared{});
+}
 
 }  // namespace twb::network

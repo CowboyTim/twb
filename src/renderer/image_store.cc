@@ -70,8 +70,11 @@ void ImageStore::addNewImages(gfx::Frame& frame) {
     added.rgba.assign(map->bytes().begin(), map->bytes().end());
     frame.newImages.push_back(std::move(added));
     image.isSent = true;
-    image.rgba = {};
   }
+}
+
+void ImageStore::surfaceLost() {
+  for (auto& [url, image] : images_) image.isSent = false;
 }
 
 bool ImageStore::onResponseStart(const ipc::ResponseStart& m) {

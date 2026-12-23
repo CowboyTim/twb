@@ -1,7 +1,6 @@
 # TWB plan
 
-Status: draft. Items marked **(proposed)** are choices the original brief left
-open; see [Open decisions](#open-decisions).
+What TWB is to become, and how. [Milestones](#8-milestones) says how far it is.
 
 ## 1. Scope
 
@@ -50,7 +49,10 @@ workers, IndexedDB, WebAssembly, a JavaScript JIT, printing and devtools beyond 
 - **GPU** is the only process with a Vulkan device, and therefore owns the
   window: a Wayland surface cannot be presented to from another process. It
   passes input on to the browser. Renderers send it display lists directly,
-  which it validates as untrusted input.
+  which it validates as untrusted input. Each window has a GPU process of its
+  own, so that a crash affects only that window, and incognito windows share
+  none with normal ones. After a crash a new one takes over, and the pages stay
+  as they are; a window whose GPU process keeps crashing is closed.
 - **Renderer** has no file, network or GPU access. Tabs never share a renderer.
   It parses and rasterises fonts itself, since web fonts are untrusted, and
   sends only glyph bitmaps.
@@ -134,9 +136,11 @@ so curl can be replaced later:
   checks.
 - **Cookies**: `HttpOnly`, `Secure`, `SameSite` (default `Lax`), `__Host-` and
   `__Secure-` prefixes, `Partitioned`, and the Public Suffix List.
-  Third-party cookies are blocked by default (proposed).
-- **HTTP cache** (RFC 9111): memory and disk tiers, validation, `Vary`, range
-  requests, size-limited LRU, partitioned by top-level site.
+  Third-party cookies are blocked unless the user allows them in the settings;
+  partitioned ones always work.
+- **HTTP cache** (RFC 9111): validation, `Vary`, size-limited LRU, partitioned
+  by top-level site. On disk only: the system keeps what was read lately in
+  memory. Range requests come with media.
 - **HSTS**, certificate error pages, and HTTPS-first navigation.
 
 ## 5. Storage and incognito
@@ -150,7 +154,7 @@ The profile lives in `$XDG_DATA_HOME/twb` and the cache in
 | localStorage | top-level site, origin | quota about 5 MiB per origin; `storage` events across tabs |
 | sessionStorage | tab, origin | memory only |
 | HTTP cache | top-level site, URL | clearable separately |
-| Bookmarks | id | folders, ordering, HTML import and export |
+| Bookmarks | id | folders and ordering; HTML import and export later |
 | History, settings | | settings have typed defaults and a schema version |
 
 There is no database. Two small pieces in `src/storage` cover everything:
@@ -165,7 +169,8 @@ There is no database. Two small pieces in `src/storage` cover everything:
 
 HTTP cache bodies are separate files. History is capped by age and count, so
 address bar search can run in memory. Each file has one writing process, and a
-lock on the profile stops a second TWB instance from opening it.
+lock on the profile stops a second TWB instance from opening it. The network
+process may write only to `network/` in the profile and to the cache.
 
 IndexedDB would need ordered keys and transactions, which the record log does
 not offer. Its storage gets designed when IndexedDB enters scope.
@@ -194,8 +199,11 @@ introduced leaks of their own.
   `sandbox`, Referrer-Policy, Subresource Integrity, mixed-content blocking
 - Cross-origin responses withheld from renderers (ORB), so that a compromised
   renderer cannot read them
-- Internal `twb:` pages run in their own process, with a strict CSP, and web
-  content cannot navigate to them
+- Internal `twb:` pages (new tab, history, bookmarks, settings) are HTML from the
+  browser process, shown by a renderer of their own that has no network. What
+  they can do are links to `twb:do`, which the browser accepts from these pages
+  only. Web content cannot navigate to them, and typed `twb:` addresses lose
+  their parameters
 
 ## 7. Code and tooling
 
@@ -205,7 +213,7 @@ C++20, CMake and Ninja, GCC and Clang. No exceptions or RTTI in engine code.
 src/base      strings, containers, event loop, logging
 src/ipc       messages, channels, shared memory
 src/sandbox   process launch and confinement
-src/storage   atomic files, record log
+src/storage   JSON, atomic files, record log
 src/url       URLs, sites and the Public Suffix List
 src/net       transport
 src/network   the network process: fetch policy, cookies, cache
@@ -218,7 +226,7 @@ src/gfx       display lists, text
 src/gpu       compositor, Vulkan painter, window
 src/renderer  the renderer process: loading, stylesheets, images, input
 src/decoder   the decoder process
-src/browser   tabs, UI, bookmarks, settings, profiles
+src/browser   windows, tabs, internal pages, bookmarks, history, settings, profiles
 tests/  fuzz/  third_party/
 ```
 
@@ -236,7 +244,7 @@ in CI, and a fuzz target required with every parser and IPC interface.
 
 ## 8. Milestones
 
-M0, M1 and M2 are done. Each one ends with something that runs. M3 and M4 can proceed in parallel.
+M0 to M3 are done. Each one ends with something that runs.
 
 | | Deliverable | Done when |
 |---|---|---|
@@ -273,7 +281,4 @@ JavaScript is not enabled for web pages in released builds before M6.
 - SDL3 and ICU are used as libraries.
 - No SQLite; storage is our own (section 5).
 - Linux only to start with.
-
-## Open decisions
-
-1. **Third-party cookies** blocked by default (proposed).
+- Third-party cookies are blocked by default, with a setting to allow them.

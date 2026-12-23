@@ -1,0 +1,197 @@
+#pragma once
+
+#include <deque>
+#include <functional>
+#include <memory>
+#include <optional>
+#include <string>
+#include <vector>
+
+#include "base/event_loop.h"
+#include "browser/icons.h"
+#include "browser/network.h"
+#include "browser/tab.h"
+#include "browser/text_field.h"
+#include "browser/ui_text.h"
+#include "gfx/canvas.h"
+#include "ipc/messages.h"
+#include "sandbox/process.h"
+
+namespace twb::browser {
+
+class Browser;
+
+// A window with its tabs, and the GPU process that shows it.
+class Window {
+ public:
+  Window(Browser& browser, std::shared_ptr<Network> network, bool incognito);
+  ~Window();
+
+  // Opens the first tab; with an empty address, that is the new tab page.
+  void open(const std::string& typedAddress);
+  void close(int code = 0);
+
+  bool isIncognito() const { return isIncognito_; }
+  Network& network() { return *network_; }
+  Tab* activeTab() const { return tabs_.empty() ? nullptr : tabs_[active_].get(); }
+  const std::vector<std::shared_ptr<Tab>>& tabs() const { return tabs_; }
+
+  // ---- For tabs ----
+
+  // The part of the window that shows pages. Its width is 0 until the window is there.
+  ipc::Viewport pageViewport() const;
+  // Announces a page's surface. Returns the renderer's end of its channel.
+  UniqueFd addSurface(uint32_t id);
+  void openTab(Tab::Target target, bool inBackground);
+  void onTabChanged(Tab& tab);
+  void onCursorChanged(Tab& tab);
+  // Asks the user for a line of text. Nothing is called if they cancel, or if the
+  // answer is empty.
+  void prompt(std::string label, std::string initial, std::function<void(const std::string&)> onAnswer);
+
+  void update();  // draws the browser's own part of the window soon
+  bool onPageMisbehaved(uint32_t page, const std::string& reason);
+
+  // ---- The user ----
+
+  void onInput(const ipc::PointerEvent& m);
+  void onInput(const ipc::WheelEvent& m);
+  void onInput(const ipc::KeyPressed& m);
+  void onInput(const ipc::TextInput& m);
+  void openTyped(const std::string& text);
+
+  // ---- For headless use ----
+
+  void takeScreenshot(std::string path);  // PNG
+  void resizeHeadless(uint32_t width, uint32_t height);
+  std::string describe() const;  // as JSON
+
+ private:
+  enum class Part {
+    None, Tab, CloseTab, NewTab, Strip, Back, Forward, Reload, Address, Star, Menu, Toolbar,
+    MenuItem, Suggestion, PromptField, PromptAccept, PromptCancel, Overlay, NoticeButton
+  };
+  // Something that reacts to the pointer. In CSS pixels.
+  struct Spot {
+    Part part = Part::None;
+    size_t index = 0;
+    gfx::Rect rect;
+    bool operator==(const Spot& o) const { return part == o.part && index == o.index; }
+  };
+  struct Prompt {
+    std::string label;
+    TextField field;
+    std::function<void(const std::string&)> onAnswer;
+  };
+  struct Suggestion {
+    std::string title, url;
+  };
+  // How a text field is drawn, for finding positions in it.
+  struct FieldView {
+    float textX = 0;   // CSS pixels, of the start of the visible part
+    float scroll = 0;  // device pixels
+    UiFonts::Line line;
+  };
+
+  bool startGpu();
+  void onGpuGone(const std::string& how);
+  void on(ipc::WindowResized m);
+  void on(ipc::WindowClosed) { close(); }
+  void on(ipc::KeyPressed m) { onInput(m); }
+  void on(ipc::TextInput m) { onInput(m); }
+  void on(ipc::PointerEvent m) { onInput(m); }
+  void on(ipc::WheelEvent m) { onInput(m); }
+  void on(ipc::ClipboardText m);
+  void on(ipc::Screenshot m);
+  void on(ipc::SurfaceMisbehaved m) { onPageMisbehaved(m.surface, "invalid frame"); }
+
+  // ---- Tabs ----
+  void newTab();
+  void addTab(Tab::Target target, size_t at, bool inBackground);
+  void activate(size_t index);
+  void closeTab(size_t index);
+  void reopenTab();
+
+  // ---- What is where ----
+  float cssWidth() const { return static_cast<float>(viewport_.width) / viewport_.scale; }
+  float cssHeight() const { return static_cast<float>(viewport_.height) / viewport_.scale; }
+  void layOut();
+  Spot spotAt(float x, float y) const;
+  const Spot* find(Part part, size_t index = 0) const;
+
+  // ---- Drawing ----
+  void draw();
+  void paint(gfx::Canvas& canvas);
+  void drawIcon(gfx::Canvas& canvas, Icon icon, const gfx::Rect& in, bool isEnabled);
+  void drawLine(gfx::Canvas& canvas, const std::string& text, float size, const gfx::Rect& in, gfx::Color color,
+                bool isCentered = false);
+  void drawField(gfx::Canvas& canvas, const TextField& field, bool hasFocus, const gfx::Rect& in, FieldView& view);
+  void showAddress();
+  void updateTitle();
+  void updateCursor();
+  void updateTextInput();
+
+  // ---- Address bar, menu and prompt ----
+  void focusAddress();
+  void leaveAddress();  // and forget what was typed
+  void acceptAddress(bool inNewTab);
+  void chooseSuggestion(int step);
+  bool isEditing() const { return prompt_ || addressHasFocus_; }
+  TextField& focusedField() { return prompt_ ? prompt_->field : address_; }
+  void setSuggestions();
+  size_t offsetIn(const FieldView& view, const TextField& field) const;
+  void answerPrompt(bool accept);
+  void dismissOverlays();  // the menu and the prompt
+  void toggleBookmark();
+  void openInternalPage(const std::string& url);
+
+  bool onShortcut(const ipc::KeyPressed& m);
+  void onFieldKey(const ipc::KeyPressed& m);
+  void press(const Spot& spot, const ipc::PointerEvent& m);
+  void click(const Spot& spot, const ipc::PointerEvent& m);
+  void runMenuItem(size_t index);
+
+  Browser& browser_;
+  const std::shared_ptr<Network> network_;
+  const bool isIncognito_;
+  bool isClosed_ = false;
+
+  std::unique_ptr<sandbox::Process> gpu_;
+  std::unique_ptr<ipc::Channel<ipc::GpuToBrowser, ipc::BrowserToGpu>> gpuChannel_;
+  std::deque<EventLoop::Clock::time_point> gpuCrashes_;
+  ipc::Viewport viewport_;
+  std::vector<std::string> screenshotPaths_;
+
+  std::vector<std::shared_ptr<Tab>> tabs_;
+  size_t active_ = 0;
+  size_t children_ = 0;  // opened next to the active tab since it became active
+  std::vector<std::string> closedTabs_;  // URLs; not in incognito windows
+
+  TextField address_;
+  bool addressHasFocus_ = false;
+  bool addressIsEdited_ = false;
+  std::string typed_;  // while a suggestion is in the field
+  std::vector<Suggestion> suggestions_;
+  std::optional<size_t> chosenSuggestion_;
+  bool menuIsOpen_ = false;
+  std::optional<Prompt> prompt_;
+  size_t pastesWanted_ = 0;
+
+  std::vector<Spot> spots_;  // later ones are on top
+  Spot hovered_, pressed_;
+  bool isSelecting_ = false;     // with the pointer, in a text field
+  bool pageHasPointer_ = false;  // a button was pressed there
+  bool pointerIsInPage_ = false;
+  float pointerX_ = -1, pointerY_ = -1;  // CSS pixels
+
+  bool drawScheduled_ = false;
+  gfx::GlyphCache glyphs_;
+  uint32_t iconSize_ = 0;  // of those that the GPU process has; 0 if none
+  FieldView addressView_, promptView_;
+  std::string shownTitle_;
+  ipc::Cursor shownCursor_ = ipc::Cursor::Default;
+  bool textInputIsOn_ = false;
+  std::shared_ptr<int> alive_ = std::make_shared<int>(0);
+};
+
+}  // namespace twb::browser

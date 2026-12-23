@@ -35,9 +35,7 @@ class RendererProcess final : public renderer::PageHost {
 
   void on(Start m) {
     if (page_) return;
-    gpu_ = std::make_unique<Channel<GpuToRenderer, RendererToGpu>>(
-        loop_, std::move(m.gpu), [this](GpuToRenderer) { onFrameDone(); },
-        [](std::string_view) { ::_exit(0); });
+    connectGpu(std::move(m.gpu));
     network_ = std::make_unique<Channel<NetworkToRenderer, RendererToNetwork>>(
         loop_, std::move(m.network),
         [this](NetworkToRenderer message) {
@@ -60,6 +58,23 @@ class RendererProcess final : public renderer::PageHost {
         });
     viewport_ = m.viewport;
     page_ = std::make_unique<renderer::Page>(*this, viewport_);
+    page_->scrollLater(m.scrollX, m.scrollY);
+  }
+  void on(ReplaceGpu m) {
+    if (!page_) return;
+    connectGpu(std::move(m.gpu));
+    page_->surfaceLost();
+    scheduleFrame();
+  }
+  void on(ReturnTo m) {
+    if (page_) page_->returnTo(m.url, m.scrollX, m.scrollY);
+  }
+  void connectGpu(UniqueFd fd) {
+    frameInFlight_ = wantsFrame_ = false;
+    gpu_ = std::make_unique<Channel<GpuToRenderer, RendererToGpu>>(
+        loop_, std::move(fd), [this](GpuToRenderer) { onFrameDone(); },
+        // The browser sends a new one, or ends this process.
+        [](std::string_view reason) { TWB_LOG(Info) << "GPU channel: " << reason; });
   }
   void on(Resize m) {
     viewport_ = m.viewport;
@@ -82,7 +97,7 @@ class RendererProcess final : public renderer::PageHost {
     if (page_) page_->onWheel(m);
   }
   void on(KeyPressed m) {
-    if (page_) page_->onKey(m.key);
+    if (page_) page_->onKey(m);
   }
 
   // ---- From the network process ----
@@ -113,8 +128,11 @@ class RendererProcess final : public renderer::PageHost {
     decoder_->send(DecodeImage{request, SharedBlob::create(file)});
   }
   void requestFont(RequestFont request) override { browser_.send(std::move(request)); }
-  void followLink(const std::string& url) override {
-    if (url.size() < kMaxMessageSize / 2) browser_.send(FollowLink{url});
+  void followLink(const std::string& url, LinkTarget target) override {
+    if (url.size() < kMaxMessageSize / 2) browser_.send(FollowLink{url, target});
+  }
+  void wentToPart(const std::string& url) override {
+    if (url.size() < kMaxMessageSize / 2) browser_.send(WentToPart{url});
   }
   void setTitle(const std::string& title) override { browser_.send(TitleChanged{title.substr(0, 1000)}); }
   void setCursor(Cursor cursor) override { browser_.send(SetCursor{cursor}); }
@@ -137,9 +155,14 @@ class RendererProcess final : public renderer::PageHost {
   }
 
   void paint() {
+    // Painting may itself have asked for another frame.
+    if (frameInFlight_) {
+      wantsFrame_ = true;
+      return;
+    }
     if (auto frame = page_->paint()) {
       frameInFlight_ = true;
-      painted_ = viewport_;
+      painted_ = {viewport_.width, viewport_.height, page_->scrollX(), page_->scrollY()};
       gpu_->send(SubmitFrame{gfx::packFrame(std::move(*frame))});
     } else {
       reportLoaded();
@@ -148,7 +171,7 @@ class RendererProcess final : public renderer::PageHost {
 
   void onFrameDone() {
     if (!std::exchange(frameInFlight_, false)) return;
-    browser_.send(Painted{painted_.width, painted_.height});
+    browser_.send(painted_);
     if (std::exchange(wantsFrame_, false)) {
       scheduleFrame();
     } else {
@@ -167,7 +190,8 @@ class RendererProcess final : public renderer::PageHost {
   std::unique_ptr<Channel<NetworkToRenderer, RendererToNetwork>> network_;
   std::unique_ptr<Channel<DecoderToRenderer, RendererToDecoder>> decoder_;
   std::unique_ptr<renderer::Page> page_;
-  Viewport viewport_, painted_;
+  Viewport viewport_;
+  Painted painted_;
   FetchId nextFetch_ = 1;
   std::set<FetchId> openFetches_{0};  // 0 is the page itself
   bool frameScheduled_ = false;

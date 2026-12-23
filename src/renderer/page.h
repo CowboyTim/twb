@@ -41,7 +41,14 @@ class Page {
 
   void onPointer(const ipc::PointerEvent& m);
   void onWheel(const ipc::WheelEvent& m);
-  void onKey(ipc::Key key);
+  void onKey(const ipc::KeyPressed& m);
+
+  // Scrolls there once the page is large enough, unless the user scrolls first.
+  void scrollLater(float x, float y);
+  // Shows a part of the page that was shown before.
+  void returnTo(const std::string& url, float x, float y);
+  // What was drawn before is gone, and has to be sent again.
+  void surfaceLost();
 
   const dom::Document& document() const { return document_; }
   float scrollX() const { return scrollX_; }
@@ -88,7 +95,7 @@ class Page {
   void updateHover();
   void setInteraction(const css::Interaction& next);
   static const dom::Element* linkAround(const dom::Node* node);
-  void follow(const dom::Element& link);
+  void follow(const dom::Element& link, bool inNewTab);
 
   PageHost& host_;
   ipc::Viewport viewport_;
@@ -112,12 +119,13 @@ class Page {
   std::unique_ptr<layout::Layout> layout_;
   bool needsLayout_ = true;
   bool needsPaint_ = false;
-  bool layoutTimerSet_ = false;
+  std::optional<Clock::time_point> layoutTimer_;  // the earliest one that is running
   std::optional<Clock::time_point> sheetDeadline_;  // when to stop waiting for them
   Clock::time_point nextLayout_{};
   gfx::GlyphCache glyphs_;
 
   float scrollX_ = 0, scrollY_ = 0;
+  std::optional<std::pair<float, float>> scrollGoal_;
   bool hasScrolled_ = false;  // so do not jump to the fragment any more
   std::optional<std::pair<float, float>> pointer_;  // device pixels
   css::Interaction interaction_;

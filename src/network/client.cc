@@ -29,8 +29,8 @@ class Client::Fetch final : public Loader::Delegate {
   Fetch(Client& client, ipc::FetchId id) : client_(client), id_(id) {}
 
   void start(LoadKind kind, url::Url url) {
-    loader_ = std::make_unique<Loader>(client_.loop_, client_.transport_, kind, std::move(url),
-                                       client_.page_, this);
+    loader_ = std::make_unique<Loader>(
+        client_.session_, LoadRequest{kind, std::move(url), client_.page_, client_.cacheMode_}, this);
   }
   void adopt(std::unique_ptr<Loader> navigation) {
     loader_ = std::move(navigation);
@@ -70,7 +70,7 @@ class Client::Fetch final : public Loader::Delegate {
   // HTTP/2 and 3 deliver data in small pieces, so gathers what comes in together.
   void onBody(std::span<const uint8_t> data) override {
     if (pending_.empty()) {
-      client_.loop_.post([this, alive = std::weak_ptr<int>(alive_)] {
+      client_.session_.loop.post([this, alive = std::weak_ptr<int>(alive_)] {
         if (!alive.expired()) flush();
       });
     }
@@ -111,12 +111,11 @@ class Client::Fetch final : public Loader::Delegate {
   std::shared_ptr<int> alive_ = std::make_shared<int>(0);
 };
 
-Client::Client(EventLoop& loop, net::Transport& transport, UniqueFd channel, GoneHandler onGone)
-    : loop_(loop),
-      transport_(transport),
+Client::Client(Session& session, UniqueFd channel, GoneHandler onGone)
+    : session_(session),
       onGone_(std::move(onGone)),
       channel_(
-          loop, std::move(channel),
+          session.loop, std::move(channel),
           [this](ipc::RendererToNetwork m) {
             std::visit([this](auto&& message) { on(std::move(message)); }, std::move(m));
           },
@@ -133,6 +132,8 @@ Client::~Client() = default;
 void Client::deliver(std::unique_ptr<Loader> navigation) {
   TWB_CHECK(!page_);
   page_ = navigation->url();
+  // Asking again about a page says nothing about its images, which rarely change.
+  if (navigation->cacheMode() != ipc::CacheMode::Validate) cacheMode_ = navigation->cacheMode();
   Fetch& fetch = *fetches_.emplace(0, std::make_unique<Fetch>(*this, 0)).first->second;
   ++running_;
   fetch.adopt(std::move(navigation));

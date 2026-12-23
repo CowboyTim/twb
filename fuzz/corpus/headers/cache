@@ -1,0 +1,8 @@
+@max-age=60, must-revalidate, stale-while-revalidate=9, private="x"
+AThu, 01 Dec 1994 16:00:00 GMT
+BTue, 15 Nov 1994 08:12:31 GMT
+C12
+DAccept-Encoding, Accept-Language
+E"abc"
+FTue, 15 Nov 1994 08:12:31 GMT
+Gno-cache

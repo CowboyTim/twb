@@ -38,6 +38,9 @@ class ImageStore final : public layout::ImageProvider {
   void onDecoded(ipc::ImageDecoded m);
   void onDecoderGone();
 
+  // The GPU process has lost all images.
+  void surfaceLost();
+
   bool isWaiting() const { return !fetching_.empty() || !decoding_.empty(); }
 
  private:
@@ -45,7 +48,7 @@ class ImageStore final : public layout::ImageProvider {
     enum class State { Loading, Ready, Failed } state = State::Loading;
     gfx::ImageId id = 0;
     uint32_t width = 0, height = 0;
-    ipc::SharedBlob rgba;  // until it is in the GPU process
+    ipc::SharedBlob rgba;  // stays, in case the GPU process has to start again
     bool isDrawn = false, isSent = false;
   };
   struct Fetch {

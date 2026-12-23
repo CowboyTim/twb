@@ -25,11 +25,21 @@ class Host final : public renderer::PageHost {
     decodes.emplace_back(request, std::string(file.begin(), file.end()));
   }
   void requestFont(RequestFont r) override { fonts.push_back(std::move(r)); }
-  void followLink(const std::string& url) override { links.push_back(url); }
+  void followLink(const std::string& url, LinkTarget target) override {
+    links.push_back(url);
+    lastTarget = target;
+  }
+  void wentToPart(const std::string& url) override { parts.push_back(url); }
+  LinkTarget lastTarget = LinkTarget::Current;
+  std::vector<std::string> parts;
   void setTitle(const std::string& t) override { title = t; }
   void setCursor(Cursor c) override { cursor = c; }
   void scheduleFrame() override { wantsFrame = true; }
-  void runAfter(std::chrono::milliseconds, std::function<void()> task) override { timers.push_back(std::move(task)); }
+  void runAfter(std::chrono::milliseconds delay, std::function<void()> task) override {
+    timers.push_back(std::move(task));
+    lastDelay = delay;
+  }
+  std::chrono::milliseconds lastDelay{0};
 
   void start(const std::string& url = "https://example.com/dir/page", const std::string& type = "text/html") {
     page.onResponseStart({0, url, 200, type, "utf-8"});
@@ -52,6 +62,7 @@ class Host final : public renderer::PageHost {
       if (!std::exchange(wantsFrame, false) && fonts.empty()) return;
       if (auto f = page.paint()) {
         for (const auto& n : f->newImages) uploads.push_back(n.id);
+        atlasUpdates += f->atlasUpdates.size();
         frame = std::move(f);
         ++frames;
       }
@@ -95,6 +106,7 @@ class Host final : public renderer::PageHost {
   std::optional<gfx::Frame> frame;
   std::string title;
   Cursor cursor = Cursor::Default;
+  size_t atlasUpdates = 0;
   int frames = 0, fontsServed = 0;
   bool wantsFrame = false;
   Page page;
@@ -143,6 +155,19 @@ TEST(waits_for_stylesheets_before_painting) {
   EXPECT(h.shows(0x445566));
 }
 
+TEST(waiting_for_a_stylesheet_does_not_delay_the_next_layout) {
+  Host h;
+  h.start();
+  h.send("<link rel=stylesheet href=a.css><p>text<img src=a.png>");
+  h.end();
+  h.settle();
+  EXPECT(h.lastDelay > std::chrono::seconds(1));  // until it gives up
+  h.respond(1, "text/css", "p { font-family: other }");
+  h.settle();  // Needs a font, and with that another layout; not at once, since it still loads.
+  EXPECT_EQ(h.frames, 0);
+  EXPECT(h.lastDelay < std::chrono::seconds(1));
+}
+
 TEST(does_not_use_other_types_as_stylesheets) {
   Host h;
   h.start();
@@ -183,7 +208,7 @@ TEST(loads_decodes_and_uploads_images_once) {
   h.settle();
   EXPECT(h.page.isComplete());
   EXPECT_EQ(h.uploads.size(), size_t{1});  // the other is out of sight
-  h.page.onKey(Key::End);
+  h.page.onKey({Key::End});
   h.settle();
   EXPECT_EQ(h.uploads.size(), size_t{2});
 }
@@ -241,9 +266,9 @@ TEST(scrolls_within_limits_and_to_fragments) {
   h.click(5, 5);
   EXPECT(h.page.scrollY() > 1000 && h.page.scrollY() < 1050);
   EXPECT(h.links.empty());
-  h.page.onKey(Key::End);
+  h.page.onKey({Key::End});
   EXPECT(h.page.scrollY() > 1700);
-  h.page.onKey(Key::Home);
+  h.page.onKey({Key::Home});
   EXPECT_EQ(h.page.scrollY(), 0.f);
 }
 
@@ -328,4 +353,73 @@ TEST(data_urls) {
   EXPECT_EQ(css->charset, "utf-8");
   const auto plain = parse("data:,");
   EXPECT_EQ(plain->mimeType, "text/plain");
+}
+
+TEST(links_can_ask_for_a_new_tab) {
+  Host h;
+  h.load("<style>body{margin:0}a{display:block;height:50px}</style><a href=/x>x</a><a href=/y target=_blank>y</a>"
+         "<a href='twb:settings'>z</a>");
+  h.click(10, 60);
+  EXPECT(h.links.size() == 1 && h.lastTarget == LinkTarget::NewTab);
+  h.click(10, 10);
+  EXPECT(h.links.size() == 2 && h.lastTarget == LinkTarget::Current);
+  PointerEvent m{PointerAction::Press, PointerButton::Middle, 10, 10};
+  h.page.onPointer(m);
+  m.action = PointerAction::Release;
+  h.page.onPointer(m);
+  EXPECT(h.links.size() == 3 && h.lastTarget == LinkTarget::BackgroundTab);
+  h.click(10, 110);  // not from here
+  EXPECT_EQ(h.links.size(), size_t{3});
+}
+
+TEST(internal_pages_link_to_each_other) {
+  Host h;
+  h.start("twb:history");
+  h.send("<style>body{margin:0}a{display:block;height:50px}</style><a href='twb:do?what=x&amp;id=1'>x</a>");
+  h.end();
+  h.settle();
+  h.click(10, 10);
+  EXPECT(h.links.size() == 1 && h.links[0] == "twb:do?what=x&id=1");
+}
+
+TEST(tells_and_returns_to_parts_of_the_page) {
+  Host h;
+  h.load("<style>body{margin:0}a,div{display:block;height:50px}</style><a href='#b'>x</a>"
+         "<div style='height:1000px'></div><div id=b></div><div style='height:1000px'></div>");
+  h.click(10, 10);
+  EXPECT(h.links.empty() && h.parts.size() == 1 && h.parts[0] == "https://example.com/dir/page#b");
+  EXPECT_EQ(h.page.scrollY(), 1050.f);
+  h.page.returnTo("https://example.com/dir/page", 0, 20);
+  EXPECT_EQ(h.page.scrollY(), 20.f);
+  h.click(10, 10);  // is somewhere new again
+  EXPECT_EQ(h.parts.size(), size_t{2});
+}
+
+TEST(restores_the_scroll_position_once_there_is_room) {
+  Host h;
+  h.page.scrollLater(0, 700);
+  h.load("<body style='margin:0'><div style='height:2000px'></div>");
+  EXPECT_EQ(h.page.scrollY(), 700.f);
+  h.page.onKey({Key::Home});
+  EXPECT_EQ(h.page.scrollY(), 0.f);
+}
+
+TEST(sends_everything_again_to_a_new_surface) {
+  Host h;
+  h.load("<p>text<img src=a.png>");
+  h.respond(1, "image/png", "\x89PNG\r\n\x1a\n");
+  h.settle();
+  EXPECT_EQ(h.decodes.size(), size_t{1});
+  h.finishImage(h.decodes[0].first, 4, 4);
+  h.page.resize({400, 300, 1});  // lifts the limit on how often it is laid out
+  h.settle();
+  const size_t uploads = h.uploads.size(), glyphs = h.glyphs();
+  h.frame.reset();
+  h.atlasUpdates = 0;
+  h.page.surfaceLost();
+  h.wantsFrame = true;
+  h.settle();
+  EXPECT(uploads > 0 && h.atlasUpdates > 0);
+  EXPECT_EQ(h.glyphs(), glyphs);
+  EXPECT_EQ(h.uploads.size(), uploads * 2);
 }

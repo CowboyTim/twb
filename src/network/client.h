@@ -7,10 +7,8 @@
 #include <string_view>
 #include <unordered_map>
 
-#include "base/event_loop.h"
 #include "ipc/channel.h"
 #include "ipc/network_messages.h"
-#include "net/transport.h"
 #include "network/loader.h"
 
 namespace twb::network {
@@ -22,7 +20,7 @@ class Client {
   // destroy the client.
   using GoneHandler = std::function<void(bool misbehaved)>;
 
-  Client(EventLoop& loop, net::Transport& transport, UniqueFd channel, GoneHandler onGone);
+  Client(Session& session, UniqueFd channel, GoneHandler onGone);
   ~Client();
   Client(const Client&) = delete;
   Client& operator=(const Client&) = delete;
@@ -42,10 +40,10 @@ class Client {
   void fetchEnded(ipc::FetchId id, const std::string& error);
   void misbehave(std::string_view what);
 
-  EventLoop& loop_;
-  net::Transport& transport_;
+  Session& session_;
   GoneHandler onGone_;
   std::optional<url::Url> page_;
+  ipc::CacheMode cacheMode_ = ipc::CacheMode::Normal;  // for what belongs to the page
   // Fetches that are running or have data that was not acknowledged yet.
   std::unordered_map<ipc::FetchId, std::unique_ptr<Fetch>> fetches_;
   std::deque<ipc::StartFetch> waiting_;

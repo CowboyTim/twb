@@ -47,6 +47,8 @@ class Request:
         self.query = dict(urllib.parse.parse_qsl(url.query, keep_blank_values=True))
 
 
+# Requests for /counted by their key.
+COUNTS = collections.Counter()
 # Running /endless responses by their key, for /active to report.
 ACTIVE = collections.Counter()
 
@@ -95,11 +97,24 @@ async def handle(req, out):
         await out.head(302, [("location", "/loop")])
     elif req.path == "/content":  # any type and status, with a body in hex
         nosniff = [("x-content-type-options", "nosniff")] if "nosniff" in req.query else []
-        await out.head(int(req.query.get("status", 200)), typed + nosniff)
+        more = [tuple(h.split(": ", 1)) for h in req.query.get("headers", "").split("|") if h]
+        await out.head(int(req.query.get("status", 200)), typed + nosniff + more)
         if "hex" in req.query:
             await out.send(bytes.fromhex(req.query["hex"]))
         if "stall" in req.query:
             await asyncio.sleep(3600)
+    elif req.path == "/counted":  # how often it was asked for, and with an ETag, how it was confirmed
+        COUNTS[req.query["key"]] += 1
+        control = [("cache-control", req.query["control"])] if "control" in req.query else []
+        tag = [("etag", '"1"')] if "etag" in req.query else []
+        if tag and dict(req.headers).get("if-none-match") == '"1"':
+            await out.head(304, control + tag + [("set-cookie", "confirmed=1")])
+        else:
+            await out.head(200, typed + control + tag)
+            await out.send(str(COUNTS[req.query["key"]]).encode())
+    elif req.path == "/count":
+        await out.head(200, [("content-type", "text/plain")])
+        await out.send(str(COUNTS[req.query["key"]]).encode())
     elif req.path == "/endless":
         await out.head(200, typed)
         ACTIVE[req.query["key"]] += 1

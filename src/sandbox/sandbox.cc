@@ -63,7 +63,8 @@ void allowPath(int ruleset, const std::string& path, uint64_t access) {
       << path << ": " << std::strerror(errno);
 }
 
-void restrictFiles(Policy policy, const std::vector<std::string>& readable) {
+void restrictFiles(Policy policy, const std::vector<std::string>& readable,
+                   const std::vector<std::string>& writable) {
   const long abi = ::syscall(SYS_landlock_create_ruleset, nullptr, 0, LANDLOCK_CREATE_RULESET_VERSION);
   TWB_CHECK(abi >= 1) << "the sandbox needs Landlock (Linux 5.13 or later, enabled at boot)";
 
@@ -121,6 +122,9 @@ void restrictFiles(Policy policy, const std::vector<std::string>& readable) {
   }
   for (const std::string& path : readable) {
     allowPath(ruleset.get(), path, LANDLOCK_ACCESS_FS_READ_FILE);
+  }
+  for (const std::string& path : writable) {
+    allowPath(ruleset.get(), path, kReadWrite & ~(kIoctlDev | LANDLOCK_ACCESS_FS_EXECUTE) & attr.fs);
   }
   TWB_CHECK(::syscall(SYS_landlock_restrict_self, ruleset.get(), 0) == 0) << std::strerror(errno);
 }
@@ -335,11 +339,12 @@ void restrictNetwork() {
 
 }  // namespace
 
-void enter(Policy policy, const std::vector<std::string>& readable) {
+void enter(Policy policy, const std::vector<std::string>& readable,
+           const std::vector<std::string>& writable) {
   TWB_CHECK(::prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0) << std::strerror(errno);
   // Other processes of this user may not attach to or inspect this one.
   TWB_CHECK(::prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) == 0) << std::strerror(errno);
-  restrictFiles(policy, readable);
+  restrictFiles(policy, readable, writable);
   switch (policy) {
     case Policy::Renderer:
       return restrictRenderer();

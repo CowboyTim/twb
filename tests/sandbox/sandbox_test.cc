@@ -22,6 +22,7 @@
 #include <cerrno>
 #include <cstddef>
 #include <cstdlib>
+#include <filesystem>
 #include <string>
 #include <thread>
 
@@ -212,6 +213,41 @@ TEST(network_has_no_user_files) {
   EXPECT_EQ(withFile(O_RDONLY), Allowed);
   EXPECT_EQ(withFile(O_WRONLY), Denied);
   ::unlink(path);
+}
+
+TEST(network_can_write_only_where_it_is_told) {
+  char path[] = "/tmp/twb-sandbox-XXXXXX";
+  EXPECT(::mkdtemp(path) != nullptr);
+  const std::string ours = std::string(path) + "/ours", other = std::string(path) + "/other";
+  ::mkdir(ours.c_str(), 0700);
+  ::mkdir(other.c_str(), 0700);
+  const auto attempt = [&](auto what) {
+    const pid_t pid = ::fork();
+    if (pid == 0) {
+      ::close(STDERR_FILENO);
+      sandbox::enter(Policy::Network, {}, {ours});
+      ::_exit(what() ? Allowed : Denied);
+    }
+    int status = 0;
+    ::waitpid(pid, &status, 0);
+    return WEXITSTATUS(status);
+  };
+  EXPECT_EQ(attempt([&] {
+    return canOpen(ours + "/a", O_CREAT | O_RDWR) && ::rename((ours + "/a").c_str(), (ours + "/b").c_str()) == 0 &&
+           canOpen(ours + "/b", O_RDONLY) && ::unlink((ours + "/b").c_str()) == 0;
+  }), Allowed);
+  EXPECT_EQ(attempt([&] { return canOpen(other + "/a", O_CREAT | O_RDWR); }), Denied);
+  EXPECT_EQ(attempt([&] { return canOpen(ours + "/../other/a", O_CREAT | O_RDWR); }), Denied);
+  // Links lead nowhere either.
+  EXPECT_EQ(attempt([&] {
+    return ::symlink(other.c_str(), (ours + "/link").c_str()) == 0 && canOpen(ours + "/link/a", O_CREAT | O_RDWR);
+  }), Denied);
+  EXPECT_EQ(attempt([&] {
+    const int fd = ::open((ours + "/program").c_str(), O_CREAT | O_RDWR, 0700);
+    return fd >= 0 && ::write(fd, "#!/bin/sh\n", 10) == 10 && ::close(fd) == 0 &&
+           ::execl((ours + "/program").c_str(), "program", nullptr) == 0;
+  }), Denied);
+  std::filesystem::remove_all(path);
 }
 
 TEST(network_cannot_start_or_reach_processes) {

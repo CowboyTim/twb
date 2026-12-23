@@ -26,11 +26,21 @@ struct AddClient {
   template <typename V> void visit(V& v) { v(client, channel); }
 };
 
+enum class CacheMode : uint8_t {
+  Normal,
+  Validate,     // ask the server whether the page is still right
+  Bypass,       // load everything again, also what belongs to the page
+  PreferCache,  // take what is there, however old; for going back
+  kLast = PreferCache
+};
+
 // Leads to one NavigationReady or NavigationFailed, unless it is cancelled.
 struct Navigate {
   NavigationId navigation = 0;
   std::string url;
-  template <typename V> void visit(V& v) { v(navigation, url); }
+  std::string initiator;  // the page whose link this is; empty if the user chose the URL
+  CacheMode cacheMode = CacheMode::Normal;
+  template <typename V> void visit(V& v) { v(navigation, url, initiator, cacheMode); }
 };
 
 // Sends the response, held back until now, to this client. The client's
@@ -47,7 +57,21 @@ struct CancelNavigation {
   template <typename V> void visit(V& v) { v(navigation); }
 };
 
-using BrowserToNetwork = std::variant<AddClient, Navigate, Deliver, CancelNavigation>;
+// Cookies of other sites than the page's, such as those of embedded images.
+// They are blocked until this says otherwise.
+struct SetCookiePolicy {
+  bool allowThirdParty = false;
+  template <typename V> void visit(V& v) { v(allowThirdParty); }
+};
+
+struct ClearData {
+  bool cookies = false;
+  bool cache = false;
+  template <typename V> void visit(V& v) { v(cookies, cache); }
+};
+
+using BrowserToNetwork =
+    std::variant<AddClient, Navigate, Deliver, CancelNavigation, SetCookiePolicy, ClearData>;
 
 // ---- Network to browser ----
 
@@ -75,7 +99,13 @@ struct ClientMisbehaved {
   template <typename V> void visit(V& v) { v(client); }
 };
 
-using NetworkToBrowser = std::variant<NavigationReady, NavigationFailed, ClientMisbehaved>;
+// ClearData has been carried out.
+struct DataCleared {
+  template <typename V> void visit(V&) {}
+};
+
+using NetworkToBrowser =
+    std::variant<NavigationReady, NavigationFailed, ClientMisbehaved, DataCleared>;
 
 // ---- Renderer to network ----
 

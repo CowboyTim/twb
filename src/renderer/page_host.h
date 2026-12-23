@@ -22,7 +22,9 @@ class PageHost {
   virtual ipc::FetchId fetch(ipc::FetchKind kind, const std::string& url) = 0;
   virtual void decodeImage(uint32_t request, std::span<const uint8_t> file) = 0;
   virtual void requestFont(ipc::RequestFont request) = 0;
-  virtual void followLink(const std::string& url) = 0;
+  virtual void followLink(const std::string& url, ipc::LinkTarget target) = 0;
+  // The page has moved to a part of itself; see ipc::WentToPart.
+  virtual void wentToPart(const std::string& url) = 0;
   virtual void setTitle(const std::string& title) = 0;
   virtual void setCursor(ipc::Cursor cursor) = 0;
   // Leads to one call of Page::paint() soon.

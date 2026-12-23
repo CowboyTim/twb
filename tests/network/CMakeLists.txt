@@ -1,5 +1,9 @@
 twb_test(mime_test twb_network mime_test.cc)
 add_test(NAME mime COMMAND mime_test)
+twb_test(cookies_test twb_network cookies_test.cc)
+add_test(NAME cookies COMMAND cookies_test)
+twb_test(http_cache_test twb_network http_cache_test.cc)
+add_test(NAME http_cache COMMAND http_cache_test)
 
 twb_test(network_test twb_ipc network_test.cc)
 target_link_libraries(network_test PRIVATE twb_sandbox)

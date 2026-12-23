@@ -12,6 +12,7 @@
 #include <memory>
 #include <optional>
 #include <semaphore>
+#include <string>
 #include <string_view>
 #include <thread>
 #include <unordered_map>
@@ -28,6 +29,8 @@ namespace {
 
 using namespace twb;
 using namespace twb::ipc;
+
+constexpr size_t kMaxText = kMaxMessageSize / 2;
 
 class GpuProcess {
  public:
@@ -143,6 +146,33 @@ class GpuProcess {
     if (cursor) SDL_SetCursor(cursor);
   }
 
+  void on(SetTextInput m) {
+    if (!window_) return;
+    if (m.enabled) {
+      const float density = SDL_GetWindowPixelDensity(window_);
+      const SDL_Rect area{static_cast<int>(m.field.x / density), static_cast<int>(m.field.y / density),
+                          static_cast<int>(m.field.w / density), static_cast<int>(m.field.h / density)};
+      SDL_SetTextInputArea(window_, &area, 0);
+      if (!SDL_TextInputActive(window_)) SDL_StartTextInput(window_);
+    } else {
+      SDL_StopTextInput(window_);
+    }
+  }
+
+  void on(SetClipboard m) {
+    if (window_) SDL_SetClipboardText(m.text.c_str());
+    clipboard_ = std::move(m.text);
+  }
+
+  void on(ReadClipboard) {
+    if (window_) {
+      char* text = SDL_GetClipboardText();
+      clipboard_ = text ? text : "";
+      SDL_free(text);
+    }
+    browser_.send(ClipboardText{clipboard_.substr(0, kMaxText)});
+  }
+
   void on(TakeScreenshot) {
     if (!painter_) return;
     draw();
@@ -203,31 +233,61 @@ class GpuProcess {
                  scale > 0 ? scale : 1};
   }
 
-  static std::optional<Key> keyFor(const SDL_KeyboardEvent& e) {
-    if (e.key == SDLK_F5) return Key::Reload;
-    if (e.mod & SDL_KMOD_CTRL) return e.key == SDLK_R ? std::optional(Key::Reload) : std::nullopt;
-    if (e.mod & (SDL_KMOD_ALT | SDL_KMOD_GUI)) return std::nullopt;
+  static std::optional<KeyPressed> keyFor(const SDL_KeyboardEvent& e) {
+    KeyPressed out;
+    out.ctrl = e.mod & SDL_KMOD_CTRL;
+    out.shift = e.mod & SDL_KMOD_SHIFT;
+    out.alt = e.mod & SDL_KMOD_ALT;
+    if (e.mod & SDL_KMOD_GUI) return std::nullopt;
+    // Without Num Lock the keypad moves the cursor.
+    const bool numLock = e.mod & SDL_KMOD_NUM;
     switch (e.key) {
-      case SDLK_UP: return Key::Up;
-      case SDLK_DOWN: return Key::Down;
-      case SDLK_LEFT: return Key::Left;
-      case SDLK_RIGHT: return Key::Right;
-      case SDLK_PAGEUP: return Key::PageUp;
-      case SDLK_PAGEDOWN: return Key::PageDown;
-      case SDLK_HOME: return Key::Home;
-      case SDLK_END: return Key::End;
-      case SDLK_SPACE: return e.mod & SDL_KMOD_SHIFT ? Key::ShiftSpace : Key::Space;
-      default: return std::nullopt;
+      case SDLK_RETURN: case SDLK_KP_ENTER: out.key = Key::Enter; return out;
+      case SDLK_ESCAPE: out.key = Key::Escape; return out;
+      case SDLK_TAB: out.key = Key::Tab; return out;
+      case SDLK_BACKSPACE: out.key = Key::Backspace; return out;
+      case SDLK_DELETE: out.key = Key::Delete; return out;
+      case SDLK_UP: out.key = Key::Up; return out;
+      case SDLK_DOWN: out.key = Key::Down; return out;
+      case SDLK_LEFT: out.key = Key::Left; return out;
+      case SDLK_RIGHT: out.key = Key::Right; return out;
+      case SDLK_PAGEUP: out.key = Key::PageUp; return out;
+      case SDLK_PAGEDOWN: out.key = Key::PageDown; return out;
+      case SDLK_HOME: out.key = Key::Home; return out;
+      case SDLK_END: out.key = Key::End; return out;
+      case SDLK_SPACE: out.key = Key::Space; return out;
+      case SDLK_F5: out.key = Key::F5; return out;
+      case SDLK_F6: out.key = Key::F6; return out;
+      default: break;
     }
+    if (!numLock) {
+      constexpr std::pair<SDL_Keycode, Key> kKeypad[] = {
+          {SDLK_KP_8, Key::Up},     {SDLK_KP_2, Key::Down},     {SDLK_KP_4, Key::Left},
+          {SDLK_KP_6, Key::Right},  {SDLK_KP_9, Key::PageUp},   {SDLK_KP_3, Key::PageDown},
+          {SDLK_KP_7, Key::Home},   {SDLK_KP_1, Key::End},      {SDLK_KP_PERIOD, Key::Delete}};
+      for (const auto& [code, key] : kKeypad) {
+        if (e.key == code) return out.key = key, out;
+      }
+    }
+    // The digits of the top row need Shift on some keyboards.
+    if (e.scancode >= SDL_SCANCODE_1 && e.scancode <= SDL_SCANCODE_0 && out.ctrl) {
+      out.character = e.scancode == SDL_SCANCODE_0 ? '0' : '1' + (e.scancode - SDL_SCANCODE_1);
+      return out;
+    }
+    if (e.key < 0x20 || e.key > 0x10FFFF) return std::nullopt;
+    out.character = e.key;
+    return out;
   }
 
-  void sendPointer(PointerAction action, Uint8 button, float x, float y) {
+  void sendPointer(PointerAction action, Uint8 button, float x, float y, Uint8 clicks = 1) {
     const float density = SDL_GetWindowPixelDensity(window_);  // from window coordinates
     const PointerButton which = button == SDL_BUTTON_LEFT     ? PointerButton::Left
                                 : button == SDL_BUTTON_MIDDLE ? PointerButton::Middle
                                 : button == SDL_BUTTON_RIGHT  ? PointerButton::Right
                                                               : PointerButton::None;
-    browser_.send(PointerEvent{action, which, x * density, y * density});
+    const SDL_Keymod mod = SDL_GetModState();
+    browser_.send(PointerEvent{action, which, x * density, y * density, (mod & SDL_KMOD_CTRL) != 0,
+                               (mod & SDL_KMOD_SHIFT) != 0, clicks});
   }
 
   void onWindowEvent(const SDL_Event& e) {
@@ -246,13 +306,16 @@ class GpuProcess {
         scheduleDraw();
         break;
       case SDL_EVENT_KEY_DOWN:
-        if (const auto key = keyFor(e.key)) browser_.send(KeyPressed{*key});
+        if (const auto key = keyFor(e.key)) browser_.send(*key);
+        break;
+      case SDL_EVENT_TEXT_INPUT:
+        browser_.send(TextInput{std::string(e.text.text).substr(0, kMaxText)});
         break;
       case SDL_EVENT_MOUSE_MOTION:
         sendPointer(PointerAction::Move, 0, e.motion.x, e.motion.y);
         break;
       case SDL_EVENT_MOUSE_BUTTON_DOWN:
-        sendPointer(PointerAction::Press, e.button.button, e.button.x, e.button.y);
+        sendPointer(PointerAction::Press, e.button.button, e.button.x, e.button.y, e.button.clicks);
         break;
       case SDL_EVENT_MOUSE_BUTTON_UP:
         sendPointer(PointerAction::Release, e.button.button, e.button.x, e.button.y);
@@ -278,6 +341,7 @@ class GpuProcess {
   EventLoop loop_;
   Channel<BrowserToGpu, GpuToBrowser> browser_;
   SDL_Window* window_ = nullptr;
+  std::string clipboard_;  // without a window this takes the place of the real one
   std::array<SDL_Cursor*, static_cast<size_t>(Cursor::kLast) + 1> cursors_{};
   Viewport viewport_;
   std::unique_ptr<gpu::Painter> painter_;

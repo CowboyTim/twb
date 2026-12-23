@@ -23,7 +23,8 @@ class Host final : public renderer::PageHost {
   }
   void decodeImage(uint32_t request, std::span<const uint8_t>) override { decodes.push_back(request); }
   void requestFont(ipc::RequestFont r) override { fonts.push_back(std::move(r)); }
-  void followLink(const std::string&) override {}
+  void followLink(const std::string&, ipc::LinkTarget) override {}
+  void wentToPart(const std::string&) override {}
   void setTitle(const std::string&) override {}
   void setCursor(ipc::Cursor) override {}
   void scheduleFrame() override {}
@@ -84,7 +85,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
     h.page.onPointer({ipc::PointerAction::Press, ipc::PointerButton::Left, at, at});
     h.page.onPointer({ipc::PointerAction::Release, ipc::PointerButton::Left, at, at});
   }
-  h.page.onKey(ipc::Key::End);
+  h.page.onKey({ipc::Key::End});
   h.paint();
   return 0;
 }

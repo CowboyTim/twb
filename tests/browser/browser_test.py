@@ -3,6 +3,7 @@
 Usage: browser_test.py TWB [TEST]
 """
 
+import json
 import os
 import re
 import select
@@ -23,6 +24,7 @@ TIMEOUT = 20
 HEADER = (0x1F, 0x3A, 0x5F)
 BACKGROUND = (0xF4, 0xF1, 0xEA)
 PICTURE = (0xC0, 0x20, 0x20)
+CHROME = 76  # height of the tab strip and the toolbar
 NOTICE_BACKGROUND = (0x3A, 0x3F, 0x44)  # of what the browser itself has to say
 
 
@@ -46,14 +48,32 @@ FILES = {
     "/": ("text/html", ARTICLE.encode()),
     "/style.css": ("text/css", STYLE.encode()),
     "/picture.png": ("image/png", png(200, 100, PICTURE)),
+    "/parts": ("text/html", b"<title>Parts</title><style>body{margin:0}a,div{display:block;height:100px}"
+               b".tall{height:3000px}</style><a href='#end'>Down</a><a href=/second target=_blank>New tab</a>"
+               b"<div class=tall></div><div id=end style='background:#20c020'></div><div class=tall></div>"),
     "/second": ("text/html; charset=utf-8", SECOND.encode()),
 }
 
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    seen = {}
 
     def do_GET(self):
+        if self.path.startswith("/cookie"):
+            # Says which cookies came along, and sets one.
+            type(self).seen[self.path] = self.headers.get("Cookie", "")
+            image = self.path.startswith("/cookie.png")
+            body = png(10, 10, PICTURE) if image else (
+                f"<title>[{self.headers.get('Cookie', '')}]</title><img src='http://localhost:"
+                f"{self.server.server_port}/cookie.png?{self.path}'>").encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "image/png" if image else "text/html")
+            self.send_header("Set-Cookie", "secret=crumb; Max-Age=3600" + ("; SameSite=None; Secure" if image else ""))
+            self.send_header("Cache-Control", "no-store" if image else "max-age=600")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            return self.wfile.write(body)
         if self.path == "/redirect":
             self.send_response(302)
             self.send_header("Location", "/second")
@@ -161,6 +181,31 @@ class Browser:
             self.expect("saved .*")
             return read_png(path)
 
+    def page(self):
+        """The pixels of the page alone: pixel(x, y)."""
+        pixel = self.screenshot()[2]
+        return lambda x, y: pixel(x, y + CHROME)
+
+    def click(self, x, y, button=""):
+        """Clicks in the page."""
+        self.send(f"click {x} {y + CHROME} {button}")
+
+    def state(self, window=-1):
+        self.send("state")
+        return json.loads(self.expect("state (.*)")[1])[window]
+
+    def tab(self):
+        state = self.state()
+        return state["tabs"][state["active"]]
+
+    def go(self, address):
+        self.send(f"go {address}")
+        self.expect("loaded .*")
+
+    def quit(self):
+        self.send("quit")
+        assert self.process.wait(TIMEOUT) == 0
+
     def renderer(self):
         self.send("renderer-pid")
         return int(self.expect(r"pid (\d+)")[1])
@@ -186,19 +231,19 @@ class BrowserTest(unittest.TestCase):
     def assertArticle(self, browser, size=(1024, 768)):
         width, height, pixel = browser.screenshot()
         self.assertEqual((width, height), size)
-        self.assertEqual(pixel(5, 5), HEADER)
-        self.assertEqual(pixel(50, 150), PICTURE)
+        self.assertEqual(pixel(5, 5 + CHROME), HEADER)
+        self.assertEqual(pixel(50, 150 + CHROME), PICTURE)
         self.assertEqual(pixel(width // 2, height - 5), BACKGROUND)
 
     def assertNotice(self, browser):
         width, height, pixel = browser.screenshot()
-        self.assertEqual(pixel(5, 5), NOTICE_BACKGROUND)
-        message = {pixel(x, y) for x in range(width // 2 - 100, width // 2 + 100)
+        self.assertEqual(pixel(5, 5 + CHROME), NOTICE_BACKGROUND)
+        message = {pixel(x, y + CHROME // 2) for x in range(width // 2 - 100, width // 2 + 100)
                    for y in range(height // 2 - 40, height // 2)}
         self.assertIn((255, 255, 255), message)
 
     def assertSecondPage(self, browser):
-        self.assertEqual(browser.screenshot()[2](5, 5), (0x20, 0xC0, 0x20))
+        self.assertEqual(browser.page()(5, 5), (0x20, 0xC0, 0x20))
 
     def test_shows_an_article(self):
         with Browser("--headless", self.url) as b:
@@ -211,15 +256,15 @@ class BrowserTest(unittest.TestCase):
     def test_starts_without_an_address(self):
         with Browser("--headless") as b:
             b.expect("ready")
-            self.assertNotice(b)
-            b.send(f"go {self.url}")
-            b.expect("loaded .*")
+            b.expect("loaded twb:newtab")
+            self.assertEqual(b.state()["address"], "")
+            b.go(self.url)
             self.assertArticle(b)
 
     def test_follows_a_link_in_a_new_process(self):
         with self.open() as b:
             old = b.renderer()
-            b.send("click 20 215")
+            b.click(20, 215)
             b.expect("title Second")
             b.expect(f"loaded {self.url}/second")
             self.assertSecondPage(b)
@@ -232,10 +277,10 @@ class BrowserTest(unittest.TestCase):
         with self.open() as b:
             b.send("wheel 100 100 0 100")
             b.expect("painted .*")
-            self.assertEqual(b.screenshot()[2](50, 50), PICTURE)
+            self.assertEqual(b.page()(50, 50), PICTURE)
             b.send("key end")
             b.expect("painted .*")
-            self.assertEqual(b.screenshot()[2](50, 50), BACKGROUND)
+            self.assertEqual(b.page()(50, 50), BACKGROUND)
             b.send("key home")
             b.expect("painted .*")
             self.assertArticle(b)
@@ -292,7 +337,7 @@ class BrowserTest(unittest.TestCase):
         with self.open() as b:
             for i in range(1, 60):
                 b.send(f"resize {300 + i * 5} {900 - i * 7}")
-            b.expect("painted 595x487")
+            b.expect(f"painted 595x{487 - CHROME}")
             self.assertArticle(b, (595, 487))
 
     def test_processes_are_sandboxed(self):
@@ -314,10 +359,294 @@ class BrowserTest(unittest.TestCase):
                        open(f"/proc/{p}/stat").read().split()[2] for p in pids),
                        "the child processes to end")
 
-    def test_ends_when_the_gpu_process_dies(self):
+    def test_restarts_the_gpu_process(self):
         with self.open() as b:
+            b.click(20, 215, "middle")
+            b.expect("loaded .*/second")
+            renderer = b.renderer()
+            for _ in range(3):
+                old = children(b.process.pid)["twb-gpu"]
+                os.kill(old, signal.SIGKILL)
+                wait_until(lambda: children(b.process.pid).get("twb-gpu", old) != old, "a new GPU process")
+                wait_until(lambda: b.page()(5, 5) == HEADER, "the page in the new one")
+                self.assertArticle(b)
+            self.assertEqual(b.renderer(), renderer)
+            b.send("key ctrl+tab")
+            self.assertSecondPage(b)
+            # If it keeps happening, trying again makes no sense.
             os.kill(children(b.process.pid)["twb-gpu"], signal.SIGKILL)
             self.assertEqual(b.process.wait(TIMEOUT), 1)
+
+    def test_tabs_crash_independently(self):
+        with self.open() as b:
+            b.click(20, 215, "middle")
+            b.expect("loaded .*/second")
+            first, second = (t["renderer"] for t in b.state()["tabs"])
+            self.assertNotEqual(first, second)
+            os.kill(second, signal.SIGSEGV)  # in the background
+            b.expect("crashed")
+            self.assertArticle(b)
+            self.assertEqual(b.renderer(), first)
+            b.send("key ctrl+2")
+            self.assertNotice(b)
+            b.send("key f5")
+            b.expect("loaded .*/second")
+            self.assertSecondPage(b)
+            os.kill(first, signal.SIGKILL)
+            b.expect("crashed")
+            self.assertSecondPage(b)
+            self.assertEqual([t["notice"] for t in b.state()["tabs"]], ["This page has crashed", ""])
+
+    def test_opens_and_closes_tabs(self):
+        with self.open() as b:
+            b.send("key ctrl+t")
+            b.expect("loaded twb:newtab")
+            self.assertTrue(b.state()["typing"])
+            b.send(f"text {self.url}/second")
+            b.send("key enter")
+            b.expect("loaded .*/second")
+            self.assertEqual([t["title"] for t in b.state()["tabs"]], ["An article", "Second"])
+            b.send("click 50 20")  # the first tab
+            self.assertArticle(b)
+            b.send("click 50 20 middle")
+            self.assertSecondPage(b)
+            self.assertEqual(len(b.state()["tabs"]), 1)
+            b.send("key ctrl+shift+t")
+            b.expect("loaded .*")
+            self.assertArticle(b)
+            b.send("click 431 20")  # its close button
+            self.assertEqual([t["title"] for t in b.state()["tabs"]], ["Second"])
+            b.send("key ctrl+w")
+            self.assertEqual(b.process.wait(TIMEOUT), 0)
+
+    def test_links_open_tabs(self):
+        with self.open("/parts") as b:
+            b.click(20, 110)  # target=_blank
+            b.expect("loaded .*/second")
+            self.assertEqual((b.state()["active"], len(b.state()["tabs"])), (1, 2))
+            self.assertSecondPage(b)
+
+    def test_goes_back_and_forward(self):
+        with self.open() as b:
+            b.send("wheel 100 100 0 50")
+            b.expect("painted .*")
+            b.click(20, 165)
+            b.expect("loaded .*/second")
+            self.assertFalse(b.tab()["forward"])
+            b.send("key alt+left")
+            b.expect("loaded .*")
+            page = b.page()
+            self.assertEqual((page(5, 45), page(5, 55)), (HEADER, PICTURE))  # still scrolled
+            self.assertTrue(b.tab()["forward"])
+            b.send("click 56 56")  # the forward button
+            b.expect("loaded .*/second")
+            self.assertSecondPage(b)
+            # Something new replaces what was ahead.
+            b.send("click 22 56")
+            b.expect("loaded .*")
+            b.go(self.url + "/parts")
+            self.assertFalse(b.tab()["forward"])
+
+    def test_goes_back_within_a_page(self):
+        green = (0x20, 0xC0, 0x20)
+        with self.open("/parts") as b:
+            renderer = b.renderer()
+            b.click(20, 20)
+            wait_until(lambda: b.page()(20, 20) == green, "the end")
+            self.assertEqual(b.state()["address"], self.url + "/parts#end")
+            b.send("key alt+left")
+            wait_until(lambda: b.page()(20, 20) != green, "the start")
+            self.assertEqual(b.state()["address"], self.url + "/parts")
+            b.send("key alt+right")
+            wait_until(lambda: b.page()(20, 20) == green, "the end again")
+            self.assertEqual(b.renderer(), renderer)
+
+    def test_address_bar(self):
+        with self.open() as b:
+            b.go(self.url + "/second")
+            b.send("key ctrl+l")
+            b.send("text article")
+            state = b.state()
+            self.assertEqual(state["address"], "article")
+            self.assertEqual(state["suggestions"], [self.url + "/"])
+            b.send("key escape")
+            self.assertEqual(b.state()["address"], self.url + "/second")
+            b.send("text article")
+            b.send("key down")
+            self.assertEqual(b.state()["address"], self.url + "/")
+            b.send("key enter")
+            b.expect("loaded .*")
+            self.assertArticle(b)
+            # Copies, and pastes over what is selected.
+            b.send("click 400 56")
+            b.send("key ctrl+c")
+            b.send("text x")
+            self.assertEqual(b.state()["address"], "x")
+            b.send("key ctrl+v")
+            wait_until(lambda: b.state()["address"] == f"x{self.url}/", "the pasted text")
+            b.click(500, 300)
+            self.assertFalse(b.state()["typing"])
+            self.assertEqual(b.state()["address"], self.url + "/")
+
+    def test_offers_plain_http_only_when_https_was_a_guess(self):
+        port = self.server.server_port
+        with Browser("--headless") as b:
+            b.expect("loaded .*")
+            for address, button in ((f"twb.test:{port}", "Try without encryption"),
+                                    (f"https://twb.test:{port}", "")):
+                b.send(f"go {address}")
+                b.expect("failed .*")
+                self.assertEqual(b.tab()["button"], button)
+            b.send(f"go twb.test:{port}")
+            b.expect("failed .*")
+            height, middle = 768, 512
+            b.send(f"click {middle} {(height + CHROME) // 2 + 60}")
+            b.expect(f"failed http://twb.test:{port}/.*")
+
+    def test_bookmarks(self):
+        with tempfile.TemporaryDirectory() as profile:
+            with Browser("--headless", "--profile", profile, self.url) as b:
+                b.expect("loaded http.*")
+                b.send("click 968 56")  # the star
+                b.send("key ctrl+shift+o")
+                b.expect("loaded twb:bookmarks")
+                self.assertEqual(b.state()["address"], "twb:bookmarks")
+                b.click(172, 93)  # new folder
+                wait_until(lambda: b.state()["prompt"], "the prompt")
+                b.send("text My <b>folder</b>")
+                b.send("key enter")
+                b.expect("loaded twb:bookmarks")
+                b.quit()
+            with open(os.path.join(profile, "bookmarks.json")) as f:
+                items = json.load(f)["items"]
+            self.assertEqual([i["title"] for i in items], ["An article", "My <b>folder</b>"])
+            with Browser("--headless", "--profile", profile, self.url) as b:
+                b.expect("loaded http.*")
+                b.send("key ctrl+d")  # takes it away again
+                b.quit()
+            with open(os.path.join(profile, "bookmarks.json")) as f:
+                self.assertEqual(len(json.load(f)["items"]), 1)
+
+    def test_web_pages_cannot_reach_internal_pages(self):
+        for link in ("twb:settings", "twb:do?what=set&name=allowThirdPartyCookies&value=yes"):
+            FILES["/internal"] = ("text/html", f"<title>x</title><style>a{{display:block;height:200px}}</style>"
+                                  f"<a href='{link}'>x</a>".encode())
+            with self.open("/internal") as b:
+                b.click(50, 100)
+                b.click(50, 100, "middle")
+                b.screenshot()
+                state = b.state()
+                self.assertEqual([t["url"] for t in state["tabs"]], [self.url + "/internal"])
+
+    def test_third_party_cookies_are_blocked_until_allowed(self):
+        with tempfile.TemporaryDirectory() as profile, \
+                Browser("--headless", "--profile", profile) as b:
+            b.expect("loaded .*")
+
+            def third_party(n):
+                # The picture is from another site: localhost instead of 127.0.0.1.
+                for i in range(2):
+                    b.go(f"{self.url}/cookie{n}{i}")
+                return Handler.seen[f"/cookie.png?/cookie{n}1"]
+            self.assertEqual(third_party(1), "")
+            self.assertEqual(Handler.seen["/cookie11"], "secret=crumb")
+            b.go("twb:settings")
+            b.click(230, 312)  # allow
+            b.expect("loaded twb:settings")
+            with open(os.path.join(profile, "settings.json")) as f:
+                self.assertEqual(json.load(f)["allowThirdPartyCookies"], "yes")
+            self.assertEqual(third_party(2), "secret=crumb")
+            # The process that replaces a crashed one has to know too.
+            os.kill(children(b.process.pid)["twb-network"], signal.SIGKILL)
+            wait_until(lambda: "twb-network" not in children(b.process.pid), "its end")
+            self.assertEqual(third_party(3), "secret=crumb")
+            b.go("twb:settings")
+            b.click(170, 312)  # block
+            b.expect("loaded twb:settings")
+            self.assertEqual(third_party(4), "")
+
+    def test_keeps_cookies_and_history(self):
+        with tempfile.TemporaryDirectory() as profile:
+            for expected in ("[]", "[secret=crumb]"):
+                with Browser("--headless", "--profile", profile, f"{self.url}/cookie{len(expected)}") as b:
+                    b.expect("title " + re.escape(expected))
+                    b.expect("loaded .*")
+                    b.quit()
+            with Browser("--headless", "--profile", profile) as b:
+                b.expect("loaded .*")
+                b.send("text crumb")
+                self.assertEqual(b.state()["suggestions"], [self.url + "/cookie14"])
+
+    def test_deletes_cookies_after_asking(self):
+        with self.open("/cookie-delete1") as b:
+            b.go("twb:settings")
+            b.click(249, 521)
+            b.expect("loaded twb:settings.ask=cookies")
+            b.go(self.url + "/cookie-delete2")
+            self.assertEqual(Handler.seen["/cookie-delete2"], "secret=crumb")
+            b.send("key alt+left")
+            b.expect("loaded twb:settings.ask=cookies")
+            b.click(165, 131)
+            b.expect("loaded twb:settings")
+            b.go(self.url + "/cookie-delete3")
+            self.assertEqual(Handler.seen["/cookie-delete3"], "")
+
+    def test_incognito_leaves_no_trace(self):
+        def contents(directory):
+            out = {}
+            for root, dirs, files in os.walk(directory):
+                for name in files + dirs:
+                    path = os.path.join(root, name)
+                    data = None
+                    if os.path.isfile(path):
+                        with open(path, "rb") as f:
+                            data = f.read()
+                    out[path] = (data, os.stat(path).st_mtime_ns if data is not None else 0)
+            return out
+
+        with tempfile.TemporaryDirectory() as profile:
+            with Browser("--headless", "--profile", profile, self.url + "/cookie") as b:
+                b.expect("loaded http.*")
+                b.quit()
+            before = contents(profile)
+            self.assertTrue(any(b"crumb" in (d or b"") for d, _ in before.values()))
+            with Browser("--headless", "--profile", profile, "--incognito", self.url + "/cookie-incognito") as b:
+                # Knows nothing of the normal cookies.
+                b.expect(r"title \[\]")
+                b.expect("loaded http.*")
+                b.go(self.url + "/cookie-again")
+                self.assertEqual(Handler.seen["/cookie-again"], "secret=crumb")
+                b.go(self.url)
+                b.send("key ctrl+l")
+                b.send("text incognito")
+                self.assertEqual(b.state()["suggestions"], [])
+                b.send("key ctrl+w")
+                self.assertEqual(b.process.wait(TIMEOUT), 0)
+            self.assertEqual(contents(profile), before)
+
+    def test_incognito_forgets_with_its_last_window(self):
+        with self.open("/cookie-normal") as b:
+            for i in (1, 2):
+                b.send("key ctrl+shift+n")
+                b.expect("loaded twb:newtab")
+                b.go(f"{self.url}/cookie-window{i}")
+                self.assertTrue(b.state()["incognito"])
+                self.assertEqual(Handler.seen[f"/cookie-window{i}"], "")
+                b.send("key ctrl+w")
+                self.assertFalse(b.state()["incognito"])
+            b.go(f"{self.url}/cookie-after")
+            self.assertEqual(Handler.seen["/cookie-after"], "secret=crumb")
+
+    def test_one_browser_for_each_profile(self):
+        with tempfile.TemporaryDirectory() as profile, \
+                Browser("--headless", "--profile", profile) as b:
+            b.expect("loaded .*")
+            second = subprocess.run([TWB, "--allow-partial-sandbox", "--headless", "--profile", profile],
+                                    env=environment(), stdin=subprocess.DEVNULL, capture_output=True,
+                                    text=True, timeout=TIMEOUT)
+            self.assertEqual(second.returncode, 1)
+            self.assertIn("already running", second.stderr)
+            self.assertEqual(os.stat(os.path.join(profile, "history")).st_mode & 0o077, 0)
 
     def test_refuses_an_incomplete_sandbox(self):
         # Where namespaces work this just runs; where not, it must not.
@@ -336,7 +665,7 @@ class BrowserTest(unittest.TestCase):
             self.skipTest("needs Xvfb, xdotool and xwd")
         read_end, write_end = os.pipe()
         server = subprocess.Popen(
-            ["Xvfb", "-displayfd", str(write_end), "-screen", "0", "1280x900x24", "-nolisten", "tcp"],
+            ["Xvfb", "-displayfd", str(write_end), "-screen", "0", "1280x900x24", "-nolisten", "tcp", "-noreset"],
             pass_fds=[write_end], stderr=subprocess.DEVNULL)
         os.close(write_end)
         try:
@@ -358,28 +687,43 @@ class BrowserTest(unittest.TestCase):
                 b, g, r = data[at:at + 3]
                 return r, g, b
 
-            with Browser(self.url, env=env) as b:
+            with tempfile.TemporaryDirectory() as profile, Browser("--profile", profile, self.url, env=env) as b:
                 window = wait_until(lambda: tool("search", "--name", "^An article - TWB$").split(),
                                     "a window with the page's title")[0]
-                wait_until(lambda: shown(window, 50, 150) == PICTURE, "the page")
+                wait_until(lambda: shown(window, 50, 226) == PICTURE, "the page")
 
                 tool("windowsize", window, "640", "480")
                 wait_until(lambda: "640x480" in tool("getwindowgeometry", window), "the new size")
                 wait_until(lambda: shown(window, 630, 470) == BACKGROUND, "the resized page")
 
-                tool("mousemove", "--window", window, "50", "150")
+                tool("mousemove", "--window", window, "50", "226")
                 tool("click", "5")  # the wheel, downwards
-                wait_until(lambda: shown(window, 50, 50) == PICTURE, "the page to scroll")
+                wait_until(lambda: shown(window, 50, 126) == PICTURE, "the page to scroll")
 
                 os.kill(children(b.process.pid)["twb-renderer"], signal.SIGKILL)
-                wait_until(lambda: shown(window, 5, 5) == NOTICE_BACKGROUND, "the crash notice")
+                wait_until(lambda: shown(window, 5, 81) == NOTICE_BACKGROUND, "the crash notice")
                 tool("windowfocus", "--sync", window)
                 tool("key", "F5")
-                wait_until(lambda: shown(window, 5, 5) == HEADER, "the page after F5")
+                wait_until(lambda: shown(window, 50, 126) == PICTURE, "the page after F5")  # reloading keeps the place
 
-                tool("mousemove", "--window", window, "20", "215")
+                tool("key", "Home")
+                wait_until(lambda: shown(window, 5, 81) == HEADER, "the start of the page")
+                tool("mousemove", "--window", window, "20", "291")
                 tool("click", "1")
-                wait_until(lambda: shown(window, 5, 5) == (0x20, 0xC0, 0x20), "the linked page")
+                wait_until(lambda: shown(window, 5, 81) == (0x20, 0xC0, 0x20), "the linked page")
+
+                # Typing goes through the window system.
+                tool("key", "ctrl+t")
+                wait_until(lambda: tool("search", "--name", "^New tab - TWB$"), "a new tab")
+                tool("type", self.url + "/")
+                tool("key", "Return")
+                wait_until(lambda: shown(window, 5, 81) == HEADER, "the typed address")
+
+                old = children(b.process.pid)["twb-gpu"]
+                os.kill(old, signal.SIGKILL)
+                window = wait_until(lambda: children(b.process.pid).get("twb-gpu", old) != old and
+                                    tool("search", "--name", "^An article - TWB$").split(), "a new window")[0]
+                wait_until(lambda: shown(window, 50, 226) == PICTURE, "the page in it")
                 self.assertIsNone(b.process.poll())
         finally:
             server.terminate()

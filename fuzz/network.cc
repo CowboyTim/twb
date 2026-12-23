@@ -66,7 +66,8 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
   EventLoop loop;
   FakeTransport transport;
   auto [browserSocket, serviceSocket] = ipc::createSocketPair();
-  network::Service service(loop, transport, std::move(serviceSocket), [] {});
+  network::Session session(loop, transport, {});
+  network::Service service(session, std::move(serviceSocket), [] {});
   int misbehaved = 0;
   ipc::Channel<ipc::NetworkToBrowser, ipc::BrowserToNetwork> browser(
       loop, std::move(browserSocket),
@@ -102,7 +103,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
         return true;
       },
       [&](std::string_view) { closed = true; });
-  browser.send(ipc::Navigate{1, "https://user:pw@www.example.com/a/b?c#d"});
+  browser.send(ipc::Navigate{1, "https://user:pw@www.example.com/a/b?c#d", "https://example.org/", {}});
 
   const auto settle = [&] {
     for (int i = 0; i < 4; ++i) loop.runPending();

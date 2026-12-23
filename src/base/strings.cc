@@ -1,6 +1,7 @@
 #include "base/strings.h"
 
 #include <algorithm>
+#include <cstdint>
 
 namespace twb {
 
@@ -19,6 +20,30 @@ std::string_view trimHttpSpace(std::string_view s) {
   const size_t first = s.find_first_not_of(" \t");
   if (first == std::string_view::npos) return {};
   return s.substr(first, s.find_last_not_of(" \t") - first + 1);
+}
+
+std::string cleanText(std::string_view s, size_t maxBytes) {
+  std::string out;
+  for (size_t i = 0; i < s.size();) {
+    const auto at = [&](size_t k) { return i + k < s.size() ? static_cast<uint8_t>(s[i + k]) : 0u; };
+    const unsigned c = at(0);
+    size_t length = c < 0x80 ? 1 : c >= 0xC2 && c < 0xE0 ? 2 : c >= 0xE0 && c < 0xF0 ? 3
+                    : c >= 0xF0 && c < 0xF5 ? 4 : 0;
+    for (size_t k = 1; k < length; ++k) {
+      if ((at(k) & 0xC0) != 0x80) length = 0;
+    }
+    // Overlong forms, surrogates, and what is beyond U+10FFFF.
+    if ((c == 0xE0 && at(1) < 0xA0) || (c == 0xED && at(1) >= 0xA0) || (c == 0xF0 && at(1) < 0x90) ||
+        (c == 0xF4 && at(1) >= 0x90)) {
+      length = 0;
+    }
+    const std::string_view piece = length == 0 ? "\xEF\xBF\xBD"
+                                   : c < 0x20 || c == 0x7F ? " " : s.substr(i, length);
+    if (out.size() + piece.size() > maxBytes) break;
+    out += piece;
+    i += std::max<size_t>(length, 1);
+  }
+  return out;
 }
 
 bool isHttpToken(std::string_view s) {

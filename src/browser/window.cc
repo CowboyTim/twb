@@ -1,0 +1,964 @@
+#include "browser/window.h"
+
+#include <algorithm>
+#include <cmath>
+#include <ctime>
+#include <fstream>
+#include <utility>
+
+#include "base/log.h"
+#include "base/strings.h"
+#include "browser/browser.h"
+#include "gfx/png.h"
+#include "storage/json.h"
+
+namespace twb::browser {
+namespace {
+
+using namespace ipc;
+using gfx::Color;
+using gfx::Rect;
+
+constexpr size_t kMaxScreenshotBytes = 1u << 30;
+constexpr size_t kMaxTabs = 500;
+constexpr size_t kMaxClosedTabs = 25;
+constexpr size_t kMaxSuggestions = 8;
+constexpr size_t kMaxText = kMaxMessageSize / 2;
+// A GPU process that ends more often than this will not do better next time.
+constexpr size_t kMaxGpuCrashes = 3;
+constexpr std::chrono::seconds kGpuCrashPeriod{60};
+
+// In CSS pixels.
+constexpr float kStripHeight = 36, kToolbarHeight = 40;
+constexpr float kChromeHeight = kStripHeight + kToolbarHeight;
+constexpr float kMaxTabWidth = 220;
+constexpr float kTextSize = 13.5f;
+constexpr float kPadding = 10;
+constexpr float kIconSize = 16;
+
+constexpr char kNewTab[] = "twb:newtab";
+
+struct Theme {
+  Color strip, toolbar, field, border, text, dim, accent, hover;
+};
+constexpr Theme kNormal{Color::rgb(0xD9DEE4), Color::rgb(0xF7F8FA), Color::rgb(0xFFFFFF), Color::rgb(0xC5CBD3),
+                        Color::rgb(0x1F2933), Color::rgb(0x6B7785), Color::rgb(0x2F6FDE), {0, 0, 0, 20}};
+constexpr Theme kIncognito{Color::rgb(0x202327), Color::rgb(0x2F3339), Color::rgb(0x1E2125), Color::rgb(0x4A5058),
+                           Color::rgb(0xE8EAED), Color::rgb(0x9AA3AD), Color::rgb(0x8AB4F8), {255, 255, 255, 28}};
+const Theme& themeFor(bool isIncognito) { return isIncognito ? kIncognito : kNormal; }
+
+struct MenuItem {
+  const char* text;
+  const char* shortcut;
+};
+enum MenuAction : size_t { kMenuNewTab, kMenuNewWindow, kMenuNewIncognito, kMenuHistory, kMenuBookmarks, kMenuSettings, kMenuQuit };
+constexpr MenuItem kMenu[] = {
+    {"New tab", "Ctrl+T"},    {"New window", "Ctrl+N"},         {"New incognito window", "Ctrl+Shift+N"},
+    {"History", "Ctrl+H"},    {"Bookmarks", "Ctrl+Shift+O"},    {"Settings", ""},
+    {"Quit", "Ctrl+Q"},
+};
+
+bool contains(const Rect& r, float x, float y) { return x >= r.x && x < r.right() && y >= r.y && y < r.bottom(); }
+
+void collect(const std::vector<Bookmark>& in, std::string_view query, std::vector<const Bookmark*>& out) {
+  for (const Bookmark& b : in) {
+    if (!b.isFolder() && matchesWords(query, b.url, b.title)) out.push_back(&b);
+    collect(b.children, query, out);
+  }
+}
+
+}  // namespace
+
+Window::Window(Browser& browser, std::shared_ptr<Network> network, bool incognito)
+    : browser_(browser), network_(std::move(network)), isIncognito_(incognito) {}
+
+Window::~Window() {
+  for (const auto& t : tabs_) t->close();
+}
+
+void Window::open(const std::string& typedAddress) {
+  if (!startGpu()) return close(1);
+  if (typedAddress.empty()) return newTab();
+  addTab({.url = ""}, 0, false);
+  openTyped(typedAddress);
+}
+
+void Window::close(int code) {
+  if (std::exchange(isClosed_, true)) return;
+  gpuChannel_ = nullptr;
+  gpu_ = nullptr;
+  for (const auto& t : tabs_) t->close();
+  browser_.onWindowClosed(*this, code);
+}
+
+// ---- The GPU process ----
+
+bool Window::startGpu() {
+  auto [ours, theirs] = createSocketPair();
+  gpu_ = browser_.launch("twb-gpu", Browser::Isolation::Gpu, {}, std::move(theirs),
+                         [this](const std::string& how) { onGpuGone(how); });
+  if (!gpu_) return false;
+  gpuChannel_ = std::make_unique<Channel<GpuToBrowser, BrowserToGpu>>(
+      browser_.loop(), std::move(ours),
+      [this](GpuToBrowser m) {
+        std::visit([this](auto&& message) { on(std::move(message)); }, std::move(m));
+      },
+      [this](std::string_view reason) { onGpuGone(std::string(reason)); });
+  const bool isFirst = viewport_.width == 0;
+  gpuChannel_->send(OpenWindow{isFirst ? 1024 : static_cast<uint32_t>(cssWidth()),
+                               isFirst ? 768 : static_cast<uint32_t>(cssHeight()), "TWB"});
+  // It knows nothing of what the one before had.
+  glyphs_ = {};
+  iconSize_ = 0;
+  shownTitle_ = "TWB";
+  shownCursor_ = Cursor::Default;
+  textInputIsOn_ = false;
+  screenshotPaths_.clear();
+  pastesWanted_ = 0;
+  return true;
+}
+
+void Window::onGpuGone(const std::string& how) {
+  TWB_LOG(Error) << "the GPU process ended with " << how;
+  gpuChannel_ = nullptr;
+  gpu_ = nullptr;
+  const auto now = EventLoop::Clock::now();
+  while (!gpuCrashes_.empty() && now - gpuCrashes_.front() > kGpuCrashPeriod) gpuCrashes_.pop_front();
+  gpuCrashes_.push_back(now);
+  // Without ever having had a window there is no point in trying again.
+  if (gpuCrashes_.size() > kMaxGpuCrashes || viewport_.width == 0 || !startGpu()) {
+    TWB_LOG(Error) << "giving up on this window";
+    return close(1);
+  }
+  for (const auto& t : tabs_) t->onGpuReplaced();
+  updateTitle();
+  updateCursor();
+  updateTextInput();
+  update();
+}
+
+UniqueFd Window::addSurface(uint32_t id) {
+  auto [ours, theirs] = createSocketPair();
+  if (gpuChannel_) gpuChannel_->send(AddSurface{id, std::move(ours)});
+  return std::move(theirs);
+}
+
+Viewport Window::pageViewport() const {
+  if (viewport_.width == 0) return {};
+  const auto chrome = static_cast<uint32_t>(std::lround(kChromeHeight * viewport_.scale));
+  return {viewport_.width, viewport_.height > chrome ? viewport_.height - chrome : 1, viewport_.scale};
+}
+
+void Window::on(WindowResized m) {
+  const bool isFirst = viewport_.width == 0;
+  if (m.viewport.width == 0 || m.viewport.height == 0) return;  // minimised
+  viewport_ = m.viewport;
+  if (!(viewport_.scale > 0)) viewport_.scale = 1;
+  // Keeps the tabs if one of them closes the window.
+  for (const auto& t : std::vector(tabs_)) t->onResized();
+  if (isFirst) browser_.onEvent("ready");
+  update();
+}
+
+bool Window::onPageMisbehaved(uint32_t page, const std::string& reason) {
+  return std::any_of(tabs_.begin(), tabs_.end(), [&](const auto& t) { return t->onPageMisbehaved(page, reason); });
+}
+
+void Window::takeScreenshot(std::string path) {
+  if (!gpuChannel_) return;
+  if (drawScheduled_) draw();
+  screenshotPaths_.push_back(std::move(path));
+  gpuChannel_->send(TakeScreenshot{});
+}
+
+void Window::resizeHeadless(uint32_t width, uint32_t height) {
+  if (gpuChannel_) gpuChannel_->send(ResizeHeadless{width, height});
+}
+
+void Window::on(Screenshot m) {
+  if (screenshotPaths_.empty()) return;
+  const std::string path = std::move(screenshotPaths_.front());
+  screenshotPaths_.erase(screenshotPaths_.begin());
+  const auto map = m.rgba.map(kMaxScreenshotBytes);
+  if (!map || map->bytes().size() != uint64_t{m.width} * m.height * 4) {
+    TWB_LOG(Error) << "bad screenshot from the GPU process";
+    return;
+  }
+  const auto png = gfx::encodePng(m.width, m.height, map->bytes());
+  std::ofstream out(path, std::ios::binary);
+  out.write(reinterpret_cast<const char*>(png.data()), static_cast<std::streamsize>(png.size()));
+  out.close();
+  browser_.onEvent((out ? "saved " : "cannot write ") + path);
+}
+
+std::string Window::describe() const {
+  using storage::Json;
+  Json::Array tabs, suggestions;
+  for (const auto& t : tabs_) {
+    const Tab::Notice* n = t->notice();
+    tabs.push_back(Json::Object{{"title", t->title()},
+                                {"url", t->url()},
+                                {"loading", t->isLoading()},
+                                {"back", t->canGo(-1)},
+                                {"forward", t->canGo(1)},
+                                {"notice", n ? n->title : ""},
+                                {"button", n ? n->button : ""},
+                                {"renderer", static_cast<int64_t>(t->rendererPid())}});
+  }
+  for (const Suggestion& s : suggestions_) suggestions.push_back(s.url);
+  return Json(Json::Object{{"incognito", isIncognito_},
+                           {"active", static_cast<int64_t>(active_)},
+                           {"tabs", std::move(tabs)},
+                           {"address", address_.text()},
+                           {"typing", addressHasFocus_},
+                           {"suggestions", std::move(suggestions)},
+                           {"menu", menuIsOpen_},
+                           {"prompt", prompt_ ? prompt_->label : ""}})
+      .toString();
+}
+
+// ---- Tabs ----
+
+void Window::addTab(Tab::Target target, size_t at, bool inBackground) {
+  if (tabs_.size() >= kMaxTabs) return;
+  const auto tab = std::make_shared<Tab>(browser_, *this);
+  tabs_.insert(tabs_.begin() + static_cast<std::ptrdiff_t>(at), tab);
+  if (tabs_.size() > 1 && at <= active_) ++active_;
+  if (!inBackground) activate(at);
+  if (!target.url.empty()) tab->open(std::move(target));
+  update();
+}
+
+void Window::openTab(Tab::Target target, bool inBackground) {
+  addTab(std::move(target), std::min(active_ + 1 + children_, tabs_.size()), inBackground);
+  if (inBackground) ++children_;
+}
+
+void Window::newTab() {
+  addTab({.url = kNewTab}, tabs_.size(), false);
+  focusAddress();
+}
+
+void Window::activate(size_t index) {
+  if (index >= tabs_.size()) return;
+  if (pointerIsInPage_ && index != active_) {
+    PointerEvent leave;
+    leave.action = PointerAction::Leave;
+    if (active_ < tabs_.size()) tabs_[active_]->onInput(leave);
+    pointerIsInPage_ = false;
+  }
+  active_ = index;
+  children_ = 0;
+  pageHasPointer_ = false;
+  dismissOverlays();
+  leaveAddress();
+  updateTitle();
+  updateCursor();
+  update();
+}
+
+void Window::closeTab(size_t index) {
+  if (index >= tabs_.size()) return;
+  if (tabs_.size() == 1) return close();
+  const auto tab = tabs_[index];
+  if (!isIncognito_ && !tab->url().empty() && tab->url() != kNewTab) {
+    closedTabs_.push_back(tab->url());
+    if (closedTabs_.size() > kMaxClosedTabs) closedTabs_.erase(closedTabs_.begin());
+  }
+  tab->close();
+  browser_.loop().post([tab] {});  // it may be the caller
+  const bool wasActive = index == active_;
+  tabs_.erase(tabs_.begin() + static_cast<std::ptrdiff_t>(index));
+  if (index < active_ || active_ == tabs_.size()) --active_;
+  if (wasActive) {
+    pointerIsInPage_ = false;
+    activate(active_);
+  }
+  update();
+}
+
+void Window::reopenTab() {
+  if (closedTabs_.empty()) return;
+  std::string url = std::move(closedTabs_.back());
+  closedTabs_.pop_back();
+  addTab({.url = std::move(url), .cacheMode = CacheMode::PreferCache}, tabs_.size(), false);
+}
+
+void Window::openInternalPage(const std::string& url) {
+  if (activeTab() && activeTab()->url() == kNewTab) {
+    leaveAddress();
+    return activeTab()->open({.url = url});
+  }
+  addTab({.url = url}, tabs_.size(), false);
+}
+
+void Window::onTabChanged(Tab& tab) {
+  if (&tab == activeTab()) {
+    showAddress();
+    updateTitle();
+    updateCursor();
+  }
+  update();
+}
+
+void Window::onCursorChanged(Tab& tab) {
+  if (&tab == activeTab()) updateCursor();
+}
+
+// ---- Layout ----
+
+void Window::layOut() {
+  spots_.clear();
+  const float w = cssWidth(), h = cssHeight();
+  const auto add = [&](Part part, const Rect& r, size_t index = 0) { spots_.push_back({part, index, r}); };
+
+  add(Part::Strip, {0, 0, w, kStripHeight});
+  const float tabWidth =
+      std::clamp((w - 52) / static_cast<float>(std::max<size_t>(1, tabs_.size())), 1.f, kMaxTabWidth);
+  for (size_t i = 0; i < tabs_.size(); ++i) {
+    const Rect r{8 + static_cast<float>(i) * tabWidth, 4, tabWidth, kStripHeight - 4};
+    add(Part::Tab, r, i);
+    if (tabWidth >= 80 || (i == active_ && tabWidth >= 36)) add(Part::CloseTab, {r.right() - 28, r.y + 5, 22, 22}, i);
+  }
+  add(Part::NewTab, {12 + static_cast<float>(tabs_.size()) * tabWidth, 6, 28, 26});
+
+  add(Part::Toolbar, {0, kStripHeight, w, kToolbarHeight});
+  const float y = kStripHeight + 4;
+  add(Part::Back, {6, y, 32, 32});
+  add(Part::Forward, {40, y, 32, 32});
+  add(Part::Reload, {74, y, 32, 32});
+  const Rect address{112, y + 1, std::max(0.f, w - 76 - 112), 30};
+  add(Part::Address, address);
+  add(Part::Star, {w - 72, y, 32, 32});
+  add(Part::Menu, {w - 38, y, 32, 32});
+
+  if (const Tab* tab = activeTab(); tab && tab->notice() && !tab->notice()->button.empty()) {
+    add(Part::NoticeButton, {w / 2 - 110, (kChromeHeight + h) / 2 + 48, 220, 34});
+  }
+  if (addressHasFocus_ && !suggestions_.empty()) {
+    const float top = address.bottom() + 2;
+    add(Part::Overlay, {address.x, top, address.w, 8 + 30 * static_cast<float>(suggestions_.size())});
+    for (size_t i = 0; i < suggestions_.size(); ++i) {
+      add(Part::Suggestion, {address.x + 4, top + 4 + 30 * static_cast<float>(i), address.w - 8, 30}, i);
+    }
+  }
+  if (menuIsOpen_) {
+    const Rect all{w - 266, kChromeHeight - 2, 260, 8 + 30 * static_cast<float>(std::size(kMenu))};
+    add(Part::Overlay, all);
+    for (size_t i = 0; i < std::size(kMenu); ++i) {
+      add(Part::MenuItem, {all.x + 4, all.y + 4 + 30 * static_cast<float>(i), all.w - 8, 30}, i);
+    }
+  }
+  if (prompt_) {
+    const float width = std::min(420.f, w - 16);
+    const Rect all{(w - width) / 2, kChromeHeight + 8, width, 120};
+    add(Part::Overlay, all);
+    add(Part::PromptField, {all.x + 14, all.y + 38, all.w - 28, 30});
+    add(Part::PromptAccept, {all.right() - 94, all.y + 78, 80, 30});
+    add(Part::PromptCancel, {all.right() - 182, all.y + 78, 80, 30});
+  }
+}
+
+Window::Spot Window::spotAt(float x, float y) const {
+  for (auto s = spots_.rbegin(); s != spots_.rend(); ++s) {
+    if (contains(s->rect, x, y)) return *s;
+  }
+  return {};
+}
+
+const Window::Spot* Window::find(Part part, size_t index) const {
+  for (const Spot& s : spots_) {
+    if (s.part == part && s.index == index) return &s;
+  }
+  return nullptr;
+}
+
+// ---- Drawing ----
+
+void Window::update() {
+  if (std::exchange(drawScheduled_, true)) return;
+  browser_.loop().post([this, alive = std::weak_ptr(alive_)] {
+    if (!alive.expired() && drawScheduled_) draw();
+  });
+}
+
+void Window::draw() {
+  drawScheduled_ = false;
+  if (!gpuChannel_ || viewport_.width == 0 || tabs_.empty()) return;
+  layOut();
+  if (!pageHasPointer_ && pointerX_ >= 0) hovered_ = spotAt(pointerX_, pointerY_);
+  const auto iconSize = static_cast<uint32_t>(std::lround(kIconSize * viewport_.scale));
+  gpuChannel_->send(SubmitFrame{gfx::packFrame(gfx::recordFrame(glyphs_, [&](gfx::Canvas& c) {
+    if (iconSize_ != iconSize) {
+      const Theme& theme = themeFor(isIncognito_);
+      for (size_t i = 0; i < kIconCount; ++i) {
+        for (const bool isEnabled : {false, true}) {
+          const auto id = static_cast<gfx::ImageId>(1 + i * 2 + isEnabled);
+          const auto icon = static_cast<Icon>(i);
+          const Color color = icon == Icon::StarFilled ? theme.accent : isEnabled ? theme.text : theme.border;
+          if (iconSize_ != 0) c.removeImage(id);
+          c.addImage({id, iconSize, iconSize, browser::drawIcon(icon, iconSize, color)});
+        }
+      }
+    }
+    paint(c);
+  }))});
+  iconSize_ = iconSize;
+}
+
+void Window::drawIcon(gfx::Canvas& canvas, Icon icon, const Rect& in, bool isEnabled) {
+  const float s = viewport_.scale;
+  const float size = std::round(kIconSize * s);
+  canvas.drawImage({std::round((in.x + in.w / 2) * s - size / 2), std::round((in.y + in.h / 2) * s - size / 2), size, size},
+                   static_cast<gfx::ImageId>(1 + static_cast<size_t>(icon) * 2 + isEnabled));
+}
+
+void Window::drawLine(gfx::Canvas& canvas, const std::string& text, float size, const Rect& in, Color color,
+                      bool isCentered) {
+  const float s = viewport_.scale;
+  const Rect r{in.x * s, in.y * s, in.w * s, in.h * s};
+  const auto line = browser_.fonts().shape(text, size * s);
+  const float x = isCentered ? std::max(r.x, r.x + (r.w - line.width) / 2) : r.x;
+  canvas.pushClip(r);
+  line.draw(canvas, std::round(x), std::round(r.y + r.h / 2 + size * s * 0.36f), color);
+  canvas.popClip();
+}
+
+void Window::drawField(gfx::Canvas& canvas, const TextField& field, bool hasFocus, const Rect& in, FieldView& view) {
+  const Theme& theme = themeFor(isIncognito_);
+  const float s = viewport_.scale;
+  const float size = kTextSize * s;
+  const Rect r{in.x * s, in.y * s, in.w * s, in.h * s};
+  view.textX = in.x;
+  view.line = browser_.fonts().shape(field.text(), size);
+  if (!hasFocus) {
+    view.scroll = 0;
+  } else {
+    // Keeps the cursor in sight.
+    const float cursor = view.line.xOf(field.cursor());
+    view.scroll = std::clamp(view.scroll, std::max(0.f, cursor - r.w + 2 * s), cursor);
+    view.scroll = std::min(view.scroll, std::max(0.f, view.line.width - r.w + 2 * s));
+  }
+  const float x = std::round(r.x - view.scroll);
+  canvas.pushClip(r);
+  if (hasFocus && field.hasSelection()) {
+    const auto [from, to] = field.selection();
+    Color back = theme.accent;
+    back.a = 80;
+    // One rectangle for each run, since text from right to left turns around.
+    for (const auto& run : view.line.runs) {
+      const size_t begin = std::max(from, run.begin), end = std::min(to, run.end);
+      if (begin >= end) continue;
+      const float a = view.line.xOf(begin);
+      const float b = end == run.end ? (run.rtl ? run.x : run.x + run.text.width) : view.line.xOf(end);
+      canvas.fillRect({x + std::min(a, b), r.y + 5 * s, std::abs(b - a), r.h - 10 * s}, back);
+    }
+  }
+  view.line.draw(canvas, x, std::round(r.y + r.h / 2 + size * 0.36f), theme.text);
+  if (hasFocus) {
+    canvas.fillRect({std::round(x + view.line.xOf(field.cursor())), r.y + 5 * s, std::max(1.f, std::round(s)), r.h - 10 * s},
+                    theme.text);
+  }
+  canvas.popClip();
+}
+
+void Window::paint(gfx::Canvas& c) {
+  const Theme& theme = themeFor(isIncognito_);
+  const float s = viewport_.scale;
+  const auto scaled = [&](const Rect& r) { return Rect{r.x * s, r.y * s, r.w * s, r.h * s}; };
+  const auto inset = [](const Rect& r, float by) { return Rect{r.x + by, r.y, std::max(0.f, r.w - 2 * by), r.h}; };
+  const auto width = static_cast<float>(viewport_.width);
+  const Tab& tab = *activeTab();
+  const Viewport page = pageViewport();
+  const float top = static_cast<float>(viewport_.height) - static_cast<float>(page.height);
+
+  // The page, or what there is to say instead.
+  const Rect pageRect{0, top, width, static_cast<float>(page.height)};
+  if (tab.surface() != 0) {
+    c.embed(tab.surface(), pageRect);
+  } else if (const Tab::Notice* notice = tab.notice()) {
+    c.fillRect(pageRect, Color::rgb(0x3A3F44));
+    const float middle = (kChromeHeight + cssHeight()) / 2;
+    drawLine(c, notice->title, 26, {8, middle - 40, cssWidth() - 16, 40}, Color::rgb(0xFFFFFF), true);
+    drawLine(c, notice->text, 15, {8, middle + 8, cssWidth() - 16, 26}, Color::rgb(0xB8BEC4), true);
+  } else {
+    c.fillRect(pageRect, isIncognito_ ? theme.toolbar : theme.field);
+  }
+
+  // So that nothing in an overlay gets lost in what is behind it.
+  const auto drawPanel = [&](const Rect& r) {
+    c.fillRoundedRect(scaled({r.x - 1, r.y, r.w + 2, r.h + 3}), 8 * s, {0, 0, 0, 40});
+    c.fillRoundedRect(scaled(r), 6 * s, theme.toolbar);
+    c.strokeRect(scaled(r), 6 * s, std::max(1.f, s), theme.border);
+  };
+  for (const Spot& spot : spots_) {
+    const Rect& r = spot.rect;
+    const bool isHovered = spot == hovered_;
+    const auto drawButton = [&](Icon icon, bool isEnabled) {
+      if (isHovered && isEnabled) c.fillRoundedRect(scaled(r), 5 * s, theme.hover);
+      drawIcon(c, icon, r, isEnabled);
+    };
+    switch (spot.part) {
+      case Part::Strip: c.fillRect({0, 0, width, std::round(kStripHeight * s)}, theme.strip); break;
+      case Part::Toolbar:
+        c.fillRect({0, std::round(kStripHeight * s), width, top - std::round(kStripHeight * s)}, theme.toolbar);
+        break;
+      case Part::Tab: {
+        const Tab& t = *tabs_[spot.index];
+        const bool isActive = spot.index == active_;
+        if (isActive) {
+          c.fillRoundedRect(scaled({r.x, r.y, r.w, r.h}), 7 * s, theme.toolbar);
+          c.fillRect(scaled({r.x, r.y + 10, r.w, r.h - 10}), theme.toolbar);
+        } else if (isHovered) {
+          c.fillRoundedRect(scaled({r.x + 1, r.y + 2, r.w - 2, r.h - 6}), 7 * s, theme.hover);
+        } else if (spot.index + 1 != active_) {
+          c.fillRect(scaled({r.right() - 1, r.y + 8, 1, r.h - 16}), theme.border);
+        }
+        const float right = find(Part::CloseTab, spot.index) ? 30 : 6;
+        const bool isDim = !isActive || t.isLoading();
+        drawLine(c, t.isLoading() ? "\u2026 " + t.title() : t.title(), kTextSize - 1,
+                 {r.x + kPadding, r.y, std::max(0.f, r.w - kPadding - right), r.h}, isDim ? theme.dim : theme.text);
+        break;
+      }
+      case Part::CloseTab: drawButton(Icon::Close, true); break;
+      case Part::NewTab: drawButton(Icon::Plus, true); break;
+      case Part::Back: drawButton(Icon::Back, tab.canGo(-1)); break;
+      case Part::Forward: drawButton(Icon::Forward, tab.canGo(1)); break;
+      case Part::Reload: drawButton(tab.isLoading() ? Icon::Stop : Icon::Reload, true); break;
+      case Part::Star:
+        drawButton(browser_.profile().bookmarks().findUrl(tab.url()) ? Icon::StarFilled : Icon::Star,
+                   tab.url().starts_with("http"));
+        break;
+      case Part::Menu: drawButton(Icon::Menu, true); break;
+      case Part::Address: {
+        c.fillRoundedRect(scaled(r), 6 * s, theme.field);
+        c.strokeRect(scaled(r), 6 * s, std::max(1.f, addressHasFocus_ ? 2 * s : s),
+                     addressHasFocus_ ? theme.accent : theme.border);
+        Rect inside = inset(r, kPadding);
+        if (!addressHasFocus_) {
+          const char* label = isIncognito_ && address_.text().empty()      ? "Incognito"
+                              : address_.text().starts_with("http://") ? "Not secure"
+                                                                           : nullptr;
+          if (label) {
+            const float labelWidth = browser_.fonts().shape(label, kTextSize * s).width / s;
+            drawLine(c, label, kTextSize, inside, theme.dim);
+            inside.x += labelWidth + 10;
+            inside.w = std::max(0.f, inside.w - labelWidth - 10);
+          }
+        }
+        drawField(c, address_, addressHasFocus_ && !prompt_, inside, addressView_);
+        break;
+      }
+      case Part::NoticeButton:
+        c.fillRoundedRect(scaled(r), 5 * s, Color::rgb(isHovered ? 0x68707A : 0x565D66));
+        drawLine(c, tab.notice()->button, kTextSize, r, Color::rgb(0xFFFFFF), true);
+        break;
+      case Part::Overlay:
+        drawPanel(r);
+        if (prompt_) drawLine(c, prompt_->label, kTextSize, {r.x + 14, r.y + 8, r.w - 28, 26}, theme.text);
+        break;
+      case Part::Suggestion: {
+        if (isHovered || chosenSuggestion_ == spot.index) c.fillRoundedRect(scaled(r), 4 * s, theme.hover);
+        const Suggestion& g = suggestions_[spot.index];
+        const float half = g.title.empty() ? 0 : std::round((r.w - 20) * 0.45f);
+        if (half > 0) drawLine(c, g.title, kTextSize, {r.x + 8, r.y, half - 10, r.h}, theme.text);
+        drawLine(c, g.url, kTextSize, {r.x + 8 + half, r.y, r.w - 16 - half, r.h}, theme.dim);
+        break;
+      }
+      case Part::MenuItem: {
+        if (isHovered) c.fillRoundedRect(scaled(r), 4 * s, theme.hover);
+        drawLine(c, kMenu[spot.index].text, kTextSize, inset(r, kPadding), theme.text);
+        const float w = browser_.fonts().shape(kMenu[spot.index].shortcut, (kTextSize - 1) * s).width / s;
+        drawLine(c, kMenu[spot.index].shortcut, kTextSize - 1, {r.right() - kPadding - w, r.y, w + 1, r.h}, theme.dim);
+        break;
+      }
+      case Part::PromptField:
+        c.fillRoundedRect(scaled(r), 5 * s, theme.field);
+        c.strokeRect(scaled(r), 5 * s, std::max(1.f, 2 * s), theme.accent);
+        drawField(c, prompt_->field, true, inset(r, 8), promptView_);
+        break;
+      case Part::PromptAccept:
+        c.fillRoundedRect(scaled(r), 5 * s, theme.accent);
+        drawLine(c, "OK", kTextSize, r, theme.field, true);
+        break;
+      case Part::PromptCancel:
+        c.fillRoundedRect(scaled(r), 5 * s, theme.hover);
+        drawLine(c, "Cancel", kTextSize, r, theme.text, true);
+        break;
+      case Part::None: break;
+    }
+  }
+}
+
+void Window::showAddress() {
+  if (addressIsEdited_ || !activeTab()) return;
+  const std::string url = activeTab()->shownUrl();
+  address_.setText(url == kNewTab ? "" : url);
+  if (addressHasFocus_) address_.selectAll();
+}
+
+void Window::updateTitle() {
+  if (!gpuChannel_ || !activeTab()) return;
+  const std::string title = activeTab()->title() + (isIncognito_ ? " - TWB (incognito)" : " - TWB");
+  if (title == shownTitle_) return;
+  shownTitle_ = title;
+  gpuChannel_->send(SetTitle{title.substr(0, kMaxText)});
+}
+
+void Window::updateCursor() {
+  const bool isInField = hovered_.part == Part::Address || hovered_.part == Part::PromptField;
+  const Cursor cursor = isInField                      ? Cursor::Text
+                        : hovered_.part == Part::None && activeTab() ? activeTab()->cursor()
+                                                                     : Cursor::Default;
+  if (cursor == shownCursor_ || !gpuChannel_) return;
+  shownCursor_ = cursor;
+  gpuChannel_->send(SetCursor{cursor});
+}
+
+void Window::updateTextInput() {
+  if (isEditing() == textInputIsOn_ || !gpuChannel_) return;
+  textInputIsOn_ = isEditing();
+  const float s = viewport_.scale;
+  gpuChannel_->send(SetTextInput{textInputIsOn_, {112 * s, 41 * s, std::max(1.f, cssWidth() - 188) * s, 30 * s}});
+}
+
+// ---- Address bar, menu and prompt ----
+
+void Window::focusAddress() {
+  dismissOverlays();
+  addressHasFocus_ = true;
+  address_.selectAll();
+  updateTextInput();
+  update();
+}
+
+void Window::leaveAddress() {
+  addressHasFocus_ = addressIsEdited_ = isSelecting_ = false;
+  suggestions_.clear();
+  chosenSuggestion_.reset();
+  showAddress();
+  updateTextInput();
+  update();
+}
+
+void Window::openTyped(const std::string& text) {
+  leaveAddress();
+  if (Tab* tab = activeTab()) tab->openTyped(text);
+}
+
+void Window::acceptAddress(bool inNewTab) {
+  const std::string text = address_.text();
+  if (text.find_first_not_of(' ') == std::string::npos) return;
+  if (inNewTab) addTab({.url = ""}, active_ + 1, false);
+  openTyped(text);
+}
+
+void Window::setSuggestions() {
+  addressIsEdited_ = true;
+  chosenSuggestion_.reset();
+  suggestions_.clear();
+  typed_ = address_.text();
+  if (typed_.find_first_not_of(' ') != std::string::npos) {
+    Profile& profile = browser_.profile();
+    std::vector<const Bookmark*> bookmarks;
+    collect(profile.bookmarks().items(), typed_, bookmarks);
+    for (const HistoryItem& i : profile.history().suggest(typed_, kMaxSuggestions - 2, std::time(nullptr))) {
+      suggestions_.push_back({i.visited.title, i.url});
+    }
+    for (const Bookmark* b : bookmarks) {
+      if (suggestions_.size() >= kMaxSuggestions) break;
+      const bool isNew = std::none_of(suggestions_.begin(), suggestions_.end(),
+                                      [&](const Suggestion& s) { return s.url == b->url; });
+      if (isNew) suggestions_.push_back({b->title, b->url});
+    }
+  }
+  update();
+}
+
+void Window::chooseSuggestion(int step) {
+  if (suggestions_.empty()) return;
+  const auto count = static_cast<int>(suggestions_.size());
+  // One place more, for what the user has typed.
+  int at = chosenSuggestion_ ? static_cast<int>(*chosenSuggestion_) : count;
+  at = (at + step + count + 1) % (count + 1);
+  if (at == count) {
+    chosenSuggestion_.reset();
+    address_.setText(typed_);
+  } else {
+    chosenSuggestion_ = static_cast<size_t>(at);
+    address_.setText(suggestions_[*chosenSuggestion_].url);
+  }
+  update();
+}
+
+void Window::prompt(std::string label, std::string initial, std::function<void(const std::string&)> onAnswer) {
+  leaveAddress();
+  menuIsOpen_ = false;
+  prompt_ = Prompt{std::move(label), {}, std::move(onAnswer)};
+  prompt_->field.setText(std::move(initial));
+  prompt_->field.selectAll();
+  updateTextInput();
+  update();
+}
+
+void Window::answerPrompt(bool accept) {
+  if (!prompt_) return;
+  const Prompt p = std::move(*prompt_);
+  dismissOverlays();
+  if (accept && p.field.text().find_first_not_of(' ') != std::string::npos) p.onAnswer(p.field.text());
+}
+
+void Window::dismissOverlays() {
+  menuIsOpen_ = false;
+  prompt_.reset();
+  isSelecting_ = false;
+  updateTextInput();
+  update();
+}
+
+void Window::toggleBookmark() {
+  const Tab* tab = activeTab();
+  if (!tab || !tab->url().starts_with("http")) return;
+  Bookmarks& bookmarks = browser_.profile().bookmarks();
+  if (const Bookmark* b = bookmarks.findUrl(tab->url())) {
+    bookmarks.remove(b->id);
+  } else {
+    bookmarks.add(tab->title(), tab->url());
+  }
+  browser_.onBookmarksChanged();
+}
+
+void Window::runMenuItem(size_t index) {
+  dismissOverlays();
+  switch (index) {
+    case kMenuNewTab: return newTab();
+    case kMenuNewWindow: return browser_.openWindow(false);
+    case kMenuNewIncognito: return browser_.openWindow(true);
+    case kMenuHistory: return openInternalPage("twb:history");
+    case kMenuBookmarks: return openInternalPage("twb:bookmarks");
+    case kMenuSettings: return openInternalPage("twb:settings");
+    case kMenuQuit: return browser_.quit(0);
+    default: return;
+  }
+}
+
+// ---- Pointer ----
+
+size_t Window::offsetIn(const FieldView& view, const TextField& field) const {
+  return view.line.offsetAt((pointerX_ - view.textX) * viewport_.scale + view.scroll, field.text());
+}
+
+void Window::onInput(const PointerEvent& m) {
+  if (viewport_.width == 0 || !activeTab()) return;
+  if (drawScheduled_) draw();  // what is where may have changed
+  if (!gpuChannel_) return;
+  PointerEvent inPage = m;
+  inPage.y -= static_cast<float>(viewport_.height - pageViewport().height);
+  if (m.action == PointerAction::Leave) {
+    if (std::exchange(pointerIsInPage_, false)) activeTab()->onInput(inPage);
+    pointerX_ = pointerY_ = -1;
+    hovered_ = {};
+    return update();
+  }
+  pointerX_ = m.x / viewport_.scale;
+  pointerY_ = m.y / viewport_.scale;
+  const Spot spot = spotAt(pointerX_, pointerY_);
+
+  // Whatever began in a field or in the page stays there until the release.
+  if (isSelecting_ && m.action == PointerAction::Move) {
+    focusedField().moveTo(offsetIn(prompt_ ? promptView_ : addressView_, focusedField()), true);
+    return update();
+  }
+  const bool isForPage = pageHasPointer_ || spot.part == Part::None;
+  if (!pageHasPointer_ && !(spot == hovered_)) {
+    hovered_ = spot;
+    updateCursor();
+    update();
+  }
+  if (!isForPage && std::exchange(pointerIsInPage_, false)) {
+    PointerEvent leave;
+    leave.action = PointerAction::Leave;
+    activeTab()->onInput(leave);
+  }
+
+  if (m.action == PointerAction::Press) {
+    const bool isInOverlay = spot.part >= Part::MenuItem && spot.part <= Part::Overlay;
+    if (!isInOverlay && spot.part != Part::Menu) dismissOverlays();
+    if (!isInOverlay && spot.part != Part::Address && addressHasFocus_) leaveAddress();
+    if (isForPage) {
+      pageHasPointer_ = true;
+    } else {
+      pressed_ = spot;
+      return press(spot, m);
+    }
+  }
+  if (isForPage) {
+    pointerIsInPage_ = true;
+    if (m.action == PointerAction::Release) pageHasPointer_ = false;
+    return activeTab()->onInput(inPage);
+  }
+  if (m.action == PointerAction::Release) {
+    const bool wasSelecting = std::exchange(isSelecting_, false);
+    if (std::exchange(pressed_, {}) == spot && !wasSelecting) click(spot, m);
+  }
+}
+
+void Window::press(const Spot& spot, const PointerEvent& m) {
+  if (m.button != PointerButton::Left) return;
+  if (spot.part == Part::Tab && spot.index != active_) return activate(spot.index);
+  if (spot.part != Part::Address && spot.part != Part::PromptField) return;
+  if (spot.part == Part::Address && !addressHasFocus_) return focusAddress();
+  TextField& field = focusedField();
+  if (m.clicks == 2) {
+    field.selectWord(offsetIn(prompt_ ? promptView_ : addressView_, field));
+  } else if (m.clicks > 2) {
+    field.selectAll();
+  } else {
+    field.moveTo(offsetIn(prompt_ ? promptView_ : addressView_, field), m.shift);
+    isSelecting_ = true;
+  }
+  update();
+}
+
+void Window::click(const Spot& spot, const PointerEvent& m) {
+  const bool isMiddle = m.button == PointerButton::Middle;
+  if (isMiddle && (spot.part == Part::Tab || spot.part == Part::CloseTab)) return closeTab(spot.index);
+  if (spot.part == Part::Suggestion && spot.index < suggestions_.size()) {
+    const std::string url = suggestions_[spot.index].url;
+    if (isMiddle || m.ctrl) return openTab({.url = url}, true);
+    if (m.button == PointerButton::Left) openTyped(url);
+    return;
+  }
+  if (m.button != PointerButton::Left) return;
+  Tab& tab = *activeTab();
+  switch (spot.part) {
+    case Part::CloseTab: return closeTab(spot.index);
+    case Part::NewTab: return newTab();
+    case Part::Back: return tab.go(-1);
+    case Part::Forward: return tab.go(1);
+    case Part::Reload: return tab.isLoading() ? tab.stop() : tab.reload(m.shift);
+    case Part::Star: return toggleBookmark();
+    case Part::Menu: {
+      const bool open = !menuIsOpen_;
+      dismissOverlays();
+      menuIsOpen_ = open;
+      return;
+    }
+    case Part::MenuItem: return runMenuItem(spot.index);
+    case Part::PromptAccept: return answerPrompt(true);
+    case Part::PromptCancel: return answerPrompt(false);
+    case Part::NoticeButton:
+      if (tab.notice()) return openTyped(tab.notice()->buttonUrl);
+      return;
+    default: return;
+  }
+}
+
+void Window::onInput(const WheelEvent& m) {
+  if (viewport_.width == 0 || !activeTab()) return;
+  if (spotAt(m.x / viewport_.scale, m.y / viewport_.scale).part != Part::None) return;
+  WheelEvent inPage = m;
+  inPage.y -= static_cast<float>(viewport_.height - pageViewport().height);
+  activeTab()->onInput(inPage);
+}
+
+// ---- Keyboard ----
+
+void Window::onInput(const KeyPressed& m) {
+  if (!activeTab() || onShortcut(m)) return;
+  if (isEditing()) return onFieldKey(m);
+  if (m.key == Key::Escape) {
+    if (menuIsOpen_) return dismissOverlays();
+    if (activeTab()->isLoading()) return activeTab()->stop();
+  }
+  activeTab()->onInput(m);
+}
+
+bool Window::onShortcut(const KeyPressed& m) {
+  Tab& tab = *activeTab();
+  if (m.key == Key::F5) return tab.reload(m.ctrl), true;
+  if (m.key == Key::F6) return focusAddress(), true;
+  if (m.alt && !m.ctrl) {
+    // In a field these move the cursor on some systems, but not on Linux.
+    if (m.key == Key::Left) return tab.go(-1), true;
+    if (m.key == Key::Right) return tab.go(1), true;
+    if (m.key == Key::Home) return leaveAddress(), tab.open({.url = kNewTab}), true;
+    if (m.character == 'd') return focusAddress(), true;
+    return false;
+  }
+  // AltGr counts as both.
+  if (!m.ctrl || m.alt) return false;
+  const size_t count = tabs_.size();
+  if (m.key == Key::Tab) return activate((active_ + (m.shift ? count - 1 : 1)) % count), true;
+  if (m.key == Key::PageDown) return activate((active_ + 1) % count), true;
+  if (m.key == Key::PageUp) return activate((active_ + count - 1) % count), true;
+  if (m.key != Key::Character) return false;
+  switch (m.character) {
+    case 't': return m.shift ? reopenTab() : newTab(), true;
+    case 'w': return closeTab(active_), true;
+    case 'n': return browser_.openWindow(m.shift), true;
+    case 'l': return focusAddress(), true;
+    case 'r': return tab.reload(m.shift), true;
+    case 'd': return toggleBookmark(), true;
+    case 'h': return openInternalPage("twb:history"), true;
+    case 'o':
+      if (m.shift) openInternalPage("twb:bookmarks");
+      return true;
+    case 'q': return browser_.quit(0), true;
+    case '9': return activate(count - 1), true;
+    default:
+      if (m.character >= '1' && m.character <= '8') return activate(m.character - '1'), true;
+      return false;
+  }
+}
+
+void Window::onFieldKey(const KeyPressed& m) {
+  TextField& field = focusedField();
+  const bool isAddress = !prompt_;
+  if (m.key == Key::Enter) return isAddress ? acceptAddress(m.alt) : answerPrompt(true);
+  if (m.key == Key::Escape) {
+    if (!isAddress) return answerPrompt(false);
+    if (suggestions_.empty() && !addressIsEdited_) return leaveAddress();
+    suggestions_.clear();
+    chosenSuggestion_.reset();
+    addressIsEdited_ = false;
+    showAddress();
+    return update();
+  }
+  if (isAddress && (m.key == Key::Up || m.key == Key::Down)) return chooseSuggestion(m.key == Key::Up ? -1 : 1);
+  if (m.ctrl && !m.alt && m.key == Key::Character) {
+    if (m.character == 'a') field.selectAll();
+    if ((m.character == 'c' || m.character == 'x') && field.hasSelection()) {
+      gpuChannel_->send(SetClipboard{field.selectedText().substr(0, kMaxText)});
+      if (m.character == 'x') {
+        field.insert("");
+        if (isAddress) setSuggestions();
+      }
+    }
+    if (m.character == 'v' && gpuChannel_) {
+      ++pastesWanted_;
+      gpuChannel_->send(ReadClipboard{});
+    }
+    return update();
+  }
+  const std::string before = field.text();
+  if (field.onKey(m)) {
+    if (isAddress && field.text() != before) setSuggestions();
+    update();
+  }
+}
+
+void Window::onInput(const TextInput& m) {
+  if (!isEditing()) return;
+  focusedField().insert(m.text);
+  if (!prompt_) setSuggestions();
+  update();
+}
+
+void Window::on(ClipboardText m) {
+  if (pastesWanted_ == 0) return;
+  --pastesWanted_;
+  onInput(TextInput{std::move(m.text)});
+}
+
+}  // namespace twb::browser

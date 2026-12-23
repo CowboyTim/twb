@@ -22,8 +22,9 @@ add_library(twb_flags INTERFACE)
 target_include_directories(twb_flags INTERFACE src)
 target_compile_options(twb_flags INTERFACE
   -Wall -Wextra -Wpedantic -Wshadow -Wnon-virtual-dtor -Wno-missing-field-initializers $<$<BOOL:${TWB_WERROR}>:-Werror>
-  # GCC 13 finds overflows in std::vector::insert() that are not there.
-  $<$<CXX_COMPILER_ID:GNU>:-Wno-stringop-overflow>
+  # GCC 13 finds overflows in std::vector::insert() that are not there, and
+  # uninitialised members in a std::variant that holds something else.
+  $<$<CXX_COMPILER_ID:GNU>:-Wno-stringop-overflow;-Wno-maybe-uninitialized>
   -fno-exceptions -fstack-protector-strong
   $<$<AND:$<CONFIG:Release,RelWithDebInfo>,$<NOT:$<BOOL:${TWB_SANITIZE}>>>:-U_FORTIFY_SOURCE;-D_FORTIFY_SOURCE=2>)
 # Bounds checks in span, vector and string_view, in every build type.
@@ -69,6 +70,8 @@ target_link_libraries(twb_dom PUBLIC twb_base)
 
 add_library(twb_ipc STATIC src/ipc/channel.cc src/ipc/shared_blob.cc)
 target_link_libraries(twb_ipc PUBLIC twb_base)
+
+add_subdirectory(src/storage)
 
 add_library(twb_sandbox STATIC src/sandbox/process.cc src/sandbox/sandbox.cc)
 target_link_libraries(twb_sandbox PUBLIC twb_base)
@@ -123,8 +126,13 @@ endforeach()
 
 if(TWB_ALL_MODULES)
   # The browser and its child processes. They must stay in one directory.
-  add_executable(twb src/browser/browser.cc src/browser/main.cc)
-  target_link_libraries(twb PRIVATE twb_font_matcher twb_gfx twb_sandbox twb_url)
+  add_library(twb_browser STATIC src/browser/address.cc src/browser/bookmarks.cc src/browser/history.cc
+    src/browser/icons.cc src/browser/internal_pages.cc src/browser/profile.cc src/browser/settings.cc src/browser/text_field.cc
+    src/browser/ui_text.cc)
+  target_link_libraries(twb_browser PUBLIC twb_font_matcher twb_gfx twb_storage twb_url)
+  add_executable(twb src/browser/browser.cc src/browser/main.cc src/browser/network.cc src/browser/tab.cc
+    src/browser/window.cc)
+  target_link_libraries(twb PRIVATE twb_browser twb_sandbox)
   add_library(twb_page STATIC src/renderer/data_url.cc src/renderer/font_set.cc
     src/renderer/image_store.cc src/renderer/page.cc)
   target_link_libraries(twb_page PUBLIC twb_css twb_html twb_layout twb_url)

@@ -339,12 +339,12 @@ void Page::resize(const ipc::Viewport& viewport) {
 bool Page::mayLayOut() {
   const auto now = Clock::now();
   const auto retry = [&](Clock::time_point when) {
-    if (layoutTimerSet_) return;
-    layoutTimerSet_ = true;
+    if (layoutTimer_ && *layoutTimer_ <= when) return;
+    layoutTimer_ = when;
     const auto delay = std::chrono::duration_cast<std::chrono::milliseconds>(when - now) + 1ms;
-    host_.runAfter(delay, [this, alive = std::weak_ptr<int>(alive_)] {
+    host_.runAfter(delay, [this, when, alive = std::weak_ptr<int>(alive_)] {
       if (alive.expired()) return;
-      layoutTimerSet_ = false;
+      if (layoutTimer_ == when) layoutTimer_.reset();
       host_.scheduleFrame();
     });
   };
@@ -377,7 +377,12 @@ void Page::layOut() {
   needsPaint_ = true;
   layout_ = std::move(next);
   scrollTo(scrollX_, scrollY_);
-  if (!hasScrolled_ && url_ && url_->fragment()) scrollToFragment(*url_->fragment());
+  if (!hasScrolled_ && scrollGoal_) {
+    scrollTo(scrollGoal_->first, scrollGoal_->second);
+    if (isDocumentDone() && !images_.isWaiting()) scrollGoal_.reset();
+  } else if (!hasScrolled_ && url_ && url_->fragment()) {
+    scrollToFragment(*url_->fragment());
+  }
   updateHover();
 }
 
@@ -442,22 +447,39 @@ void Page::onWheel(const ipc::WheelEvent& m) {
   updateHover();
 }
 
-void Page::onKey(ipc::Key key) {
+void Page::scrollLater(float x, float y) {
+  if (x > 0 || y > 0) scrollGoal_ = {x, y};
+}
+
+void Page::returnTo(const std::string& url, float x, float y) {
+  if (const auto parsed = url::Url::parse(url)) url_ = parsed;
+  hasScrolled_ = true;
+  scrollTo(x, y);
+  updateHover();
+}
+
+void Page::surfaceLost() {
+  glyphs_ = {};
+  images_.surfaceLost();
+  needsPaint_ = true;
+}
+
+void Page::onKey(const ipc::KeyPressed& m) {
+  if (m.ctrl || m.alt) return;
   hasScrolled_ = true;
   // Leaves a little of what was visible, to find one's place again.
   const float page = std::max(kLineStep, cssViewport().height - 2 * kLineStep);
-  switch (key) {
-    case ipc::Key::Reload: return;
+  switch (m.key) {
     case ipc::Key::Up: return scrollBy(0, -kLineStep);
     case ipc::Key::Down: return scrollBy(0, kLineStep);
     case ipc::Key::Left: return scrollBy(-kLineStep, 0);
     case ipc::Key::Right: return scrollBy(kLineStep, 0);
-    case ipc::Key::PageUp:
-    case ipc::Key::ShiftSpace: return scrollBy(0, -page);
-    case ipc::Key::PageDown:
-    case ipc::Key::Space: return scrollBy(0, page);
+    case ipc::Key::PageUp: return scrollBy(0, -page);
+    case ipc::Key::PageDown: return scrollBy(0, page);
+    case ipc::Key::Space: return scrollBy(0, m.shift ? -page : page);
     case ipc::Key::Home: return scrollTo(scrollX_, 0);
     case ipc::Key::End: return layout_ ? scrollTo(scrollX_, layout_->height()) : void();
+    default: return;
   }
 }
 
@@ -510,7 +532,8 @@ void Page::onPointer(const ipc::PointerEvent& m) {
     pointer_ = {m.x, m.y};
   }
   updateHover();
-  if (m.button != ipc::PointerButton::Left) return;
+  const bool isMiddle = m.button == ipc::PointerButton::Middle;
+  if (m.button != ipc::PointerButton::Left && !isMiddle) return;
   css::Interaction next = interaction_;
   if (m.action == ipc::PointerAction::Press) {
     pressedLink_ = linkAround(interaction_.hover);
@@ -520,19 +543,31 @@ void Page::onPointer(const ipc::PointerEvent& m) {
     const dom::Element* link = std::exchange(pressedLink_, nullptr);
     next.active = nullptr;
     setInteraction(next);
-    if (link && link == linkAround(interaction_.hover)) follow(*link);
+    if (link && link == linkAround(interaction_.hover)) follow(*link, isMiddle || m.ctrl);
   }
 }
 
-void Page::follow(const dom::Element& link) {
+void Page::follow(const dom::Element& link, bool inNewTab) {
   const auto target = url::Url::parse(*link.attribute("href"), baseUrl_ ? &*baseUrl_ : nullptr);
   if (!target) return;
-  if (url_ && target->fragment() && target->href(false) == url_->href(false)) {
+  const std::string* name = link.attribute("target");
+  const bool wantsTab = name && !name->empty() && lower(*name) != "_self" && lower(*name) != "_parent" &&
+                        lower(*name) != "_top";
+  if (!inNewTab && !wantsTab && url_ && target->fragment() && target->href(false) == url_->href(false)) {
     hasScrolled_ = true;
+    if (target->href() != url_->href()) {
+      url_ = target;
+      host_.wentToPart(url_->href());
+    }
     scrollToFragment(*target->fragment());
     return;
   }
-  if (target->isHttp()) host_.followLink(target->href());
+  // Only the browser's own pages link to each other.
+  const bool isInternal = target->scheme() == "twb" && url_ && url_->scheme() == "twb";
+  if (!target->isHttp() && !isInternal) return;
+  host_.followLink(target->href(), inNewTab    ? ipc::LinkTarget::BackgroundTab
+                                   : wantsTab ? ipc::LinkTarget::NewTab
+                                              : ipc::LinkTarget::Current);
 }
 
 }  // namespace twb::renderer

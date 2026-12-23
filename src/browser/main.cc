@@ -3,6 +3,7 @@
 #include <sys/epoll.h>
 #include <unistd.h>
 
+#include <filesystem>
 #include <iostream>
 #include <optional>
 #include <sstream>
@@ -10,19 +11,25 @@
 
 #include "base/log.h"
 #include "browser/browser.h"
+#include "browser/window.h"
 
 namespace {
 
 using namespace twb;
 
 int usage(int code) {
-  std::cerr << "usage: twb [OPTIONS] [URL]\n"
-               "  --headless               no window; read commands from standard input\n"
-               "  --allow-partial-sandbox  run even if the system denies namespaces\n"
-               "  --no-sandbox             no protection at all; for debugging only\n"
-               "\n"
-               "Headless commands: go URL | reload | click X Y | move X Y | wheel X Y DX DY | key NAME |\n"
-               "  resize W H | screenshot FILE | renderer-pid | quit\n";
+  (code == 0 ? std::cout : std::cerr)
+      << "usage: twb [OPTIONS] [ADDRESS]\n"
+         "  --incognito              start with an incognito window\n"
+         "  --profile DIR            keep everything in this directory, also the cache\n"
+         "  --headless               no window; read commands from standard input.\n"
+         "                           Keeps nothing unless there is a --profile\n"
+         "  --allow-partial-sandbox  run even if the system denies namespaces\n"
+         "  --no-sandbox             no protection at all; for debugging only\n"
+         "\n"
+         "Headless commands: go ADDRESS | reload | click X Y [BUTTON] | move X Y | wheel X Y DX DY |\n"
+         "  key [ctrl+][shift+][alt+]NAME | text WORDS | resize W H | screenshot FILE |\n"
+         "  renderer-pid | state | window N | quit\n";
   return code;
 }
 
@@ -52,44 +59,83 @@ class CommandReader {
   void run(const std::string& line) {
     std::istringstream in(line);
     std::string command, path;
+    browser::Window* const window = browser_.windows().empty() ? nullptr : &current();
     uint32_t w = 0, h = 0;
     float x = 0, y = 0, dx = 0, dy = 0;
     in >> command;
-    if (command == "quit") {
+    if (command == "quit" || !window) {
       loop_.quit();
     } else if (command == "reload") {
-      browser_.reload();
-    } else if (command == "go" && in >> path) {
-      browser_.navigate(path);
+      window->activeTab()->reload();
+    } else if (command == "go" && std::getline(in >> std::ws, path)) {
+      window->openTyped(path);
     } else if (command == "move" && in >> x >> y) {
-      browser_.onInput(ipc::PointerEvent{ipc::PointerAction::Move, ipc::PointerButton::None, x, y});
+      window->onInput(ipc::PointerEvent{ipc::PointerAction::Move, ipc::PointerButton::None, x, y});
     } else if (command == "click" && in >> x >> y) {
-      for (const auto action : {ipc::PointerAction::Press, ipc::PointerAction::Release}) {
-        browser_.onInput(ipc::PointerEvent{action, ipc::PointerButton::Left, x, y});
+      in >> path;
+      const auto button = path == "middle" ? ipc::PointerButton::Middle : ipc::PointerButton::Left;
+      window->onInput(ipc::PointerEvent{ipc::PointerAction::Press, button, x, y});
+      // The first may have closed it.
+      if (!browser_.windows().empty()) {
+        current().onInput(ipc::PointerEvent{ipc::PointerAction::Release, button, x, y});
       }
     } else if (command == "wheel" && in >> x >> y >> dx >> dy) {
-      browser_.onInput(ipc::WheelEvent{x, y, dx, dy});
+      window->onInput(ipc::WheelEvent{x, y, dx, dy});
     } else if (command == "key" && in >> path && keyNamed(path)) {
-      browser_.onInput(ipc::KeyPressed{*keyNamed(path)});
+      window->onInput(*keyNamed(path));
+    } else if (command == "text" && std::getline(in >> std::ws, path)) {
+      window->onInput(ipc::TextInput{path});
     } else if (command == "renderer-pid") {
-      std::cout << "pid " << browser_.rendererPid() << std::endl;
+      std::cout << "pid " << window->activeTab()->rendererPid() << std::endl;
+    } else if (command == "state") {
+      std::cout << "state [";
+      for (const auto& each : browser_.windows()) {
+        std::cout << (each == browser_.windows().front() ? "" : ", ") << each->describe();
+      }
+      std::cout << "]" << std::endl;
+    } else if (command == "window" && in >> w && w < browser_.windows().size()) {
+      window_ = browser_.windows()[w];
     } else if (command == "screenshot" && std::getline(in >> std::ws, path)) {
-      browser_.takeScreenshot(path);
+      window->takeScreenshot(path);
     } else if (command == "resize" && in >> w >> h && w > 0 && h > 0 && w <= 16384 && h <= 16384) {
-      browser_.resizeHeadless(w, h);
+      window->resizeHeadless(w, h);
     } else {
       std::cout << "unknown command: " << line << std::endl;
     }
   }
 
-  static std::optional<ipc::Key> keyNamed(std::string_view name) {
-    constexpr std::pair<std::string_view, ipc::Key> kKeys[] = {
-        {"up", ipc::Key::Up},         {"down", ipc::Key::Down},     {"left", ipc::Key::Left},
-        {"right", ipc::Key::Right},   {"pageup", ipc::Key::PageUp}, {"pagedown", ipc::Key::PageDown},
-        {"home", ipc::Key::Home},     {"end", ipc::Key::End},       {"space", ipc::Key::Space},
-        {"reload", ipc::Key::Reload}};
+  // The one chosen with "window", or else the newest.
+  browser::Window& current() {
+    if (const auto w = window_.lock()) {
+      for (const auto& open : browser_.windows()) {
+        if (open == w) return *w;
+      }
+    }
+    return *browser_.windows().back();
+  }
+
+  static std::optional<ipc::KeyPressed> keyNamed(std::string_view name) {
+    using ipc::Key;
+    ipc::KeyPressed out;
+    const auto has = [&](std::string_view prefix) {
+      if (!name.starts_with(prefix)) return false;
+      name.remove_prefix(prefix.size());
+      return true;
+    };
+    out.ctrl = has("ctrl+");
+    out.shift = has("shift+");
+    out.alt = has("alt+");
+    if (name.size() == 1) {
+      out.character = static_cast<uint8_t>(name[0]);
+      return out;
+    }
+    constexpr std::pair<std::string_view, Key> kKeys[] = {
+        {"up", Key::Up},         {"down", Key::Down},           {"left", Key::Left},     {"right", Key::Right},
+        {"pageup", Key::PageUp}, {"pagedown", Key::PageDown},   {"home", Key::Home},     {"end", Key::End},
+        {"space", Key::Space},   {"enter", Key::Enter},         {"escape", Key::Escape}, {"tab", Key::Tab},
+        {"delete", Key::Delete}, {"backspace", Key::Backspace}, {"f5", Key::F5},         {"f6", Key::F6}};
     for (const auto& [n, key] : kKeys) {
-      if (n == name) return key;
+      if (n == name) return out.key = key, out;
     }
     return std::nullopt;
   }
@@ -97,16 +143,22 @@ class CommandReader {
   EventLoop& loop_;
   browser::Browser& browser_;
   std::string pending_;
+  std::weak_ptr<browser::Window> window_;
 };
 
 }  // namespace
 
 int main(int argc, char** argv) {
   browser::Options options;
+  std::optional<std::string> profile;
   for (int i = 1; i < argc; ++i) {
     const std::string_view arg = argv[i];
     if (arg == "--headless") {
       options.headless = true;
+    } else if (arg == "--incognito") {
+      options.incognito = true;
+    } else if (arg == "--profile" && i + 1 < argc && argv[i + 1][0] != '\0') {
+      profile = std::filesystem::absolute(argv[++i]).lexically_normal().string();
     } else if (arg == "--allow-partial-sandbox") {
       options.sandbox = sandbox::Strictness::Partial;
     } else if (arg == "--no-sandbox") {
@@ -116,6 +168,17 @@ int main(int argc, char** argv) {
       options.url = arg;
     } else {
       return usage(arg == "--help" ? 0 : 2);
+    }
+  }
+  if (profile) {
+    options.profileDirectory = *profile;
+    options.cacheDirectory = *profile + "/cache";
+  } else if (!options.headless) {
+    options.profileDirectory = browser::Profile::defaultDirectory();
+    options.cacheDirectory = browser::Profile::defaultCacheDirectory();
+    if (options.profileDirectory.empty() || options.cacheDirectory.empty()) {
+      std::cerr << "twb: there is no home directory for the profile; use --profile DIR\n";
+      return 1;
     }
   }
   EventLoop loop;
