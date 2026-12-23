@@ -10,18 +10,18 @@ open; see [Open decisions](#open-decisions).
 | HTML, DOM, CSS, layout | all of it | |
 | JavaScript | parser, bytecode VM, GC, builtins | |
 | Drawing | display lists, rasteriser, compositor on Vulkan | Vulkan loader |
-| Text | line layout, glyph atlas | FreeType, HarfBuzz, fontconfig; ICU for bidi and line breaking (proposed) |
+| Text | line layout, glyph atlas | FreeType, HarfBuzz, fontconfig; ICU for bidi and line breaking |
 | Network | fetch logic, cookies, HTTP cache, CORS, CSP | libcurl |
 | Images | animation scheduling, SVG | libpng, libjpeg-turbo, giflib, libwebp, libavif |
 | Audio and video | media element, A/V sync | FFmpeg |
-| Window, input, clipboard, IME, audio out | | SDL3 (proposed) |
-| Storage | schemas, quotas, partitioning | SQLite (proposed) |
+| Window, input, clipboard, IME, audio out | | SDL3 |
+| Storage | file formats, quotas, partitioning | |
 
-First target: Linux x86-64 (proposed). Platform code stays behind an interface
+First target: Linux x86-64. Platform code stays behind an interface
 so that other systems remain possible.
 
 Not in the first version: extensions, sync, DRM, WebRTC, WebGL/WebGPU, service
-workers, WebAssembly, a JavaScript JIT, printing and devtools beyond a console.
+workers, IndexedDB, WebAssembly, a JavaScript JIT, printing and devtools beyond a console.
 
 ## 2. Process architecture
 
@@ -43,9 +43,10 @@ workers, WebAssembly, a JavaScript JIT, printing and devtools beyond a console.
                                       +-----------+
 ```
 
-- **Browser** owns all policy and persistent profile data, including
-  localStorage. It never parses web content.
-- **Network** is the only process with internet access.
+- **Browser** owns all policy and the profile data, including localStorage. It
+  never parses web content.
+- **Network** is the only process with internet access. It owns the cookie and
+  HTTP cache files.
 - **GPU** is the only process with a Vulkan device. Renderers send display
   lists, which it validates as untrusted input.
 - **Renderer** has no file, network or GPU access. Tabs never share a renderer.
@@ -142,6 +143,23 @@ The profile lives in `$XDG_DATA_HOME/twb` and the cache in
 | Bookmarks | id | folders, ordering, HTML import and export |
 | History, settings | | settings have typed defaults and a schema version |
 
+There is no database. Two small pieces in `src/storage` cover everything:
+
+- **Atomic JSON file** for bookmarks and settings: write a temporary file,
+  `fsync`, rename over the old one, `fsync` the directory. Readable and easy to
+  back up.
+- **Record log** for cookies, localStorage, history and the cache index: an
+  append-only file of checksummed records, loaded into memory at start and
+  compacted when mostly stale. A torn record at the end after a crash is
+  dropped. localStorage uses one log per key, opened on first use.
+
+HTTP cache bodies are separate files. History is capped by age and count, so
+address bar search can run in memory. Each file has one writing process, and a
+lock on the profile stops a second TWB instance from opening it.
+
+IndexedDB would need ordered keys and transactions, which the record log does
+not offer. Its storage gets designed when IndexedDB enters scope.
+
 **Incognito** is a separate in-memory profile with its own network process,
 cookies, cache, HSTS state and TLS sessions. All incognito windows share it and
 it is discarded when the last one closes. Nothing is written to disk except
@@ -169,7 +187,7 @@ introduced leaks of their own.
 - Internal `twb:` pages run in their own process, with a strict CSP, and web
   content cannot navigate to them
 
-## 7. Code and tooling (proposed)
+## 7. Code and tooling
 
 C++20, CMake and Ninja, GCC and Clang. No exceptions or RTTI in engine code.
 
@@ -177,6 +195,7 @@ C++20, CMake and Ninja, GCC and Clang. No exceptions or RTTI in engine code.
 src/base      strings, containers, event loop, logging
 src/ipc       IDL compiler, channels, shared memory
 src/sandbox   process launch and confinement
+src/storage   atomic files, record log
 src/net       transport, cookies, cache, fetch policy
 src/html src/dom src/css src/layout
 src/js        parser, VM, GC, builtins
@@ -231,13 +250,13 @@ JavaScript is not enabled for web pages in released builds before M6.
   is linked dynamically and built without GPL parts. H.264, H.265 and AAC may
   need patent licences when distributing binaries.
 
+## Decisions
+
+- C++20 is the implementation language.
+- SDL3 and ICU are used as libraries.
+- No SQLite; storage is our own (section 5).
+- Linux only to start with.
+
 ## Open decisions
 
-1. **Language.** Proposed: C++20, which fits the C libraries, Vulkan and a
-   custom GC. Rust would remove many memory-safety bugs in the parsers and IPC
-   but makes the DOM and GC harder to express. This must be settled before M0.
-2. **SDL3** for windowing, or direct Wayland and X11 code. Direct code is more
-   work and gives finer control over IME, clipboard and frame timing.
-3. **SQLite and ICU** as libraries, or written here.
-4. **Platforms.** Linux first; are Windows, macOS or Android goals later?
-5. **Third-party cookies** blocked by default.
+1. **Third-party cookies** blocked by default (proposed).
