@@ -206,13 +206,18 @@ src/base      strings, containers, event loop, logging
 src/ipc       messages, channels, shared memory
 src/sandbox   process launch and confinement
 src/storage   atomic files, record log
-src/net       transport, cookies, cache, fetch policy
-src/html src/dom src/css src/layout
+src/url       URLs, sites and the Public Suffix List
+src/net       transport
+src/network   the network process: fetch policy, cookies, cache
+src/html      tokenizer, tree construction, encodings
+src/dom
+src/css       parser, cascade, computed styles
+src/layout    boxes, lines, painting, hit testing
 src/js        parser, VM, GC, builtins
 src/gfx       display lists, text
 src/gpu       compositor, Vulkan painter, window
-src/renderer  the renderer process
-src/media     decoder process
+src/renderer  the renderer process: loading, stylesheets, images, input
+src/decoder   the decoder process
 src/browser   tabs, UI, bookmarks, settings, profiles
 tests/  fuzz/  third_party/
 ```
@@ -231,7 +236,7 @@ in CI, and a fuzz target required with every parser and IPC interface.
 
 ## 8. Milestones
 
-M0 and M1 are done. Each one ends with something that runs. M3 and M4 can proceed in parallel.
+M0, M1 and M2 are done. Each one ends with something that runs. M3 and M4 can proceed in parallel.
 
 | | Deliverable | Done when |
 |---|---|---|

@@ -7,6 +7,7 @@ layout(location = 2) in vec4 clip;
 layout(location = 3) in vec4 color;
 layout(location = 4) in float radius;
 layout(location = 5) in uint kind;
+layout(location = 6) in float thickness;
 
 layout(push_constant) uniform Push { vec2 viewport; };
 
@@ -16,6 +17,7 @@ layout(location = 2) flat out vec2 outHalfSize;
 layout(location = 3) flat out vec4 outColor;
 layout(location = 4) flat out float outRadius;
 layout(location = 5) flat out uint outKind;
+layout(location = 6) flat out float outThickness;
 
 void main() {
   vec2 corner = vec2(gl_VertexIndex & 1, gl_VertexIndex >> 1);
@@ -32,5 +34,6 @@ void main() {
   outColor = color;
   outRadius = min(radius, min(outHalfSize.x, outHalfSize.y));
   outKind = kind;
+  outThickness = thickness;
   gl_Position = vec4(p / viewport * 2.0 - 1.0, 0.0, 1.0);
 }

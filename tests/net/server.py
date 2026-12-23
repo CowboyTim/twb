@@ -13,6 +13,7 @@ in the environment, and exits with its status:
 """
 
 import asyncio
+import collections
 import datetime
 import gzip
 import ipaddress
@@ -41,25 +42,31 @@ from cryptography.x509.oid import NameOID
 class Request:
     def __init__(self, version, method, path, headers, body, port):
         url = urllib.parse.urlsplit(path)
-        self.version, self.method, self.headers = version, method, headers
+        self.version, self.method, self.headers, self.target = version, method, headers, path
         self.path, self.body, self.port = url.path, body, port
-        self.query = dict(urllib.parse.parse_qsl(url.query))
+        self.query = dict(urllib.parse.parse_qsl(url.query, keep_blank_values=True))
+
+
+# Running /endless responses by their key, for /active to report.
+ACTIVE = collections.Counter()
 
 
 async def handle(req, out):
     """`out` has info(), head(), send(), end() and abort(), for any version."""
+    # Any route can be told its type; most have none of their own.
+    typed = [("content-type", req.query["type"])] if req.query.get("type") else []
     if req.path == "/hello":
         await out.head(200, [("content-type", "text/plain"), ("x-dup", "1"), ("x-dup", "2")])
         await out.send(b"hello\n")
-    elif req.path == "/echo":
-        await out.head(200, [("content-type", "application/json")])
+    elif req.path.endswith("/echo"):
+        await out.head(200, typed or [("content-type", "application/json")])
         await out.send(json.dumps({
-            "method": req.method, "version": req.version,
+            "method": req.method, "version": req.version, "target": req.target,
             "headers": req.headers, "body": req.body.decode("latin-1"),
         }).encode())
     elif req.path == "/bytes":
         left = int(req.query["n"])
-        await out.head(200, [("content-length", str(left))])
+        await out.head(200, [("content-length", str(left))] + typed)
         while left:
             n = min(left, 16384)
             await out.send(b"x" * n)
@@ -79,6 +86,32 @@ async def handle(req, out):
         return await out.abort()
     elif req.path == "/redirect":
         await out.head(302, [("location", "/hello")])
+    elif req.path == "/redirect-to":
+        await out.head(int(req.query.get("status", 302)), [("location", req.query["url"])])
+    elif req.path == "/redirects":  # n more, then /hello
+        n = int(req.query["n"])
+        await out.head(302, [("location", f"redirects?n={n - 1}" if n > 1 else "hello")])
+    elif req.path == "/loop":
+        await out.head(302, [("location", "/loop")])
+    elif req.path == "/content":  # any type and status, with a body in hex
+        nosniff = [("x-content-type-options", "nosniff")] if "nosniff" in req.query else []
+        await out.head(int(req.query.get("status", 200)), typed + nosniff)
+        if "hex" in req.query:
+            await out.send(bytes.fromhex(req.query["hex"]))
+        if "stall" in req.query:
+            await asyncio.sleep(3600)
+    elif req.path == "/endless":
+        await out.head(200, typed)
+        ACTIVE[req.query["key"]] += 1
+        try:
+            while True:
+                await out.send(b"x" * 100)
+                await asyncio.sleep(0.01)
+        finally:
+            ACTIVE[req.query["key"]] -= 1
+    elif req.path == "/active":
+        await out.head(200, [("content-type", "text/plain")])
+        await out.send(str(ACTIVE[req.query["key"]]).encode())
     elif req.path == "/gzip":
         await out.head(200, [("content-encoding", "gzip")])
         await out.send(gzip.compress(b"unpacked\n"))
@@ -93,6 +126,8 @@ async def handle(req, out):
         await out.head(200, [("alt-svc", f'h3=":{req.port}"; ma=600'), ("connection", "close")]
                        if req.version == "1.1" else [("alt-svc", f'h3=":{req.port}"; ma=600')])
         await out.send(b"advertised\n")
+        if "last" in req.query and req.version == "2":
+            out.last = True
     else:
         await out.head(404, [])
     await out.end()
@@ -162,7 +197,7 @@ async def serve_http1(reader, writer, port):
 
 class Http2Out:
     def __init__(self, server, stream, head_only):
-        self.s, self.id, self.head_only = server, stream, head_only
+        self.s, self.id, self.head_only, self.last = server, stream, head_only, False
 
     async def info(self, status, headers):
         self.s.h2.send_headers(self.id, [(":status", str(status))] + headers)
@@ -186,6 +221,9 @@ class Http2Out:
 
     async def end(self):
         self.s.h2.end_stream(self.id)
+        if self.last:  # of this connection
+            self.s.h2.close_connection(last_stream_id=self.id)
+            self.s.closing = True
         await self.s.flush()
 
     async def abort(self):
@@ -199,7 +237,7 @@ class Http2Server:
         self.h2 = h2.connection.H2Connection(
             h2.config.H2Configuration(client_side=False, header_encoding="utf-8"))
         self.window = asyncio.Event()
-        self.streams, self.tasks = {}, {}
+        self.streams, self.tasks, self.closing = {}, {}, False
 
     async def flush(self):
         self.w.write(self.h2.data_to_send())
@@ -219,6 +257,8 @@ class Http2Server:
         await self.flush()
         try:
             while data := await self.r.read(65536):
+                if self.closing:
+                    return
                 for e in self.h2.receive_data(data):
                     if isinstance(e, h2.events.RequestReceived):
                         self.streams[e.stream_id] = (e.headers, bytearray())

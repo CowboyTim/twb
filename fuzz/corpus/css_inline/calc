@@ -1,0 +1,1 @@
+width:calc((100% - (2 * 3px)) / 3 + min(1em, 2rem, 3vh) * 2);height:round(up,7px,2px);line-height:calc(1 + pi);font-size:max(1px,120%);tab-size:3;z-index:calc(-1*2)

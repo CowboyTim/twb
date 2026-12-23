@@ -1,0 +1,1 @@
+:root{--a:1px var(--b,2px);--b:var(--c);--c:calc(3px*2);--d:var(--d)}li{margin:var(--a);color:var(--d,rgb(1,2,3));--a:initial;padding:env(safe-area-inset-top)}

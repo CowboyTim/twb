@@ -1,0 +1,23 @@
+# html5lib tests that fail, one per line, each group with a reason. The scripted_
+# files of the tree tests are not run at all, as scripts do not run yet.
+
+# <selectedcontent> shows a copy of the selected <option>. The option element
+# makes the copy, not the parser; it belongs with form controls (M5).
+tree webkit02.dat:45
+tree webkit02.dat:45 scripting
+tree webkit02.dat:46
+tree webkit02.dat:46 scripting
+tree webkit02.dat:47
+tree webkit02.dat:47 scripting
+tree webkit02.dat:48
+tree webkit02.dat:48 scripting
+
+# The encoding is declared after the first 1024 bytes. Using it would mean to
+# start parsing again, which the specification allows but does not require.
+encoding tests1.dat:48
+encoding tests1.dat:49
+encoding tests1.dat:50
+encoding tests1.dat:51
+encoding tests1.dat:52
+encoding tests1.dat:53
+encoding tests1.dat:54

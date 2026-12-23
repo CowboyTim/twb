@@ -1,0 +1,137 @@
+#pragma once
+
+#include <cstdint>
+#include <string>
+#include <variant>
+#include <vector>
+
+#include "base/unique_fd.h"
+
+// The network process loads everything. The browser asks it for pages; it alone
+// decides which renderer gets a page, once it knows where redirects have led.
+// From then on, that renderer may load images and stylesheets over a channel of
+// its own, on behalf of the page it was given.
+
+namespace twb::ipc {
+
+using ClientId = uint32_t;      // a renderer, as numbered by the browser
+using NavigationId = uint32_t;  // numbered by the browser
+using FetchId = uint32_t;       // numbered upwards by the renderer; 0 is the page itself
+
+// ---- Browser to network ----
+
+struct AddClient {
+  ClientId client = 0;
+  UniqueFd channel;
+  template <typename V> void visit(V& v) { v(client, channel); }
+};
+
+// Leads to one NavigationReady or NavigationFailed, unless it is cancelled.
+struct Navigate {
+  NavigationId navigation = 0;
+  std::string url;
+  template <typename V> void visit(V& v) { v(navigation, url); }
+};
+
+// Sends the response, held back until now, to this client. The client's
+// requests are refused before this, and made for the page's URL after it. Each
+// client gets one page in its life.
+struct Deliver {
+  NavigationId navigation = 0;
+  ClientId client = 0;
+  template <typename V> void visit(V& v) { v(navigation, client); }
+};
+
+struct CancelNavigation {
+  NavigationId navigation = 0;
+  template <typename V> void visit(V& v) { v(navigation); }
+};
+
+using BrowserToNetwork = std::variant<AddClient, Navigate, Deliver, CancelNavigation>;
+
+// ---- Network to browser ----
+
+// The head of the final response has arrived, after any redirects. Error pages
+// from the server (404 and so on) are responses too.
+struct NavigationReady {
+  NavigationId navigation = 0;
+  std::string url;
+  int32_t status = 0;
+  std::string mimeType;  // lower case, without parameters; sniffed if missing
+  template <typename V> void visit(V& v) { v(navigation, url, status, mimeType); }
+};
+
+struct NavigationFailed {
+  NavigationId navigation = 0;
+  std::string url;     // where it failed
+  std::string error;   // short, e.g. "certificate invalid"
+  std::string detail;
+  template <typename V> void visit(V& v) { v(navigation, url, error, detail); }
+};
+
+// The client sent something no correct renderer would. Its channel is closed.
+struct ClientMisbehaved {
+  ClientId client = 0;
+  template <typename V> void visit(V& v) { v(client); }
+};
+
+using NetworkToBrowser = std::variant<NavigationReady, NavigationFailed, ClientMisbehaved>;
+
+// ---- Renderer to network ----
+
+enum class FetchKind : uint8_t { Image, Stylesheet, kLast = Stylesheet };
+
+struct StartFetch {
+  FetchId fetch = 0;
+  FetchKind kind = FetchKind::Image;
+  std::string url;
+  template <typename V> void visit(V& v) { v(fetch, kind, url); }
+};
+
+// Nothing more is sent for this fetch, not even ResponseEnd. Messages already on
+// the way may still arrive. No effect if the fetch has ended.
+struct CancelFetch {
+  FetchId fetch = 0;
+  template <typename V> void visit(V& v) { v(fetch); }
+};
+
+// Flow control: the renderer has used this many bytes of ResponseData. The
+// network process stops reading while too many are outstanding. Acknowledge each
+// message by itself, as it also limits the number of small ones. Allowed after
+// ResponseEnd and CancelFetch too, but never for more than was received.
+struct DataUsed {
+  FetchId fetch = 0;
+  uint32_t bytes = 0;
+  template <typename V> void visit(V& v) { v(fetch, bytes); }
+};
+
+using RendererToNetwork = std::variant<StartFetch, CancelFetch, DataUsed>;
+
+// ---- Network to renderer ----
+
+// For every fetch: ResponseStart, any ResponseData, ResponseEnd. If it fails
+// early, only ResponseEnd.
+struct ResponseStart {
+  FetchId fetch = 0;
+  std::string url;  // after redirects
+  int32_t status = 0;
+  std::string mimeType;
+  std::string charset;  // from Content-Type; may be empty
+  template <typename V> void visit(V& v) { v(fetch, url, status, mimeType, charset); }
+};
+
+struct ResponseData {
+  FetchId fetch = 0;
+  std::vector<uint8_t> bytes;  // at most 32 KiB
+  template <typename V> void visit(V& v) { v(fetch, bytes); }
+};
+
+struct ResponseEnd {
+  FetchId fetch = 0;
+  std::string error;  // empty if complete
+  template <typename V> void visit(V& v) { v(fetch, error); }
+};
+
+using NetworkToRenderer = std::variant<ResponseStart, ResponseData, ResponseEnd>;
+
+}  // namespace twb::ipc

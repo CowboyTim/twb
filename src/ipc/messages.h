@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <string>
 #include <variant>
+#include <vector>
 
 #include "base/unique_fd.h"
 #include "gfx/display_list.h"
@@ -23,6 +24,37 @@ struct SubmitFrame {
   SharedBlob frame;  // a gfx::Frame
   template <typename V> void visit(V& v) { v(frame); }
 };
+
+// ---- Input ----
+
+// Positions are device pixels from the top left of the receiver's surface.
+
+enum class PointerAction : uint8_t { Move, Press, Release, Leave, kLast = Leave };
+enum class PointerButton : uint8_t { None, Left, Middle, Right, kLast = Right };
+
+struct PointerEvent {
+  PointerAction action = PointerAction::Move;
+  PointerButton button = PointerButton::None;  // for Press and Release
+  float x = 0, y = 0;
+  template <typename V> void visit(V& v) { v(action, button, x, y); }
+};
+
+struct WheelEvent {
+  float x = 0, y = 0;
+  float dx = 0, dy = 0;  // CSS pixels to scroll by, positive to the right and down
+  template <typename V> void visit(V& v) { v(x, y, dx, dy); }
+};
+
+enum class Key : uint8_t {
+  Reload, Up, Down, Left, Right, PageUp, PageDown, Home, End, Space, ShiftSpace, kLast = ShiftSpace
+};
+
+struct KeyPressed {
+  Key key = Key::Reload;
+  template <typename V> void visit(V& v) { v(key); }
+};
+
+enum class Cursor : uint8_t { Default, Pointer, Text, kLast = Text };
 
 // ---- Browser and GPU process ----
 
@@ -50,7 +82,18 @@ struct ResizeHeadless {
   template <typename V> void visit(V& v) { v(width, height); }
 };
 
-using BrowserToGpu = std::variant<OpenWindow, AddSurface, SubmitFrame, TakeScreenshot, ResizeHeadless>;
+struct SetTitle {
+  std::string title;
+  template <typename V> void visit(V& v) { v(title); }
+};
+
+struct SetCursor {
+  Cursor cursor = Cursor::Default;
+  template <typename V> void visit(V& v) { v(cursor); }
+};
+
+using BrowserToGpu = std::variant<OpenWindow, AddSurface, SubmitFrame, TakeScreenshot, ResizeHeadless,
+                                  SetTitle, SetCursor>;
 
 // Sent once after OpenWindow, and after every change.
 struct WindowResized {
@@ -60,13 +103,6 @@ struct WindowResized {
 
 struct WindowClosed {
   template <typename V> void visit(V&) {}
-};
-
-enum class Key : uint8_t { Reload, kLast = Reload };
-
-struct KeyPressed {
-  Key key = Key::Reload;
-  template <typename V> void visit(V& v) { v(key); }
 };
 
 struct Screenshot {
@@ -81,7 +117,8 @@ struct SurfaceMisbehaved {
   template <typename V> void visit(V& v) { v(surface); }
 };
 
-using GpuToBrowser = std::variant<WindowResized, WindowClosed, KeyPressed, Screenshot, SurfaceMisbehaved>;
+using GpuToBrowser = std::variant<WindowResized, WindowClosed, KeyPressed, PointerEvent, WheelEvent,
+                                  Screenshot, SurfaceMisbehaved>;
 
 // ---- Renderer and GPU process ----
 
@@ -99,9 +136,10 @@ using GpuToRenderer = std::variant<FrameDone>;
 // The first message to a renderer.
 struct Start {
   Viewport viewport;
-  UniqueFd gpu;   // its channel to the GPU process
-  UniqueFd font;
-  template <typename V> void visit(V& v) { v(viewport, gpu, font); }
+  UniqueFd gpu;  // channels to other processes
+  UniqueFd network;
+  UniqueFd decoder;
+  template <typename V> void visit(V& v) { v(viewport, gpu, network, decoder); }
 };
 
 struct Resize {
@@ -109,7 +147,22 @@ struct Resize {
   template <typename V> void visit(V& v) { v(viewport); }
 };
 
-using BrowserToRenderer = std::variant<Start, Resize>;
+// The answer to a RequestFont.
+struct FontFound {
+  uint32_t request = 0;
+  UniqueFd file;
+  int32_t faceIndex = 0;
+  bool syntheticBold = false, syntheticItalic = false;
+  template <typename V> void visit(V& v) { v(request, file, faceIndex, syntheticBold, syntheticItalic); }
+};
+
+struct FontMissing {
+  uint32_t request = 0;
+  template <typename V> void visit(V& v) { v(request); }
+};
+
+using BrowserToRenderer =
+    std::variant<Start, Resize, FontFound, FontMissing, PointerEvent, WheelEvent, KeyPressed>;
 
 // The surface shows a frame for this viewport.
 struct Painted {
@@ -117,6 +170,34 @@ struct Painted {
   template <typename V> void visit(V& v) { v(width, height); }
 };
 
-using RendererToBrowser = std::variant<Painted>;
+// The page and all it refers to have been loaded and painted. Sent once.
+struct Loaded {
+  template <typename V> void visit(V&) {}
+};
+
+struct TitleChanged {
+  std::string title;
+  template <typename V> void visit(V& v) { v(title); }
+};
+
+// The user followed a link. The browser decides whether to go there.
+struct FollowLink {
+  std::string url;
+  template <typename V> void visit(V& v) { v(url); }
+};
+
+// Asks for the first of these families that is installed, or, if a codepoint is
+// given instead, for any font with that character.
+struct RequestFont {
+  uint32_t request = 0;
+  std::vector<std::string> families;
+  uint32_t codepoint = 0;
+  uint16_t weight = 400;
+  bool italic = false;
+  template <typename V> void visit(V& v) { v(request, families, codepoint, weight, italic); }
+};
+
+using RendererToBrowser =
+    std::variant<Painted, Loaded, TitleChanged, FollowLink, SetCursor, RequestFont>;
 
 }  // namespace twb::ipc

@@ -41,8 +41,15 @@ class Canvas {
   void fillRoundedRect(const Rect& r, float radius, Color c) {
     frame_.items.push_back(FillRect{r, radius, c});
   }
+  void strokeRect(const Rect& r, float radius, float thickness, Color c) {
+    frame_.items.push_back(FillRect{r, radius, c, thickness});
+  }
   void drawImage(const Rect& r, ImageId image) { frame_.items.push_back(DrawImage{r, image}); }
-  void drawText(const Font& font, float size, float x, float baseline, Color c, const ShapedText& t);
+  void drawImage(const DrawImage& image) { frame_.items.push_back(image); }
+  // `size` is what the text was shaped at. It is drawn `scale` times as large,
+  // with the start of its baseline at (x, baseline) in device pixels.
+  void drawText(const Font& font, float size, float x, float baseline, Color c, const ShapedText& t,
+                float scale = 1);
   void embed(SurfaceId surface, const Rect& r) { frame_.items.push_back(EmbedSurface{surface, r}); }
   void pushClip(const Rect& r) { frame_.items.push_back(PushClip{r}); }
   void popClip() { frame_.items.push_back(PopClip{}); }

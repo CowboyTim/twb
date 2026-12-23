@@ -1,0 +1,1 @@
+.b{color:red;& li{color:blue;&.a,> a &{width:calc(100% - 2px)}}@media (width>400px){height:3vh}color:lime}

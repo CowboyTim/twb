@@ -1,0 +1,338 @@
+// Lays out real HTML and CSS and checks where things end up.
+
+#include "layout/layout.h"
+
+#include <cmath>
+
+#include "html/parser.h"
+#include "test.h"
+
+using namespace twb;
+using gfx::Rect;
+
+namespace {
+
+class Fonts final : public layout::FontProvider {
+ public:
+  const gfx::Font* fontFor(const css::ComputedStyle&, char32_t) override {
+    static const auto font = gfx::Font::create(gfx::openSystemFont());
+    return font.get();
+  }
+};
+
+// "WxH.png" has that size, and anything else fails to load.
+class Images final : public layout::ImageProvider {
+ public:
+  layout::ImageInfo imageFor(const dom::Element& img) override {
+    const std::string* src = img.attribute("src");
+    return src ? backgroundFor(*src) : layout::ImageInfo{0, 0, 0, true};
+  }
+  layout::ImageInfo backgroundFor(const std::string& url) override {
+    int w = 0, h = 0;
+    if (std::sscanf(url.c_str(), "%dx%d.png", &w, &h) != 2) return {0, 0, 0, true};
+    return {1, static_cast<float>(w), static_cast<float>(h), false};
+  }
+};
+
+class Page {
+ public:
+  // `css` comes on top of a reset that makes sizes predictable.
+  Page(std::string_view css, std::string_view body, float width = 600, float height = 400)
+      : styles_(document_, [](std::string_view u) { return std::string(u); }) {
+    html::Parser parser(document_);
+    parser.write("<!DOCTYPE html><style></style><body>");
+    parser.write(body);
+    parser.finish();
+    const std::string sheet =
+        "html,body{margin:0}body{font-size:16px;line-height:20px}p,ul{margin:0}" + std::string(css);
+    viewport_ = {width, height, 1};
+    styles_.setViewport(viewport_);
+    styles_.setAuthorSheets(
+        {{css::Stylesheet::parse(sheet, [](std::string_view u) { return std::string(u); }), ""}});
+    layout = layout::Layout::create(document_, styles_, viewport_, fonts_, images_);
+  }
+
+  Rect at(std::string_view id) const {
+    const dom::Element* e = document_.elementById(id);
+    const auto r = e ? layout->boundsOf(*e) : std::nullopt;
+    if (!r) test::fail(__FILE__, __LINE__) << "no box for #" << id << '\n';
+    return r.value_or(Rect());
+  }
+
+  // The id of the element at a point.
+  std::string hit(float x, float y, float scrollY = 0) const {
+    const dom::Node* n = layout->nodeAt(x, y, 0, scrollY).node;
+    while (n && !(dom::asElement(n) && !dom::asElement(n)->id().empty())) n = n->parent();
+    return n ? dom::asElement(n)->id().str() : "";
+  }
+
+  std::vector<gfx::DisplayItem> paint(float scrollY = 0) {
+    gfx::GlyphCache glyphs;
+    return gfx::recordFrame(glyphs, [&](gfx::Canvas& c) { layout->paint(c, 0, scrollY, images_); }).items;
+  }
+
+  static float textWidth(std::string_view text, float size = 16) {
+    return Fonts().fontFor({}, 'x')->shape(text, size).width;
+  }
+
+  std::unique_ptr<layout::Layout> layout;
+
+ private:
+  dom::Document document_;
+  css::StyleEngine styles_;
+  css::Viewport viewport_;
+  Fonts fonts_;
+  Images images_;
+};
+
+void expectRect(const Rect& got, const Rect& want, int line) {
+  const auto near = [](float a, float b) { return std::abs(a - b) < 0.1f; };
+  if (near(got.x, want.x) && near(got.y, want.y) && near(got.w, want.w) && near(got.h, want.h)) return;
+  const auto print = [](std::ostream& o, const Rect& r) -> std::ostream& {
+    return o << r.x << ',' << r.y << ' ' << r.w << 'x' << r.h;
+  };
+  std::ostream& out = test::fail(__FILE__, line);
+  print(out << "expected ", want) << ", got ";
+  print(out, got) << '\n';
+}
+#define EXPECT_RECT(got, ...) expectRect(got, Rect{__VA_ARGS__}, __LINE__)
+
+// Whether a filled rectangle of this colour is drawn, and where.
+std::optional<Rect> filled(const std::vector<gfx::DisplayItem>& items, uint32_t rgb) {
+  const auto c = gfx::Color::rgb(rgb);
+  for (const auto& item : items) {
+    const auto* f = std::get_if<gfx::FillRect>(&item);
+    if (f && f->color.r == c.r && f->color.g == c.g && f->color.b == c.b) return f->rect;
+  }
+  return std::nullopt;
+}
+
+}  // namespace
+
+// ---- Blocks ----
+
+TEST(blocks_stack_and_fill_the_width) {
+  const Page p("#a{height:30px}#b{height:10px;margin:5px 20px;padding:3px;border:2px solid}",
+               "<div id=a></div><div id=b></div><div id=c>x</div>");
+  EXPECT_RECT(p.at("a"), 0, 0, 600, 30);
+  EXPECT_RECT(p.at("b"), 20, 35, 560, 20);
+  EXPECT_RECT(p.at("c"), 0, 60, 600, 20);
+}
+
+TEST(widths_obey_limits_and_auto_margins_center) {
+  const Page p("#a{max-width:200px;margin:0 auto}#b{width:50%;margin-left:auto}"
+               "#c{width:100px;padding:10px;box-sizing:border-box}#d{width:10px;min-width:40px}",
+               "<div id=a>x</div><div id=b>x</div><div id=c>x</div><div id=d>x</div>");
+  EXPECT_RECT(p.at("a"), 200, 0, 200, 20);
+  EXPECT_RECT(p.at("b"), 300, 20, 300, 20);
+  EXPECT_RECT(p.at("c"), 0, 40, 100, 40);
+  EXPECT_RECT(p.at("d"), 0, 80, 40, 20);
+}
+
+TEST(margins_collapse) {
+  const Page p("div{margin:20px 0}#in{margin:30px 0}#neg{margin-top:-5px}#empty{margin:50px 0}",
+               "<div id=a>x</div><div id=out><div id=in>x</div></div><div id=neg>x</div>"
+               "<div id=empty></div><div id=last>x</div>");
+  EXPECT_RECT(p.at("a"), 0, 20, 600, 20);
+  EXPECT_RECT(p.at("in"), 0, 70, 600, 20);
+  EXPECT_RECT(p.at("out"), 0, 70, 600, 20);
+  EXPECT_RECT(p.at("neg"), 0, 115, 600, 20);   // 30 - 5
+  EXPECT_RECT(p.at("last"), 0, 185, 600, 20);  // through the empty one
+}
+
+TEST(padding_and_formatting_roots_stop_collapsing) {
+  const Page p("#a{padding-top:1px}#b{overflow:hidden}p{margin:10px 0}",
+               "<div id=a><p id=pa>x</p></div><div id=b><p id=pb>x</p></div>");
+  EXPECT_RECT(p.at("pa"), 0, 11, 600, 20);
+  EXPECT_RECT(p.at("b"), 0, 41, 600, 40);
+  EXPECT_RECT(p.at("pb"), 0, 51, 600, 20);
+}
+
+TEST(percentage_heights_need_a_definite_parent) {
+  const Page p("#a{height:100px}#b,#d{height:50%}", "<div id=a><div id=b>x</div></div><div><div id=d>x</div></div>");
+  EXPECT_RECT(p.at("b"), 0, 0, 600, 50);
+  EXPECT_RECT(p.at("d"), 0, 100, 600, 20);
+}
+
+TEST(blocks_inside_inlines_split_them) {
+  const Page p("", "<a id=a>one<div id=d>two</div>three</a>");
+  EXPECT_RECT(p.at("d"), 0, 20, 600, 20);
+  EXPECT_EQ(p.layout->height(), 400.f);
+  EXPECT_EQ(p.hit(5, 5), "a");
+  EXPECT_EQ(p.hit(5, 45), "a");
+}
+
+// ---- Lines ----
+
+TEST(text_wraps_between_words) {
+  const float two = Page::textWidth("hello world");
+  const Page p("#a{width:" + std::to_string(std::ceil(two)) + "px}",
+               "<p id=a>hello  world\n <span id=s>hello</span> world <b id=b>again</b>");
+  EXPECT_EQ(p.at("a").h, 60.f);
+  EXPECT(std::abs(p.at("s").w - Page::textWidth("hello")) < 0.1f);
+  EXPECT_EQ(std::floor(p.at("s").y / 20), 1.f);
+  EXPECT_EQ(std::floor(p.at("b").y / 20), 2.f);
+}
+
+TEST(white_space_modes) {
+  const Page p("p{width:50px}#pre{white-space:pre}#nowrap{white-space:nowrap}#wrap{white-space:pre-wrap}",
+               "<p id=pre>one two three\nfour\n\nfive</p><p id=nowrap>one two\nthree four five</p>"
+               "<p id=wrap>a\nb</p>");
+  EXPECT_EQ(p.at("pre").h, 80.f);
+  EXPECT_EQ(p.at("nowrap").h, 20.f);
+  EXPECT_EQ(p.at("wrap").h, 40.f);
+}
+
+TEST(long_words_split_only_if_allowed) {
+  const std::string word(60, 'm');
+  const Page p("p{width:100px}#b{overflow-wrap:break-word}", "<p id=a>" + word + "</p><p id=b>" + word + "</p>");
+  EXPECT_EQ(p.at("a").h, 20.f);
+  EXPECT(p.at("b").h > 100);
+  EXPECT(p.layout->width() > 600);  // the first one can be scrolled to
+}
+
+TEST(alignment_and_indent) {
+  const float w = Page::textWidth("abc");
+  const Page p("#r{text-align:right}#c{text-align:center}#i{text-indent:30px}",
+               "<p id=r><span id=rs>abc </span></p><p id=c><span id=cs>abc</span></p><p id=i><span id=is>abc</span></p>");
+  EXPECT(std::abs(p.at("rs").x - (600 - w)) < 0.1f);
+  EXPECT(std::abs(p.at("cs").x - (600 - w) / 2) < 0.1f);
+  EXPECT(std::abs(p.at("is").x - 30) < 0.1f);
+}
+
+TEST(justified_lines_reach_both_edges) {
+  const float width = std::ceil(Page::textWidth("mm mm mm")) + 10;
+  const Page p("p{text-align:justify;width:" + std::to_string(width) + "px}",
+               "<p><span id=a>mm</span> mm <span id=b>mm</span> mmmmmmmm");
+  EXPECT(std::abs(p.at("a").x) < 0.1f);
+  EXPECT(std::abs(p.at("b").right() - width) < 0.1f);
+}
+
+TEST(images_sit_on_the_baseline) {
+  const Page p("#m{vertical-align:middle}", "<p id=p>x<img id=i src=30x50.png></p><p id=q><img id=m src=10x60.png></p>");
+  EXPECT_RECT(p.at("i"), Page::textWidth("x"), 0, 30, 50);
+  EXPECT(p.at("p").h > 50 && p.at("p").h < 60);  // the descent goes below
+  EXPECT(p.at("q").h >= 60 && p.at("q").h < 62);
+}
+
+TEST(image_sizes_keep_proportions) {
+  const Page p("img{display:block}#a{width:50px}#b{max-width:100%}#c{height:10px}",
+               "<img id=a src=100x40.png><img id=b src=1200x600.png><img id=c src=100x40.png>");
+  EXPECT_RECT(p.at("a"), 0, 0, 50, 20);
+  EXPECT_RECT(p.at("b"), 0, 20, 600, 300);
+  EXPECT_RECT(p.at("c"), 0, 320, 25, 10);
+}
+
+TEST(broken_images_show_their_text) {
+  const Page p("", "<p><img id=i src=none alt='a picture'></p>");
+  EXPECT(std::abs(p.at("i").w - Page::textWidth("a picture")) < 0.1f);
+}
+
+TEST(inline_blocks_shrink_to_fit) {
+  const Page p("#a{display:inline-block;padding:5px}", "<p id=p><span id=a>abc</span></p>");
+  EXPECT(std::abs(p.at("a").w - Page::textWidth("abc") - 10) < 0.1f);
+  EXPECT_EQ(p.at("a").h, 30.f);
+  EXPECT_EQ(p.at("p").h, 30.f);
+}
+
+TEST(right_to_left_paragraphs) {
+  const Page p("p{direction:rtl}", "<p><span id=a>\u05d0\u05d1</span> <span id=b>\u05d2\u05d3</span></p>");
+  EXPECT(std::abs(p.at("a").right() - 600) < 0.1f);
+  EXPECT(p.at("b").right() < p.at("a").x);
+}
+
+// ---- Floats and positioning ----
+
+TEST(text_flows_around_floats) {
+  const Page p("#f{float:left;width:100px;height:30px}#g{float:right;width:50px;height:10px}#after{clear:both}",
+               "<div id=f></div><div id=g></div><p><span id=t>text</span><br>more<br><span id=u>below</span></p>"
+               "<div id=after>x</div>");
+  EXPECT_RECT(p.at("f"), 0, 0, 100, 30);
+  EXPECT_RECT(p.at("g"), 550, 0, 50, 10);
+  EXPECT_EQ(p.at("t").x, 100.f);
+  EXPECT_EQ(p.at("u").x, 0.f);
+  EXPECT_RECT(p.at("after"), 0, 60, 600, 20);
+}
+
+TEST(text_directly_inside_floats_and_positioned_boxes) {
+  const Page p("#f{float:left}#a{position:absolute;left:50px;top:100px}",
+               "<div id=f>abc <b>d</b></div><div id=a>abc</div>");
+  EXPECT(std::abs(p.at("f").w - Page::textWidth("abc d")) < 0.1f);
+  EXPECT_EQ(p.at("f").h, 20.f);
+  EXPECT_RECT(p.at("a"), 50, 100, Page::textWidth("abc"), 20);
+}
+
+TEST(floats_wrap_and_are_contained_by_roots) {
+  const Page p(".f{float:left;width:250px;height:40px}#r{overflow:hidden}",
+               "<div id=r><div class=f></div><div class=f></div><div class=f id=third></div></div>");
+  EXPECT_RECT(p.at("third"), 0, 40, 250, 40);
+  EXPECT_RECT(p.at("r"), 0, 0, 600, 80);
+}
+
+TEST(positioned_boxes) {
+  const Page p("#c{position:relative;margin:50px;height:100px}#a{position:absolute;right:10px;top:5px;width:20px;height:20px}"
+               "#fill{position:absolute;top:0;bottom:0;left:0;right:0}#rel{position:relative;left:7px;top:-3px}"
+               "#fix{position:fixed;bottom:0;left:0;width:30px;height:30px}",
+               "<div id=c><div id=a></div><div id=fill></div><div id=rel>x</div><div id=fix></div></div>");
+  EXPECT_RECT(p.at("a"), 520, 55, 20, 20);
+  EXPECT_RECT(p.at("fill"), 50, 50, 500, 100);
+  EXPECT_RECT(p.at("rel"), 57, 47, 500, 20);
+  EXPECT_RECT(p.at("fix"), 0, 370, 30, 30);
+}
+
+// ---- Page, hit testing and painting ----
+
+TEST(page_size_covers_what_sticks_out) {
+  EXPECT_EQ(Page("", "x").layout->height(), 400.f);
+  EXPECT_EQ(Page("div{height:1000px}", "<div></div>").layout->height(), 1000.f);
+  EXPECT_EQ(Page("#a{height:10px}#b{height:900px}", "<div id=a><div id=b></div></div>").layout->height(), 900.f);
+  EXPECT_EQ(Page("#a{height:10px;overflow:hidden}#b{height:900px}", "<div id=a><div id=b></div></div>").layout->height(), 400.f);
+}
+
+TEST(hit_testing_follows_the_drawing_order) {
+  const Page p("div{width:100px;height:100px}#low{position:absolute;left:0;top:0;z-index:1}"
+               "#high{position:absolute;left:50px;top:0;z-index:2}#neg{position:absolute;left:0;top:50px;z-index:-1;width:300px}"
+               "#hidden{position:absolute;left:0;top:0;z-index:9;visibility:hidden}",
+               "<div id=high></div><div id=low></div><div id=block></div><div id=neg></div><div id=hidden></div>");
+  EXPECT_EQ(p.hit(20, 20), "low");
+  EXPECT_EQ(p.hit(70, 20), "high");
+  EXPECT_EQ(p.hit(200, 120), "neg");
+}
+
+TEST(clipped_and_fixed_boxes_are_hit_where_they_show) {
+  const Page p("#c{overflow:hidden;height:50px}#in{height:200px}#fix{position:fixed;top:0;right:0;width:50px;height:50px}#tall{height:2000px}",
+               "<div id=c><div id=in></div></div><div id=tall></div><div id=fix></div>");
+  EXPECT_EQ(p.hit(10, 40), "in");
+  EXPECT_EQ(p.hit(10, 60), "tall");
+  EXPECT_EQ(p.hit(580, 1010, 1000), "fix");
+}
+
+TEST(paints_what_is_in_view) {
+  Page p("#a{height:1000px;background:#ff0000}#b{height:1000px;background:#00ff00}", "<div id=a></div><div id=b></div>");
+  EXPECT(filled(p.paint(), 0xff0000).has_value());
+  EXPECT(!filled(p.paint(), 0x00ff00).has_value());
+  EXPECT(!filled(p.paint(1500), 0xff0000).has_value());
+  EXPECT_RECT(filled(p.paint(700), 0x00ff00).value_or(Rect()), 0, 300, 600, 1000);
+}
+
+TEST(body_background_covers_the_canvas) {
+  Page p("body{background:#0000ff;height:10px}", "");
+  EXPECT_RECT(filled(p.paint(), 0x0000ff).value_or(Rect()), 0, 0, 600, 400);
+}
+
+TEST(list_markers_are_outside) {
+  for (const auto& item : Page("ol{margin:0;padding:0 0 0 40px}", "<ol start=9><li>x</ol>").paint()) {
+    if (const auto* g = std::get_if<gfx::DrawGlyphs>(&item)) {
+      EXPECT(g->glyphs.size() == 1 || g->glyphs.back().x < 40);  // "9."
+    }
+  }
+}
+
+TEST(survives_deep_nesting_and_odd_sizes) {
+  std::string deep;
+  for (int i = 0; i < 5000; ++i) deep += i % 2 ? "<div>" : "<span>";
+  Page p("", deep + "x");
+  p.paint();
+  Page huge("div{width:1e30px;height:1e30px;border:1e10px dashed red;margin:-1e20px}", "<div>x</div>", 0, 0);
+  huge.paint();
+}

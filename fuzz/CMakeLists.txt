@@ -22,3 +22,11 @@ endfunction()
 twb_fuzz(alt_svc twb_net)
 twb_fuzz(messages twb_gfx)
 twb_fuzz(frame twb_compositor)
+
+foreach(module ${TWB_MODULES})
+  include(${module}.cmake OPTIONAL)
+endforeach()
+
+if(TWB_ALL_MODULES)
+  twb_fuzz(page twb_page)
+endif()

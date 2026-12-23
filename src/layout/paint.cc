@@ -1,0 +1,394 @@
+#include <cmath>
+#include <functional>
+
+#include "layout/layout.h"
+#include "layout/placed.h"
+
+namespace twb::layout {
+
+using namespace css;
+using gfx::Color;
+using gfx::Rect;
+
+namespace {
+
+// Text may stick out of its box, by accents or slanted letters for example.
+constexpr float kInkMargin = 32;
+// Keeps device coordinates in the range that the GPU process accepts.
+constexpr float kFarAway = 1 << 17;
+
+float bounded(float v) {
+  if (!(v > -kFarAway)) return -kFarAway;  // also for NaN
+  return std::min(v, kFarAway);
+}
+
+Color shade(Color c, float factor) {
+  const auto one = [&](uint8_t v) { return static_cast<uint8_t>(std::min(255.f, static_cast<float>(v) * factor)); };
+  return {one(c.r), one(c.g), one(c.b), c.a};
+}
+
+float cornerRadius(const Box& box, const Rect& r) {
+  const auto& radii = box.style->borderRadius;
+  // Corners that differ are not supported, and shown square.
+  for (int i = 1; i < 4; ++i) {
+    if (!(radii[i] == radii[0])) return 0;
+  }
+  const float side = std::min(r.w, r.h);
+  return std::clamp(radii[0].resolve(side), 0.f, side / 2);
+}
+
+class PagePainter {
+ public:
+  PagePainter(gfx::Canvas& canvas, const Viewport& viewport, float scrollX, float scrollY,
+              const Box* canvasBox, ImageProvider& images)
+      : canvas_(canvas),
+        scale_(viewport.scale),
+        scrollX_(scrollX),
+        scrollY_(scrollY),
+        visible_{scrollX, scrollY, viewport.width, viewport.height},
+        canvasBox_(canvasBox),
+        images_(images) {}
+
+  void run(const Box& root) {
+    canvas_.fillRect(device(visible_), {255, 255, 255, 255});
+    if (canvasBox_) {
+      const ComputedStyle& s = *canvasBox_->style;
+      fill(visible_, 0, s.backgroundColor);
+      paintBackgroundImage(s, visible_, {root.x, root.y, root.width, root.height}, 0);
+    }
+    paintBox({&root, root.x, root.y}, true);
+  }
+
+  void scrollbar(float pageHeight) {
+    if (pageHeight <= visible_.h + 0.5f || visible_.h < 40) return;
+    const float length = std::max(24.f, visible_.h * visible_.h / pageHeight);
+    const float travel = visible_.h - length - 4;
+    const float at = std::clamp(scrollY_ / (pageHeight - visible_.h), 0.f, 1.f);
+    fill({visible_.right() - 9, visible_.y + 2 + travel * at, 7, length}, 3.5f, {0, 0, 0, 110});
+  }
+
+ private:
+  // ---- Primitives, in page coordinates ----
+
+  float deviceX(float x) const { return bounded(std::round((x - scrollX_) * scale_)); }
+  float deviceY(float y) const { return bounded(std::round((y - scrollY_) * scale_)); }
+  // Edges are moved to whole pixels, so that neighbours neither overlap nor gape.
+  Rect device(const Rect& r) const {
+    const float x = deviceX(r.x), y = deviceY(r.y);
+    return {x, y, std::max(0.f, deviceX(r.right()) - x), std::max(0.f, deviceY(r.bottom()) - y)};
+  }
+  // Borders and lines never vanish, and are as thick everywhere.
+  float deviceThickness(float width) const {
+    return width <= 0 ? 0 : std::min(kFarAway, std::max(1.f, std::floor(width * scale_)));
+  }
+
+  Color faded(Color c) const {
+    c.a = static_cast<uint8_t>(std::lround(static_cast<float>(c.a) * opacity_));
+    return c;
+  }
+
+  void fillDevice(const Rect& r, float radius, Color c) {
+    c = faded(c);
+    if (c.a == 0 || r.empty()) return;
+    canvas_.fillRoundedRect(r, radius, c);
+  }
+  void fill(const Rect& r, float radius, Color c) { fillDevice(device(r), radius * scale_, c); }
+
+  bool isVisible(const Rect& r) const {
+    return r.right() + kInkMargin > visible_.x && r.x - kInkMargin < visible_.right() &&
+           r.bottom() + kInkMargin > visible_.y && r.y - kInkMargin < visible_.bottom();
+  }
+
+  template <typename Draw>
+  void clipped(const std::optional<Rect>& clip, Draw draw) {
+    if (!clip) return draw();
+    const Rect d = device(*clip);
+    if (d.empty()) return;
+    canvas_.pushClip(d);
+    draw();
+    canvas_.popClip();
+  }
+
+  // ---- Boxes ----
+
+  // Everything in the box, in the order of CSS 2.1 appendix E. Layers are
+  // drawn by the stacking context that they belong to.
+  void paintBox(const Placed& box, bool ownsLayers) {
+    const float before = opacity_;
+    opacity_ *= std::clamp(box.box->style->opacity, 0.f, 1.f);
+    if (box.box->anonymous) opacity_ = before;
+    if (opacity_ > 0) {
+      std::vector<Layer> layers;
+      if (ownsLayers) layers = layersIn(box, scrollX_, scrollY_);
+      paintDecorations(box);
+      auto layer = layers.begin();
+      for (; layer != layers.end() && layer->z < 0; ++layer) paintLayer(*layer);
+      clipped(box.clip(), [&] {
+        paintBlocks(box);
+        paintFloats(box);
+        paintContents(box);
+      });
+      for (; layer != layers.end(); ++layer) paintLayer(*layer);
+    }
+    opacity_ = before;
+  }
+
+  void paintLayer(const Layer& layer) {
+    if (!isVisible(layer.placed.overflow()) && !isStackingContext(*layer.placed.box)) return;
+    clipped(layer.clip, [&] { paintBox(layer.placed, isStackingContext(*layer.placed.box)); });
+  }
+
+  // Runs visit(child) for the blocks inside that are drawn as part of this one.
+  template <typename Visit>
+  void eachBlock(const Placed& box, Visit visit) {
+    for (const Box* b : box.box->blocks) {
+      const Placed child = box.child(*b);
+      if (isLayer(*b) || !isVisible(child.overflow())) continue;
+      visit(child);
+    }
+  }
+
+  void paintBlocks(const Placed& box) {
+    eachBlock(box, [&](const Placed& child) {
+      paintDecorations(child);
+      clipped(child.clip(), [&] { paintBlocks(child); });
+    });
+  }
+
+  void paintFloats(const Placed& box) {
+    for (const Box* b : box.box->floats) {
+      const Placed child = box.child(*b);
+      if (!isLayer(*b) && isVisible(child.overflow())) paintBox(child, false);
+    }
+    eachBlock(box, [&](const Placed& child) { clipped(child.clip(), [&] { paintFloats(child); }); });
+  }
+
+  void paintContents(const Placed& box) {
+    const Box& b = *box.box;
+    if (b.kind == Box::Kind::Replaced) paintReplaced(box);
+    if (b.markerFragment) paintMarker(box);
+    for (const Line& line : b.lines) {
+      for (const Fragment& f : line.fragments) paintFragment(box, f);
+    }
+    eachBlock(box, [&](const Placed& child) { clipped(child.clip(), [&] { paintContents(child); }); });
+  }
+
+  void paintFragment(const Placed& box, const Fragment& f) {
+    if (f.kind == Fragment::Kind::Atomic) {
+      const Placed child = box.child(*f.box);
+      if (!isLayer(*f.box) && isVisible(child.overflow())) paintBox(child, false);
+      return;
+    }
+    const Rect r = f.rect.translated(box.x, box.y);
+    if (!isVisible(r) || f.box->style->visibility != Visibility::Visible) return;
+    if (f.kind == Fragment::Kind::InlineBox) {
+      paintBackground(*f.box, r);
+      paintBorders(*f.box, r, f.first, f.last);
+    } else {
+      paintText(*f.box, f, r, box.y + f.baseline);
+    }
+  }
+
+  void paintText(const Box& box, const Fragment& f, const Rect& r, float baseline) {
+    const ComputedStyle& s = *box.style;
+    const gfx::Font& font = *f.font;
+    const float y = (baseline - scrollY_) * scale_;
+    const auto line = [&](float offset, Color c) {
+      const float h = std::max(1.f, std::round(font.underlineThickness(s.fontSize) * scale_));
+      Rect d = device(r);
+      d.y = bounded(std::round(y + offset * scale_));
+      d.h = h;
+      fillDevice(d, 0, c);
+    };
+    for (const TextDecoration& d : box.decorations) {
+      if (d.underline) line(font.underlinePosition(s.fontSize), d.color);
+      if (d.overline) line(-font.ascent(s.fontSize), d.color);
+    }
+    const Color color = faded(s.color);
+    if (color.a > 0) {
+      canvas_.drawText(font, s.fontSize, (r.x - scrollX_) * scale_, y, color, f.shaped, scale_);
+    }
+    for (const TextDecoration& d : box.decorations) {
+      if (d.lineThrough) line(-font.xHeight(s.fontSize) / 2, d.color);
+    }
+  }
+
+  void paintMarker(const Placed& box) {
+    const Box& b = *box.box;
+    if (b.style->visibility != Visibility::Visible) return;
+    const Fragment& f = *b.markerFragment;
+    const Rect r = f.rect.translated(box.x, box.y);
+    if (f.font) {
+      const Color color = faded(b.style->color);
+      canvas_.drawText(*f.font, b.style->fontSize, (r.x - scrollX_) * scale_,
+                       (box.y + f.baseline - scrollY_) * scale_, color, f.shaped, scale_);
+      return;
+    }
+    Rect d = device(r);
+    d.h = d.w;
+    const Color c = b.style->color;
+    if (b.style->listStyleType == ListStyleType::Square) {
+      fillDevice(d, 0, c);
+    } else if (b.style->listStyleType == ListStyleType::Circle) {
+      canvas_.strokeRect(d, d.w / 2, std::max(1.f, scale_), faded(c));
+    } else {
+      fillDevice(d, d.w / 2, c);
+    }
+  }
+
+  void paintReplaced(const Placed& box) {
+    const Box& b = *box.box;
+    if (b.style->visibility != Visibility::Visible) return;
+    const Rect content{box.x + b.contentX(), box.y + b.contentY(), b.contentWidth(),
+                       std::max(0.f, b.height - b.verticalEdges())};
+    const dom::Element& e = *dom::asElement(b.node);
+    if (e.isHtml("img")) {
+      const ImageInfo info = images_.imageFor(e);
+      const Rect d = device(content);
+      if (info.id == 0 || d.empty()) return;
+      const float inset = std::max(b.contentX(), b.contentY());
+      const float radius = std::max(0.f, cornerRadius(b, box.rect()) - inset);
+      canvas_.drawImage({d, info.id, faded({}).a, radius * scale_, {}});
+    } else if (e.ns() == dom::Namespace::Html) {
+      fill(content, 0, {128, 128, 128, 40});  // not supported yet
+    }
+  }
+
+  // ---- Backgrounds and borders ----
+
+  void paintDecorations(const Placed& box) {
+    const Box& b = *box.box;
+    if (b.anonymous || b.style->visibility != Visibility::Visible || !isVisible(box.rect())) return;
+    if (&b != canvasBox_) paintBackground(b, box.rect());
+    paintBorders(b, box.rect(), true, true);
+  }
+
+  void paintBackground(const Box& box, const Rect& r) {
+    const ComputedStyle& s = *box.style;
+    const float radius = cornerRadius(box, r);
+    fill(r, radius, s.backgroundColor);
+    const auto& w = box.borderWidth;
+    paintBackgroundImage(s, r, {r.x + w.left, r.y + w.top, r.w - w.left - w.right,
+                                r.h - w.top - w.bottom}, radius);
+  }
+
+  // Covers `area` with tiles, the first of which is at the start of `origin`.
+  void paintBackgroundImage(const ComputedStyle& s, const Rect& area, const Rect& origin,
+                            float radius) {
+    if (s.backgroundImage.empty()) return;
+    const ImageInfo info = images_.backgroundFor(s.backgroundImage);
+    if (info.id == 0 || info.width <= 0 || info.height <= 0) return;
+    const Rect tile{origin.x, origin.y, info.width, info.height};
+    Rect r = area;
+    if (s.backgroundRepeat == BackgroundRepeat::NoRepeat || s.backgroundRepeat == BackgroundRepeat::RepeatY) {
+      r = r.intersected({tile.x, r.y, tile.w, r.h});
+    }
+    if (s.backgroundRepeat == BackgroundRepeat::NoRepeat || s.backgroundRepeat == BackgroundRepeat::RepeatX) {
+      r = r.intersected({r.x, tile.y, r.w, tile.h});
+    }
+    const Rect d = device(r);
+    if (d.empty()) return;
+    Rect t = device(tile);
+    t.w = std::max(1.f, std::round(tile.w * scale_));
+    t.h = std::max(1.f, std::round(tile.h * scale_));
+    canvas_.drawImage({d, info.id, faded({}).a, radius * scale_, t});
+  }
+
+  void paintBorders(const Box& box, const Rect& r, bool hasLeft, bool hasRight) {
+    const auto& border = box.style->border;
+    const BorderSide sides[4] = {border.top, border.right, border.bottom, border.left};
+    const auto same = [](const BorderSide& a, const BorderSide& b) {
+      return a.width == b.width && a.style == b.style && a.color.r == b.color.r &&
+             a.color.g == b.color.g && a.color.b == b.color.b && a.color.a == b.color.a;
+    };
+    const Rect d = device(r);
+    if (hasLeft && hasRight && sides[0].style == BorderStyle::Solid && same(sides[0], sides[1]) &&
+        same(sides[0], sides[2]) && same(sides[0], sides[3])) {
+      const Color c = faded(sides[0].color);
+      const float t = deviceThickness(sides[0].width);
+      if (t > 0 && c.a > 0 && !d.empty()) canvas_.strokeRect(d, cornerRadius(box, r) * scale_, t, c);
+      return;
+    }
+    const float top = std::min(d.h, deviceThickness(sides[0].width));
+    const float bottom = std::min(d.h - top, deviceThickness(sides[2].width));
+    const float left = hasLeft ? std::min(d.w, deviceThickness(sides[3].width)) : 0;
+    const float right = hasRight ? std::min(d.w - left, deviceThickness(sides[1].width)) : 0;
+    const float middle = d.h - top - bottom;
+    paintSide(sides[0], {d.x, d.y, d.w, top}, true, true);
+    paintSide(sides[2], {d.x, d.bottom() - bottom, d.w, bottom}, true, false);
+    paintSide(sides[3], {d.x, d.y + top, left, middle}, false, true);
+    paintSide(sides[1], {d.right() - right, d.y + top, right, middle}, false, false);
+  }
+
+  void paintSide(const BorderSide& side, const Rect& r, bool horizontal, bool topLeft) {
+    if (r.empty()) return;
+    const float thickness = horizontal ? r.h : r.w;
+    const auto strip = [&](float from, float size, Color c) {
+      fillDevice(horizontal ? Rect{r.x, r.y + from, r.w, size} : Rect{r.x + from, r.y, size, r.h}, 0, c);
+    };
+    switch (side.style) {
+      case BorderStyle::None:
+      case BorderStyle::Hidden:
+        return;
+      case BorderStyle::Solid:
+        return fillDevice(r, 0, side.color);
+      case BorderStyle::Double: {
+        const float line = std::max(1.f, std::round(thickness / 3));
+        if (thickness < 3) return fillDevice(r, 0, side.color);
+        strip(0, line, side.color);
+        return strip(thickness - line, line, side.color);
+      }
+      case BorderStyle::Inset:
+        return fillDevice(r, 0, topLeft ? shade(side.color, 0.6f) : side.color);
+      case BorderStyle::Outset:
+        return fillDevice(r, 0, topLeft ? side.color : shade(side.color, 0.6f));
+      case BorderStyle::Groove:
+      case BorderStyle::Ridge: {
+        const float half = std::ceil(thickness / 2);
+        const bool darkFirst = (side.style == BorderStyle::Groove) == topLeft;
+        strip(0, half, darkFirst ? shade(side.color, 0.6f) : side.color);
+        return strip(half, thickness - half, darkFirst ? side.color : shade(side.color, 0.6f));
+      }
+      case BorderStyle::Dashed:
+      case BorderStyle::Dotted: {
+        const bool dotted = side.style == BorderStyle::Dotted;
+        const float dash = dotted ? thickness : 3 * thickness;
+        const float start = horizontal ? r.x : r.y;
+        const float length = horizontal ? r.w : r.h;
+        // An odd number of dashes and gaps, to end with a dash.
+        const float count = 2 * std::floor((length / dash + 1) / 2) - 1;
+        const float step = count > 1 ? (length - dash) / (count - 1) * 2 : length;
+        const float limit = (horizontal ? visible_.w : visible_.h) * scale_;
+        const float skipped = std::max(0.f, std::floor(-start / step));
+        for (float at = skipped * step; at < length && start + at < limit; at += step) {
+          const float size = std::min(dash, length - at);
+          fillDevice(horizontal ? Rect{start + at, r.y, size, r.h} : Rect{r.x, start + at, r.w, size},
+                     dotted && thickness > 2 ? thickness / 2 : 0, side.color);
+        }
+        return;
+      }
+    }
+  }
+
+  gfx::Canvas& canvas_;
+  const float scale_, scrollX_, scrollY_;
+  const Rect visible_;  // in page coordinates
+  const Box* const canvasBox_;
+  ImageProvider& images_;
+  float opacity_ = 1;
+};
+
+}  // namespace
+
+void Layout::paint(gfx::Canvas& canvas, float scrollX, float scrollY, ImageProvider& images) const {
+  PagePainter painter(canvas, viewport_, scrollX, scrollY, canvasBox_, images);
+  if (root_) {
+    painter.run(*root_);
+  } else {
+    canvas.fillRect({0, 0, viewport_.width * viewport_.scale, viewport_.height * viewport_.scale},
+                    {255, 255, 255, 255});
+  }
+  painter.scrollbar(height_);
+}
+
+}  // namespace twb::layout

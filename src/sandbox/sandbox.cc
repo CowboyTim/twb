@@ -6,7 +6,9 @@
 #include <linux/landlock.h>
 #include <linux/seccomp.h>
 #include <sched.h>
+#include <net/if.h>
 #include <signal.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/socket.h>
@@ -61,7 +63,7 @@ void allowPath(int ruleset, const std::string& path, uint64_t access) {
       << path << ": " << std::strerror(errno);
 }
 
-void restrictFiles(Policy policy) {
+void restrictFiles(Policy policy, const std::vector<std::string>& readable) {
   const long abi = ::syscall(SYS_landlock_create_ruleset, nullptr, 0, LANDLOCK_CREATE_RULESET_VERSION);
   TWB_CHECK(abi >= 1) << "the sandbox needs Landlock (Linux 5.13 or later, enabled at boot)";
 
@@ -69,7 +71,8 @@ void restrictFiles(Policy policy) {
   attr.fs = (1ull << 13) - 1;
   if (abi >= 2) attr.fs |= LANDLOCK_ACCESS_FS_REFER;
   if (abi >= 3) attr.fs |= LANDLOCK_ACCESS_FS_TRUNCATE;
-  if (abi >= 4) attr.net = LANDLOCK_ACCESS_NET_BIND_TCP | LANDLOCK_ACCESS_NET_CONNECT_TCP;
+  // The network process needs any port to connect to, and cannot listen anyway.
+  if (abi >= 4 && policy != Policy::Network) attr.net = LANDLOCK_ACCESS_NET_BIND_TCP | LANDLOCK_ACCESS_NET_CONNECT_TCP;
   if (abi >= 5) attr.fs |= kIoctlDev;
   if (abi >= 6) {
     attr.scoped = kScopeSignals;
@@ -102,6 +105,23 @@ void restrictFiles(Policy policy) {
       allowPath(ruleset.get(), std::string(home) + "/.Xauthority", kRead & attr.fs);
     }
   }
+  if (policy == Policy::Network) {
+    for (const char* path : {"/usr/lib", "/usr/lib64", "/lib", "/lib64"}) {
+      allowPath(ruleset.get(), path, kRead & attr.fs);
+    }
+    // All of /etc, because a rule for a single file ends when that file is
+    // replaced, as happens to resolv.conf when the computer changes networks.
+    // It may be a link to one of the directories in /run.
+    constexpr uint64_t kReadOnly = LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_READ_DIR;
+    for (const char* path : {"/etc", "/run/systemd/resolve", "/run/NetworkManager",
+                             "/run/resolvconf", "/run/connman", "/usr/share/ca-certificates",
+                             "/usr/share/pki", "/var/lib/ca-certificates"}) {
+      allowPath(ruleset.get(), path, kReadOnly);
+    }
+  }
+  for (const std::string& path : readable) {
+    allowPath(ruleset.get(), path, LANDLOCK_ACCESS_FS_READ_FILE);
+  }
   TWB_CHECK(::syscall(SYS_landlock_restrict_self, ruleset.get(), 0) == 0) << std::strerror(errno);
 }
 
@@ -133,6 +153,33 @@ class Filter {
     code_.push_back(BPF_JUMP(BPF_JMP | BPF_JSET | BPF_K, bits, 0, 1));
     ret(action);
     load(offsetof(seccomp_data, nr));
+  }
+
+  // If the low half of an argument has none of these bits set.
+  void onNoBits(long nr, unsigned arg, uint32_t bits, uint32_t action) {
+    code_.push_back(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, static_cast<uint32_t>(nr), 0, 4));
+    loadArg(arg);
+    code_.push_back(BPF_JUMP(BPF_JMP | BPF_JSET | BPF_K, bits, 1, 0));
+    ret(action);
+    load(offsetof(seccomp_data, nr));
+  }
+
+  // If two arguments have any of their bits set at the same time.
+  void onBothBits(long nr, unsigned arg1, uint32_t bits1, unsigned arg2, uint32_t bits2,
+                  uint32_t action) {
+    code_.push_back(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, static_cast<uint32_t>(nr), 0, 6));
+    loadArg(arg1);
+    code_.push_back(BPF_JUMP(BPF_JMP | BPF_JSET | BPF_K, bits1, 0, 3));
+    loadArg(arg2);
+    code_.push_back(BPF_JUMP(BPF_JMP | BPF_JSET | BPF_K, bits2, 0, 1));
+    ret(action);
+    load(offsetof(seccomp_data, nr));
+  }
+
+  // Calls with this number or a higher one.
+  void onFrom(long nr, uint32_t action) {
+    code_.push_back(BPF_JUMP(BPF_JMP | BPF_JGE | BPF_K, static_cast<uint32_t>(nr), 0, 1));
+    ret(action);
   }
 
   // If an argument is none of these values.
@@ -216,9 +263,9 @@ void restrictRenderer() {
   f.install(kTrap);
 }
 
-void restrictGpu() {
-  Filter f;
-  f.onOther(SYS_socket, 0, {AF_UNIX}, fail(EAFNOSUPPORT));
+// For processes that load libraries of the system, whose needs are not known in
+// full: forbids what no such library has a use for.
+void forbidEscapes(Filter& f) {
   f.onBits(SYS_clone, 0,
            CLONE_NEWUSER | CLONE_NEWPID | CLONE_NEWNET | CLONE_NEWNS | CLONE_NEWIPC | CLONE_NEWUTS |
                CLONE_NEWCGROUP,
@@ -232,20 +279,74 @@ void restrictGpu() {
         SYS_request_key, SYS_init_module, SYS_finit_module, SYS_delete_module, SYS_kexec_load,
         SYS_kexec_file_load, SYS_reboot, SYS_swapon, SYS_swapoff, SYS_pidfd_getfd},
        fail(EPERM));
+}
+
+void restrictGpu() {
+  Filter f;
+  f.onOther(SYS_socket, 0, {AF_UNIX}, fail(EAFNOSUPPORT));
+  forbidEscapes(f);
+  f.install(kAllow);
+}
+
+void restrictNetwork() {
+  Filter f;
+  // Netlink is to list the machine's own addresses. Unix sockets would give
+  // access to D-Bus and the display server, and from there to everything the
+  // user can do. Name resolution works without them, except for modules that ask
+  // a local service, such as avahi for .local names.
+  f.onOther(SYS_socket, 0, {AF_INET, AF_INET6, AF_NETLINK}, fail(EAFNOSUPPORT));
+  f.on({SYS_listen, SYS_accept, SYS_accept4}, fail(EPERM));
+
+  forbidEscapes(f);
+  f.onNoBits(SYS_clone, 0, CLONE_THREAD, fail(EPERM));
+  f.on({SYS_fork, SYS_vfork}, fail(EPERM));
+  const auto self = static_cast<uint32_t>(::getpid());
+  f.onOther(SYS_tgkill, 0, {self}, fail(EPERM));
+  f.on({SYS_kill, SYS_tkill, SYS_rt_sigqueueinfo, SYS_rt_tgsigqueueinfo, SYS_pidfd_open,
+        SYS_pidfd_send_signal, SYS_process_madvise, SYS_kcmp},
+       fail(EPERM));
+
+  // Code comes from files only, as Landlock allows. Loading a library maps it
+  // executable from the start, and never writable.
+  f.onBothBits(SYS_mmap, 2, PROT_EXEC, 3, MAP_ANONYMOUS, fail(EACCES));
+  f.onBothBits(SYS_mmap, 2, PROT_EXEC, 2, PROT_WRITE, fail(EACCES));
+  f.onBits(SYS_mprotect, 2, PROT_EXEC, fail(EACCES));
+  f.onBits(SYS_pkey_mprotect, 2, PROT_EXEC, fail(EACCES));
+
+  // Landlock does not cover changes to the attributes of files.
+  f.on({SYS_chmod, SYS_fchmod, SYS_fchmodat, SYS_chown, SYS_fchown, SYS_lchown, SYS_fchownat,
+        SYS_utime, SYS_utimes, SYS_futimesat, SYS_utimensat, SYS_setxattr, SYS_lsetxattr,
+        SYS_fsetxattr, SYS_removexattr, SYS_lremovexattr, SYS_fremovexattr},
+       fail(EPERM));
+  // An inherited terminal would accept input for the shell through an ioctl.
+  f.onOther(SYS_ioctl, 1, {FIONBIO, FIONREAD, TIOCOUTQ, TCGETS, SIOCGIFINDEX, SIOCGIFNAME,
+                           SIOCGIFCONF, SIOCGIFFLAGS, SIOCGIFADDR},
+            fail(EPERM));
+  f.on({SYS_inotify_init, SYS_inotify_init1, SYS_fanotify_init, SYS_open_tree, SYS_move_mount,
+        SYS_fsopen, SYS_fsconfig, SYS_fsmount, SYS_fspick, SYS_mount_setattr, SYS_quotactl,
+        SYS_syslog, SYS_acct, SYS_personality, SYS_shmget, SYS_shmat, SYS_shmctl, SYS_msgget,
+        SYS_semget, SYS_mq_open},
+       fail(EPERM));
+  // Newer than what this list was made for.
+  constexpr long kFirstUnknown = 450;
+  f.onFrom(kFirstUnknown, fail(ENOSYS));
   f.install(kAllow);
 }
 
 }  // namespace
 
-void enter(Policy policy) {
+void enter(Policy policy, const std::vector<std::string>& readable) {
   TWB_CHECK(::prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0) << std::strerror(errno);
   // Other processes of this user may not attach to or inspect this one.
   TWB_CHECK(::prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) == 0) << std::strerror(errno);
-  restrictFiles(policy);
-  if (policy == Policy::Renderer) {
-    restrictRenderer();
-  } else {
-    restrictGpu();
+  restrictFiles(policy, readable);
+  switch (policy) {
+    case Policy::Renderer:
+      return restrictRenderer();
+    case Policy::Gpu:
+      return restrictGpu();
+    case Policy::Network:
+      return restrictNetwork();
   }
 }
 

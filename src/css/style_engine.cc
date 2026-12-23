@@ -1,0 +1,794 @@
+#include "css/style_engine.h"
+
+#include <algorithm>
+#include <bit>
+#include <limits>
+#include <tuple>
+#include <unordered_map>
+
+#include "css/parser.h"
+#include "css/presentation.h"
+#include "css/selector.h"
+#include "css/ua_stylesheet.h"
+#include "css/variables.h"
+
+namespace twb::css {
+namespace {
+
+using dom::Element;
+
+// Cascade levels of normal declarations, from weak to strong. Layers follow.
+constexpr uint32_t kUaLevel = 0;
+constexpr uint32_t kHintLevel = 1;
+constexpr uint32_t kFirstLayer = 2;
+constexpr uint32_t kInlineLevel = std::numeric_limits<uint32_t>::max();
+
+constexpr size_t kMaxInlineCacheBytes = size_t{4} << 20;
+constexpr size_t kMaxResolvedCache = 4096;
+constexpr size_t kMaxCustomCache = 16;
+
+// ComputedStyle::internal. Elements share it with their parent if equal.
+struct Internal {
+  std::shared_ptr<const CustomProperties> custom;
+  float rootFontSize = 16;
+  BlockAlign blockAlign = BlockAlign::None;  // how to align block-level children
+};
+
+const Internal& internalOf(const ComputedStyle* style) {
+  static const Internal kDefault;
+  return style && style->internal ? *static_cast<const Internal*>(style->internal.get()) : kDefault;
+}
+
+struct Entry {
+  const Selector* selector;
+  const DeclarationBlock* block;
+  uint32_t level;
+  uint32_t order;
+  std::array<uint32_t, 4> ancestors;
+};
+
+// Rules by a feature that the matched element must have.
+struct RuleIndex {
+  std::unordered_map<Atom, std::vector<Entry>> ids, classes, types;
+  std::vector<Entry> others;
+
+  // Chooses the most specific feature of the compound. For :is() and nested
+  // rules that may be one for each alternative.
+  bool addByFeature(const Compound& compound, const Entry& entry, bool quirks, int depth) {
+    const SimpleSelector* best = nullptr;
+    const auto rank = [](const SimpleSelector& s) {
+      return s.kind == SimpleKind::Id ? 4 : s.kind == SimpleKind::Class ? 3
+             : s.kind == SimpleKind::Type ? 2 : s.kind == SimpleKind::Is ? 1 : 0;
+    };
+    for (const SimpleSelector& s : compound.simples) {
+      if (rank(s) > (best ? rank(*best) : 0)) best = &s;
+    }
+    if (!best) return false;
+    const auto name = [&] { return quirks ? foldCase(best->name) : best->name; };
+    switch (best->kind) {
+      case SimpleKind::Id: ids[name()].push_back(entry); return true;
+      case SimpleKind::Class: classes[name()].push_back(entry); return true;
+      case SimpleKind::Type: types[best->lowerName].push_back(entry); return true;
+      default: break;
+    }
+    constexpr size_t kMaxAlternatives = 16;
+    if (depth > 2 || best->list->size() > kMaxAlternatives) return false;
+    for (const Selector& s : *best->list) {
+      if (!hasFeature(s.compounds[0], depth + 1)) return false;
+    }
+    for (const Selector& s : *best->list) addByFeature(s.compounds[0], entry, quirks, depth + 1);
+    return true;
+  }
+  static bool hasFeature(const Compound& compound, int depth) {
+    return std::any_of(compound.simples.begin(), compound.simples.end(), [&](const auto& s) {
+      if (s.kind == SimpleKind::Is) {
+        return depth <= 2 && s.list->size() <= 16 &&
+               std::all_of(s.list->begin(), s.list->end(), [&](const Selector& inner) {
+                 return hasFeature(inner.compounds[0], depth + 1);
+               });
+      }
+      return s.kind == SimpleKind::Id || s.kind == SimpleKind::Class || s.kind == SimpleKind::Type;
+    });
+  }
+
+  void add(const Entry& entry, bool quirks) {
+    const Compound& subject = entry.selector->compounds[0];
+    if (!hasFeature(subject, 0) || !addByFeature(subject, entry, quirks, 0)) {
+      others.push_back(entry);
+    }
+  }
+};
+
+struct Index {
+  bool quirks = false;
+  bool usesHover = false;
+  RuleIndex elements, before, after;
+};
+
+struct Matched {
+  const DeclarationBlock* block;
+  uint32_t level, specificity, order;
+
+  auto key() const { return std::tie(level, specificity, order); }
+};
+
+// A block in the order of the cascade.
+struct Step {
+  const DeclarationBlock* block;
+  uint32_t level;
+  bool important;
+};
+
+struct LayerTree {
+  struct Node {
+    Atom name;
+    std::vector<size_t> children;
+    uint32_t level = 0;
+  };
+  std::vector<Node> nodes{1};
+
+  size_t child(size_t parent, const Atom& name) {
+    for (const size_t c : nodes[parent].children) {
+      if (nodes[c].name == name) return c;
+    }
+    return anonymous(parent, name);
+  }
+  size_t anonymous(size_t parent, const Atom& name = Atom()) {
+    nodes.push_back({name, {}, 0});
+    nodes[parent].children.push_back(nodes.size() - 1);
+    return nodes.size() - 1;
+  }
+  size_t find(size_t parent, const LayerName& name) {
+    if (name.empty()) return anonymous(parent);
+    for (const Atom& part : name) parent = child(parent, part);
+    return parent;
+  }
+  // A layer is stronger than the layers inside it. The nesting is bounded by
+  // the parser.
+  void assignLevels(size_t node, uint32_t& next) {
+    for (const size_t c : nodes[node].children) assignLevels(c, next);
+    nodes[node].level = next++;
+  }
+};
+
+struct PairHash {
+  size_t operator()(const std::pair<const void*, const void*>& p) const {
+    return std::hash<const void*>()(p.first) * 31 + std::hash<const void*>()(p.second);
+  }
+};
+
+void blockify(Display& d) {
+  switch (d) {
+    case Display::None:
+    case Display::Block:
+    case Display::ListItem:
+    case Display::FlowRoot:
+    case Display::Flex:
+    case Display::Grid:
+    case Display::Table: return;
+    case Display::InlineFlex: d = Display::Flex; return;
+    case Display::InlineGrid: d = Display::Grid; return;
+    case Display::InlineTable: d = Display::Table; return;
+    default: d = Display::Block;
+  }
+}
+
+bool isBlockLevel(Display d) {
+  return d == Display::Block || d == Display::ListItem || d == Display::FlowRoot ||
+         d == Display::Flex || d == Display::Grid || d == Display::Table;
+}
+
+bool isReplaced(const Element& e) {
+  if (e.ns() != dom::Namespace::Html) return false;
+  for (const std::string_view n :
+       {"img", "br", "wbr", "canvas", "embed", "object", "audio", "iframe", "video", "input",
+        "textarea", "select", "meter", "progress"}) {
+    if (e.name() == n) return true;
+  }
+  return false;
+}
+
+}  // namespace
+
+ComputedStyle ComputedStyle::inheritedFrom(const ComputedStyle& parent) {
+  ComputedStyle s;
+#define X(name, css, inherited) \
+  if (inherited) copyProperty(Prop::name, parent, s);
+  TWB_CSS_LONGHANDS(X)
+#undef X
+  // "currentcolor" is the initial value of these.
+  s.border.top.color = s.border.right.color = s.border.bottom.color = s.border.left.color = s.color;
+  s.textDecoration.color = s.color;
+  s.internal = parent.internal;
+  return s;
+}
+
+struct StyleEngine::Impl {
+  Impl(const dom::Document& d, UrlResolver r) : document(d), resolve(std::move(r)) {}
+
+  struct Sheet {
+    std::shared_ptr<const Stylesheet> sheet;
+    ImportConditions conditions;
+  };
+
+  const dom::Document& document;
+  const UrlResolver resolve;
+  Viewport viewport;
+  Interaction interaction;
+  std::vector<Sheet> sheets;
+
+  // The rest are caches, which make no difference to the results. The index
+  // depends on the document's mode, which may change after our creation.
+  mutable std::unique_ptr<const Index> index;
+  mutable std::vector<bool> mediaResults;  // that the index was built with
+  mutable std::unordered_map<std::string, std::shared_ptr<const DeclarationBlock>> inlineStyles;
+  mutable size_t inlineBytes = 0;
+
+  // Declarations with var(), by the raw value and the custom properties.
+  struct Resolved {
+    std::shared_ptr<const RawValue> raw;  // these keep the key unique
+    std::shared_ptr<const CustomProperties> custom;
+    Wide wide = Wide::None;
+    std::vector<Declaration> list;  // empty if invalid
+  };
+  mutable std::unordered_map<std::pair<const void*, const void*>, Resolved, PairHash> resolved;
+
+  // The custom properties that recent elements declared, so that similar
+  // elements share theirs.
+  struct RecentCustom {
+    std::shared_ptr<const CustomProperties> parent, result;
+    std::vector<std::pair<Atom, std::shared_ptr<const RawValue>>> declared;
+  };
+  mutable std::vector<RecentCustom> recentCustom;
+  mutable size_t nextRecent = 0;
+
+  // Scratch space.
+  mutable std::vector<Matched> matched;
+  mutable std::vector<Step> steps;
+  mutable std::vector<std::pair<const Declaration*, size_t>> customDeclarations;
+
+  // ---- Index ----
+
+  std::vector<bool> evaluateMedia() const {
+    std::vector<bool> results;
+    for (const Sheet& s : sheets) {
+      results.push_back(s.conditions.supported && s.conditions.media.matches(viewport));
+      for (const auto& c : s.sheet->rules().conditions)
+        results.push_back(c.media.matches(viewport));
+    }
+    return results;
+  }
+
+  void mediaMayHaveChanged() {
+    if (index && evaluateMedia() != mediaResults) index.reset();
+  }
+
+  const Index& currentIndex() const {
+    const bool quirks = document.quirksMode == dom::QuirksMode::Full;
+    if (!index || index->quirks != quirks) buildIndex(quirks);
+    return *index;
+  }
+
+  void buildIndex(bool quirks) const {
+    auto out = std::make_unique<Index>();
+    out->quirks = quirks;
+    mediaResults = evaluateMedia();
+    uint32_t order = 0;
+
+    const auto addRule = [&](const StyleRule& rule, uint32_t level) {
+      ++order;
+      for (const Selector& s : *rule.selectors) {
+        RuleIndex* target = s.pseudo == PseudoTarget::None     ? &out->elements
+                            : s.pseudo == PseudoTarget::Before ? &out->before
+                            : s.pseudo == PseudoTarget::After  ? &out->after
+                                                               : nullptr;
+        if (!target) continue;
+        target->add({&s, &rule.block, level, order, requiredAncestors(s, quirks)}, quirks);
+        out->usesHover = out->usesHover || s.usesHover;
+      }
+    };
+    const auto addBuiltIn = [&](const Stylesheet::Rules& rules) {
+      for (const StyleRule& r : rules.styles) addRule(r, kUaLevel);
+    };
+    addBuiltIn(builtInRules());
+    if (quirks) addBuiltIn(builtInQuirksRules());
+
+    // The order of layers is only known once all sheets were seen.
+    LayerTree tree;
+    std::vector<std::vector<bool>> active(sheets.size());        // by condition
+    std::vector<std::vector<size_t>> layerNodes(sheets.size());  // by layer
+    std::vector<size_t> sheetNodes(sheets.size());
+    size_t result = 0;
+    for (size_t i = 0; i < sheets.size(); ++i) {
+      const Stylesheet::Rules& rules = sheets[i].sheet->rules();
+      const bool sheetActive = mediaResults[result++];
+      for (const auto& c : rules.conditions) {
+        const bool parent =
+            c.parent == kNoIndex ? sheetActive : active[i][static_cast<size_t>(c.parent)];
+        active[i].push_back(mediaResults[result++] && parent);
+      }
+      if (!sheetActive) continue;
+      const auto& layer = sheets[i].conditions.layer;
+      sheetNodes[i] = layer ? tree.find(0, *layer) : 0;
+      for (const auto& l : rules.layers) {
+        const bool visible = l.condition == kNoIndex || active[i][static_cast<size_t>(l.condition)];
+        const size_t parent =
+            l.parent == kNoIndex ? sheetNodes[i] : layerNodes[i][static_cast<size_t>(l.parent)];
+        layerNodes[i].push_back(visible ? tree.find(parent, l.name) : 0);
+      }
+    }
+    uint32_t level = kFirstLayer;
+    tree.assignLevels(0, level);
+
+    result = 0;
+    for (size_t i = 0; i < sheets.size(); ++i) {
+      const Stylesheet::Rules& rules = sheets[i].sheet->rules();
+      const bool sheetActive = mediaResults[result];
+      result += 1 + rules.conditions.size();
+      if (!sheetActive) continue;
+      for (const StyleRule& r : rules.styles) {
+        if (r.condition != kNoIndex && !active[i][static_cast<size_t>(r.condition)]) continue;
+        const size_t node =
+            r.layer == kNoIndex ? sheetNodes[i] : layerNodes[i][static_cast<size_t>(r.layer)];
+        addRule(r, tree.nodes[node].level);
+      }
+    }
+    index = std::move(out);
+  }
+
+  // ---- Matching ----
+
+  void collect(const RuleIndex& rules, const Element& e, bool quirks) const {
+    matched.clear();
+    MatchContext context;
+    context.root = document.documentElement();
+    context.quirks = quirks;
+    context.interaction = interaction;
+    AncestorFilter filter;
+    bool filterBuilt = false;
+
+    const auto tryAll = [&](const std::vector<Entry>& entries) {
+      for (const Entry& entry : entries) {
+        if (entry.ancestors[0]) {
+          if (!filterBuilt) filter.build(e, quirks);
+          filterBuilt = true;
+          if (!std::all_of(entry.ancestors.begin(), entry.ancestors.end(),
+                           [&](uint32_t h) { return h == 0 || filter.mayContain(h); })) {
+            continue;
+          }
+        }
+        if (matches(*entry.selector, e, context)) {
+          matched.push_back(
+              {entry.block, entry.level, entry.selector->specificity, entry.order});
+        }
+      }
+    };
+    const auto tryBucket = [&](const auto& map, const Atom& name) {
+      if (map.empty()) return;
+      if (const auto it = map.find(name); it != map.end()) tryAll(it->second);
+    };
+    if (!e.id().empty()) tryBucket(rules.ids, quirks ? foldCase(e.id()) : e.id());
+    for (const Atom& c : e.classes()) tryBucket(rules.classes, quirks ? foldCase(c) : c);
+    tryBucket(rules.types, e.ns() == dom::Namespace::Html ? e.name() : foldCase(e.name()));
+    tryAll(rules.others);
+    std::sort(matched.begin(), matched.end(),
+              [](const Matched& a, const Matched& b) { return a.key() < b.key(); });
+  }
+
+  std::shared_ptr<const DeclarationBlock> inlineStyle(const Element& e) const {
+    const std::string* text = e.attribute("style");
+    if (!text || text->empty()) return nullptr;
+    if (const auto it = inlineStyles.find(*text); it != inlineStyles.end()) return it->second;
+    auto block = parseInlineStyle(*text, resolve);
+    // The parsed form is several times larger than the text.
+    if (inlineBytes + text->size() > kMaxInlineCacheBytes / 8) {
+      inlineStyles.clear();
+      inlineBytes = 0;
+    }
+    if (text->size() < kMaxInlineCacheBytes / 64) {
+      inlineBytes += text->size();
+      inlineStyles.emplace(*text, block);
+    }
+    return block;
+  }
+
+  // Lists the blocks from strongest to weakest.
+  void orderSteps(const DeclarationBlock* inlineBlock, const DeclarationBlock* hints) const {
+    steps.clear();
+    const bool anyImportant =
+        (inlineBlock && inlineBlock->hasImportant) ||
+        std::any_of(matched.begin(), matched.end(), [](auto& m) { return m.block->hasImportant; });
+    if (anyImportant) {
+      // Among important declarations, the built-in ones and then the first
+      // layers win.
+      const auto add = [&](size_t begin, size_t end) {
+        for (size_t i = end; i-- > begin;) {
+          if (matched[i].block->hasImportant) {
+            steps.push_back({matched[i].block, matched[i].level, true});
+          }
+        }
+      };
+      size_t i = 0;
+      while (i < matched.size() && matched[i].level == kUaLevel) ++i;
+      add(0, i);
+      if (inlineBlock && inlineBlock->hasImportant)
+        steps.push_back({inlineBlock, kInlineLevel, true});
+      while (i < matched.size()) {
+        const size_t begin = i;
+        while (i < matched.size() && matched[i].level == matched[begin].level) ++i;
+        add(begin, i);
+      }
+    }
+    if (inlineBlock && inlineBlock->hasNormal) steps.push_back({inlineBlock, kInlineLevel, false});
+    bool hintsAdded = !hints || !hints->hasNormal;
+    for (size_t i = matched.size(); i-- > 0;) {
+      if (!hintsAdded && matched[i].level < kHintLevel) {
+        steps.push_back({hints, kHintLevel, false});
+        hintsAdded = true;
+      }
+      if (matched[i].block->hasNormal) steps.push_back({matched[i].block, matched[i].level, false});
+    }
+    if (!hintsAdded) steps.push_back({hints, kHintLevel, false});
+  }
+
+  // ---- Cascade ----
+
+  bool applies(const Declaration& d, const Step& step) const {
+    return d.important == step.important && (!d.quirk || index->quirks);
+  }
+
+  // The declaration that is next in the cascade after `revert` or
+  // `revert-layer` in a step.
+  template <typename Predicate>
+  std::pair<const Declaration*, size_t> rollBack(size_t from, Wide wide,
+                                                 const Predicate& isSameProperty) const {
+    const uint32_t level = steps[from].level;
+    if (wide == Wide::Revert && level == kUaLevel) return {nullptr, 0};
+    for (size_t i = from + 1; i < steps.size(); ++i) {
+      if (steps[i].level == level || (wide == Wide::Revert && steps[i].level != kUaLevel)) continue;
+      const auto& list = steps[i].block->list;
+      for (auto d = list.rbegin(); d != list.rend(); ++d) {
+        if (applies(*d, steps[i]) && isSameProperty(*d)) return {&*d, i};
+      }
+    }
+    return {nullptr, 0};
+  }
+
+  std::shared_ptr<const CustomProperties> cascadeCustom(
+      const std::shared_ptr<const CustomProperties>& parent) const {
+    // Sorted by name, with the strongest declaration first.
+    std::stable_sort(customDeclarations.begin(), customDeclarations.end(),
+                     [](const auto& a, const auto& b) {
+                       return std::less<>()(&a.first->raw->name.str(), &b.first->raw->name.str());
+                     });
+    std::vector<std::pair<Atom, std::shared_ptr<const RawValue>>> declared;
+    const Atom* last = nullptr;
+    for (auto [d, step] : customDeclarations) {
+      const Atom& name = d->raw->name;
+      if (last && *last == name) continue;
+      last = &name;
+      while (d && (d->wide == Wide::Revert || d->wide == Wide::RevertLayer)) {
+        std::tie(d, step) = rollBack(step, d->wide, [&](const Declaration& o) {
+          return o.prop == Prop::Custom && o.raw->name == name;
+        });
+      }
+      if (!d || d->wide == Wide::Inherit || d->wide == Wide::Unset) continue;
+      declared.emplace_back(name, d->wide == Wide::Initial ? nullptr : d->raw);
+    }
+    if (declared.empty()) return parent;
+    for (const RecentCustom& r : recentCustom) {
+      if (r.parent == parent && r.declared == declared) return r.result;
+    }
+    std::vector<CustomDeclaration> list;
+    list.reserve(declared.size());
+    for (const auto& [name, raw] : declared) list.push_back({name, raw.get()});
+    auto result = computeCustomProperties(parent, list);
+    RecentCustom recent{parent, result, std::move(declared)};
+    if (recentCustom.size() < kMaxCustomCache) {
+      recentCustom.push_back(std::move(recent));
+    } else {
+      recentCustom[nextRecent++ % kMaxCustomCache] = std::move(recent);
+    }
+    return result;
+  }
+
+  const Resolved& resolveRaw(const std::shared_ptr<const RawValue>& raw,
+                             const std::shared_ptr<const CustomProperties>& custom) const {
+    const std::pair<const void*, const void*> key(raw.get(), custom.get());
+    if (const auto it = resolved.find(key); it != resolved.end()) return it->second;
+    if (resolved.size() >= kMaxResolvedCache) resolved.clear();
+    Resolved r;
+    r.raw = raw;
+    r.custom = custom;
+    TokenList tokens;
+    if (substitute(raw->list, custom.get(), tokens)) {
+      r.wide = wideKeyword(tokens.tokens);
+      ParseContext context;  // URLs were resolved before
+      if (r.wide == Wide::None) parseValue(raw->property, tokens.tokens, context, r.list);
+    }
+    return resolved.emplace(key, std::move(r)).first->second;
+  }
+
+  // Computes the style from `steps`.
+  ComputedStyle cascade(const Element& e, const ComputedStyle* parent, bool hasDirection,
+                        bool& hasContent) const {
+    ComputedStyle style = ComputedStyle::inheritedFrom(parent ? *parent : initialStyle());
+    const Internal& inherited = internalOf(parent);
+
+    ComputeContext context;
+    context.parent = parent;
+    context.element = &e;
+    context.lengths.viewport = viewport;
+    context.lengths.em = style.fontSize;
+    context.lengths.rem = inherited.rootFontSize;
+    context.blockAlign = inherited.blockAlign;
+
+    // Which declaration wins, for each longhand.
+    struct Winner {
+      const Declaration* declaration;
+      size_t step;
+    };
+    std::array<Winner, kPhysicalCount> winners;
+    std::array<uint64_t, (kPhysicalCount + 63) / 64> decided{};
+    const auto isDecided = [&](size_t i) { return decided[i / 64] >> (i % 64) & 1; };
+    customDeclarations.clear();
+
+    std::shared_ptr<const CustomProperties> custom = inherited.custom;
+    const auto compute = [&](Prop prop) {
+      Winner w = winners[static_cast<size_t>(prop)];
+      const auto same = [&](const Declaration& d) {
+        return d.prop != Prop::Custom && toPhysical(d.prop, style.direction) == prop;
+      };
+      Wide wide = Wide::Unset;
+      while (w.declaration) {
+        const Declaration& d = *w.declaration;
+        const Value* value = &d.value;
+        wide = d.wide;
+        if (d.raw) {
+          const Resolved& r = resolveRaw(d.raw, custom);
+          wide = r.wide;
+          if (wide == Wide::None) {
+            const auto it = std::find_if(r.list.begin(), r.list.end(),
+                                         [&](const Declaration& x) { return x.prop == d.prop; });
+            if (it == r.list.end()) {
+              wide = Wide::Unset;  // invalid at computed value time
+            } else {
+              value = &it->value;
+            }
+          }
+        }
+        if (wide == Wide::None) return applyValue(prop, *value, context, style);
+        if (wide != Wide::Revert && wide != Wide::RevertLayer) break;
+        const auto [next, step] = rollBack(w.step, wide, same);
+        w = {next, step};
+        wide = Wide::Unset;
+      }
+      if (wide == Wide::Unset) wide = isInherited(prop) ? Wide::Inherit : Wide::Initial;
+      if (prop == Prop::Content) context.hasContent = false;
+      if (wide == Wide::Initial) return applyInitial(prop, context, style);
+      // Inherited properties already have the parent's value.
+      if (!isInherited(prop)) copyProperty(prop, parent ? *parent : initialStyle(), style);
+    };
+
+    // Logical properties can only be mapped once the direction is known.
+    if (hasDirection) {
+      constexpr auto kDirection = static_cast<size_t>(Prop::Direction);
+      for (size_t i = 0; i < steps.size() && !isDecided(kDirection); ++i) {
+        const auto& list = steps[i].block->list;
+        for (auto d = list.rbegin(); d != list.rend(); ++d) {
+          if (d->prop != Prop::Direction || !applies(*d, steps[i])) continue;
+          winners[kDirection] = {&*d, i};
+          decided[0] |= 1;
+          break;
+        }
+      }
+    }
+    // var() in the direction itself needs the custom properties first.
+    for (size_t i = 0; i < steps.size(); ++i) {
+      for (const Declaration& d : steps[i].block->list) {
+        if (d.prop == Prop::Custom && applies(d, steps[i])) customDeclarations.push_back({&d, i});
+      }
+    }
+    if (!customDeclarations.empty()) {
+      // Within a block, later declarations are stronger.
+      sortCustomWithinSteps();
+      custom = cascadeCustom(inherited.custom);
+    }
+    if (isDecided(static_cast<size_t>(Prop::Direction))) compute(Prop::Direction);
+
+    for (size_t i = 0; i < steps.size(); ++i) {
+      const auto& list = steps[i].block->list;
+      for (auto d = list.rbegin(); d != list.rend(); ++d) {
+        if (d->prop == Prop::Custom || !applies(*d, steps[i])) continue;
+        const auto p = static_cast<size_t>(toPhysical(d->prop, style.direction));
+        if (isDecided(p)) continue;
+        decided[p / 64] |= uint64_t{1} << (p % 64);
+        winners[p] = {&*d, i};
+      }
+    }
+    decided[0] &= ~uint64_t{1};  // the direction is done
+
+    // Until a declaration says otherwise. Borders without style vanish below.
+    const Value mediumWidth = Value::numeric(3, Unit::Px);
+    for (const Prop p : longhandsOf(Prop::BorderWidth)) applyValue(p, mediumWidth, context, style);
+
+    const auto computeIfDeclared = [&](Prop p) {
+      const auto i = static_cast<size_t>(p);
+      if (!isDecided(i)) return;
+      decided[i / 64] &= ~(uint64_t{1} << (i % 64));
+      compute(p);
+    };
+    computeIfDeclared(Prop::FontFamily);
+    adjustForMonospace(parent, style);
+    context.lengths.em = style.fontSize;
+    computeIfDeclared(Prop::FontSize);
+    context.lengths.em = style.fontSize;
+    if (!parent) context.lengths.rem = style.fontSize;
+    computeIfDeclared(Prop::Color);
+    style.border.top.color = style.border.right.color = style.border.bottom.color =
+        style.border.left.color = style.textDecoration.color = style.color;
+    for (size_t word = 0; word < decided.size(); ++word) {
+      for (uint64_t bits = decided[word]; bits; bits &= bits - 1) {
+        compute(static_cast<Prop>(word * 64 + static_cast<size_t>(std::countr_zero(bits))));
+      }
+    }
+    hasContent = context.hasContent;
+
+    if (!parent || !parent->internal || custom != inherited.custom ||
+        context.blockAlign != inherited.blockAlign) {
+      auto internal = std::make_shared<Internal>();
+      internal->custom = std::move(custom);
+      internal->rootFontSize = parent ? inherited.rootFontSize : style.fontSize;
+      internal->blockAlign = context.blockAlign;
+      style.internal = std::move(internal);
+    }
+    fixUp(e, parent, inherited.blockAlign, style);
+    return style;
+  }
+
+  void sortCustomWithinSteps() const {
+    auto it = customDeclarations.begin();
+    while (it != customDeclarations.end()) {
+      const auto end = std::find_if(it, customDeclarations.end(),
+                                    [&](const auto& x) { return x.second != it->second; });
+      std::reverse(it, end);
+      it = end;
+    }
+  }
+
+  static void applyInitial(Prop prop, ComputeContext& context, ComputedStyle& style) {
+    switch (prop) {
+      case Prop::FontSize: {
+        constexpr uint8_t kMedium = 3;  // smaller for monospace fonts
+        return applyValue(prop, Value::ofKeyword(kMedium), context, style);
+      }
+      case Prop::BorderTopWidth:
+      case Prop::BorderRightWidth:
+      case Prop::BorderBottomWidth:
+      case Prop::BorderLeftWidth:
+        return applyValue(prop, Value::numeric(3, Unit::Px), context, style);
+      case Prop::BorderTopColor:
+      case Prop::BorderRightColor:
+      case Prop::BorderBottomColor:
+      case Prop::BorderLeftColor:
+      case Prop::TextDecorationColor: {
+        Value current;
+        current.kind = Value::Kind::CurrentColor;
+        return applyValue(prop, current, context, style);
+      }
+      case Prop::TextAlign: context.blockAlign = BlockAlign::None; break;
+      default: break;
+    }
+    copyProperty(prop, initialStyle(), style);
+  }
+
+  // Changing between the generic monospace font and others scales the
+  // inherited size, as the default size of that font is smaller.
+  static void adjustForMonospace(const ComputedStyle* parent, ComputedStyle& style) {
+    const auto monospace = [](const ComputedStyle& s) {
+      return s.fontFamilies.size() == 1 && s.fontFamilies[0] == "monospace";
+    };
+    const bool before = parent && monospace(*parent), after = monospace(style);
+    if (before == after) return;
+    style.fontSize = after ? style.fontSize * 13 / 16 : style.fontSize * 16 / 13;
+  }
+
+  static void fixUp(const Element& e, const ComputedStyle* parent, BlockAlign align,
+                    ComputedStyle& style) {
+    for (BorderSide* side :
+         {&style.border.top, &style.border.right, &style.border.bottom, &style.border.left}) {
+      if (side->style == BorderStyle::None || side->style == BorderStyle::Hidden) side->width = 0;
+    }
+
+    const auto scrolls = [](Overflow o) { return o != Overflow::Visible && o != Overflow::Clip; };
+    if (scrolls(style.overflowX) != scrolls(style.overflowY)) {
+      Overflow& other = scrolls(style.overflowX) ? style.overflowY : style.overflowX;
+      other = other == Overflow::Visible ? Overflow::Auto : Overflow::Hidden;
+    }
+
+    if (style.display == Display::Contents && isReplaced(e)) style.display = Display::None;
+    const bool outOfFlow =
+        style.position == Position::Absolute || style.position == Position::Fixed;
+    if (outOfFlow) style.floating = Float::None;
+    if (outOfFlow || style.floating != Float::None || !parent) blockify(style.display);
+
+    // <center> and align="center" also move blocks that are not as wide as
+    // their container.
+    const auto isZero = [](const Length& l) { return l == Length{}; };
+    if (parent && align != BlockAlign::None && !outOfFlow && style.floating == Float::None &&
+        isBlockLevel(style.display) && isZero(style.margin.left) && isZero(style.margin.right)) {
+      if (align != BlockAlign::Left) style.margin.left = Length::automatic();
+      if (align != BlockAlign::Right) style.margin.right = Length::automatic();
+    }
+  }
+};
+
+StyleEngine::StyleEngine(const dom::Document& document, UrlResolver resolve)
+    : impl_(std::make_unique<Impl>(document, std::move(resolve))) {}
+StyleEngine::~StyleEngine() = default;
+
+void StyleEngine::setViewport(const Viewport& viewport) {
+  impl_->viewport = viewport;
+  impl_->mediaMayHaveChanged();
+}
+
+void StyleEngine::setInteraction(const Interaction& interaction) {
+  impl_->interaction = interaction;
+}
+
+void StyleEngine::setAuthorSheets(std::vector<AuthorSheet> sheets) {
+  impl_->index.reset();  // points into the old sheets
+  impl_->sheets.clear();
+  impl_->resolved.clear();
+  impl_->recentCustom.clear();
+  for (AuthorSheet& s : sheets) {
+    if (!s.sheet) continue;
+    Impl::Sheet sheet;
+    sheet.sheet = std::move(s.sheet);
+    sheet.conditions = ImportConditions::parse(tokenize(s.media).tokens);
+    impl_->sheets.push_back(std::move(sheet));
+  }
+}
+
+ComputedStyle StyleEngine::styleFor(const Element& element, const ComputedStyle* parent) const {
+  const Index& index = impl_->currentIndex();
+  impl_->collect(index.elements, element, index.quirks);
+  const auto inlineBlock = impl_->inlineStyle(element);
+  DeclarationBlock hints;
+  addPresentationalHints(element, impl_->resolve, hints);
+  impl_->orderSteps(inlineBlock.get(), &hints);
+  const bool hasDirection =
+      std::any_of(impl_->steps.begin(), impl_->steps.end(),
+                  [](const Step& s) { return s.block->hasDirection; });
+  bool hasContent = false;
+  ComputedStyle style = impl_->cascade(element, parent, hasDirection, hasContent);
+  style.content.clear();  // has no effect on elements
+  return style;
+}
+
+std::optional<ComputedStyle> StyleEngine::styleForPseudo(const Element& element,
+                                                         PseudoElement pseudo,
+                                                         const ComputedStyle& style) const {
+  const Index& index = impl_->currentIndex();
+  impl_->collect(pseudo == PseudoElement::Before ? index.before : index.after, element,
+                 index.quirks);
+  if (impl_->matched.empty()) return std::nullopt;
+  impl_->orderSteps(nullptr, nullptr);
+  const bool hasDirection =
+      std::any_of(impl_->steps.begin(), impl_->steps.end(),
+                  [](const Step& s) { return s.block->hasDirection; });
+  bool hasContent = false;
+  ComputedStyle out = impl_->cascade(element, &style, hasDirection, hasContent);
+  if (!hasContent || out.display == Display::None) return std::nullopt;
+  return out;
+}
+
+bool StyleEngine::dependsOnHover() const { return impl_->currentIndex().usesHover; }
+
+bool StyleEngine::matchesMedia(std::string_view query) const {
+  const TokenList tokens = tokenize(query);
+  const ImportConditions conditions = ImportConditions::parse(tokens.tokens);
+  return conditions.supported && conditions.media.matches(impl_->viewport);
+}
+
+}  // namespace twb::css

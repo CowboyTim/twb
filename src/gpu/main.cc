@@ -6,9 +6,11 @@
 #include <poll.h>
 #include <unistd.h>
 
+#include <array>
 #include <cerrno>
 #include <chrono>
 #include <memory>
+#include <optional>
 #include <semaphore>
 #include <string_view>
 #include <thread>
@@ -128,6 +130,19 @@ class GpuProcess {
     scheduleDraw();
   }
 
+  void on(SetTitle m) {
+    if (window_) SDL_SetWindowTitle(window_, m.title.c_str());
+  }
+
+  void on(SetCursor m) {
+    if (!window_) return;
+    constexpr SDL_SystemCursor kShapes[] = {SDL_SYSTEM_CURSOR_DEFAULT, SDL_SYSTEM_CURSOR_POINTER,
+                                            SDL_SYSTEM_CURSOR_TEXT};
+    SDL_Cursor*& cursor = cursors_[static_cast<size_t>(m.cursor)];
+    if (!cursor) cursor = SDL_CreateSystemCursor(kShapes[static_cast<size_t>(m.cursor)]);
+    if (cursor) SDL_SetCursor(cursor);
+  }
+
   void on(TakeScreenshot) {
     if (!painter_) return;
     draw();
@@ -188,6 +203,33 @@ class GpuProcess {
                  scale > 0 ? scale : 1};
   }
 
+  static std::optional<Key> keyFor(const SDL_KeyboardEvent& e) {
+    if (e.key == SDLK_F5) return Key::Reload;
+    if (e.mod & SDL_KMOD_CTRL) return e.key == SDLK_R ? std::optional(Key::Reload) : std::nullopt;
+    if (e.mod & (SDL_KMOD_ALT | SDL_KMOD_GUI)) return std::nullopt;
+    switch (e.key) {
+      case SDLK_UP: return Key::Up;
+      case SDLK_DOWN: return Key::Down;
+      case SDLK_LEFT: return Key::Left;
+      case SDLK_RIGHT: return Key::Right;
+      case SDLK_PAGEUP: return Key::PageUp;
+      case SDLK_PAGEDOWN: return Key::PageDown;
+      case SDLK_HOME: return Key::Home;
+      case SDLK_END: return Key::End;
+      case SDLK_SPACE: return e.mod & SDL_KMOD_SHIFT ? Key::ShiftSpace : Key::Space;
+      default: return std::nullopt;
+    }
+  }
+
+  void sendPointer(PointerAction action, Uint8 button, float x, float y) {
+    const float density = SDL_GetWindowPixelDensity(window_);  // from window coordinates
+    const PointerButton which = button == SDL_BUTTON_LEFT     ? PointerButton::Left
+                                : button == SDL_BUTTON_MIDDLE ? PointerButton::Middle
+                                : button == SDL_BUTTON_RIGHT  ? PointerButton::Right
+                                                              : PointerButton::None;
+    browser_.send(PointerEvent{action, which, x * density, y * density});
+  }
+
   void onWindowEvent(const SDL_Event& e) {
     switch (e.type) {
       case SDL_EVENT_WINDOW_CLOSE_REQUESTED:
@@ -204,10 +246,29 @@ class GpuProcess {
         scheduleDraw();
         break;
       case SDL_EVENT_KEY_DOWN:
-        if (e.key.key == SDLK_F5 || (e.key.key == SDLK_R && (e.key.mod & SDL_KMOD_CTRL))) {
-          browser_.send(KeyPressed{Key::Reload});
-        }
+        if (const auto key = keyFor(e.key)) browser_.send(KeyPressed{*key});
         break;
+      case SDL_EVENT_MOUSE_MOTION:
+        sendPointer(PointerAction::Move, 0, e.motion.x, e.motion.y);
+        break;
+      case SDL_EVENT_MOUSE_BUTTON_DOWN:
+        sendPointer(PointerAction::Press, e.button.button, e.button.x, e.button.y);
+        break;
+      case SDL_EVENT_MOUSE_BUTTON_UP:
+        sendPointer(PointerAction::Release, e.button.button, e.button.x, e.button.y);
+        break;
+      case SDL_EVENT_WINDOW_MOUSE_LEAVE:
+        sendPointer(PointerAction::Leave, 0, 0, 0);
+        break;
+      case SDL_EVENT_MOUSE_WHEEL: {
+        // Three lines per notch. Touchpads report fractions of one.
+        constexpr float kStep = 100;
+        const float density = SDL_GetWindowPixelDensity(window_);
+        const float flip = e.wheel.direction == SDL_MOUSEWHEEL_FLIPPED ? -1 : 1;
+        browser_.send(WheelEvent{e.wheel.mouse_x * density, e.wheel.mouse_y * density,
+                                 e.wheel.x * kStep * flip, -e.wheel.y * kStep * flip});
+        break;
+      }
       default:
         break;
     }
@@ -217,6 +278,7 @@ class GpuProcess {
   EventLoop loop_;
   Channel<BrowserToGpu, GpuToBrowser> browser_;
   SDL_Window* window_ = nullptr;
+  std::array<SDL_Cursor*, static_cast<size_t>(Cursor::kLast) + 1> cursors_{};
   Viewport viewport_;
   std::unique_ptr<gpu::Painter> painter_;
   std::unique_ptr<gpu::Compositor> compositor_;

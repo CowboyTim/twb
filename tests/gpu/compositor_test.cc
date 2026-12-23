@@ -39,6 +39,7 @@ TEST(rejects_bad_geometry) {
   EXPECT(f.items({}));
   EXPECT(!f.items({FillRect{{0, 0, -1, 10}, 0, {}}}));
   EXPECT(!f.items({FillRect{{0, 0, 1, 1}, -1, {}}}));
+  EXPECT(!f.items({FillRect{{0, 0, 1, 1}, 0, {}, -1}}));
   EXPECT(!f.items({FillRect{{1e30f, 0, 1, 1}, 0, {}}}));
   EXPECT(!f.items({FillRect{{std::numeric_limits<float>::quiet_NaN(), 0, 1, 1}, 0, {}}}));
 }
@@ -96,6 +97,8 @@ TEST(tracks_images) {
   EXPECT(submit({}, {image(7, 2, 2)}, {DrawImage{{}, 7}}));
   EXPECT(!submit({}, {image(7, 2, 2)}));                         // id in use
   EXPECT(!submit({}, {image(8, 2, 2), image(8, 2, 2)}));
+  EXPECT(!submit({}, {}, {DrawImage{{}, 7, 255, -1}}));
+  EXPECT(!submit({}, {}, {DrawImage{{}, 7, 255, 0, {0, 0, -1, 1}}}));
   EXPECT(submit({7}, {image(7, 4, 4)}, {DrawImage{{}, 7}}));     // replaced
   EXPECT(!submit({7}, {}, {DrawImage{{}, 7}}));                  // used after removal
   EXPECT(!submit({9}, {}));

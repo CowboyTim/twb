@@ -100,8 +100,14 @@ bool Compositor::isValid(SurfaceId id, const Surface& surface, const Frame& fram
   for (const DisplayItem& item : frame.items) {
     const bool ok = std::visit(
         Overloaded{
-            [](const FillRect& f) { return isSane(f.rect) && f.radius >= 0 && isSane(f.radius); },
-            [&](const DrawImage& d) { return isSane(d.rect) && images.contains(d.image); },
+            [](const FillRect& f) {
+              return isSane(f.rect) && f.radius >= 0 && isSane(f.radius) && f.thickness >= 0 &&
+                     isSane(f.thickness);
+            },
+            [&](const DrawImage& d) {
+              return isSane(d.rect) && images.contains(d.image) && d.radius >= 0 &&
+                     isSane(d.radius) && isSane(d.tile);
+            },
             [&](const DrawGlyphs& d) {
               for (const Glyph& g : d.glyphs) {
                 if (!hasAtlas || !isSane(g.x) || !isSane(g.y) ||
@@ -163,10 +169,20 @@ void Compositor::append(const Surface& s, float dx, float dy, const Rect& clip,
     std::visit(
         Overloaded{
             [&](const FillRect& f) {
-              addQuad(out, {f.rect.translated(dx, dy), {}, clips.back(), f.color, f.radius, Quad::Solid}, 0);
+              addQuad(out,
+                      {f.rect.translated(dx, dy), {}, clips.back(), f.color, f.radius, Quad::Solid,
+                       f.thickness},
+                      0);
             },
             [&](const DrawImage& d) {
-              addQuad(out, {d.rect.translated(dx, dy), {0, 0, 1, 1}, clips.back(), {}, 0, Quad::Image},
+              const bool tiled = !d.tile.empty();
+              const Rect uv = tiled ? Rect{(d.rect.x - d.tile.x) / d.tile.w,
+                                           (d.rect.y - d.tile.y) / d.tile.h, d.rect.w / d.tile.w,
+                                           d.rect.h / d.tile.h}
+                                    : Rect{0, 0, 1, 1};
+              addQuad(out,
+                      {d.rect.translated(dx, dy), uv, clips.back(), {0, 0, 0, d.opacity}, d.radius,
+                       tiled ? Quad::Tiled : Quad::Image},
                       s.images.at(d.image).texture);
             },
             [&](const DrawGlyphs& d) {

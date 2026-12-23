@@ -1,0 +1,1 @@
+only screen and (400px <= width < 90em) and (not (orientation:portrait)), print

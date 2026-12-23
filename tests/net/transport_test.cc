@@ -253,6 +253,11 @@ TEST(rejects_bad_requests) {
   EXPECT(with("CONNECT", {"X", "a"}) == NetError::InvalidRequest);
 }
 
+TEST(path_is_sent_as_given) {
+  Fixture f;
+  EXPECT(contains(f.get(https("/a/../echo?b/../c")).body, R"("target": "/a/../echo?b/../c")"));
+}
+
 TEST(cancel_from_each_callback) {
   for (const Version& v : kVersions) {
     Fixture f;

@@ -9,3 +9,56 @@ cmake --build .deps/build -j 3
 
 [ -x .deps/venv/bin/python ] || python3 -m venv .deps/venv
 .deps/venv/bin/pip install --quiet --require-hashes -r tests/requirements.txt
+
+# The Web Platform Tests for URLs. To update, change the commit and the hashes.
+wpt=db49fbe837e09ba20962e232f6cd5c5085e5cde3
+mkdir -p .deps/wpt-url
+while read -r hash file; do
+  echo "$hash  .deps/wpt-url/$file" | sha256sum --check --status 2>/dev/null && continue
+  curl -sSfL "https://raw.githubusercontent.com/web-platform-tests/wpt/$wpt/url/resources/$file" \
+    -o ".deps/wpt-url/$file"
+  echo "$hash  .deps/wpt-url/$file" | sha256sum --check --quiet
+done <<EOF
+3a3b289969b327a7801c62cc05001a441bb4b8acd64ef33c4b8b761f04640af3 urltestdata.json
+644eba9d5b593df8095cfa307222f3014542ff9cc02d555f8e5660059d80470f toascii.json
+84de621e5239676e59e5a3e68ef3e2b1acde9da5480a633d2ef446ef03238b76 IdnaTestV2.json
+89ae496ff6318f2dd543dd738a5c179cb40bdae7c441fd5aa3015b38922c9b05 percent-encoding.json
+EOF
+
+# PngSuite, test images for PNG decoders.
+if [ ! -e .deps/pngsuite/PngSuite.png ]; then
+  rm -rf .deps/pngsuite
+  curl -sSfL --retry 3 http://www.schaik.com/pngsuite/PngSuite-2017jul19.tgz \
+    -o .deps/download/PngSuite-2017jul19.tgz
+  echo "0294b244c95a8342c01b00010cf34abdcabc7c6a34fd0fe1bd963917537bfdc8" \
+    " .deps/download/PngSuite-2017jul19.tgz" | sha256sum --check --quiet
+  mkdir .deps/pngsuite
+  tar -xzf .deps/download/PngSuite-2017jul19.tgz -C .deps/pngsuite
+fi
+
+# The html5lib tests. Those for tree construction live in the Web Platform Tests,
+# with their hashes in tests/html/tree-tests.sha256.
+html5lib=c5495c539ca8a79c3c5107f5f14010bcff9a35d5
+wpt_html=8746bafe086e036b5e5be028ac200e4a595ef3d0
+if [ "$(cat .deps/html5lib-tests/commit 2>/dev/null)" != $html5lib ]; then
+  rm -rf .deps/html5lib-tests
+  curl -sSfL --retry 3 https://github.com/html5lib/html5lib-tests/archive/$html5lib.tar.gz \
+    -o .deps/download/html5lib-tests-$html5lib.tar.gz
+  echo "b900a3c3c4b942498a8d272aebef3c113b81b2f5c4ba36eb0333a642e937f622" \
+    " .deps/download/html5lib-tests-$html5lib.tar.gz" | sha256sum --check --quiet
+  mkdir .deps/html5lib-tests
+  tar -xzf .deps/download/html5lib-tests-$html5lib.tar.gz -C .deps/html5lib-tests \
+    --strip-components=1
+  echo $html5lib >.deps/html5lib-tests/commit
+fi
+if ! (cd .deps/html5lib-tests/tree-construction 2>/dev/null &&
+    sha256sum --check --status "$OLDPWD/tests/html/tree-tests.sha256" 2>/dev/null); then
+  rm -rf .deps/html5lib-tests/tree-construction
+  mkdir .deps/html5lib-tests/tree-construction
+  while read -r _ file; do
+    echo "url = https://raw.githubusercontent.com/web-platform-tests/wpt/$wpt_html/html/syntax/parsing/resources/$file"
+    echo "output = .deps/html5lib-tests/tree-construction/$file"
+  done <tests/html/tree-tests.sha256 | curl -sSf --retry 3 --config -
+  (cd .deps/html5lib-tests/tree-construction &&
+    sha256sum --check --quiet "$OLDPWD/tests/html/tree-tests.sha256")
+fi

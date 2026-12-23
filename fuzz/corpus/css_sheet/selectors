@@ -1,0 +1,1 @@
+:is(ul,ol) li:nth-child(2n+1 of .a):not(:last-child):has(> a q)::before{content:open-quote attr(title) "\201c"}[title~=t i],[lang|=en],*|li:nth-last-of-type(-n+3):lang(en):dir(rtl),:root:focus-within .a+.b~li:where(#x,:bogus){width:1em}

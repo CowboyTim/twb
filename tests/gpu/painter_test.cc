@@ -113,6 +113,50 @@ TEST(images_are_the_right_way_up) {
   EXPECT_PIXEL(p, 37, 37, 255, 255, 255);  // transparent
 }
 
+TEST(borders_leave_the_middle_free) {
+  const auto p = render({FillRect{{5, 5, 30, 30}, 0, kRed, 4}, FillRect{{12, 12, 16, 16}, 8, kRed, 2}});
+  EXPECT_PIXEL(p, 5, 5, 255, 0, 0);
+  EXPECT_PIXEL(p, 8, 20, 255, 0, 0);
+  EXPECT_PIXEL(p, 9, 20, 255, 255, 255);
+  EXPECT_PIXEL(p, 34, 34, 255, 0, 0);
+  EXPECT_PIXEL(p, 12, 12, 255, 255, 255);  // outside the round corner
+  p.expect(20, 12, {255, 0, 0}, __LINE__, 8);  // a circle, so not quite covered
+  EXPECT_PIXEL(p, 20, 20, 255, 255, 255);
+}
+
+TEST(images_repeat_fade_and_have_round_corners) {
+  Frame f;
+  f.newImages.push_back({1, 2, 1, {255, 0, 0, 255, 0, 0, 255, 255}});
+  f.newImages.push_back({2, 1, 1, {0, 0, 0, 255}});
+  f.items.push_back(DrawImage{{0, 0, 40, 10}, 1, 255, 0, {-4, 0, 16, 10}});
+  f.items.push_back(DrawImage{{0, 10, 10, 10}, 2, 51});
+  f.items.push_back(DrawImage{{20, 20, 20, 20}, 2, 255, 10});
+  const auto p = render(std::move(f));
+  // Filtering blends the colours a little here.
+  p.expect(0, 5, {255, 0, 0}, __LINE__, 20);
+  p.expect(8, 5, {0, 0, 255}, __LINE__, 20);
+  p.expect(16, 5, {255, 0, 0}, __LINE__, 20);
+  EXPECT_PIXEL(p, 5, 15, 204, 204, 204);
+  EXPECT_PIXEL(p, 20, 20, 255, 255, 255);
+  EXPECT_PIXEL(p, 30, 30, 0, 0, 0);
+}
+
+// Without smaller copies, only a few of the pixels would count.
+TEST(large_images_are_averaged) {
+  Frame f;
+  NewImage image{1, 640, 640, {}};
+  for (uint32_t i = 0; i < 640 * 640; ++i) {
+    const uint8_t v = (i % 640) % 8 == 0 ? 255 : 0;
+    image.rgba.insert(image.rgba.end(), {v, v, v, 255});
+  }
+  f.newImages.push_back(std::move(image));
+  f.items.push_back(DrawImage{{0, 0, 40, 40}, 1});
+  const auto p = render(std::move(f));
+  for (uint32_t x = 1; x < 39; ++x) {
+    p.expect(x, 20, {32, 32, 32}, __LINE__, 3);
+  }
+}
+
 TEST(glyphs_are_copied_pixel_for_pixel) {
   Frame f;
   f.atlasUpdates.push_back({100, 200, 2, 2, {255, 0, 128, 255}});

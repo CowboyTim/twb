@@ -1,0 +1,1 @@
+@supports (display:grid) and (not (color:red)) or selector(a>b){li{color:red}}@supports not (foo:bar){li{border-radius:1px 2px/3px}}@font-face{src:url(a)}

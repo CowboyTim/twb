@@ -1,0 +1,1 @@
+color:hsl(120deg 50% 50%/.5);background:oklch(.5 .1 20) url("a.png") no-repeat center/cover;border-color:color-mix(in oklab,red 20%,lab(50 1 2)) hwb(1 2% 3%);text-decoration:underline wavy color(display-p3 1 0 0)

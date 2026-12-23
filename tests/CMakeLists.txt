@@ -27,16 +27,22 @@ add_test(NAME painter COMMAND painter_test)
 set_tests_properties(painter PROPERTIES
   ENVIRONMENT "TWB_VULKAN_VALIDATION=1;ASAN_OPTIONS=detect_leaks=0")
 
-# One ctest entry per test method, so that they run in parallel.
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
-set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS browser/browser_test.py)
-file(STRINGS browser/browser_test.py cases REGEX "^    def test_")
-foreach(case ${cases})
-  string(REGEX REPLACE "^    def test_([a-z0-9_]+).*" "\\1" case "${case}")
-  add_test(NAME browser.${case} COMMAND Python3::Interpreter
-    "${CMAKE_CURRENT_SOURCE_DIR}/browser/browser_test.py" $<TARGET_FILE:twb> ${case})
-  set_tests_properties(browser.${case} PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77)
-endforeach()
+
+if(TWB_ALL_MODULES)
+  # One ctest entry per test method, so that they run in parallel.
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS browser/browser_test.py)
+  file(STRINGS browser/browser_test.py cases REGEX "^    def test_")
+  foreach(case ${cases})
+    string(REGEX REPLACE "^    def test_([a-z0-9_]+).*" "\\1" case "${case}")
+    add_test(NAME browser.${case} COMMAND Python3::Interpreter
+      "${CMAKE_CURRENT_SOURCE_DIR}/browser/browser_test.py" $<TARGET_FILE:twb> ${case})
+    set_tests_properties(browser.${case} PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77)
+  endforeach()
+
+  add_subdirectory(layout)
+  add_subdirectory(renderer)
+endif()
 
 set(TWB_TEST_PYTHON "${CMAKE_SOURCE_DIR}/.deps/venv/bin/python" CACHE FILEPATH
   "Python with the packages from tests/requirements.txt")
@@ -54,3 +60,10 @@ if(EXISTS "${TWB_TEST_PYTHON}")
 else()
   message(WARNING "Transport tests are disabled: ${TWB_TEST_PYTHON} is missing. See README.md.")
 endif()
+
+twb_test(dom_test twb_dom dom/dom_test.cc)
+add_test(NAME dom COMMAND dom_test)
+
+foreach(module ${TWB_MODULES})
+  add_subdirectory(${module})
+endforeach()

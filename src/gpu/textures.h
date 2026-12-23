@@ -23,16 +23,18 @@ class Textures {
 
 // One rectangle to draw. The layout matches the vertex inputs of quad.vert.
 struct Quad {
-  enum Kind : uint32_t { Solid = 0, Image = 1, Coverage = 2 };
+  // Tiled is an image that repeats outside of texture coordinates 0 to 1.
+  enum Kind : uint32_t { Solid = 0, Image = 1, Coverage = 2, Tiled = 3 };
 
   gfx::Rect rect;
   gfx::Rect uv;    // in texture coordinates, 0 to 1
   gfx::Rect clip;
-  gfx::Color color;
+  gfx::Color color;  // images use the alpha only
   float radius = 0;
   uint32_t kind = Solid;
+  float thickness = 0;  // of a border; 0 for a filled shape
 };
-static_assert(sizeof(Quad) == 60);
+static_assert(sizeof(Quad) == 64);
 
 // Consecutive quads that use the same texture.
 struct Batch {

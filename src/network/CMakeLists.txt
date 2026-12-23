@@ -1,0 +1,6 @@
+add_library(twb_network STATIC client.cc loader.cc mime.cc service.cc)
+target_link_libraries(twb_network PUBLIC twb_ipc twb_net twb_url)
+
+add_executable(twb-network main.cc)
+set_target_properties(twb-network PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+target_link_libraries(twb-network PRIVATE twb_network twb_sandbox)

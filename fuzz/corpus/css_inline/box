@@ -1,0 +1,1 @@
+margin:1px auto 2em;padding-inline:5% 3px;border:thin dashed currentcolor;border-radius:3px/4px;inset:0;width:clamp(1px,50%,3vw);overflow:clip auto

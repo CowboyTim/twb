@@ -1,0 +1,93 @@
+#pragma once
+
+#include <functional>
+#include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "css/style.h"
+#include "dom/dom.h"
+
+namespace twb::css {
+
+// Resolves a URL found in a stylesheet. Returns an empty string to ignore it.
+using UrlResolver = std::function<std::string(std::string_view)>;
+
+// A parsed stylesheet, independent of any document.
+class Stylesheet {
+ public:
+  struct Import {
+    std::string url;    // absolute
+    std::string media;  // as written; empty for all
+  };
+
+  // Never fails: invalid parts are skipped as CSS prescribes.
+  static std::shared_ptr<const Stylesheet> parse(std::string_view utf8, const UrlResolver& resolve);
+  ~Stylesheet();
+
+  // The @import rules. Whoever loads them puts the results before this sheet.
+  const std::vector<Import>& imports() const;
+
+  struct Rules;
+  const Rules& rules() const { return *rules_; }
+
+ private:
+  Stylesheet();
+  std::unique_ptr<Rules> rules_;
+};
+
+struct AuthorSheet {
+  std::shared_ptr<const Stylesheet> sheet;
+  std::string media;  // from the media attribute or @import; empty for all
+};
+
+struct Viewport {
+  float width = 0, height = 0;  // CSS pixels
+  float scale = 1;              // device pixels per CSS pixel
+};
+
+// The elements the user is interacting with. :hover and :active also match
+// their ancestors.
+struct Interaction {
+  const dom::Element* hover = nullptr;
+  const dom::Element* active = nullptr;
+  const dom::Element* focus = nullptr;
+};
+
+enum class PseudoElement { Before, After };
+
+// Selects and cascades the rules for the elements of one document: the built-in
+// stylesheet, presentational attributes (such as bgcolor), author sheets and
+// style attributes.
+class StyleEngine {
+ public:
+  StyleEngine(const dom::Document& document, UrlResolver resolve);
+  ~StyleEngine();
+
+  void setViewport(const Viewport& viewport);
+  void setInteraction(const Interaction& interaction);
+  // In the order of the cascade. Replaces the previous list.
+  void setAuthorSheets(std::vector<AuthorSheet> sheets);
+
+  // `parent` is the parent element's style, or null for the root element.
+  // Reads the document as it is now, and keeps no per-element state.
+  ComputedStyle styleFor(const dom::Element& element, const ComputedStyle* parent) const;
+  // `style` is that of the element itself. Returns nullopt unless the pseudo
+  // element generates a box.
+  std::optional<ComputedStyle> styleForPseudo(const dom::Element& element, PseudoElement pseudo,
+                                              const ComputedStyle& style) const;
+  // Whether moving the pointer can change any style, so that a page without
+  // :hover rules need not be laid out again.
+  bool dependsOnHover() const;
+
+  // Evaluates a media query list, such as a <link>'s media attribute.
+  bool matchesMedia(std::string_view query) const;
+
+ private:
+  struct Impl;
+  std::unique_ptr<Impl> impl_;
+};
+
+}  // namespace twb::css

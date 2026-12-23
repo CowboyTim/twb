@@ -127,3 +127,53 @@ dep(sdl3
     -DSDL_HIDAPI=OFF -DSDL_SENSOR=OFF -DSDL_GPU=OFF -DSDL_RENDER=OFF
     -DSDL_OPENGL=OFF -DSDL_OPENGLES=OFF -DSDL_KMSDRM=OFF -DSDL_IBUS=ON
     -DSDL_X11=ON -DSDL_WAYLAND=ON -DSDL_VULKAN=ON)
+
+# Upstream publishes no checksum for this archive.
+dep(png
+  URL https://github.com/pnggroup/libpng/archive/refs/tags/v1.6.59.tar.gz
+  SHA256 2540302a1844ad2b2b501977abecfa850f265f97b78f065a712ab4074a89f5b5
+  DEPENDS zlib
+  ARGS -DPNG_SHARED=OFF -DPNG_TESTS=OFF -DPNG_TOOLS=OFF -DZLIB_ROOT=${PREFIX})
+
+dep(jpeg
+  URL https://github.com/libjpeg-turbo/libjpeg-turbo/releases/download/3.2.2/libjpeg-turbo-3.2.2.tar.gz
+  SHA256 6d47c2b56790451c118a7a5d6a905c7a0f0ca51ba7adeaf5321f576d95ed385a
+  ARGS -DENABLE_SHARED=OFF -DWITH_TURBOJPEG=OFF)
+
+dep(expat
+  URL https://github.com/libexpat/libexpat/releases/download/R_2_11_0/expat-2.11.0.tar.xz
+  SHA256 61e7614b602201c28a189dafee78f5bceaee192bbde46a930752ff09cf5542fa
+  ARGS -DEXPAT_SHARED_LIBS=OFF -DEXPAT_BUILD_TOOLS=OFF -DEXPAT_BUILD_EXAMPLES=OFF
+    -DEXPAT_BUILD_TESTS=OFF)
+
+# Uses the system's configuration and cache.
+ExternalProject_Add(fontconfig
+  URL https://www.freedesktop.org/software/fontconfig/release/fontconfig-2.16.0.tar.xz
+  URL_HASH SHA256=6a33dc555cc9ba8b10caf7695878ef134eeb36d0af366041f639b1da9b6ed220
+  DOWNLOAD_DIR ${CMAKE_SOURCE_DIR}/../.deps/download
+  DOWNLOAD_EXTRACT_TIMESTAMP ON
+  DEPENDS freetype expat
+  CONFIGURE_COMMAND <SOURCE_DIR>/configure --prefix=${PREFIX} --libdir=${PREFIX}/lib
+    --sysconfdir=/etc --localstatedir=/var --datarootdir=/usr/share
+    --disable-shared --enable-static --disable-docs --disable-nls --disable-cache-build
+    PKG_CONFIG_PATH=${PREFIX}/lib/pkgconfig "CFLAGS=${HARDEN}"
+  BUILD_COMMAND make -C src -j${TWB_DEPS_JOBS}
+  # Only the library: a full install would write to /etc.
+  INSTALL_COMMAND make -C src install-libLTLIBRARIES
+    COMMAND ${CMAKE_COMMAND} -E copy_directory <SOURCE_DIR>/fontconfig ${PREFIX}/include/fontconfig
+  LOG_CONFIGURE ON LOG_BUILD ON LOG_INSTALL ON LOG_OUTPUT_ON_FAILURE ON)
+
+# Line breaking, bidirectional text and internationalised domain names. The data
+# is linked in, as the renderer cannot open files.
+ExternalProject_Add(icu
+  URL https://github.com/unicode-org/icu/releases/download/release-79.1/icu4c-79.1-sources.tgz
+  URL_HASH SHA256=06fa63ecb521048f8082f12ad988f6b678d90cbd88aafce24cbc94902b191d99
+  DOWNLOAD_DIR ${CMAKE_SOURCE_DIR}/../.deps/download
+  DOWNLOAD_EXTRACT_TIMESTAMP ON
+  CONFIGURE_COMMAND <SOURCE_DIR>/source/configure --prefix=${PREFIX} --libdir=${PREFIX}/lib
+    --enable-static --disable-shared --with-data-packaging=static --disable-tests
+    --disable-samples --disable-extras --disable-icuio --disable-dyload
+    "CFLAGS=${HARDEN}" "CXXFLAGS=${HARDEN}"
+  BUILD_COMMAND make -j${TWB_DEPS_JOBS}
+  INSTALL_COMMAND make install
+  LOG_CONFIGURE ON LOG_BUILD ON LOG_INSTALL ON LOG_OUTPUT_ON_FAILURE ON)

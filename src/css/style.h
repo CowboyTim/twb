@@ -1,0 +1,139 @@
+#pragma once
+
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "gfx/geometry.h"
+
+namespace twb::css {
+
+// A computed length in CSS pixels: auto (or none), or px + percent% of whatever
+// the property refers to. All other units have been resolved.
+struct Length {
+  bool isAuto = false;
+  float px = 0;
+  float percent = 0;
+
+  static constexpr Length automatic() { return {true, 0, 0}; }
+  static constexpr Length pixels(float v) { return {false, v, 0}; }
+  float resolve(float base) const { return px + percent * base / 100; }
+  bool operator==(const Length&) const = default;
+};
+
+enum class Display : uint8_t {
+  None, Contents, Inline, Block, InlineBlock, ListItem, FlowRoot,
+  // Parsed and kept, but laid out as Block or InlineBlock until M7.
+  Flex, InlineFlex, Grid, InlineGrid,
+  Table, InlineTable, TableRowGroup, TableHeaderGroup, TableFooterGroup, TableRow, TableCell,
+  TableColumnGroup, TableColumn, TableCaption,
+};
+enum class Position : uint8_t { Static, Relative, Absolute, Fixed, Sticky };
+enum class Float : uint8_t { None, Left, Right };
+enum class Clear : uint8_t { None, Left, Right, Both };
+enum class BoxSizing : uint8_t { ContentBox, BorderBox };
+enum class Overflow : uint8_t { Visible, Hidden, Clip, Scroll, Auto };
+enum class Visibility : uint8_t { Visible, Hidden, Collapse };
+enum class BorderStyle : uint8_t {
+  None, Hidden, Solid, Dashed, Dotted, Double, Groove, Ridge, Inset, Outset
+};
+enum class TextAlign : uint8_t { Start, End, Left, Right, Center, Justify };
+enum class TextTransform : uint8_t { None, Uppercase, Lowercase, Capitalize };
+enum class WhiteSpace : uint8_t { Normal, Nowrap, Pre, PreWrap, PreLine, BreakSpaces };
+enum class OverflowWrap : uint8_t { Normal, BreakWord, Anywhere };
+enum class WordBreak : uint8_t { Normal, BreakAll, KeepAll };
+enum class VerticalAlign : uint8_t {
+  Baseline, Sub, Super, Top, TextTop, Middle, Bottom, TextBottom, Length
+};
+enum class ListStyleType : uint8_t {
+  None, Disc, Circle, Square, Decimal, DecimalLeadingZero, LowerAlpha, UpperAlpha, LowerRoman,
+  UpperRoman
+};
+enum class ListStylePosition : uint8_t { Outside, Inside };
+enum class Direction : uint8_t { Ltr, Rtl };
+enum class Cursor : uint8_t { Auto, Default, Pointer, Text, Other };
+enum class BackgroundRepeat : uint8_t { Repeat, RepeatX, RepeatY, NoRepeat };
+
+struct BorderSide {
+  float width = 0;  // already 0 if the style is None or Hidden
+  BorderStyle style = BorderStyle::None;
+  gfx::Color color;
+};
+
+template <typename T>
+struct Edges {
+  T top{}, right{}, bottom{}, left{};
+};
+
+struct TextDecoration {
+  bool underline = false, overline = false, lineThrough = false;
+  gfx::Color color;
+};
+
+struct LineHeight {
+  enum class Kind : uint8_t { Normal, Number, Pixels } kind = Kind::Normal;
+  float value = 0;  // a multiple of the font size, or pixels
+};
+
+struct ComputedStyle {
+  // ---- Inherited ----
+  gfx::Color color;
+  // In order of preference, unquoted. Generic names such as "serif" and
+  // "monospace" are in lower case.
+  std::vector<std::string> fontFamilies{"serif"};
+  float fontSize = 16;
+  uint16_t fontWeight = 400;  // 1 to 1000
+  bool italic = false;        // also for oblique
+  LineHeight lineHeight;
+  float letterSpacing = 0;
+  float wordSpacing = 0;
+  Length textIndent;
+  TextAlign textAlign = TextAlign::Start;
+  TextTransform textTransform = TextTransform::None;
+  WhiteSpace whiteSpace = WhiteSpace::Normal;
+  OverflowWrap overflowWrap = OverflowWrap::Normal;
+  WordBreak wordBreak = WordBreak::Normal;
+  uint8_t tabSize = 8;
+  Direction direction = Direction::Ltr;
+  Visibility visibility = Visibility::Visible;
+  ListStyleType listStyleType = ListStyleType::Disc;
+  ListStylePosition listStylePosition = ListStylePosition::Outside;
+  Cursor cursor = Cursor::Auto;
+
+  // ---- Not inherited ----
+  Display display = Display::Inline;
+  Position position = Position::Static;
+  Float floating = Float::None;
+  Clear clear = Clear::None;
+  BoxSizing boxSizing = BoxSizing::ContentBox;
+  Overflow overflowX = Overflow::Visible;
+  Overflow overflowY = Overflow::Visible;
+  Length width = Length::automatic(), height = Length::automatic();
+  Length minWidth, minHeight;                                          // auto becomes 0
+  Length maxWidth = Length::automatic(), maxHeight = Length::automatic();  // auto: none
+  Edges<Length> margin, padding;
+  Edges<Length> inset{Length::automatic(), Length::automatic(), Length::automatic(),
+                      Length::automatic()};
+  Edges<BorderSide> border;
+  Length borderRadius[4];  // from the top left, clockwise; one radius per corner
+  gfx::Color backgroundColor{0, 0, 0, 0};
+  std::string backgroundImage;  // absolute URL, or empty
+  BackgroundRepeat backgroundRepeat = BackgroundRepeat::Repeat;
+  TextDecoration textDecoration;  // the element's own; propagation is up to layout
+  VerticalAlign verticalAlign = VerticalAlign::Baseline;
+  Length verticalAlignLength;  // percentages refer to the line height
+  float opacity = 1;
+  int zIndex = 0;
+  bool zIndexAuto = true;
+  std::string content;  // for ::before and ::after
+
+  // A child's style before any rule applies: inherited properties are copied,
+  // the rest have their initial value.
+  static ComputedStyle inheritedFrom(const ComputedStyle& parent);
+
+  // Custom properties and other data private to the style engine.
+  std::shared_ptr<const void> internal;
+};
+
+}  // namespace twb::css

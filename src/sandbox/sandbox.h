@@ -1,5 +1,8 @@
 #pragma once
 
+#include <string>
+#include <vector>
+
 namespace twb::sandbox {
 
 enum class Policy {
@@ -10,10 +13,15 @@ enum class Policy {
   // for a list of allowed calls, so this one forbids what they never need:
   // files outside system directories, the network, and running programs.
   Gpu,
+  // Connects to the internet. Reads only what that takes: libraries, among them
+  // the modules for name resolution, system configuration and certificates. It
+  // writes no files, starts no processes and accepts no connections.
+  Network,
 };
 
 // Confines the calling process for good. Call it before starting threads and
 // before reading any input. Ends the process if a layer cannot be applied.
-void enter(Policy policy);
+// Files in `readable` may be read in addition to what the policy allows.
+void enter(Policy policy, const std::vector<std::string>& readable = {});
 
 }  // namespace twb::sandbox

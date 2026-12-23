@@ -4,6 +4,7 @@
 #include <unistd.h>
 
 #include <iostream>
+#include <optional>
 #include <sstream>
 #include <string_view>
 
@@ -15,12 +16,13 @@ namespace {
 using namespace twb;
 
 int usage(int code) {
-  std::cerr << "usage: twb [OPTIONS]\n"
+  std::cerr << "usage: twb [OPTIONS] [URL]\n"
                "  --headless               no window; read commands from standard input\n"
                "  --allow-partial-sandbox  run even if the system denies namespaces\n"
                "  --no-sandbox             no protection at all; for debugging only\n"
                "\n"
-               "Headless commands: screenshot FILE | reload | resize W H | renderer-pid | quit\n";
+               "Headless commands: go URL | reload | click X Y | move X Y | wheel X Y DX DY | key NAME |\n"
+               "  resize W H | screenshot FILE | renderer-pid | quit\n";
   return code;
 }
 
@@ -51,11 +53,24 @@ class CommandReader {
     std::istringstream in(line);
     std::string command, path;
     uint32_t w = 0, h = 0;
+    float x = 0, y = 0, dx = 0, dy = 0;
     in >> command;
     if (command == "quit") {
       loop_.quit();
     } else if (command == "reload") {
       browser_.reload();
+    } else if (command == "go" && in >> path) {
+      browser_.navigate(path);
+    } else if (command == "move" && in >> x >> y) {
+      browser_.onInput(ipc::PointerEvent{ipc::PointerAction::Move, ipc::PointerButton::None, x, y});
+    } else if (command == "click" && in >> x >> y) {
+      for (const auto action : {ipc::PointerAction::Press, ipc::PointerAction::Release}) {
+        browser_.onInput(ipc::PointerEvent{action, ipc::PointerButton::Left, x, y});
+      }
+    } else if (command == "wheel" && in >> x >> y >> dx >> dy) {
+      browser_.onInput(ipc::WheelEvent{x, y, dx, dy});
+    } else if (command == "key" && in >> path && keyNamed(path)) {
+      browser_.onInput(ipc::KeyPressed{*keyNamed(path)});
     } else if (command == "renderer-pid") {
       std::cout << "pid " << browser_.rendererPid() << std::endl;
     } else if (command == "screenshot" && std::getline(in >> std::ws, path)) {
@@ -65,6 +80,18 @@ class CommandReader {
     } else {
       std::cout << "unknown command: " << line << std::endl;
     }
+  }
+
+  static std::optional<ipc::Key> keyNamed(std::string_view name) {
+    constexpr std::pair<std::string_view, ipc::Key> kKeys[] = {
+        {"up", ipc::Key::Up},         {"down", ipc::Key::Down},     {"left", ipc::Key::Left},
+        {"right", ipc::Key::Right},   {"pageup", ipc::Key::PageUp}, {"pagedown", ipc::Key::PageDown},
+        {"home", ipc::Key::Home},     {"end", ipc::Key::End},       {"space", ipc::Key::Space},
+        {"reload", ipc::Key::Reload}};
+    for (const auto& [n, key] : kKeys) {
+      if (n == name) return key;
+    }
+    return std::nullopt;
   }
 
   EventLoop& loop_;
@@ -85,6 +112,8 @@ int main(int argc, char** argv) {
     } else if (arg == "--no-sandbox") {
       options.sandbox = sandbox::Strictness::Off;
       std::cerr << "warning: running without a sandbox\n";
+    } else if (!arg.starts_with('-') && options.url.empty()) {
+      options.url = arg;
     } else {
       return usage(arg == "--help" ? 0 : 2);
     }

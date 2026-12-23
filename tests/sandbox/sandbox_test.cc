@@ -3,10 +3,14 @@
 
 #include "sandbox/sandbox.h"
 
+#include <dlfcn.h>
 #include <fcntl.h>
+#include <netdb.h>
 #include <netinet/in.h>
 #include <signal.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/ptrace.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -147,6 +151,96 @@ TEST(gpu_has_no_user_files_network_or_programs) {
   EXPECT_EQ(inSandbox(Policy::Gpu, [] { return canSocket(AF_INET6, SOCK_DGRAM); }), Denied);
   EXPECT_EQ(inSandbox(Policy::Gpu, canExec), Denied);
   EXPECT_EQ(inSandbox(Policy::Gpu, [] { return ::unshare(CLONE_NEWUSER) == 0; }), Denied);
+}
+
+TEST(network_can_resolve_and_connect) {
+  EXPECT_EQ(inSandbox(Policy::Network, [] {
+    addrinfo* found = nullptr;
+    const bool ok = ::getaddrinfo("localhost", "80", nullptr, &found) == 0;
+    if (ok) ::freeaddrinfo(found);
+    return ok;
+  }), Allowed);
+  EXPECT_EQ(inSandbox(Policy::Network, [] {
+    return canSocket(AF_INET, SOCK_STREAM) && canSocket(AF_INET6, SOCK_DGRAM) &&
+           canSocket(AF_NETLINK, SOCK_RAW);
+  }), Allowed);
+  EXPECT_EQ(inSandbox(Policy::Network, [] { return canSocket(AF_UNIX, SOCK_STREAM); }), Denied);
+  // Refused by the machine, not by the sandbox.
+  EXPECT_EQ(inSandbox(Policy::Network, [] {
+    sockaddr_in to{};
+    to.sin_family = AF_INET;
+    to.sin_port = htons(1);
+    to.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    return ::connect(::socket(AF_INET, SOCK_STREAM, 0), reinterpret_cast<sockaddr*>(&to),
+                     sizeof to) == 0 || errno == ECONNREFUSED;
+  }), Allowed);
+  EXPECT_EQ(inSandbox(Policy::Network, [] { return canOpen("/etc/hosts", O_RDONLY); }), Allowed);
+  EXPECT_EQ(inSandbox(Policy::Network, [] {
+    return ::dlopen("libnss_dns.so.2", RTLD_NOW) != nullptr;
+  }), Allowed);
+  EXPECT_EQ(inSandbox(Policy::Network, [] {
+    bool ran = false;
+    std::thread([&] { ran = true; }).join();
+    return ran;
+  }), Allowed);
+}
+
+TEST(network_has_no_user_files) {
+  char path[] = "/tmp/twb-sandbox-XXXXXX";
+  const int fd = ::mkstemp(path);
+  EXPECT(fd >= 0);
+  ::close(fd);
+  const std::string file = path;
+  EXPECT_EQ(inSandbox(Policy::Network, [&] { return canOpen(file, O_RDONLY); }), Denied);
+  EXPECT_EQ(inSandbox(Policy::Network, [&] { return canOpen(file, O_WRONLY); }), Denied);
+  EXPECT_EQ(inSandbox(Policy::Network, [&] { return canOpen(file + "2", O_CREAT | O_WRONLY); }), Denied);
+  EXPECT_EQ(inSandbox(Policy::Network, [&] { return ::unlink(file.c_str()) == 0; }), Denied);
+  EXPECT_EQ(inSandbox(Policy::Network, [&] { return ::chmod(file.c_str(), 0777) == 0; }), Denied);
+  EXPECT_EQ(inSandbox(Policy::Network, [] { return canOpen("/usr/bin/env", O_RDONLY); }), Denied);
+  EXPECT_EQ(inSandbox(Policy::Network, [] { return canOpen("/proc/self/environ", O_RDONLY); }), Denied);
+  // Unless named by the caller, and then only for reading.
+  const auto withFile = [&](int flags) {
+    const pid_t pid = ::fork();
+    if (pid == 0) {
+      sandbox::enter(Policy::Network, {file});
+      ::_exit(canOpen(file, flags) ? Allowed : Denied);
+    }
+    int status = 0;
+    ::waitpid(pid, &status, 0);
+    return WEXITSTATUS(status);
+  };
+  EXPECT_EQ(withFile(O_RDONLY), Allowed);
+  EXPECT_EQ(withFile(O_WRONLY), Denied);
+  ::unlink(path);
+}
+
+TEST(network_cannot_start_or_reach_processes) {
+  EXPECT_EQ(inSandbox(Policy::Network, canExec), Denied);
+  EXPECT_EQ(inSandbox(Policy::Network, [] { return ::fork() >= 0; }), Denied);
+  EXPECT_EQ(inSandbox(Policy::Network, [] { return ::vfork() >= 0; }), Denied);
+  EXPECT_EQ(inSandbox(Policy::Network, [] { return ::kill(::getppid(), 0) == 0; }), Denied);
+  EXPECT_EQ(inSandbox(Policy::Network, [] {
+    return ::ptrace(PTRACE_ATTACH, ::getppid(), nullptr, nullptr) == 0;
+  }), Denied);
+  EXPECT_EQ(inSandbox(Policy::Network, [] { return ::unshare(CLONE_NEWUSER) == 0; }), Denied);
+  EXPECT_EQ(inSandbox(Policy::Network, [] { std::abort(); return false; }), -SIGABRT);
+}
+
+TEST(network_has_no_other_sockets_or_new_code) {
+  EXPECT_EQ(inSandbox(Policy::Network, [] { return canSocket(AF_PACKET, SOCK_RAW) || errno != EAFNOSUPPORT; }), Denied);
+  EXPECT_EQ(inSandbox(Policy::Network, [] { return canSocket(AF_VSOCK, SOCK_STREAM) || errno != EAFNOSUPPORT; }), Denied);
+  EXPECT_EQ(inSandbox(Policy::Network, [] {
+    return ::listen(::socket(AF_INET, SOCK_STREAM, 0), 1) == 0;
+  }), Denied);
+  EXPECT_EQ(inSandbox(Policy::Network, canMapExecutable), Denied);
+  EXPECT_EQ(inSandbox(Policy::Network, [] {
+    void* p = ::mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    return ::mprotect(p, 4096, PROT_READ | PROT_EXEC) == 0;
+  }), Denied);
+  EXPECT_EQ(inSandbox(Policy::Network, [] {
+    char c = 'x';
+    return ::ioctl(STDIN_FILENO, TIOCSTI, &c) == 0 || errno != EPERM;
+  }), Denied);
 }
 
 namespace {

@@ -1,0 +1,87 @@
+#include "network/service.h"
+
+#include <algorithm>
+#include <utility>
+
+#include "base/log.h"
+#include "network/client.h"
+
+namespace twb::network {
+
+class Service::Navigation final : public Loader::Delegate {
+ public:
+  Navigation(Service& service, ipc::NavigationId id, url::Url url)
+      : service_(service),
+        id_(id),
+        loader_(std::make_unique<Loader>(service.loop_, service.transport_, LoadKind::Navigation,
+                                         std::move(url), std::nullopt, this)) {}
+
+  bool isReady() const { return ready_; }
+  std::unique_ptr<Loader> takeLoader() { return std::move(loader_); }
+
+ private:
+  void onResponse(const Response& r) override {
+    ready_ = true;
+    service_.browser_.send(ipc::NavigationReady{id_, r.url, r.status, r.mimeType});
+  }
+  void onBody(std::span<const uint8_t>) override { TWB_CHECK(false) << "not released"; }
+  void onEnd(const std::string& error, const std::string& detail) override {
+    service_.browser_.send(ipc::NavigationFailed{id_, loader_->url().href(), error, detail});
+    service_.navigations_.erase(id_);  // destroys this
+  }
+
+  Service& service_;
+  const ipc::NavigationId id_;
+  std::unique_ptr<Loader> loader_;
+  bool ready_ = false;
+};
+
+Service::Service(EventLoop& loop, net::Transport& transport, UniqueFd browser,
+                 std::function<void()> onBrowserGone)
+    : loop_(loop),
+      transport_(transport),
+      browser_(
+          loop, std::move(browser),
+          [this](ipc::BrowserToNetwork m) {
+            std::visit([this](auto&& message) { on(std::move(message)); }, std::move(m));
+          },
+          [gone = std::move(onBrowserGone)](std::string_view) { gone(); }) {}
+
+Service::~Service() = default;
+
+void Service::on(ipc::AddClient m) {
+  const ipc::ClientId id = m.client;
+  clients_.insert_or_assign(
+      id, std::make_unique<Client>(loop_, transport_, std::move(m.channel), [this, id](bool misbehaved) {
+        if (misbehaved) browser_.send(ipc::ClientMisbehaved{id});
+        clients_.erase(id);
+      }));
+}
+
+void Service::on(ipc::Navigate m) {
+  auto url = m.url.size() <= kMaxUrlLength ? url::Url::parse(m.url) : std::nullopt;
+  if (!url || !url->isHttp() || url->href().size() > kMaxUrlLength) {
+    m.url.resize(std::min(m.url.size(), kMaxUrlLength));
+    return browser_.send(ipc::NavigationFailed{m.navigation, std::move(m.url), "invalid URL", ""});
+  }
+  navigations_.insert_or_assign(m.navigation,
+                                std::make_unique<Navigation>(*this, m.navigation, std::move(*url)));
+}
+
+void Service::on(ipc::Deliver m) {
+  auto navigation = navigations_.extract(m.navigation);
+  const auto client = clients_.find(m.client);
+  // The renderer may have died in the meantime. The browser hears of that from
+  // the renderer's process.
+  if (navigation.empty() || client == clients_.end()) return;
+  if (!navigation.mapped()->isReady() || client->second->hasPage()) {
+    TWB_LOG(Error) << "the browser delivered navigation " << m.navigation << " to client "
+                   << m.client << " out of turn";
+    return;
+  }
+  client->second->deliver(navigation.mapped()->takeLoader());
+}
+
+void Service::on(ipc::CancelNavigation m) { navigations_.erase(m.navigation); }
+
+}  // namespace twb::network

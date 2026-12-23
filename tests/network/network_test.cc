@@ -1,0 +1,672 @@
+// Drives the real network process in its sandbox, from the place of the browser
+// and of renderers. Runs under server.py, which provides the TWB_TEST_*
+// variables.
+
+#include <algorithm>
+#include <cstdlib>
+#include <functional>
+#include <map>
+#include <memory>
+#include <optional>
+#include <string>
+
+#include "base/event_loop.h"
+#include "base/log.h"
+#include "ipc/channel.h"
+#include "ipc/network_messages.h"
+#include "sandbox/process.h"
+#include "test.h"
+
+using namespace twb;
+using namespace twb::ipc;
+using namespace std::chrono_literals;
+
+namespace {
+
+std::string env(const char* name) {
+  const char* v = std::getenv(name);
+  TWB_CHECK(v) << name << " is not set; run through server.py";
+  return v;
+}
+std::string http(const std::string& path) { return env("TWB_TEST_HTTP") + path; }
+std::string https(const std::string& path) { return env("TWB_TEST_HTTPS") + path; }
+// The same server under a name that belongs to another site.
+std::string elsewhere(std::string url) {
+  return url.replace(url.find("127.0.0.1"), 9, "localhost");
+}
+
+std::string escape(std::string_view s) {
+  constexpr char kHex[] = "0123456789ABCDEF";
+  std::string out;
+  for (const char c : s) {
+    const auto b = static_cast<uint8_t>(c);
+    out += {'%', kHex[b >> 4], kHex[b & 15]};
+  }
+  return out;
+}
+// A response with this type (none if empty), body and further parameters.
+std::string content(std::string_view type, std::string_view body, const std::string& more = "") {
+  std::string hex = escape(body);
+  std::erase(hex, '%');
+  return "/content?hex=" + hex + (type.empty() ? "" : "&type=" + escape(type)) + more;
+}
+
+bool contains(const std::string& s, std::string_view part) {
+  if (s.find(part) != std::string::npos) return true;
+  std::cerr << "not found: " << part << "\nin: " << s << '\n';
+  return false;
+}
+
+constexpr std::string_view kPng("\x89PNG\r\n\x1a\n\0\0\0\rIHDR", 16);
+
+bool waitFor(EventLoop& loop, const std::function<bool()>& condition,
+             std::chrono::milliseconds limit = 10s) {
+  const auto end = EventLoop::Clock::now() + limit;
+  while (!condition()) {
+    if (EventLoop::Clock::now() > end) return false;
+    loop.addTimer(2ms, [&] { loop.quit(); });
+    loop.run();
+  }
+  return true;
+}
+void pass(EventLoop& loop, std::chrono::milliseconds time) {
+  waitFor(loop, [] { return false; }, time);
+}
+
+struct Renderer {
+  struct Result {
+    std::optional<ResponseStart> start;
+    std::string body;
+    std::optional<std::string> error;  // set at the end
+    size_t messages = 0, largest = 0;
+  };
+
+  Renderer(EventLoop& loop, UniqueFd socket)
+      : channel(
+            loop, std::move(socket),
+            [this](NetworkToRenderer m) {
+              std::visit([this](auto&& message) { on(std::move(message)); }, std::move(m));
+            },
+            [this](std::string_view) { closed = true; }) {}
+
+  void on(ResponseStart m) {
+    Result& r = results[m.fetch];
+    EXPECT(!r.start && !r.error);
+    r.start = std::move(m);
+  }
+  void on(ResponseData m) {
+    Result& r = results[m.fetch];
+    EXPECT(r.start && !r.error && !m.bytes.empty());
+    r.body.append(m.bytes.begin(), m.bytes.end());
+    ++r.messages;
+    r.largest = std::max(r.largest, m.bytes.size());
+    if (acknowledge) channel.send(DataUsed{m.fetch, static_cast<uint32_t>(m.bytes.size())});
+  }
+  void on(ResponseEnd m) {
+    Result& r = results[m.fetch];
+    EXPECT(!r.error);
+    r.error = std::move(m.error);
+  }
+
+  FetchId start(FetchKind kind, const std::string& url) {
+    channel.send(StartFetch{++last, kind, url});
+    return last;
+  }
+
+  Channel<NetworkToRenderer, RendererToNetwork> channel;
+  std::map<FetchId, Result> results;
+  FetchId last = 0;
+  bool acknowledge = true;
+  bool closed = false;
+};
+
+struct Fixture {
+  EventLoop loop;
+  std::unique_ptr<sandbox::Process> process;
+  std::unique_ptr<Channel<NetworkToBrowser, BrowserToNetwork>> channel;
+  std::map<NavigationId, NavigationReady> ready;
+  std::map<NavigationId, NavigationFailed> failed;
+  std::vector<ClientId> misbehaved;
+  std::string exited;
+  ClientId lastClient = 0;
+  NavigationId lastNavigation = 0;
+
+  Fixture() {
+    auto [ours, theirs] = createSocketPair();
+    sandbox::LaunchOptions options;
+    options.path = TWB_NETWORK_PATH;
+    options.args = {"--ca-file", env("TWB_TEST_CA")};
+    process = sandbox::Process::launch(loop, options, std::move(theirs),
+                                       [this](const std::string& how) { exited = how; });
+    TWB_CHECK(process);
+    channel = std::make_unique<Channel<NetworkToBrowser, BrowserToNetwork>>(
+        loop, std::move(ours),
+        [this](NetworkToBrowser m) {
+          std::visit([this](auto&& message) { on(std::move(message)); }, std::move(m));
+        },
+        [](std::string_view) {});
+  }
+  ~Fixture() { EXPECT_EQ(exited, ""); }
+
+  void on(NavigationReady m) { ready[m.navigation] = std::move(m); }
+  void on(NavigationFailed m) { failed[m.navigation] = std::move(m); }
+  void on(ClientMisbehaved m) { misbehaved.push_back(m.client); }
+
+  bool wait(const std::function<bool()>& condition) { return waitFor(loop, condition); }
+
+  NavigationId navigate(const std::string& url) {
+    const NavigationId id = ++lastNavigation;
+    channel->send(Navigate{id, url});
+    EXPECT(wait([&] { return ready.contains(id) || failed.contains(id); }));
+    EXPECT(!(ready.contains(id) && failed.contains(id)));
+    return id;
+  }
+  // Empty if it did not fail.
+  std::string navigationError(const std::string& url) {
+    const NavigationId id = navigate(url);
+    return failed.contains(id) ? failed[id].error : "";
+  }
+  std::string finalUrl(const std::string& url) { return ready[navigate(url)].url; }
+
+  std::unique_ptr<Renderer> addRenderer() {
+    auto [ours, theirs] = createSocketPair();
+    channel->send(AddClient{++lastClient, std::move(theirs)});
+    return std::make_unique<Renderer>(loop, std::move(ours));
+  }
+  // A renderer that has this page.
+  std::unique_ptr<Renderer> open(const std::string& url) {
+    const NavigationId id = navigate(url);
+    EXPECT(ready.contains(id));
+    auto r = addRenderer();
+    channel->send(Deliver{id, lastClient});
+    return r;
+  }
+  const Renderer::Result& finish(Renderer& r, FetchId id) {
+    EXPECT(wait([&] { return r.results[id].error.has_value(); }));
+    return r.results[id];
+  }
+  const Renderer::Result& fetch(Renderer& r, FetchKind kind, const std::string& url) {
+    return finish(r, r.start(kind, url));
+  }
+  std::string body(const std::string& url) { return finish(*open(url), 0).body; }
+  // Waits until this many /endless responses with this key run on the server.
+  bool waitActive(const std::string& key, int count) {
+    for (int i = 0; i < 100; ++i) {
+      if (body(http("/active?key=" + key)) == std::to_string(count)) return true;
+    }
+    return false;
+  }
+};
+
+}  // namespace
+
+// ---- Navigation ----
+
+TEST(page_is_held_until_delivered) {
+  Fixture f;
+  const NavigationId id = f.navigate(https("/content?type=text/html;charset=koi8-r&hex=6869"));
+  EXPECT_EQ(f.ready[id].status, 200);
+  EXPECT_EQ(f.ready[id].mimeType, "text/html");
+  const auto r = f.addRenderer();
+  pass(f.loop, 100ms);
+  EXPECT(r->results.empty());
+  f.channel->send(Deliver{id, f.lastClient});
+  const auto& page = f.finish(*r, 0);
+  EXPECT_EQ(page.body, "hi");
+  EXPECT_EQ(*page.error, "");
+  EXPECT_EQ(page.start->url, f.ready[id].url);
+  EXPECT_EQ(page.start->mimeType, "text/html");
+  EXPECT_EQ(page.start->charset, "koi8-r");
+}
+
+TEST(large_page_arrives_whole) {
+  Fixture f;
+  const NavigationId id = f.navigate(https("/bytes?n=5000000&type=text/html"));
+  pass(f.loop, 200ms);
+  const auto r = f.addRenderer();
+  f.channel->send(Deliver{id, f.lastClient});
+  const auto& page = f.finish(*r, 0);
+  EXPECT_EQ(page.body.size(), 5000000u);
+  EXPECT(page.largest <= 32 * 1024);
+}
+
+TEST(error_pages_are_responses) {
+  Fixture f;
+  const NavigationId id = f.navigate(https(content("text/html", "gone", "&status=404")));
+  EXPECT_EQ(f.ready[id].status, 404);
+  EXPECT_EQ(f.body(https(content("text/html", "oops", "&status=500"))), "oops");
+}
+
+TEST(navigation_errors) {
+  Fixture f;
+  EXPECT_EQ(f.navigationError("no url"), "invalid URL");
+  EXPECT_EQ(f.navigationError("file:///etc/passwd"), "invalid URL");
+  EXPECT_EQ(f.navigationError("https://a/" + std::string(40000, 'a')), "invalid URL");
+  EXPECT_EQ(f.navigationError("http://127.0.0.1:1/"), "connection failed");
+  EXPECT_EQ(f.navigationError("http://name.invalid/"), "name not resolved");
+  EXPECT_EQ(f.navigationError(env("TWB_TEST_UNTRUSTED") + "/hello"), "certificate invalid");
+  EXPECT_EQ(f.navigationError(http("/raw/garbage")), "protocol error");
+  EXPECT_EQ(f.failed[f.lastNavigation].url, http("/raw/garbage"));
+}
+
+TEST(page_that_breaks_off) {
+  Fixture f;
+  const auto r = f.open(http("/truncate?type=text/html"));
+  const auto& page = f.finish(*r, 0);
+  EXPECT_EQ(page.body, "only this");
+  EXPECT_EQ(*page.error, "response truncated");
+}
+
+TEST(navigation_can_be_cancelled) {
+  Fixture f;
+  f.channel->send(Navigate{100, https("/stall?type=text/html")});
+  f.channel->send(CancelNavigation{100});
+  f.channel->send(CancelNavigation{101});
+  const NavigationId id = f.navigate(https("/endless?key=nav&type=text/html"));
+  EXPECT(f.waitActive("nav", 1));
+  f.channel->send(CancelNavigation{id});
+  EXPECT(f.waitActive("nav", 0));
+  EXPECT(!f.ready.contains(100) && !f.failed.contains(100));
+}
+
+TEST(types_of_pages_that_do_not_say) {
+  Fixture f;
+  const auto type = [&](std::string_view body, const std::string& more = "") {
+    return f.ready[f.navigate(https(content("", body, more)))].mimeType;
+  };
+  EXPECT_EQ(type("<!doctype html><p>x"), "text/html");
+  EXPECT_EQ(type("hello"), "text/plain");
+  EXPECT_EQ(type(""), "text/plain");
+  EXPECT_EQ(type(kPng), "image/png");
+  EXPECT_EQ(type("%PDF-1.4"), "application/pdf");
+  EXPECT_EQ(type("<html>" + std::string(2000, ' ')), "text/html");
+  EXPECT_EQ(type("<html>", "&nosniff=1"), "text/plain");
+  // Little data and no end in sight: decides by what there is.
+  EXPECT_EQ(type("<html>", "&stall=1"), "text/html");
+  // What was looked at is not lost.
+  EXPECT_EQ(f.body(https(content("", "<html>hi"))), "<html>hi");
+}
+
+// ---- Redirects ----
+
+TEST(redirects_of_every_kind) {
+  Fixture f;
+  for (const char* status : {"301", "302", "303", "307", "308"}) {
+    EXPECT_EQ(f.finalUrl(https("/redirect-to?url=/hello&status=" + std::string(status))),
+              https("/hello"));
+  }
+  EXPECT_EQ(f.finalUrl(https("/redirect-to?url=" + escape(http("/hello")))), http("/hello"));
+  EXPECT_EQ(f.finalUrl(https("/redirect-to?url=x/../hello")), https("/hello"));
+  // Other codes, or no target, are for the user to see.
+  EXPECT_EQ(f.ready[f.navigate(https("/redirect-to?url=/hello&status=300"))].status, 300);
+  EXPECT_EQ(f.ready[f.navigate(https("/content?status=302"))].status, 302);
+}
+
+TEST(number_of_redirects_is_limited) {
+  Fixture f;
+  EXPECT_EQ(f.finalUrl(https("/redirects?n=20")), https("/hello"));
+  EXPECT_EQ(f.navigationError(https("/redirects?n=21")), "too many redirects");
+  EXPECT_EQ(f.navigationError(https("/loop")), "too many redirects");
+  EXPECT_EQ(f.failed[f.lastNavigation].url, https("/loop"));
+}
+
+TEST(redirects_keep_the_fragment) {
+  Fixture f;
+  EXPECT_EQ(f.finalUrl(https("/redirect-to?url=/hello#a")), https("/hello#a"));
+  EXPECT_EQ(f.finalUrl(https("/redirect-to?url=/hello%23b#a")), https("/hello#b"));
+  EXPECT_EQ(f.finalUrl(https("/redirects?n=3#a")), https("/hello#a"));
+}
+
+TEST(redirects_lead_only_to_http) {
+  Fixture f;
+  for (const char* url : {"file:///etc/passwd", "data:text/html,x", "javascript:x", "ftp://a/",
+                          "http://", "http://a b/"}) {
+    EXPECT_EQ(f.navigationError(https("/redirect-to?url=" + escape(url))), "invalid redirect");
+  }
+}
+
+// ---- Protocol versions and headers ----
+
+TEST(every_http_version_in_the_sandbox) {
+  Fixture f;
+  EXPECT(contains(f.body(http("/echo")), R"("version": "1.1")"));
+  EXPECT(contains(f.body(env("TWB_TEST_TCP_ONLY") + "/echo"), R"("version": "2")"));
+  EXPECT_EQ(f.body(https("/altsvc?last")), "advertised\n");
+  EXPECT(contains(f.body(https("/echo")), R"("version": "3")"));
+}
+
+TEST(navigation_headers) {
+  Fixture f;
+  const std::string echo = f.body(https("/echo"));
+  EXPECT(contains(echo, R"(["accept", "text/html,)"));
+  EXPECT(contains(echo, R"(["accept-language", "en"])"));
+  EXPECT(contains(echo, R"(["upgrade-insecure-requests", "1"])"));
+  EXPECT(contains(echo, R"(["user-agent", "Mozilla/5.0 (X11; Linux x86_64) TWB/0.1"])"));
+  EXPECT(contains(echo, R"(["sec-fetch-mode", "navigate"])"));
+  EXPECT(contains(echo, R"(["sec-fetch-dest", "document"])"));
+  EXPECT(contains(echo, R"(["sec-fetch-site", "cross-site"])"));
+  EXPECT(echo.find("referer") == std::string::npos);
+}
+
+TEST(headers_of_images_and_stylesheets) {
+  Fixture f;
+  std::string page = https("/content?type=text/html");
+  page.insert(page.find("127"), "user:secret@");
+  const auto r = f.open(page + "#part");
+  const auto css = [&](const std::string& url) {
+    return f.fetch(*r, FetchKind::Stylesheet, url).body;
+  };
+  std::string echo = css(https("/echo?type=text/css"));
+  EXPECT(contains(echo, R"(["accept", "text/css,)"));
+  EXPECT(contains(echo, "[\"referer\", \"" + https("/content?type=text/html") + "\"]"));
+  EXPECT(contains(echo, R"(["sec-fetch-site", "same-origin"])"));
+  EXPECT(contains(echo, R"(["sec-fetch-mode", "no-cors"])"));
+  EXPECT(contains(echo, R"(["sec-fetch-dest", "style"])"));
+  EXPECT(echo.find("upgrade-insecure") == std::string::npos);
+
+  // Another port is another origin on the same site.
+  echo = css(env("TWB_TEST_TCP_ONLY") + "/echo?type=text/css");
+  EXPECT(contains(echo, "[\"referer\", \"" + https("/") + "\"]"));
+  EXPECT(contains(echo, R"(["sec-fetch-site", "same-site"])"));
+  echo = css(elsewhere(https("/echo?type=text/css")));
+  EXPECT(contains(echo, "[\"referer\", \"" + https("/") + "\"]"));
+  EXPECT(contains(echo, R"(["sec-fetch-site", "cross-site"])"));
+  // A detour through another site counts.
+  echo = css(elsewhere(https("/redirect-to?url=")) + escape(https("/echo?type=text/css")));
+  EXPECT(contains(echo, R"(["sec-fetch-site", "cross-site"])"));
+
+  echo = f.fetch(*r, FetchKind::Image, https("/echo?type=image/svg%2Bxml")).body;
+  EXPECT(contains(echo, R"(["accept", "image/png,)"));
+  EXPECT(contains(echo, R"(["sec-fetch-dest", "image"])"));
+}
+
+// ---- Rules for images and stylesheets ----
+
+TEST(secure_pages_load_nothing_insecurely) {
+  Fixture f;
+  std::string insecure = https("/echo?type=text/css");
+  insecure.erase(4, 1);
+  const auto r = f.open(https("/hello"));
+  // Only works over TLS, as that is all this port offers.
+  const auto& direct = f.fetch(*r, FetchKind::Stylesheet, insecure);
+  EXPECT_EQ(direct.start.has_value() ? direct.start->url : *direct.error,
+            https("/echo?type=text/css"));
+  const auto& redirected =
+      f.fetch(*r, FetchKind::Stylesheet, https("/redirect-to?url=") + escape(insecure));
+  EXPECT_EQ(*redirected.error, "");
+  // A page that is not secure itself may.
+  const auto plain = f.open(http("/hello"));
+  EXPECT_EQ(*f.fetch(*plain, FetchKind::Stylesheet, http("/echo?type=text/css")).error, "");
+}
+
+TEST(stylesheets_must_say_that_they_are) {
+  Fixture f;
+  const auto r = f.open(https("/hello"));
+  const auto& good = f.fetch(*r, FetchKind::Stylesheet,
+                             elsewhere(https(content("Text/CSS;charset=utf-8", "a{}"))));
+  EXPECT_EQ(good.body, "a{}");
+  EXPECT_EQ(good.start->charset, "utf-8");
+  for (const char* type : {"", "text/html", "text/plain", "application/json"}) {
+    const auto& bad = f.fetch(*r, FetchKind::Stylesheet, https(content(type, "a{}")));
+    EXPECT_EQ(*bad.error, "blocked");
+    EXPECT(!bad.start && bad.body.empty());
+  }
+}
+
+TEST(images_must_not_be_documents) {
+  Fixture f;
+  const auto r = f.open(https("/hello"));
+  const auto load = [&](std::string_view type, std::string_view body) {
+    const auto& result =
+        f.fetch(*r, FetchKind::Image, elsewhere(https(content(type, body))));
+    EXPECT(result.error->empty() ? result.body == body : !result.start && result.body.empty());
+    return result.error->empty() ? result.start->mimeType : *result.error;
+  };
+  EXPECT_EQ(load("image/png", kPng), "image/png");
+  EXPECT_EQ(load("image/jpeg", kPng), "image/png");
+  EXPECT_EQ(load("", kPng), "image/png");
+  EXPECT_EQ(load("application/octet-stream", kPng), "image/png");
+  EXPECT_EQ(load("image/new", std::string_view("\0\1\2\3", 4)), "image/new");
+  EXPECT_EQ(load("image/svg+xml", "<svg xmlns='http://www.w3.org/2000/svg'/>"), "image/svg+xml");
+  EXPECT_EQ(load("image/png", ""), "image/png");
+
+  EXPECT_EQ(load("text/html", "<html>secret"), "blocked");
+  EXPECT_EQ(load("application/json", "{\"secret\":1}"), "blocked");
+  EXPECT_EQ(load("application/ld+json", "{\"secret\":1}"), "blocked");
+  EXPECT_EQ(load("application/xml", "<?xml version='1.0'?><secret/>"), "blocked");
+  EXPECT_EQ(load("text/plain", "secret"), "blocked");
+  EXPECT_EQ(load("text/html", kPng), "blocked");
+  // Neither a wrong nor a missing type gets around it.
+  EXPECT_EQ(load("image/png", "<html>secret"), "blocked");
+  EXPECT_EQ(load("image/png", "{\"secret\":1}"), "blocked");
+  EXPECT_EQ(load("image/png", "secret"), "blocked");
+  EXPECT_EQ(load("", "secret"), "blocked");
+  EXPECT_EQ(load("", std::string_view("\0\1secret", 8)), "blocked");
+  EXPECT_EQ(load("application/octet-stream", std::string(1000, 'x')), "blocked");
+}
+
+TEST(images_and_stylesheets_with_error_status) {
+  Fixture f;
+  const auto r = f.open(https("/hello"));
+  const auto& image =
+      f.fetch(*r, FetchKind::Image, https(content("image/png", kPng, "&status=404")));
+  EXPECT_EQ(image.start->status, 404);
+  EXPECT_EQ(image.body, kPng);
+  const auto& css =
+      f.fetch(*r, FetchKind::Stylesheet, https(content("text/css", "a{}", "&status=500")));
+  EXPECT_EQ(css.start->status, 500);
+  EXPECT_EQ(css.body, "a{}");
+}
+
+TEST(bad_urls_fail_only_that_fetch) {
+  Fixture f;
+  const auto r = f.open(https("/hello"));
+  for (const std::string url : {"", "relative", "file:///etc/passwd", "data:image/png,x",
+                                "http://a b/", "\xff\xfe"}) {
+    EXPECT_EQ(*f.fetch(*r, FetchKind::Image, url).error, "invalid URL");
+  }
+  EXPECT_EQ(*f.fetch(*r, FetchKind::Image, "https://a/" + std::string(50000, 'a')).error,
+            "invalid URL");
+  EXPECT_EQ(*f.fetch(*r, FetchKind::Image, "http://name.invalid/").error, "name not resolved");
+  EXPECT_EQ(*f.fetch(*r, FetchKind::Image, https(content("image/png", kPng))).error, "");
+  EXPECT(f.misbehaved.empty());
+}
+
+// ---- Flow control and cancelling ----
+
+TEST(unused_data_stops_the_flow) {
+  Fixture f;
+  for (const std::string& base : {env("TWB_TEST_HTTP"), env("TWB_TEST_TCP_ONLY")}) {
+    const auto page = f.open(base + "/hello");
+    f.finish(*page, 0);
+    page->acknowledge = false;
+    const FetchId id =
+        page->start(FetchKind::Stylesheet, base + "/bytes?n=10000000&type=text/css");
+    auto& result = page->results[id];
+    EXPECT(f.wait([&] { return result.body.size() > 1024 * 1024; }));
+    pass(f.loop, 200ms);
+    const size_t stopped = result.body.size();
+    EXPECT(stopped < 1500 * 1024);
+    // Above half of the limit it stays paused.
+    page->channel.send(DataUsed{id, 100});
+    pass(f.loop, 100ms);
+    EXPECT_EQ(result.body.size(), stopped);
+    page->acknowledge = true;
+    page->channel.send(DataUsed{id, static_cast<uint32_t>(stopped - 100)});
+    EXPECT_EQ(*f.finish(*page, id).error, "");
+    EXPECT_EQ(result.body.size(), 10000000u);
+    EXPECT(result.largest <= 32 * 1024);
+  }
+}
+
+TEST(small_messages_are_limited_too) {
+  Fixture f;
+  const auto r = f.open(http("/hello"));
+  f.finish(*r, 0);
+  r->acknowledge = false;
+  // Pieces that arrive together are merged, so only a stream without an end is
+  // sure to reach the limit.
+  const FetchId id = r->start(FetchKind::Stylesheet, http("/endless?key=small&type=text/css"));
+  auto& result = r->results[id];
+  EXPECT(f.wait([&] { return result.messages > 96; }));
+  pass(f.loop, 50ms);
+  const auto stopped = result.messages;
+  pass(f.loop, 300ms);
+  EXPECT_EQ(result.messages, stopped);
+  r->acknowledge = true;
+  r->channel.send(DataUsed{id, static_cast<uint32_t>(result.body.size())});
+  EXPECT(f.wait([&] { return result.messages > stopped + 10; }));
+}
+
+TEST(data_may_be_acknowledged_after_the_end) {
+  Fixture f;
+  const auto r = f.open(https("/hello"));
+  r->acknowledge = false;
+  const FetchId id = r->start(FetchKind::Stylesheet, https("/bytes?n=100000&type=text/css"));
+  f.finish(*r, id);
+  r->channel.send(DataUsed{id, 60000});
+  r->channel.send(CancelFetch{id});
+  r->channel.send(DataUsed{id, 40000});
+  r->channel.send(DataUsed{id, 0});
+  EXPECT_EQ(*f.fetch(*r, FetchKind::Stylesheet, https(content("text/css", "x"))).error, "");
+  EXPECT(f.misbehaved.empty());
+}
+
+TEST(fetches_can_be_cancelled) {
+  Fixture f;
+  for (const std::string& base : {env("TWB_TEST_HTTP"), env("TWB_TEST_HTTPS")}) {
+    const auto r = f.open(base + "/endless?key=page&type=text/html");
+    const FetchId id = r->start(FetchKind::Stylesheet, base + "/endless?key=css&type=text/css");
+    EXPECT(f.wait([&] { return r->results[id].body.size() > 1000; }));
+    r->channel.send(CancelFetch{id});
+    EXPECT(f.waitActive("css", 0));
+    pass(f.loop, 50ms);
+    const size_t size = r->results[id].body.size();
+    const size_t pageSize = r->results[0].body.size();
+    pass(f.loop, 200ms);
+    EXPECT_EQ(r->results[id].body.size(), size);
+    EXPECT(!r->results[id].error);
+    EXPECT(r->results[0].body.size() > pageSize);
+    r->channel.send(CancelFetch{0});  // the user pressed stop
+    EXPECT(f.waitActive("page", 0));
+    // Fetches go on working.
+    EXPECT_EQ(*f.fetch(*r, FetchKind::Stylesheet, base + content("text/css", "x")).error, "");
+  }
+  EXPECT(f.misbehaved.empty());
+}
+
+TEST(a_client_that_goes_away_stops_its_fetches) {
+  Fixture f;
+  auto r = f.open(https("/endless?key=a&type=text/html"));
+  r->start(FetchKind::Stylesheet, https("/endless?key=a&type=text/css"));
+  EXPECT(f.waitActive("a", 2));
+  r.reset();
+  EXPECT(f.waitActive("a", 0));
+  EXPECT(f.misbehaved.empty());
+
+  // Gone before it got its page.
+  const NavigationId id = f.navigate(https("/endless?key=b&type=text/html"));
+  f.addRenderer().reset();
+  const ClientId gone = f.lastClient;
+  pass(f.loop, 50ms);
+  f.channel->send(Deliver{id, gone});
+  EXPECT(f.waitActive("b", 0));
+}
+
+TEST(many_fetches_at_once) {
+  Fixture f;
+  const auto r = f.open(https("/hello"));
+  for (int i = 0; i < 150; ++i) {
+    r->start(FetchKind::Stylesheet, https("/bytes?n=50000&type=text/css"));
+    r->start(FetchKind::Image, https(content("image/png", kPng)));
+  }
+  EXPECT(f.wait([&] {
+    return std::count_if(r->results.begin(), r->results.end(),
+                         [](const auto& e) { return e.second.error == ""; }) == 301;
+  }));
+}
+
+TEST(waiting_fetches_can_be_cancelled) {
+  Fixture f;
+  const auto r = f.open(https("/hello"));
+  std::vector<FetchId> ids;
+  for (int i = 0; i < 60; ++i) {
+    ids.push_back(r->start(FetchKind::Stylesheet, https("/endless?key=c&type=text/css")));
+  }
+  // Most wait behind the others, in the network process or in curl.
+  for (const FetchId id : ids) r->channel.send(CancelFetch{id});
+  EXPECT_EQ(f.fetch(*r, FetchKind::Stylesheet, https(content("text/css", "x"))).body, "x");
+  EXPECT(f.waitActive("c", 0));
+}
+
+// ---- Misbehaviour ----
+
+TEST(misbehaving_clients_are_cut_off) {
+  Fixture f;
+  const auto bystander = f.open(https("/hello"));
+  const auto expectCutOff = [&](Renderer& r, const char* what) {
+    const ClientId id = f.lastClient;
+    const bool ok = f.wait([&] { return r.closed && !f.misbehaved.empty(); });
+    if (!ok) std::cerr << what << '\n';
+    EXPECT(ok);
+    EXPECT(f.misbehaved == std::vector<ClientId>{id});
+    f.misbehaved.clear();
+  };
+  const auto css = https(content("text/css", "abc"));
+
+  auto r = f.addRenderer();
+  r->start(FetchKind::Stylesheet, css);
+  expectCutOff(*r, "fetch before Deliver");
+
+  r = f.addRenderer();
+  r->channel.send(DataUsed{0, 0});
+  expectCutOff(*r, "DataUsed before Deliver");
+
+  r = f.open(https("/hello"));
+  r->channel.send(StartFetch{0, FetchKind::Stylesheet, css});
+  expectCutOff(*r, "id 0");
+
+  r = f.open(https("/hello"));
+  f.fetch(*r, FetchKind::Stylesheet, css);
+  r->channel.send(StartFetch{1, FetchKind::Stylesheet, css});
+  expectCutOff(*r, "reused id");
+
+  r = f.open(https("/hello"));
+  r->acknowledge = false;
+  f.fetch(*r, FetchKind::Stylesheet, css);
+  r->channel.send(DataUsed{1, 4});
+  expectCutOff(*r, "too much acknowledged");
+
+  r = f.open(https("/hello"));
+  f.fetch(*r, FetchKind::Stylesheet, css);
+  r->channel.send(DataUsed{1, 1});
+  expectCutOff(*r, "acknowledged twice");
+
+  r = f.open(https("/hello"));
+  r->channel.send(DataUsed{7, 0});
+  expectCutOff(*r, "unknown fetch acknowledged");
+
+  r = f.open(https("/hello"));
+  r->channel.send(CancelFetch{7});
+  expectCutOff(*r, "unknown fetch cancelled");
+
+  // Not a message at all.
+  auto [ours, theirs] = createSocketPair();
+  f.channel->send(AddClient{++f.lastClient, std::move(theirs)});
+  bool closed = false;
+  RawChannel raw(f.loop, std::move(ours), [](auto, auto) { return true; },
+                 [&](std::string_view) { closed = true; });
+  raw.send({9, 9, 9, 9, 9}, {});
+  EXPECT(f.wait([&] { return closed && !f.misbehaved.empty(); }));
+  EXPECT(f.misbehaved == std::vector<ClientId>{f.lastClient});
+
+  EXPECT_EQ(f.fetch(*bystander, FetchKind::Stylesheet, css).body, "abc");
+}
+
+TEST(ends_with_the_browser) {
+  Fixture f;
+  f.channel.reset();
+  EXPECT(f.wait([&] { return !f.exited.empty(); }));
+  EXPECT_EQ(f.exited, "exit status 0");
+  f.exited.clear();
+}

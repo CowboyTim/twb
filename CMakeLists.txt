@@ -22,6 +22,8 @@ add_library(twb_flags INTERFACE)
 target_include_directories(twb_flags INTERFACE src)
 target_compile_options(twb_flags INTERFACE
   -Wall -Wextra -Wpedantic -Wshadow -Wnon-virtual-dtor -Wno-missing-field-initializers $<$<BOOL:${TWB_WERROR}>:-Werror>
+  # GCC 13 finds overflows in std::vector::insert() that are not there.
+  $<$<CXX_COMPILER_ID:GNU>:-Wno-stringop-overflow>
   -fno-exceptions -fstack-protector-strong
   $<$<AND:$<CONFIG:Release,RelWithDebInfo>,$<NOT:$<BOOL:${TWB_SANITIZE}>>>:-U_FORTIFY_SOURCE;-D_FORTIFY_SOURCE=2>)
 # Bounds checks in span, vector and string_view, in every build type.
@@ -53,8 +55,17 @@ foreach(lib curl ngtcp2_crypto_ossl ngtcp2 nghttp3 nghttp2 ssl crypto brotlidec 
 endforeach()
 target_link_libraries(curl INTERFACE Threads::Threads ${CMAKE_DL_LIBS})
 
-add_library(twb_base STATIC src/base/event_loop.cc src/base/log.cc src/base/strings.cc)
+add_library(twb_base STATIC src/base/atom.cc src/base/event_loop.cc src/base/log.cc src/base/strings.cc)
 target_link_libraries(twb_base PUBLIC twb_flags Threads::Threads)
+
+add_library(icu INTERFACE)
+target_include_directories(icu SYSTEM INTERFACE "${TWB_DEPS}/include")
+target_compile_definitions(icu INTERFACE U_STATIC_IMPLEMENTATION)
+target_link_libraries(icu INTERFACE "${TWB_DEPS}/lib/libicui18n.a" "${TWB_DEPS}/lib/libicuuc.a"
+  "${TWB_DEPS}/lib/libicudata.a" Threads::Threads ${CMAKE_DL_LIBS})
+
+add_library(twb_dom STATIC src/dom/dom.cc)
+target_link_libraries(twb_dom PUBLIC twb_base)
 
 add_library(twb_ipc STATIC src/ipc/channel.cc src/ipc/shared_blob.cc)
 target_link_libraries(twb_ipc PUBLIC twb_base)
@@ -74,6 +85,10 @@ target_include_directories(twb_gfx SYSTEM PRIVATE "${TWB_DEPS}/include"
 target_link_libraries(twb_gfx PRIVATE "${TWB_DEPS}/lib/libharfbuzz.a"
   "${TWB_DEPS}/lib/libfreetype.a" "${TWB_DEPS}/lib/libz.a")
 
+add_library(twb_layout STATIC src/layout/block.cc src/layout/box_builder.cc src/layout/inline.cc
+  src/layout/layout.cc src/layout/paint.cc)
+target_link_libraries(twb_layout PUBLIC twb_dom twb_gfx PRIVATE icu)
+
 # Shaders become C initialiser lists.
 set(shaders)
 foreach(shader quad.vert quad.frag)
@@ -90,19 +105,37 @@ add_library(twb_painter STATIC src/gpu/painter.cc ${shaders})
 target_include_directories(twb_painter PRIVATE "${CMAKE_BINARY_DIR}/shaders")
 target_link_libraries(twb_painter PUBLIC twb_gfx Vulkan::Vulkan)
 
-# The browser and its child processes. They must stay in one directory.
-add_executable(twb src/browser/browser.cc src/browser/main.cc)
-target_link_libraries(twb PRIVATE twb_gfx twb_sandbox)
-add_executable(twb-renderer src/renderer/main.cc src/renderer/test_page.cc)
-target_link_libraries(twb-renderer PRIVATE twb_gfx twb_sandbox)
-add_executable(twb-gpu src/gpu/main.cc)
-target_include_directories(twb-gpu SYSTEM PRIVATE "${TWB_DEPS}/include")
-target_link_libraries(twb-gpu PRIVATE twb_compositor twb_painter twb_sandbox
-  "${TWB_DEPS}/lib/libSDL3.a" m)
-add_dependencies(twb twb-gpu twb-renderer)
-
 add_executable(twb-fetch src/tools/fetch.cc)
 target_link_libraries(twb-fetch PRIVATE twb_net)
+
+# Each module has its own CMakeLists.txt in src/, tests/ and, for fuzz targets,
+# a file in fuzz/. Leaving some out allows building others on their own.
+set(TWB_MODULES url html css network decoder CACHE STRING "Modules to build")
+foreach(module ${TWB_MODULES})
+  add_subdirectory(src/${module})
+endforeach()
+set(TWB_ALL_MODULES ON)
+foreach(module url html css network decoder)
+  if(NOT module IN_LIST TWB_MODULES)
+    set(TWB_ALL_MODULES OFF)
+  endif()
+endforeach()
+
+if(TWB_ALL_MODULES)
+  # The browser and its child processes. They must stay in one directory.
+  add_executable(twb src/browser/browser.cc src/browser/main.cc)
+  target_link_libraries(twb PRIVATE twb_font_matcher twb_gfx twb_sandbox twb_url)
+  add_library(twb_page STATIC src/renderer/data_url.cc src/renderer/font_set.cc
+    src/renderer/image_store.cc src/renderer/page.cc)
+  target_link_libraries(twb_page PUBLIC twb_css twb_html twb_layout twb_url)
+  add_executable(twb-renderer src/renderer/main.cc)
+  target_link_libraries(twb-renderer PRIVATE twb_page twb_sandbox)
+  add_executable(twb-gpu src/gpu/main.cc)
+  target_include_directories(twb-gpu SYSTEM PRIVATE "${TWB_DEPS}/include")
+  target_link_libraries(twb-gpu PRIVATE twb_compositor twb_painter twb_sandbox
+    "${TWB_DEPS}/lib/libSDL3.a" m)
+  add_dependencies(twb twb-decoder twb-gpu twb-network twb-renderer)
+endif()
 
 include(CTest)
 if(BUILD_TESTING)

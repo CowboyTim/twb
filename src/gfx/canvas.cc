@@ -36,21 +36,21 @@ std::optional<GlyphCache::Entry> GlyphCache::find(const Font& font, uint32_t gly
 }
 
 void Canvas::drawText(const Font& font, float size, float x, float baseline, Color c,
-                      const ShapedText& t) {
+                      const ShapedText& t, float scale) {
   DrawGlyphs run;
   run.color = c;
   for (const ShapedGlyph& g : t.glyphs) {
     // Horizontal positions keep quarter pixels, for even spacing.
-    const float gx = std::round((x + g.x) * 4) / 4;
+    const float gx = std::round((x + g.x * scale) * 4) / 4;
     const float whole = std::floor(gx);
-    const auto e = glyphs_.find(font, g.id, size, static_cast<unsigned>((gx - whole) * 4));
+    const auto e = glyphs_.find(font, g.id, size * scale, static_cast<unsigned>((gx - whole) * 4));
     if (!e) {
       atlasFull_ = true;
       continue;
     }
     if (e->width == 0) continue;
     run.glyphs.push_back({whole + static_cast<float>(e->left),
-                          std::round(baseline + g.y) + static_cast<float>(e->top), e->x, e->y,
+                          std::round(baseline + g.y * scale) + static_cast<float>(e->top), e->x, e->y,
                           e->width, e->height});
   }
   if (!run.glyphs.empty()) frame_.items.push_back(std::move(run));

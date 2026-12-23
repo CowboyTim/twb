@@ -1,0 +1,132 @@
+#include "css/ua_stylesheet.h"
+
+namespace twb::css {
+namespace {
+
+// dir and hidden attributes are handled with the presentational attributes.
+constexpr std::string_view kRules = R"css(
+area, base, basefont, datalist, head, link, meta, noembed, noframes, param, rp, script, style,
+template, title { display: none; }
+input[type=hidden i] { display: none !important; }
+noscript { display: inline; }
+
+html, body, address, article, aside, blockquote, center, dd, details, dialog, dir, div, dl, dt,
+fieldset, figcaption, figure, footer, form, h1, h2, h3, h4, h5, h6, header, hgroup, hr, legend,
+listing, main, menu, nav, ol, optgroup, option, p, plaintext, pre, search, section, summary, ul,
+xmp, frameset, frame { display: block; }
+
+body { margin: 8px; }
+address, cite, dfn, em, i, var { font-style: italic; }
+b, strong { font-weight: bolder; }
+blockquote, figure { margin: 1em 40px; }
+center { text-align: -webkit-center; }
+dialog:not([open]) { display: none; }
+dialog { position: absolute; inset-inline: 0; margin: auto; border: solid; padding: 1em;
+  background-color: canvas; color: canvastext; }
+
+listing, plaintext, pre, xmp { font-family: monospace; white-space: pre; margin-block: 1em; }
+code, kbd, samp, tt { font-family: monospace; }
+p, dl { margin-block: 1em; }
+big { font-size: larger; }
+small, sub, sup { font-size: smaller; }
+sub { vertical-align: sub; }
+sup { vertical-align: super; }
+mark { background-color: mark; color: marktext; }
+abbr[title], acronym[title] { text-decoration: underline; }
+ins, u { text-decoration: underline; }
+del, s, strike { text-decoration: line-through; }
+nobr { white-space: nowrap; }
+rt { font-size: 50%; }
+q::before { content: open-quote; }
+q::after { content: close-quote; }
+
+:any-link { color: linktext; text-decoration: underline; cursor: pointer; }
+:any-link:active { color: activetext; }
+
+h1 { font-size: 2em; margin-block: 0.67em; font-weight: bold; }
+h2 { font-size: 1.5em; margin-block: 0.83em; font-weight: bold; }
+h3 { font-size: 1.17em; margin-block: 1em; font-weight: bold; }
+h4 { font-size: 1em; margin-block: 1.33em; font-weight: bold; }
+h5 { font-size: 0.83em; margin-block: 1.67em; font-weight: bold; }
+h6 { font-size: 0.67em; margin-block: 2.33em; font-weight: bold; }
+
+dd { margin-inline-start: 40px; }
+dir, menu, ol, ul { margin-block: 1em; padding-inline-start: 40px; }
+:is(dir, menu, ol, ul, dl) :is(dir, menu, ol, ul, dl) { margin-block: 0; }
+li { display: list-item; text-align: match-parent; }
+dir, menu, ul { list-style-type: disc; }
+ol { list-style-type: decimal; }
+:is(dir, menu, ol, ul) :is(dir, menu, ul) { list-style-type: circle; }
+:is(dir, menu, ol, ul) :is(dir, menu, ol, ul) :is(dir, menu, ul) { list-style-type: square; }
+
+table { display: table; box-sizing: border-box; text-indent: initial; }
+caption { display: table-caption; text-align: -webkit-center; }
+colgroup { display: table-column-group; }
+colgroup[hidden] { visibility: collapse; }
+col { display: table-column; }
+thead { display: table-header-group; vertical-align: middle; }
+tbody { display: table-row-group; vertical-align: middle; }
+tfoot { display: table-footer-group; vertical-align: middle; }
+tr { display: table-row; vertical-align: inherit; }
+table > tr { vertical-align: middle; }
+td, th { display: table-cell; vertical-align: inherit; padding: 1px; }
+th { font-weight: bold; text-align: -twb-center-unless-set; }
+
+hr { color: gray; border: 1px inset; margin-block: 0.5em; margin-inline: auto; overflow: hidden; }
+fieldset { margin-inline: 2px; border: 2px groove threedface; padding: 0.35em 0.75em 0.625em; }
+legend { padding-inline: 2px; }
+iframe { border: 2px inset; }
+optgroup { font-weight: bold; }
+option { padding-inline: 2px; white-space: nowrap; }
+optgroup > option { font-weight: normal; padding-inline-start: 1em; }
+summary { display: list-item; list-style: inside; }
+details:not([open]) > :not(summary) { display: none; }
+audio:not([controls]) { display: none; }
+marquee { display: inline-block; text-align: initial; }
+
+input, select, button, textarea, meter, progress { display: inline-block; }
+input, select, button, textarea { margin: 0; font: 13.3333px sans-serif; letter-spacing: initial;
+  word-spacing: initial; text-transform: initial; text-indent: initial; text-align: initial;
+  color: fieldtext; background-color: field; border: 1px solid buttonborder; padding: 1px 2px;
+  cursor: text; white-space: normal; }
+input { overflow: clip; white-space: pre; }
+textarea { font-family: monospace; white-space: pre-wrap; padding: 2px; overflow: auto; }
+select { box-sizing: border-box; border-radius: 3px; cursor: default; white-space: pre; }
+select:not([multiple], [size]) > * { display: none; }
+select:not([multiple], [size]) > option:first-of-type { display: block; }
+select:not([multiple], [size]):has(> option[selected]) > option { display: none; }
+select:not([multiple], [size]) > option[selected] { display: block; }
+button, input:is([type=button i], [type=submit i], [type=reset i], [type=color i]) {
+  box-sizing: border-box; padding: 1px 6px; border-radius: 3px; text-align: center;
+  color: buttontext; background-color: buttonface; cursor: default; }
+input:is([type=checkbox i], [type=radio i]) { box-sizing: border-box; width: 13px; height: 13px;
+  margin: 3px 3px 3px 4px; padding: 0; cursor: default; }
+input[type=radio i] { border-radius: 50%; margin: 3px 3px 0 5px; }
+input[type=file i], input[type=image i], input[type=range i] { border: none; padding: 0;
+  background-color: transparent; cursor: default; }
+input[type=image i] { cursor: pointer; }
+:is(input, select, button, textarea):disabled { color: graytext; cursor: default; }
+meter, progress { box-sizing: border-box; height: 1em; width: 10em; vertical-align: -0.2em;
+  background-color: buttonface; border: 1px solid buttonborder; }
+)css";
+
+constexpr std::string_view kQuirksRules = R"css(
+table { font-weight: initial; font-style: initial; font-size: initial; line-height: initial;
+  white-space: initial; text-align: initial; }
+form { margin-block-end: 1em; }
+input:not([type=image i]) { box-sizing: border-box; }
+)css";
+
+}  // namespace
+
+const Stylesheet::Rules& builtInRules() {
+  static const auto* rules = new std::shared_ptr(parseBuiltIn(kRules));
+  return **rules;
+}
+
+const Stylesheet::Rules& builtInQuirksRules() {
+  static const auto* rules = new std::shared_ptr(parseBuiltIn(kQuirksRules));
+  return **rules;
+}
+
+}  // namespace twb::css

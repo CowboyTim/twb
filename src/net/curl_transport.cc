@@ -254,6 +254,8 @@ class CurlTransport final : public Transport {
     CURL* e = t.easy.get();
     const Request& r = t.request;
     setopt(e, CURLOPT_URL, r.url.c_str());
+    // Callers have normalised the URL already, by the rules of the web.
+    setopt(e, CURLOPT_PATH_AS_IS, 1L);
     setopt(e, CURLOPT_PROTOCOLS_STR, "http,https");
     setopt(e, CURLOPT_FOLLOWLOCATION, 0L);
     setopt(e, CURLOPT_NOSIGNAL, 1L);

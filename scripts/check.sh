@@ -3,7 +3,7 @@
 set -eu
 cd "$(dirname "$0")/.."
 
-[ $# -gt 0 ] || set -- debug clang asan fuzz
+[ $# -gt 0 ] || set -- debug release clang asan fuzz
 logs=$(mktemp -d)
 trap 'rm -rf "$logs"' EXIT
 jobs=$(($(nproc) / $# + 1))

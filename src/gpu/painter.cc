@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstddef>
 #include <cstdlib>
 #include <cstring>
@@ -71,7 +72,12 @@ class VulkanPainter final : public Painter {
     t.bytesPerPixel = format == TextureFormat::Rgba ? 4 : 1;
     t.image = makeImage(width, height,
                         format == TextureFormat::Rgba ? VK_FORMAT_R8G8B8A8_UNORM : VK_FORMAT_R8_UNORM,
-                        VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+                        VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                            VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+                        // Smaller copies, so that photos look smooth when scaled down.
+                        format == TextureFormat::Rgba ? std::bit_width(std::max(width, height)) : 1);
+    t.width = width;
+    t.height = height;
 
     VkDescriptorSetAllocateInfo alloc{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
     alloc.descriptorPool = descriptorPool_;
@@ -115,6 +121,7 @@ class VulkanPainter final : public Painter {
       copy.imageExtent = {width, height, 1};
       vkCmdCopyBufferToImage(cmd, staging_.buffer, t.image.image,
                              VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+      scaleDown(cmd, t);
       barrier(cmd, t.image.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
               VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     });
@@ -218,18 +225,21 @@ class VulkanPainter final : public Painter {
   }
 
  private:
-  static constexpr VkImageSubresourceRange kWhole{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+  static constexpr VkImageSubresourceRange kWhole{VK_IMAGE_ASPECT_COLOR_BIT, 0,
+                                                  VK_REMAINING_MIP_LEVELS, 0, 1};
   static constexpr VkImageSubresourceLayers kLayer{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
 
   struct Image {
     VkImage image = VK_NULL_HANDLE;
     VkDeviceMemory memory = VK_NULL_HANDLE;
     VkImageView view = VK_NULL_HANDLE;
+    uint32_t levels = 1;
   };
   struct Texture {
     Image image;
     VkDescriptorSet set = VK_NULL_HANDLE;
     uint32_t bytesPerPixel = 4;
+    uint32_t width = 0, height = 0;
   };
   struct Buffer {
     VkBuffer buffer = VK_NULL_HANDLE;
@@ -365,6 +375,8 @@ class VulkanPainter final : public Painter {
     sampler.magFilter = sampler.minFilter = VK_FILTER_LINEAR;
     sampler.addressModeU = sampler.addressModeV = sampler.addressModeW =
         VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    sampler.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
+    sampler.maxLod = VK_LOD_CLAMP_NONE;
     VK_CHECK(vkCreateSampler(device_, &sampler, nullptr, &sampler_));
 
     VkDescriptorSetLayoutBinding binding{};
@@ -409,13 +421,14 @@ class VulkanPainter final : public Painter {
     stages[0].pName = stages[1].pName = "main";
 
     const VkVertexInputBindingDescription stride{0, sizeof(Quad), VK_VERTEX_INPUT_RATE_INSTANCE};
-    const std::array<VkVertexInputAttributeDescription, 6> attributes{{
+    const std::array<VkVertexInputAttributeDescription, 7> attributes{{
         {0, 0, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(Quad, rect)},
         {1, 0, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(Quad, uv)},
         {2, 0, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(Quad, clip)},
         {3, 0, VK_FORMAT_R8G8B8A8_UNORM, offsetof(Quad, color)},
         {4, 0, VK_FORMAT_R32_SFLOAT, offsetof(Quad, radius)},
         {5, 0, VK_FORMAT_R32_UINT, offsetof(Quad, kind)},
+        {6, 0, VK_FORMAT_R32_SFLOAT, offsetof(Quad, thickness)},
     }};
     VkPipelineVertexInputStateCreateInfo vertex{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
     vertex.vertexBindingDescriptionCount = 1;
@@ -483,13 +496,15 @@ class VulkanPainter final : public Painter {
     return VK_NULL_HANDLE;
   }
 
-  Image makeImage(uint32_t width, uint32_t height, VkFormat format, VkImageUsageFlags usage) {
+  Image makeImage(uint32_t width, uint32_t height, VkFormat format, VkImageUsageFlags usage,
+                  uint32_t levels = 1) {
     Image out;
     VkImageCreateInfo info{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
     info.imageType = VK_IMAGE_TYPE_2D;
     info.format = format;
     info.extent = {width, height, 1};
-    info.mipLevels = info.arrayLayers = 1;
+    info.mipLevels = levels;
+    info.arrayLayers = 1;
     info.samples = VK_SAMPLE_COUNT_1_BIT;
     info.usage = usage;
     VK_CHECK(vkCreateImage(device_, &info, nullptr, &out.image));
@@ -503,6 +518,7 @@ class VulkanPainter final : public Painter {
     view.format = format;
     view.subresourceRange = kWhole;
     VK_CHECK(vkCreateImageView(device_, &view, nullptr, &out.view));
+    out.levels = levels;
     return out;
   }
 
@@ -566,8 +582,30 @@ class VulkanPainter final : public Painter {
     VK_CHECK(vkQueueWaitIdle(queue_));
   }
 
+  // Fills every level but the first. All are in the layout for being written to.
+  static void scaleDown(VkCommandBuffer cmd, const Texture& t) {
+    const auto size = [](uint32_t full, uint32_t level) {
+      return static_cast<int32_t>(std::max(1u, full >> level));
+    };
+    for (uint32_t level = 1; level < t.image.levels; ++level) {
+      const VkImageSubresourceRange from{VK_IMAGE_ASPECT_COLOR_BIT, level - 1, 1, 0, 1};
+      barrier(cmd, t.image.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+              VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, from);
+      VkImageBlit blit{};
+      blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, level - 1, 0, 1};
+      blit.srcOffsets[1] = {size(t.width, level - 1), size(t.height, level - 1), 1};
+      blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, level, 0, 1};
+      blit.dstOffsets[1] = {size(t.width, level), size(t.height, level), 1};
+      vkCmdBlitImage(cmd, t.image.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, t.image.image,
+                     VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_LINEAR);
+      barrier(cmd, t.image.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+              VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, from);
+    }
+  }
+
   // A full barrier. There are only a handful per frame.
-  static void barrier(VkCommandBuffer cmd, VkImage image, VkImageLayout from, VkImageLayout to) {
+  static void barrier(VkCommandBuffer cmd, VkImage image, VkImageLayout from, VkImageLayout to,
+                      const VkImageSubresourceRange& range = kWhole) {
     VkImageMemoryBarrier2 b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
     b.srcStageMask = b.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
     b.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT;
@@ -576,7 +614,7 @@ class VulkanPainter final : public Painter {
     b.newLayout = to;
     b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     b.image = image;
-    b.subresourceRange = kWhole;
+    b.subresourceRange = range;
     VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
     dep.imageMemoryBarrierCount = 1;
     dep.pImageMemoryBarriers = &b;

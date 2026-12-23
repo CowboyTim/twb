@@ -1,0 +1,1 @@
+<!DOCTYPE html><style>p{margin:1em;float:left;border:2px dashed red}a:hover{color:#00f}</style><p>one two <a href=#x>three</a><div id=x>four</div><img src=a.png width=30%>

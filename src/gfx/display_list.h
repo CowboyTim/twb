@@ -23,13 +23,18 @@ struct FillRect {
   Rect rect;
   float radius = 0;  // of the corners
   Color color;
-  template <typename V> void visit(V& v) { v(rect, radius, color); }
+  float thickness = 0;  // above 0: only a border of this width along the inside
+  template <typename V> void visit(V& v) { v(rect, radius, color, thickness); }
 };
 
 struct DrawImage {
   Rect rect;
   ImageId image = 0;
-  template <typename V> void visit(V& v) { v(rect, image); }
+  uint8_t opacity = 255;
+  float radius = 0;  // of the corners
+  // If not empty, the image is this large and repeats to fill `rect`.
+  Rect tile;
+  template <typename V> void visit(V& v) { v(rect, image, opacity, radius, tile); }
 };
 
 // A glyph copied from the surface's atlas, pixel for pixel.
