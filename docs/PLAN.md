@@ -219,7 +219,7 @@ in CI, and a fuzz target required with every parser and IPC interface.
 
 ## 8. Milestones
 
-Each one ends with something that runs. M3 and M4 can proceed in parallel.
+M0 is done. Each one ends with something that runs. M3 and M4 can proceed in parallel.
 
 | | Deliverable | Done when |
 |---|---|---|

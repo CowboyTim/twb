@@ -1,0 +1,106 @@
+# Builds the pinned third-party libraries as static archives into .deps/prefix.
+#
+#   cmake -S third_party -B .deps/build -G Ninja && cmake --build .deps/build
+#
+# To update one, change its version and SHA-256 here. Take the hash from the
+# upstream release page where one is published.
+cmake_minimum_required(VERSION 3.28)
+project(twb_deps C CXX)
+include(ExternalProject)
+include(ProcessorCount)
+
+ProcessorCount(NPROC)
+set(TWB_DEPS_JOBS ${NPROC} CACHE STRING "Parallel jobs within one dependency")
+set(PREFIX "${CMAKE_SOURCE_DIR}/../.deps/prefix" CACHE PATH "Install prefix")
+get_filename_component(PREFIX "${PREFIX}" ABSOLUTE)
+
+set(HARDEN "-O2 -g1 -fPIC -fstack-protector-strong -D_FORTIFY_SOURCE=2")
+set(COMMON_ARGS
+  -DCMAKE_INSTALL_PREFIX=${PREFIX}
+  -DCMAKE_PREFIX_PATH=${PREFIX}
+  -DCMAKE_INSTALL_LIBDIR=lib
+  -DCMAKE_BUILD_TYPE=Release
+  "-DCMAKE_C_FLAGS=${HARDEN}"
+  -DCMAKE_POSITION_INDEPENDENT_CODE=ON
+  -DBUILD_SHARED_LIBS=OFF
+  -DBUILD_TESTING=OFF)
+
+function(dep name)
+  cmake_parse_arguments(D "" "URL;SHA256;SUBDIR" "ARGS;DEPENDS" ${ARGN})
+  ExternalProject_Add(${name}
+    URL ${D_URL}
+    URL_HASH SHA256=${D_SHA256}
+    DOWNLOAD_DIR ${CMAKE_SOURCE_DIR}/../.deps/download
+    DOWNLOAD_EXTRACT_TIMESTAMP ON
+    SOURCE_SUBDIR "${D_SUBDIR}"
+    CMAKE_ARGS ${COMMON_ARGS} ${D_ARGS}
+    BUILD_COMMAND ${CMAKE_COMMAND} --build . -j ${TWB_DEPS_JOBS}
+    DEPENDS ${D_DEPENDS}
+    LOG_CONFIGURE ON LOG_BUILD ON LOG_INSTALL ON LOG_OUTPUT_ON_FAILURE ON)
+endfunction()
+
+dep(zlib
+  URL https://github.com/madler/zlib/releases/download/v1.3.2/zlib-1.3.2.tar.xz
+  SHA256 d7a0654783a4da529d1bb793b7ad9c3318020af77667bcae35f95d0e42a792f3
+  ARGS -DZLIB_BUILD_SHARED=OFF -DZLIB_BUILD_TESTING=OFF)
+
+# Upstream publishes no checksum for this archive.
+dep(brotli
+  URL https://github.com/google/brotli/archive/refs/tags/v1.2.0.tar.gz
+  SHA256 816c96e8e8f193b40151dad7e8ff37b1221d019dbcb9c35cd3fadbfe6477dfec
+  ARGS -DBROTLI_DISABLE_TESTS=ON -DBROTLI_BUILD_TOOLS=OFF)
+
+dep(zstd
+  URL https://github.com/facebook/zstd/releases/download/v1.5.7/zstd-1.5.7.tar.gz
+  SHA256 eb33e51f49a15e023950cd7825ca74a4a2b43db8354825ac24fc1b7ee09e6fa3
+  SUBDIR build/cmake
+  ARGS -DZSTD_BUILD_PROGRAMS=OFF -DZSTD_BUILD_SHARED=OFF -DZSTD_BUILD_TESTS=OFF)
+
+# 3.5 is the long-term support branch, and the first with a QUIC TLS API.
+ExternalProject_Add(openssl
+  URL https://github.com/openssl/openssl/releases/download/openssl-3.5.10/openssl-3.5.10.tar.gz
+  URL_HASH SHA256=809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03
+  DOWNLOAD_DIR ${CMAKE_SOURCE_DIR}/../.deps/download
+  DOWNLOAD_EXTRACT_TIMESTAMP ON
+  CONFIGURE_COMMAND <SOURCE_DIR>/Configure --prefix=${PREFIX} --libdir=lib
+    --openssldir=/etc/ssl no-shared no-apps no-docs no-tests no-engine
+    no-legacy no-ssl3 no-tls1 no-tls1_1 no-dtls no-comp no-module
+  BUILD_COMMAND make -j${TWB_DEPS_JOBS} build_libs
+  INSTALL_COMMAND make install_dev
+  LOG_CONFIGURE ON LOG_BUILD ON LOG_INSTALL ON LOG_OUTPUT_ON_FAILURE ON)
+
+dep(nghttp2
+  URL https://github.com/nghttp2/nghttp2/releases/download/v1.72.0/nghttp2-1.72.0.tar.xz
+  SHA256 19c0d906518f5bdd83d15a682380c5feada51af719ba80060d0d8b770ee7ef6e
+  ARGS -DENABLE_LIB_ONLY=ON -DBUILD_STATIC_LIBS=ON -DENABLE_DOC=OFF)
+
+dep(nghttp3
+  URL https://github.com/ngtcp2/nghttp3/releases/download/v1.20.0/nghttp3-1.20.0.tar.xz
+  SHA256 f1a1e398cf4351e9f9949165cb8e5051888762e1c69dc0b0d47deb348d1d7864
+  ARGS -DENABLE_LIB_ONLY=ON -DENABLE_SHARED_LIB=OFF -DENABLE_STATIC_LIB=ON)
+
+dep(ngtcp2
+  URL https://github.com/ngtcp2/ngtcp2/releases/download/v1.27.0/ngtcp2-1.27.0.tar.xz
+  SHA256 47a45831928b84f6829834326820b25ecc5728a4971dd1b0cbd7dd4aed99c4d7
+  DEPENDS openssl nghttp3
+  ARGS -DENABLE_LIB_ONLY=ON -DENABLE_SHARED_LIB=OFF -DENABLE_STATIC_LIB=ON
+    -DENABLE_OPENSSL=ON -DOPENSSL_ROOT_DIR=${PREFIX} -DOPENSSL_USE_STATIC_LIBS=ON)
+
+dep(curl
+  URL https://github.com/curl/curl/releases/download/curl-8_24_0/curl-8.24.0.tar.xz
+  SHA256 fc2186817a3966cc99567da5d7284bcd5ed0538d654a634f666ebeeeebe4b174
+  DEPENDS zlib brotli zstd openssl nghttp2 nghttp3 ngtcp2
+  ARGS -DBUILD_CURL_EXE=OFF -DBUILD_STATIC_LIBS=ON -DBUILD_LIBCURL_DOCS=OFF
+    -DBUILD_MISC_DOCS=OFF -DENABLE_CURL_MANUAL=OFF -DHTTP_ONLY=ON
+    -DCURL_DISABLE_WEBSOCKETS=OFF
+    -DCURL_USE_OPENSSL=ON -DOPENSSL_ROOT_DIR=${PREFIX} -DOPENSSL_USE_STATIC_LIBS=ON
+    -DUSE_NGHTTP2=ON -DUSE_NGTCP2=ON
+    -DCURL_ZLIB=ON -DCURL_BROTLI=ON -DCURL_ZSTD=ON
+    -DCURL_USE_LIBPSL=OFF -DCURL_USE_LIBSSH2=OFF -DUSE_LIBIDN2=OFF
+    -DCURL_DISABLE_NETRC=ON
+    -DCURL_CA_BUNDLE=none -DCURL_CA_PATH=none)
+
+ExternalProject_Add_Step(curl check_features
+  COMMAND ${CMAKE_COMMAND} -DCURL_CONFIG=${PREFIX}/bin/curl-config
+    -P ${CMAKE_SOURCE_DIR}/check_curl.cmake
+  DEPENDEES install)

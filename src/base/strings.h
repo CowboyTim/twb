@@ -1,0 +1,24 @@
+#pragma once
+
+#include <string>
+#include <string_view>
+
+namespace twb {
+
+constexpr char asciiLower(char c) { return c >= 'A' && c <= 'Z' ? static_cast<char>(c + 32) : c; }
+constexpr bool isAsciiDigit(char c) { return c >= '0' && c <= '9'; }
+constexpr bool isAsciiAlnum(char c) {
+  const char l = asciiLower(c);
+  return isAsciiDigit(c) || (l >= 'a' && l <= 'z');
+}
+
+std::string toAsciiLower(std::string_view s);
+bool equalsIgnoreAsciiCase(std::string_view a, std::string_view b);
+
+// Strips spaces and tabs, the optional whitespace of HTTP headers.
+std::string_view trimHttpSpace(std::string_view s);
+
+// RFC 9110 token: a method or header field name.
+bool isHttpToken(std::string_view s);
+
+}  // namespace twb
