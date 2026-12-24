@@ -74,7 +74,9 @@ Loader::Loader(Session& session, LoadRequest request, Delegate* delegate)
       method_(std::move(request.method)),
       extraHeaders_(std::move(request.headers)),
       body_(std::move(request.body)),
-      withCredentials_(request.withCredentials),
+      mode_(request.mode),
+      credentials_(request.credentials),
+      referrerPolicy_(request.referrerPolicy),
       redirectMode_(request.redirect),
       delegate_(delegate) {
   TWB_CHECK(url_.isHttp() && (kind_ == LoadKind::Navigation || page_));
@@ -88,33 +90,85 @@ Loader::~Loader() {
 }
 
 void Loader::send() {
-  if (isSameOriginOnly() && url_.origin() != page_->origin()) {
+  const auto failLater = [this](const char* why) {
     // The delegate expects nothing yet if this is the first request.
-    session_.loop.post([this, alive = std::weak_ptr<int>(alive_)] {
-      if (!alive.expired()) fail("blocked", "another origin");
+    session_.loop.post([this, why, alive = std::weak_ptr<int>(alive_)] {
+      if (!alive.expired()) fail("blocked", why);
     });
-    return;
-  }
+  };
   // Images and stylesheets of secure pages are never fetched insecurely.
   const bool isMixed = kind_ != LoadKind::Navigation && page_->scheme() == "https";
   if (url_.scheme() == "http" && (isMixed || session_.hsts.mustUpgrade(url_))) url_ = upgradeToHttps(url_);
   if (page_ && url_.origin() != page_->origin()) {
-    distance_ = std::max(distance_, url_.site() == page_->site() ? Distance::SameSite
-                                                                 : Distance::CrossSite);
+    if (mode_ == ipc::RequestMode::SameOrigin) return failLater("another origin");
+    distance_ = std::max(distance_, url_.site() == page_->site() ? Relation::SameSite : Relation::CrossSite);
   }
+  if (kind_ == LoadKind::Fetch && mode_ == ipc::RequestMode::NoCors) {
+    // Nothing that a form could not do as well.
+    if (!isSafelistedMethod(method_)) return failLater("a method that needs CORS");
+    if (redirectMode_ != ipc::RedirectMode::Follow && distance_ != Relation::SameOrigin) return failLater("another origin");
+    std::erase_if(extraHeaders_, [](const net::Header& h) {
+      return !isSafelistedHeader(h) || equalsIgnoreAsciiCase(h.name, "range");
+    });
+  }
+  if (isCors()) {
+    const std::vector<std::string> headers = unsafeHeaderNames(extraHeaders_);
+    if (!isSafelistedMethod(method_) || !headers.empty()) {
+      const Permission* known = session_.permissions.find(permissionKey(), currentTime());
+      if (!known || known->problemWith(method_, headers)) return sendPreflight(headers);
+    }
+  }
+  sendRequest();
+}
+
+std::string Loader::permissionKey() const {
+  return page_->site() + '\n' + origin() + '\n' + url_.href(false) + (withCredentials() ? "\n+" : "\n-");
+}
+
+void Loader::sendPreflight(const std::vector<std::string>& names) {
+  phase_ = Phase::Preflight;
+  net::Request request;
+  request.url = url_.href(false);
+  request.method = "OPTIONS";
+  request.headers = {{"Accept", "*/*"}, {"Access-Control-Request-Method", method_}};
+  if (!names.empty()) {
+    std::string list;
+    for (const std::string& n : names) list += (list.empty() ? "" : ",") + n;
+    request.headers.push_back({"Access-Control-Request-Headers", std::move(list)});
+  }
+  request.headers.push_back({"Origin", origin()});
+  addContext(request.headers);
+  request_ = session_.http.start(std::move(request), page_->site(), ipc::CacheMode::NoStore, this);
+}
+
+void Loader::onPermission(const net::ResponseHead& head) {
+  session_.http.cancel(std::exchange(request_, 0));
+  if (const auto problem = corsProblem(head, origin(), withCredentials())) return fail("blocked", *problem);
+  if (head.status < 200 || head.status > 299) return fail("blocked", "the server did not agree to the request");
+  Permission p = Permission::from(head, withCredentials(), currentTime());
+  if (const auto problem = p.problemWith(method_, unsafeHeaderNames(extraHeaders_))) return fail("blocked", *problem);
+  session_.permissions.store(permissionKey(), std::move(p));
+  phase_ = Phase::Head;
+  sendRequest();
+}
+
+void Loader::sendRequest() {
   net::Request request;
   request.url = url_.href(false);
   request.method = method_;
   request.headers = requestHeaders();
   request.body = body_;
-  // Every site has a cache of its own.
   auto mode = cacheMode_;
   for (const net::Header& h : extraHeaders_) {
     // The answer is only right for someone who asked like this.
     const std::string n = toAsciiLower(h.name);
     if (n == "range" || n.starts_with("if-") || n == "authorization") mode = ipc::CacheMode::NoStore;
   }
-  request_ = session_.http.start(std::move(request), cookieContext().topSite, mode, this);
+  // Every site has a cache of its own. In there, what one origin was allowed to
+  // read is apart, as many servers mention this only when they are asked.
+  std::string partition = cookieContext().topSite;
+  if (isCors()) partition += "\ncors " + origin() + (withCredentials() ? " +" : " -");
+  request_ = session_.http.start(std::move(request), partition, mode, this);
 }
 
 CookieContext Loader::cookieContext() const {
@@ -128,14 +182,13 @@ CookieContext Loader::cookieContext() const {
 
 void Loader::takeCookies(const net::ResponseHead& head) {
   for (const net::Header& h : head.headers) {
-    if (withCredentials_ && equalsIgnoreAsciiCase(h.name, "Set-Cookie")) session_.cookies.set(url_, h.value, cookieContext());
+    if (withCredentials() && equalsIgnoreAsciiCase(h.name, "Set-Cookie")) session_.cookies.set(url_, h.value, cookieContext());
   }
   if (const std::string* sts = head.find("Strict-Transport-Security")) session_.hsts.update(url_, *sts);
 }
 
 std::vector<net::Header> Loader::requestHeaders() const {
   std::vector<net::Header> headers;
-  const bool isNavigation = kind_ == LoadKind::Navigation;
   switch (kind_) {
     case LoadKind::Navigation:
       headers = {{"Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"},
@@ -158,26 +211,39 @@ std::vector<net::Header> Loader::requestHeaders() const {
   if (headers.empty() && !setsItself("Accept")) headers.push_back({"Accept", "*/*"});
   if (!setsItself("Accept-Language")) headers.push_back({"Accept-Language", "en"});
   headers.insert(headers.end(), extraHeaders_.begin(), extraHeaders_.end());
-  if (method_ != "GET" && method_ != "HEAD") {
-    headers.push_back({"Origin", page_ && page_->isHttp() && !isTainted_ ? page_->origin() : "null"});
+  if (isCors()) {
+    headers.push_back({"Origin", origin()});
+  } else if (method_ != "GET" && method_ != "HEAD") {
+    // Not more than the policy allows to say.
+    const bool isHidden = !page_ || (page_->isHttp() && url::referrerFor(*page_, url_, referrerPolicy_).empty());
+    headers.push_back({"Origin", isHidden ? "null" : origin()});
   }
-  if (page_) {
-    if (std::string value = url::referrerFor(*page_, url_); !value.empty()) {
-      headers.push_back({"Referer", std::move(value)});
-    }
-  }
-  if (withCredentials_) {
+  if (withCredentials()) {
     if (std::string value = session_.cookies.header(url_, cookieContext()); !value.empty()) {
       headers.push_back({"Cookie", std::move(value)});
     }
   }
+  addContext(headers);
+  return headers;
+}
+
+void Loader::addContext(std::vector<net::Header>& headers) const {
+  const bool isNavigation = kind_ == LoadKind::Navigation;
+  if (page_) {
+    if (std::string value = url::referrerFor(*page_, url_, referrerPolicy_); !value.empty()) {
+      headers.push_back({"Referer", std::move(value)});
+    }
+  }
   if (isTrustworthy(url_)) {
     const char* site = !page_                               ? "none"
-                       : distance_ == Distance::SameOrigin ? "same-origin"
-                       : distance_ == Distance::SameSite   ? "same-site"
+                       : distance_ == Relation::SameOrigin ? "same-origin"
+                       : distance_ == Relation::SameSite   ? "same-site"
                                                            : "cross-site";
     headers.push_back({"Sec-Fetch-Site", site});
-    headers.push_back({"Sec-Fetch-Mode", isNavigation ? "navigate" : isSameOriginOnly() ? "cors" : "no-cors"});
+    headers.push_back({"Sec-Fetch-Mode", isNavigation                              ? "navigate"
+                                          : mode_ == ipc::RequestMode::Cors       ? "cors"
+                                          : mode_ == ipc::RequestMode::SameOrigin ? "same-origin"
+                                                                                  : "no-cors"});
     const char* destination = "empty";
     switch (kind_) {
       case LoadKind::Navigation: destination = "document"; break;
@@ -189,7 +255,6 @@ std::vector<net::Header> Loader::requestHeaders() const {
     }
     headers.push_back({"Sec-Fetch-Dest", destination});
   }
-  return headers;
 }
 
 void Loader::followRedirect(int status, std::string_view location) {
@@ -212,6 +277,10 @@ void Loader::followRedirect(int status, std::string_view location) {
     TWB_CHECK(target);
   }
   if (target->href().size() > kMaxUrlLength) return fail("invalid redirect", "the URL is too long");
+  const bool isSameOrigin = target->origin() == url_.origin();
+  if (mode_ == ipc::RequestMode::Cors && (isCors() || !isSameOrigin) && (!target->username().empty() || !target->password().empty())) {
+    return fail("blocked", "a redirect to a URL with a user name");
+  }
   session_.http.cancel(request_);
   // Browsers have always asked with a GET after these, whatever the first was.
   if ((status == 303 && method_ != "GET" && method_ != "HEAD") ||
@@ -220,13 +289,25 @@ void Loader::followRedirect(int status, std::string_view location) {
     body_.clear();
     std::erase_if(extraHeaders_, [](const net::Header& h) { return toAsciiLower(h.name).starts_with("content-"); });
   }
-  isTainted_ |= page_ && url_.origin() != page_->origin() && target->origin() != url_.origin();
+  if (!isSameOrigin) {
+    isTainted_ |= page_ && url_.origin() != page_->origin();
+    std::erase_if(extraHeaders_, [](const net::Header& h) { return equalsIgnoreAsciiCase(h.name, "authorization"); });
+  }
   url_ = std::move(*target);
   send();
 }
 
 void Loader::onHead(const net::ResponseHead& head) {
+  if (phase_ == Phase::Preflight) return onPermission(head);
   takeCookies(head);
+  if (isCors()) {
+    if (const auto problem = corsProblem(head, origin(), withCredentials())) return fail("blocked", *problem);
+  } else if (kind_ != LoadKind::Navigation && !isForOthers(head, distance_)) {
+    return fail("blocked", "the server allows it only for its own pages");
+  }
+  if (const auto policy = joinedHeader(head, "Referrer-Policy"); policy && isRedirect(head.status)) {
+    referrerPolicy_ = url::referrerPolicyFromHeader(*policy).value_or(referrerPolicy_);
+  }
   if (const std::string* location = head.find("Location"); location && isRedirect(head.status)) {
     return followRedirect(head.status, *location);
   }
@@ -237,16 +318,29 @@ void Loader::onHead(const net::ResponseHead& head) {
                .charset = std::move(type.charset),
                .statusText = head.reason.substr(0, kMaxStatusText),
                .isRedirected = redirects_ > 0,
-               .isOpaque = distance_ != Distance::SameOrigin};
-  if (isSameOriginOnly()) {
+               .isOpaque = mode_ == ipc::RequestMode::NoCors && distance_ != Relation::SameOrigin,
+               .isCors = isCors()};
+  if (kind_ == LoadKind::Fetch && response_.isOpaque) {
+    // The page could not do anything with it, so its process does not get it.
+    response_ = {.isOpaque = true};
+    session_.http.cancel(std::exchange(request_, 0));
+    const std::weak_ptr<int> alive = alive_;
+    delegate_->onResponse(response_);
+    if (!alive.expired()) delegate_->onEnd("", "");
+    return;
+  }
+  if (isForScripts()) {
     size_t size = 0;
+    const ExposedHeaders exposed(head, withCredentials());
     for (const net::Header& h : head.headers) {
       if (equalsIgnoreAsciiCase(h.name, "Set-Cookie") || equalsIgnoreAsciiCase(h.name, "Set-Cookie2")) continue;
+      if (response_.isCors && !exposed.contains(h.name)) continue;
       size += h.name.size() + h.value.size() + 8;
       if (size > kMaxHeaderBytes) break;
       response_.headers.push_back(h);
     }
   }
+  if (kind_ == LoadKind::Navigation && !takePolicies(head)) return fail("bad response", "the headers are too long");
   const std::string* options = head.find("X-Content-Type-Options");
   noSniff_ = options && equalsIgnoreAsciiCase(trimHttpSpace(*options), "nosniff");
 
@@ -271,6 +365,18 @@ void Loader::onHead(const net::ResponseHead& head) {
       phase_ = Phase::Sniffing;
       return;
   }
+}
+
+// The renderer needs those that restrict the page. It must not go without one.
+bool Loader::takePolicies(const net::ResponseHead& head) {
+  size_t size = 0;
+  for (const char* name : {"Content-Security-Policy", "Content-Security-Policy-Report-Only", "Referrer-Policy", "X-Frame-Options"}) {
+    if (auto value = joinedHeader(head, name)) {
+      size += value->size();
+      response_.headers.push_back({name, std::move(*value)});
+    }
+  }
+  return size <= kMaxHeaderBytes;
 }
 
 void Loader::onData(std::span<const uint8_t> data) {

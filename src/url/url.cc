@@ -797,16 +797,54 @@ std::string Url::site() const {
   return scheme_ + "://" + (domain.empty() ? host() : domain);
 }
 
-std::string referrerFor(const Url& page, const Url& target) {
-  if (!page.isHttp()) return "";
-  if (page.scheme() == "https" && target.scheme() == "http") return "";
-  const std::string origin = page.origin();
-  if (origin == target.origin()) {
-    // Without user name, password and fragment.
-    std::string full = origin + page.path() + (page.query() ? "?" + *page.query() : "");
-    if (full.size() <= 4096) return full;
+std::optional<ReferrerPolicy> referrerPolicyFrom(std::string_view word) {
+  constexpr std::pair<std::string_view, ReferrerPolicy> kNames[] = {
+      {"no-referrer", ReferrerPolicy::NoReferrer},
+      {"no-referrer-when-downgrade", ReferrerPolicy::NoReferrerWhenDowngrade},
+      {"same-origin", ReferrerPolicy::SameOrigin},
+      {"origin", ReferrerPolicy::Origin},
+      {"strict-origin", ReferrerPolicy::StrictOrigin},
+      {"origin-when-cross-origin", ReferrerPolicy::OriginWhenCrossOrigin},
+      {"strict-origin-when-cross-origin", ReferrerPolicy::StrictOriginWhenCrossOrigin},
+      {"unsafe-url", ReferrerPolicy::UnsafeUrl}};
+  for (const auto& [name, policy] : kNames) {
+    if (equalsIgnoreAsciiCase(name, word)) return policy;
   }
-  return origin + "/";
+  return std::nullopt;
+}
+
+std::optional<ReferrerPolicy> referrerPolicyFromHeader(std::string_view value) {
+  std::optional<ReferrerPolicy> out;
+  while (!value.empty()) {
+    const size_t end = std::min(value.find(','), value.size());
+    if (const auto p = referrerPolicyFrom(trimHttpSpace(value.substr(0, end)))) out = p;
+    value.remove_prefix(std::min(end + 1, value.size()));
+  }
+  return out;
+}
+
+std::string referrerFor(const Url& page, const Url& target, ReferrerPolicy policy) {
+  if (!page.isHttp()) return "";
+  const std::string origin = page.origin();
+  // Without user name, password and fragment.
+  const auto full = [&] {
+    std::string text = origin + page.path() + (page.query() ? "?" + *page.query() : "");
+    return text.size() <= 4096 ? text : origin + "/";
+  };
+  const bool isSame = origin == target.origin();
+  const bool isDowngrade = page.scheme() == "https" && target.scheme() == "http";
+  switch (policy) {
+    case ReferrerPolicy::NoReferrer: return "";
+    case ReferrerPolicy::NoReferrerWhenDowngrade: return isDowngrade ? "" : full();
+    case ReferrerPolicy::SameOrigin: return isSame ? full() : "";
+    case ReferrerPolicy::Origin: return origin + "/";
+    case ReferrerPolicy::StrictOrigin: return isDowngrade ? "" : origin + "/";
+    case ReferrerPolicy::OriginWhenCrossOrigin: return isSame ? full() : origin + "/";
+    case ReferrerPolicy::UnsafeUrl: return full();
+    case ReferrerPolicy::Default:
+    case ReferrerPolicy::StrictOriginWhenCrossOrigin: break;
+  }
+  return isDowngrade ? "" : isSame ? full() : origin + "/";
 }
 
 }  // namespace twb::url

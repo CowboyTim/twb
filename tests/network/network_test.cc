@@ -854,7 +854,7 @@ SharedBlob blob(std::string_view s) { return SharedBlob::create({reinterpret_cas
 
 StartFetch request(const std::string& url, const std::string& method = "GET", std::vector<HttpHeader> headers = {},
                    std::optional<std::string_view> body = {}) {
-  StartFetch m{.kind = FetchKind::Fetch, .url = url, .method = method, .headers = std::move(headers)};
+  StartFetch m{.kind = FetchKind::Fetch, .url = url, .mode = RequestMode::Cors, .credentials = Credentials::SameOrigin, .method = method, .headers = std::move(headers)};
   if (body) m.body.push_back(blob(*body));
   return m;
 }
@@ -892,20 +892,197 @@ TEST(scripts_see_headers_but_no_cookies) {
   EXPECT(!has("set-cookie"));
   EXPECT(contains(f.finish(*r, r->start(request(https("/echo")))).body, "c=2"));
   StartFetch without = request(https("/echo"));
-  without.withCredentials = false;
+  without.credentials = Credentials::Omit;
   EXPECT(f.finish(*r, r->start(std::move(without))).body.find("c=2") == std::string::npos);
   // An image has none, as only scripts could read them.
   EXPECT(f.fetch(*r, FetchKind::Stylesheet, https("/content?type=text/css")).start->headers.empty());
 }
 
-TEST(scripts_only_fetch_from_their_own_origin) {
+TEST(other_origins_have_to_agree) {
   Fixture f;
   const auto r = f.open(https("/hello"));
-  for (const FetchKind kind : {FetchKind::Fetch, FetchKind::Module}) {
-    EXPECT_EQ(*f.fetch(*r, kind, elsewhere(https("/hello"))).error, "blocked");
-    EXPECT_EQ(*f.fetch(*r, kind, https("/redirect-to?url=") + escape(elsewhere(https("/hello")))).error, "blocked");
-    EXPECT_EQ(f.fetch(*r, kind, https("/hello")).body, "hello\n");
-  }
+  const auto error = [&](StartFetch m) { return *f.finish(*r, r->start(std::move(m))).error; };
+  const std::string own = https("");
+  EXPECT_EQ(error(request(elsewhere(https("/hello")))), "blocked");
+  EXPECT_EQ(error(request(https("/redirect-to?url=") + escape(elsewhere(https("/hello"))))), "blocked");
+  EXPECT_EQ(*f.fetch(*r, FetchKind::Module, elsewhere(https("/hello"))).error, "blocked");
+  StartFetch same = request(elsewhere(https("/cors")));
+  same.mode = RequestMode::SameOrigin;
+  EXPECT_EQ(error(std::move(same)), "blocked");
+  EXPECT_EQ(error(request(elsewhere(https("/cors?origin=https://other.test")))), "blocked");
+
+  const auto& got = f.finish(*r, r->start(request(elsewhere(https("/cors?expose-headers=X-Secret")))));
+  EXPECT_EQ(*got.error, "");
+  EXPECT(got.start->isCors && !got.start->isOpaque);
+  EXPECT(contains(got.body, "[\"origin\", \"" + own + "\"]"));
+  EXPECT(contains(got.body, R"(["sec-fetch-mode", "cors"])"));
+  const auto has = [](const Renderer::Result& result, std::string_view name) {
+    return std::any_of(result.start->headers.begin(), result.start->headers.end(), [&](const HttpHeader& h) { return h.name == name; });
+  };
+  EXPECT(has(got, "x-secret") && has(got, "content-type"));
+  const auto& hidden = f.finish(*r, r->start(request(elsewhere(https("/cors?origin=*")))));
+  EXPECT(hidden.start && !has(hidden, "x-secret") && has(hidden, "content-type"));
+  // Its own origin needs no permission, and sees everything.
+  const auto& mine = f.finish(*r, r->start(request(https("/cors?origin=https://other.test"))));
+  EXPECT(mine.start && !mine.start->isCors && has(mine, "x-secret"));
+}
+
+TEST(cookies_for_other_origins) {
+  Fixture f;
+  f.channel->send(SetCookiePolicy{true});
+  f.body(elsewhere(https(withHeaders("set-cookie: c=2; SameSite=None; Secure"))));
+  const auto r = f.open(https("/hello"));
+  const auto load = [&](const std::string& query, Credentials credentials) {
+    StartFetch m = request(elsewhere(https("/cors" + query)));
+    m.credentials = credentials;
+    const auto& got = f.finish(*r, r->start(std::move(m)));
+    return got.error->empty() ? got.body.find("c=2") != std::string::npos ? "cookie" : "none" : *got.error;
+  };
+  EXPECT_EQ(load("", Credentials::SameOrigin), "none");
+  EXPECT_EQ(load("", Credentials::Include), "blocked");
+  EXPECT_EQ(load("?origin=*&credentials", Credentials::Include), "blocked");
+  EXPECT_EQ(load("?credentials", Credentials::Include), "cookie");
+  EXPECT_EQ(load("?credentials", Credentials::Omit), "none");
+}
+
+TEST(unusual_requests_are_announced) {
+  Fixture f;
+  const auto r = f.open(https("/hello"));
+  const auto load = [&](const std::string& query, const std::string& method, std::vector<HttpHeader> headers = {},
+                        Credentials credentials = Credentials::SameOrigin) {
+    StartFetch m = request(elsewhere(https("/cors?" + query)), method, std::move(headers));
+    m.credentials = credentials;
+    const auto& got = f.finish(*r, r->start(std::move(m)));
+    if (!got.error->empty()) return *got.error;
+    const size_t at = got.body.find("\"preflights\": ") + 14;
+    return got.body.substr(at, got.body.find('}', at) - at);
+  };
+  // What a form can send is not.
+  EXPECT_EQ(load("key=p1", "POST", {{"Content-Type", "text/plain"}, {"Accept", "a/b"}}), "0");
+  EXPECT_EQ(load("key=p2", "PUT"), "blocked");
+  EXPECT_EQ(load("key=p3&allow-methods=PUT", "PUT"), "1");
+  EXPECT_EQ(load("key=p3&allow-methods=PUT", "PUT"), "1");  // it is remembered
+  EXPECT_EQ(load("key=p4&allow-methods=PUT&max-age=0", "PUT"), "1");
+  EXPECT_EQ(load("key=p4&allow-methods=PUT&max-age=0", "PUT"), "2");
+  EXPECT_EQ(load("key=p5", "GET", {{"X-Mine", "1"}}), "blocked");
+  EXPECT_EQ(load("key=p6&allow-headers=x-mine", "GET", {{"X-Mine", "1"}}), "1");
+  EXPECT_EQ(load("key=p6&allow-headers=x-mine", "GET", {{"X-Other", "1"}}), "blocked");
+  EXPECT_EQ(load("key=p7&allow-headers=content-type", "POST", {{"Content-Type", "application/json"}}), "1");
+  EXPECT_EQ(load("key=p8&allow-headers=*", "GET", {{"X-Mine", "1"}}), "1");
+  EXPECT_EQ(load("key=p9&allow-headers=*", "GET", {{"Authorization", "x"}}), "blocked");
+  EXPECT_EQ(load("key=pa&allow-headers=*&credentials", "GET", {{"X-Mine", "1"}}, Credentials::Include), "blocked");
+  EXPECT_EQ(load("key=pb&allow-methods=PUT&preflight=404", "PUT"), "blocked");
+  EXPECT_EQ(load("key=pc&allow-methods=PUT&preflight=302&url=/hello", "PUT"), "blocked");
+  // The permission does not replace that for the answer.
+  EXPECT_EQ(load("key=pd&allow-methods=PUT&only-preflight", "PUT"), "blocked");
+}
+
+TEST(redirects_across_origins) {
+  Fixture f;
+  const auto r = f.open(https("/hello"));
+  // Every one on the way has to agree. After two others, ours is not named.
+  const std::string third = env("TWB_TEST_TCP_ONLY") + "/cors";
+  const auto& got = f.finish(*r, r->start(request(elsewhere(https("/cors?url=")) + escape(third))));
+  EXPECT_EQ(*got.error, "");
+  EXPECT(contains(got.body, R"(["origin", "null"])"));
+  EXPECT_EQ(*f.finish(*r, r->start(request(elsewhere(https("/redirect-to?url=")) + escape(third)))).error, "blocked");
+  // Back at home, it stays a matter of others.
+  EXPECT_EQ(*f.finish(*r, r->start(request(elsewhere(https("/cors?url=")) + escape(https("/hello"))))).error, "blocked");
+  // A password is for one server only.
+  const auto& moved = f.finish(*r, r->start(request(https("/redirect-to?url=") + escape(elsewhere(https("/cors"))), "GET", {{"Authorization", "x"}})));
+  EXPECT(moved.start && moved.body.find("authorization") == std::string::npos);
+  std::string named = elsewhere(https("/cors"));
+  named.insert(8, "user:secret@");
+  EXPECT_EQ(*f.finish(*r, r->start(request(https("/redirect-to?url=") + escape(named)))).error, "blocked");
+}
+
+TEST(requests_without_cors_learn_nothing) {
+  Fixture f;
+  const auto r = f.open(https("/hello"));
+  const auto load = [&](const std::string& url, const std::string& method = "GET", std::vector<HttpHeader> headers = {}) {
+    StartFetch m = request(url, method, std::move(headers));
+    m.mode = RequestMode::NoCors;
+    return f.finish(*r, r->start(std::move(m)));
+  };
+  const auto got = load(elsewhere(https("/redirect-to?url=/hello")));
+  EXPECT(got.start && got.start->isOpaque);
+  EXPECT_EQ(*got.error, "");
+  EXPECT_EQ(got.start->status, 0);
+  EXPECT(got.body.empty() && got.start->url.empty() && got.start->headers.empty() && got.start->mimeType.empty() && !got.start->isRedirected);
+  EXPECT_EQ(*load(elsewhere(https("/hello")), "PUT").error, "blocked");
+  const auto mine = load(https("/echo"), "POST", {{"X-Mine", "1"}, {"Accept", "a/b"}});
+  EXPECT(contains(mine.body, "a/b"));
+  EXPECT(mine.body.find("x-mine") == std::string::npos);
+}
+
+TEST(images_and_scripts_with_cors) {
+  Fixture f;
+  const auto r = f.open(https("/hello"));
+  const auto load = [&](FetchKind kind, const std::string& url) {
+    return f.finish(*r, r->start(StartFetch{.kind = kind, .url = url, .mode = RequestMode::Cors, .credentials = Credentials::SameOrigin}));
+  };
+  EXPECT_EQ(*load(FetchKind::Image, elsewhere(https(content("image/png", kPng)))).error, "blocked");
+  const auto image = load(FetchKind::Image, elsewhere(https(content("image/png", kPng, "&headers=Access-Control-Allow-Origin:%20*"))));
+  EXPECT(image.start && !image.start->isOpaque);
+  EXPECT_EQ(*load(FetchKind::Script, elsewhere(https(content("text/javascript", "x")))).error, "blocked");
+  EXPECT(!load(FetchKind::Script, elsewhere(https("/cors?type=text/javascript"))).start->isOpaque);
+}
+
+TEST(what_was_read_without_cors_is_kept_apart) {
+  Fixture f;
+  const auto r = f.open(https("/hello"));
+  // The server says nothing of the permission when nobody asks.
+  const std::string url = elsewhere(https("/counted?key=apart&type=text/javascript&control=max-age%3D100"));
+  EXPECT_EQ(f.fetch(*r, FetchKind::Script, url).body, "1");
+  EXPECT_EQ(f.fetch(*r, FetchKind::Script, url).body, "1");
+  StartFetch m{.kind = FetchKind::Script, .url = url, .mode = RequestMode::Cors};
+  EXPECT_EQ(*f.finish(*r, r->start(std::move(m))).error, "blocked");
+}
+
+TEST(servers_may_keep_things_to_themselves) {
+  Fixture f;
+  const auto r = f.open(https("/hello"));
+  const auto load = [&](const std::string& base, const std::string& policy) {
+    return *f.fetch(*r, FetchKind::Image, base + content("image/png", kPng, "&headers=Cross-Origin-Resource-Policy:%20" + policy)).error;
+  };
+  const std::string sameSite = env("TWB_TEST_TCP_ONLY"), other = elsewhere(https(""));
+  EXPECT_EQ(load(https(""), "same-origin"), "");
+  EXPECT_EQ(load(sameSite, "same-origin"), "blocked");
+  EXPECT_EQ(load(sameSite, "same-site"), "");
+  EXPECT_EQ(load(other, "same-site"), "blocked");
+  EXPECT_EQ(load(other, "cross-origin"), "");
+}
+
+TEST(referrer_policies) {
+  Fixture f;
+  const auto r = f.open(https("/hello?q"));
+  const auto referrer = [&](const std::string& url, url::ReferrerPolicy policy) {
+    const std::string echo = f.finish(*r, r->start(StartFetch{.kind = FetchKind::Stylesheet, .url = url, .referrerPolicy = policy})).body;
+    const size_t at = echo.find("[\"referer\", \"");
+    return at == std::string::npos ? "" : echo.substr(at + 13, echo.find('"', at + 13) - at - 13);
+  };
+  const std::string own = https("/echo?type=text/css"), other = elsewhere(own);
+  using enum url::ReferrerPolicy;
+  EXPECT_EQ(referrer(own, NoReferrer), "");
+  EXPECT_EQ(referrer(own, Default), https("/hello?q"));
+  EXPECT_EQ(referrer(other, Default), https("/"));
+  EXPECT_EQ(referrer(own, Origin), https("/"));
+  EXPECT_EQ(referrer(other, SameOrigin), "");
+  EXPECT_EQ(referrer(other, UnsafeUrl), https("/hello?q"));
+  // A form says no more in another header.
+  StartFetch m = request(https("/echo"), "POST");
+  m.mode = RequestMode::NoCors;
+  m.referrerPolicy = NoReferrer;
+  EXPECT(contains(f.finish(*r, r->start(std::move(m))).body, R"(["origin", "null"])"));
+}
+
+TEST(pages_come_with_their_policies) {
+  Fixture f;
+  const auto r = f.open(https(withHeaders("content-security-policy: default-src 'self'|content-security-policy: img-src *|x-other: 1")));
+  const auto& page = f.finish(*r, 0);
+  EXPECT_EQ(page.start->headers.size(), 1u);
+  EXPECT_EQ(page.start->headers[0].name, "Content-Security-Policy");
+  EXPECT_EQ(page.start->headers[0].value, "default-src 'self', img-src *");
 }
 
 TEST(redirects_of_requests_with_a_body) {

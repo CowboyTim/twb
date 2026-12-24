@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 
+#include "base/strings.h"
 #include "renderer/data_url.h"
 
 namespace twb::renderer {
@@ -54,18 +55,6 @@ std::string lower(std::string s) {
   return s;
 }
 
-bool hasWord(const std::string& list, std::string_view word) {
-  const std::string all = lower(list);
-  for (size_t at = 0; at < all.size();) {
-    while (at < all.size() && dom::isHtmlSpace(all[at])) ++at;
-    size_t end = at;
-    while (end < all.size() && !dom::isHtmlSpace(all[end])) ++end;
-    if (std::string_view(all).substr(at, end - at) == word) return true;
-    at = end;
-  }
-  return false;
-}
-
 std::string percentDecoded(const std::string& s) {
   const auto digit = [](char c) {
     return c >= '0' && c <= '9'   ? c - '0'
@@ -92,7 +81,7 @@ Page::Page(PageHost& host, const ipc::Viewport& viewport, PageOptions options)
       options_(std::move(options)),
       viewport_(viewport),
       fonts_(host),
-      images_(host),
+      images_(host, [this](ipc::StartFetch m) { return load(std::move(m)); }),
       styles_(document_, [this](std::string_view u) {
         // For style attributes, whose URLs are relative to the document.
         const auto parsed = url::Url::parse(u, baseUrl_ ? &*baseUrl_ : nullptr);
@@ -104,11 +93,17 @@ Page::Page(PageHost& host, const ipc::Viewport& viewport, PageOptions options)
 Page::~Page() {
   // What scripts hold refers to the document.
   watchedImages_.clear();
+  changedImages_.clear();
   scriptFetches_.clear();
   context_ = nullptr;
 }
 
 // ---- Loading ----
+
+ipc::FetchId Page::load(ipc::StartFetch request) {
+  request.referrerPolicy = effective(request.referrerPolicy);
+  return host_.fetch(std::move(request));
+}
 
 void Page::onResponseStart(const ipc::ResponseStart& m) {
   if (m.fetch != 0) {
@@ -121,7 +116,8 @@ void Page::onResponseStart(const ipc::ResponseStart& m) {
                                   .mimeType = m.mimeType,
                                   .charset = m.charset,
                                   .isRedirected = m.isRedirected,
-                                  .isOpaque = m.isOpaque};
+                                  .isOpaque = m.isOpaque,
+                                  .isCors = m.isCors};
       for (const ipc::HttpHeader& h : m.headers) head.headers.push_back({h.name, h.value});
       handler->onStart(head);
       return afterTask();
@@ -142,6 +138,9 @@ void Page::onResponseStart(const ipc::ResponseStart& m) {
   baseUrl_ = url_;
   document_.url = m.url;
   if (url_) images_.setBaseUrl(*url_);
+  for (const ipc::HttpHeader& h : m.headers) {
+    if (h.name == "Referrer-Policy") referrerPolicy_ = url::referrerPolicyFromHeader(h.value).value_or(referrerPolicy_);
+  }
   if (m.mimeType == "text/html" || m.mimeType == "application/xhtml+xml") {
     kind_ = Kind::Html;
   } else if (m.mimeType.starts_with("image/") && m.mimeType != "image/svg+xml") {
@@ -285,17 +284,22 @@ void Page::finishSheet(LinkedSheet& s) {
   s.bytes = {};
 }
 
-void Page::addSheet(const std::string& address, const std::string& media, int depth,
+void Page::addSheet(const std::string& address, const std::string& media, const SheetTerms& terms, int depth,
                     std::vector<css::AuthorSheet>& out) {
-  auto it = linkedSheets_.find(address);
+  const std::string key = terms.mode == ipc::RequestMode::NoCors ? address : address + (terms.credentials == ipc::Credentials::Include ? " +" : " -");
+  auto it = linkedSheets_.find(key);
   if (it == linkedSheets_.end()) {
     if (linkedSheets_.size() >= kMaxSheets) return;
-    it = linkedSheets_.try_emplace(address).first;
+    it = linkedSheets_.try_emplace(key).first;
     LinkedSheet& s = it->second;
     const auto parsed = url::Url::parse(address);
     if (parsed && parsed->isHttp()) {
       s.isLoading = true;
-      sheetFetches_[host_.fetch(ipc::FetchKind::Stylesheet, address)] = &s;
+      sheetFetches_[load({.kind = ipc::FetchKind::Stylesheet,
+                          .url = address,
+                          .mode = terms.mode,
+                          .credentials = terms.credentials,
+                          .referrerPolicy = terms.referrerPolicy})] = &s;
     } else if (const auto data = parsed ? parseDataUrl(*parsed) : std::nullopt;
                data && data->mimeType == "text/css") {
       s.isCss = true;
@@ -316,8 +320,20 @@ void Page::addImports(const css::Stylesheet& sheet, int depth, std::vector<css::
   if (depth >= kMaxImportDepth) return;
   for (const auto& import : sheet.imports()) {
     if (out.size() >= kMaxSheets) return;
-    addSheet(import.url, import.media, depth + 1, out);
+    addSheet(import.url, import.media, {}, depth + 1, out);
   }
+}
+
+void Page::metaChanged(dom::Element& meta, bool) {
+  if (lower(meta.attributeOrEmpty("name")) != "referrer") return;
+  // Some old pages use other names.
+  const std::string word = lower(meta.attributeOrEmpty("content"));
+  const auto policy = word == "never"                      ? url::ReferrerPolicy::NoReferrer
+                      : word == "always"                   ? url::ReferrerPolicy::UnsafeUrl
+                      : word == "default"                  ? url::ReferrerPolicy::StrictOriginWhenCrossOrigin
+                      : word == "origin-when-crossorigin" ? url::ReferrerPolicy::OriginWhenCrossOrigin
+                                                           : url::referrerPolicyFrom(word).value_or(url::ReferrerPolicy::Default);
+  if (policy != url::ReferrerPolicy::Default) referrerPolicy_ = policy;
 }
 
 // Finds the document's stylesheets, loading those that are new.
@@ -339,6 +355,8 @@ void Page::updateSheets() {
         baseUrl_ = base;
         images_.setBaseUrl(*base);
       }
+    } else if (!context_ && e->isHtml("meta") && metas_.insert(e).second) {
+      metaChanged(*e, true);  // with scripts it is known already
     } else if (e->isHtml("style")) {
       const std::string text = e->textContent();
       InlineSheet& s = inlineSheets_[e];
@@ -359,7 +377,13 @@ void Page::updateSheets() {
         continue;
       }
       const auto address = url::Url::parse(*href, baseUrl_ ? &*baseUrl_ : nullptr);
-      if (address) addSheet(address->href(false), media, 0, sheets);
+      if (!address) continue;
+      SheetTerms terms{.referrerPolicy = url::referrerPolicyFrom(e->attributeOrEmpty("referrerpolicy")).value_or(url::ReferrerPolicy::Default)};
+      if (const std::string* cors = e->attribute("crossorigin")) {
+        terms.mode = ipc::RequestMode::Cors;
+        terms.credentials = lower(*cors) == "use-credentials" ? ipc::Credentials::Include : ipc::Credentials::SameOrigin;
+      }
+      addSheet(address->href(false), media, terms, 0, sheets);
     }
   }
   if (!hasBase && url_) {

@@ -53,4 +53,15 @@ bool isHttpToken(std::string_view s) {
   });
 }
 
+bool hasWord(std::string_view list, std::string_view word) {
+  constexpr std::string_view kSpace = " \t\n\f\r";
+  while (true) {
+    list.remove_prefix(std::min(list.find_first_not_of(kSpace), list.size()));
+    if (list.empty()) return false;
+    const size_t end = std::min(list.find_first_of(kSpace), list.size());
+    if (equalsIgnoreAsciiCase(list.substr(0, end), word)) return true;
+    list.remove_prefix(end);
+  }
+}
+
 }  // namespace twb

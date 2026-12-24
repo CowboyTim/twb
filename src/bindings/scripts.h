@@ -45,11 +45,19 @@ class Scripts {
   void trace(js::Tracer& t);
 
  private:
+  // How a script is to be loaded. A module passes it on to those that it needs.
+  struct Terms {
+    FetchRequest::Mode mode = FetchRequest::Mode::NoCors;
+    FetchRequest::Credentials credentials = FetchRequest::Credentials::Include;
+    url::ReferrerPolicy referrerPolicy = url::ReferrerPolicy::Default;
+  };
+
   struct Script {
     dom::Element* element = nullptr;
     bool isModule = false, isReady = false, hasFailed = false, isExternal = false, isMuted = false;
     std::string url, source, charset;
     uint32_t fetch = 0;
+    Terms terms;
     js::Module* module = nullptr;
     enum class When : uint8_t { Now, Blocking, Deferred, Async, InOrder } when = When::Now;
   };
@@ -60,6 +68,7 @@ class Scripts {
     js::Module* module = nullptr;
     bool isLoading = true, hasFailed = false;
     js::Value error;
+    Terms terms;
     std::vector<std::function<void()>> waiting;
   };
 
@@ -72,7 +81,10 @@ class Scripts {
   void runDeferred();
   void runInOrder();
 
-  Entry& entry(const std::string& url, const std::string& type);
+  static Terms termsOf(const dom::Element& e, bool isModule);
+  Entry& entry(const std::string& url, const std::string& type, const Terms& terms);
+  // Those of the module with this name, which is the URL it was loaded from.
+  Terms termsOfModule(const js::Module* m) const;
   void parseModule(Entry& e, const std::string& url, const std::string& type, const std::string& source);
   // Loads all that the module needs, and calls back after that.
   void loadGraph(js::Module* m, std::function<void(bool ok, js::Value error)> then);
@@ -91,6 +103,7 @@ class Scripts {
   int parserScripts_ = 0;
   dom::Element* current_ = nullptr;
   std::unordered_map<std::string, std::unique_ptr<Entry>> modules_;
+  std::unordered_map<const js::Module*, Terms> terms_;
 };
 
 // Whether the `type` attribute stands for JavaScript.

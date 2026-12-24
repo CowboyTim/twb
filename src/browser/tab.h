@@ -35,6 +35,7 @@ class Tab : public std::enable_shared_from_this<Tab> {
   struct Target {
     std::string url;
     std::string initiator;  // the page whose link this is
+    url::ReferrerPolicy referrerPolicy = url::ReferrerPolicy::Default;
     ipc::CacheMode cacheMode = ipc::CacheMode::Normal;
     bool isTyped = false;
     bool isGuess = false;  // https was not typed, so offer http if it fails

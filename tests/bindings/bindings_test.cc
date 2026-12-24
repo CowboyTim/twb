@@ -164,6 +164,7 @@ class Fake final : public Client {
   }
   ImageState imageState(const dom::Element&) override { return {}; }
   void imageChanged(dom::Element&) override {}
+  void metaChanged(dom::Element&, bool) override {}
   void setFocus(dom::Element* e) override { focus = e; }
   dom::Element* focused() override { return focus; }
   void reportInvalid(dom::Element& e) override { focus = &e; }

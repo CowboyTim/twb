@@ -64,6 +64,7 @@ void Service::on(ipc::Navigate m) {
   LoadRequest request{.kind = LoadKind::Navigation,
                       .url = std::move(*url),
                       .page = url::Url::parse(m.initiator),
+                      .referrerPolicy = m.referrerPolicy,
                       .cacheMode = m.cacheMode};
   if (!m.post.empty()) {
     const auto body = m.post[0].map(ipc::kMaxRequestBody);
@@ -100,6 +101,7 @@ void Service::on(ipc::ClearData m) {
     session_.cookies.clear();
     // Sites could recognise someone by these, too.
     session_.hsts.clear();
+    session_.permissions.clear();
   }
   if (m.cache) session_.cache.clear();
   browser_.send(ipc::DataCleared{});

@@ -1,4 +1,4 @@
-add_library(twb_network STATIC client.cc cookies.cc hsts.cc http.cc http_cache.cc http_date.cc loader.cc mime.cc service.cc)
+add_library(twb_network STATIC client.cc cookies.cc cors.cc hsts.cc http.cc http_cache.cc http_date.cc loader.cc mime.cc service.cc)
 target_link_libraries(twb_network PUBLIC twb_ipc twb_net twb_storage twb_url)
 
 add_executable(twb-network main.cc)

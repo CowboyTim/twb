@@ -140,7 +140,6 @@ class RendererProcess final : public renderer::PageHost {
 
   // ---- For the page ----
 
-  using PageHost::fetch;
   FetchId fetch(StartFetch request) override {
     const FetchId id = request.fetch = nextFetch_++;
     size_t size = request.url.size() + request.method.size();

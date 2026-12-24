@@ -101,6 +101,21 @@ onclick = () => { console.log('busy'); const end = Date.now() + 2500; while (Dat
     "/storm": ("text/html", b"""<script>for (let i = 0; i < 9000; ++i) localStorage['k' + i % 100] = i
 localStorage.last = 'yes'; console.log('done')</script>"""),
     "/zone": ("text/html", b"<script>console.log(new Date().getTimezoneOffset())</script>"),
+    "/cors": ("text/html", b"""<title>CORS</title><meta name=referrer content=no-referrer><script type=module>
+const other = `http://localhost:${location.port}`
+const tell = p => p.then(async r => `${r.type} ${r.status} ${r.headers.get('x-secret')} ${await r.text()}`, e => e.name)
+console.log('allowed', await tell(fetch(other + '/shared')))
+console.log('put', await tell(fetch(other + '/shared', { method: 'PUT', headers: { 'X-Mine': '1' } })))
+console.log('refused', await tell(fetch(other + '/second')))
+console.log('opaque', await tell(fetch(other + '/second', { mode: 'no-cors' })))
+console.log('own', await tell(fetch('/shared')))
+const x = new XMLHttpRequest; x.open('GET', other + '/shared'); x.onload = () => {
+  console.log('xhr', x.status, x.getResponseHeader('x-secret'), x.responseText)
+  for (const [name, cors] of [['plain'], ['cors', '']]) {
+    const i = new Image; if (cors !== undefined) i.crossOrigin = cors
+    i.onload = () => console.log(name, 'loaded'); i.onerror = () => console.log(name, 'failed'); i.src = other + '/picture.png'
+  }
+}; x.send()</script>"""),
     "/full": ("text/html", b"""<script>const big = 'x'.repeat(3 << 20)
 for (const k of ['a', 'b']) try { localStorage[k] = big; console.log(k) } catch (e) { console.log(k, e.name) }</script>"""),
     "/": ("text/html", ARTICLE.encode()),
@@ -125,6 +140,13 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def shared(self):
+        """For everybody, and says who asked."""
+        says = f"{self.command} {self.headers.get('Origin')} {self.headers.get('Referer')}"
+        self.answer(200, {"Content-Type": "text/plain", "X-Secret": "1", "Access-Control-Allow-Origin": "*",
+                          "Access-Control-Allow-Methods": "PUT", "Access-Control-Allow-Headers": "x-mine"}, says.encode())
+    do_OPTIONS = do_PUT = shared
+
     def do_POST(self):
         body = self.rfile.read(int(self.headers["Content-Length"])).decode()
         if self.path == "/echo":
@@ -137,6 +159,8 @@ class Handler(BaseHTTPRequestHandler):
         self.answer(303, {"Location": "/account", "Set-Cookie": f"user={fields['user']}; HttpOnly"})
 
     def do_GET(self):
+        if self.path == "/shared":
+            return self.shared()
         if self.path == "/account":
             cookies = self.headers.get("Cookie", "")
             if "user=" not in cookies:
@@ -419,6 +443,13 @@ class BrowserTest(unittest.TestCase):
             # From two processes, so in any order.
             b.expect_all("console log added tea", r'console log storage things \["milk"\] \["milk","tea"\] /app')
             wait_until(lambda: [t["title"] for t in b.state()["tabs"]] == ["2 things /app"] * 2, "both titles")
+
+    def test_other_origins_decide_who_reads(self):
+        with Browser("--headless", "--javascript", self.url + "/cors") as b:
+            for line in (f"allowed cors 200 null GET {self.url} None", f"put cors 200 null PUT {self.url} None", "refused TypeError",
+                         "opaque opaque 0 null ", "own basic 200 1 GET None None", f"xhr 200 null GET {self.url} None"):
+                b.expect(re.escape("console log " + line))
+            b.expect_all("console log plain loaded", "console log cors failed")
 
     def test_apps_have_a_history(self):
         with Browser("--headless", "--javascript", self.url + "/app") as b:

@@ -41,6 +41,18 @@ ipc::RedirectMode modeOf(FetchRequest::Redirect r) {
                                                : ipc::RedirectMode::Follow;
 }
 
+ipc::RequestMode modeOf(FetchRequest::Mode m) {
+  return m == FetchRequest::Mode::NoCors       ? ipc::RequestMode::NoCors
+         : m == FetchRequest::Mode::SameOrigin ? ipc::RequestMode::SameOrigin
+                                               : ipc::RequestMode::Cors;
+}
+
+ipc::Credentials credentialsOf(FetchRequest::Credentials c) {
+  return c == FetchRequest::Credentials::Omit      ? ipc::Credentials::Omit
+         : c == FetchRequest::Credentials::Include ? ipc::Credentials::Include
+                                                   : ipc::Credentials::SameOrigin;
+}
+
 ipc::SharedBlob blobOf(const std::string& s) {
   return ipc::SharedBlob::create({reinterpret_cast<const uint8_t*>(s.data()), s.size()});
 }
@@ -138,6 +150,7 @@ bool Page::hasPendingSheets() {
 
 void Page::afterTask() {
   if (!context_) return;
+  for (const auto& wrapper : std::exchange(changedImages_, {})) watchImage(*dom::asElement(wrapper->get()->node));
   settleImages();
   fireLoad();
 }
@@ -195,13 +208,15 @@ uint32_t Page::fetch(FetchRequest request, bindings::FetchHandler handler) {
   if (url && url->isHttp() && request.body.size() <= ipc::kMaxRequestBody) {
     ipc::StartFetch m{.kind = kindOf(request.kind),
                       .url = url->href(false),
+                      .mode = modeOf(request.mode),
+                      .credentials = credentialsOf(request.credentials),
+                      .referrerPolicy = request.referrerPolicy,
                       .method = request.method,
-                      .withCredentials = request.withCredentials,
                       .redirect = modeOf(request.redirect),
                       .cacheMode = modeOf(request.cache)};
     for (bindings::HttpHeader& h : request.headers) m.headers.push_back({std::move(h.name), std::move(h.value)});
     if (request.hasBody) m.body.push_back(blobOf(request.body));
-    const ipc::FetchId id = host_.fetch(std::move(m));
+    const ipc::FetchId id = load(std::move(m));
     scriptFetches_.emplace(id, own);
     return id;
   }
@@ -230,7 +245,8 @@ void Page::cancelFetch(uint32_t id) {
 
 void Page::imageChanged(dom::Element& img) {
   watchedImages_.erase(&img);
-  watchImage(img);
+  // Loading starts later, as other attributes that matter may follow this one.
+  changedImages_.push_back(std::make_shared<js::Handle<bindings::NodeWrapper>>(context_->vm(), context_->wrap(img)));
 }
 
 // Starts loading it, also if it is not in the document.
@@ -329,7 +345,7 @@ ipc::LinkTarget Page::targetOf(const std::string& name) {
   return n.empty() || n == "_self" || n == "_parent" || n == "_top" ? ipc::LinkTarget::Current : ipc::LinkTarget::NewTab;
 }
 
-void Page::open(const url::Url& target, ipc::LinkTarget where, bool replace) {
+void Page::open(const url::Url& target, ipc::LinkTarget where, bool replace, url::ReferrerPolicy policy) {
   if (target.scheme() == "javascript") {
     if (!context_ || where != ipc::LinkTarget::Current) return;
     return context_->post([this, href = target.href()] { context_->runUrl(href); });
@@ -340,7 +356,7 @@ void Page::open(const url::Url& target, ipc::LinkTarget where, bool replace) {
   // Only the browser's own pages link to each other.
   const bool isInternal = target.scheme() == "twb" && url_ && url_->scheme() == "twb";
   if (!target.isHttp() && !isInternal) return;
-  host_.followLink({.url = target.href(), .target = where, .replace = replace});
+  host_.followLink({.url = target.href(), .target = where, .replace = replace, .referrerPolicy = effective(policy)});
 }
 
 void Page::moveToFragment(const url::Url& target, bool replace) {
@@ -392,7 +408,7 @@ void Page::submit(dom::Element& form, dom::Element* submitter) {
   if (!target) return;
   if (target->scheme() == "javascript") return open(*target, targetOf(s.target), false);
   if (!target->isHttp()) return;
-  ipc::FollowLink link{.target = targetOf(s.target)};
+  ipc::FollowLink link{.target = targetOf(s.target), .referrerPolicy = effective(url::ReferrerPolicy::Default)};
   if (s.isPost) {
     if (s.body.size() > ipc::kMaxRequestBody) return host_.console("error", "The form is too large to be sent.");
     link.url = target->href();

@@ -291,8 +291,8 @@ introduced leaks of their own.
   subject to CSP and blocked when pasted into the address bar
 - `X-Content-Type-Options`, script MIME checks, `X-Frame-Options`, iframe
   `sandbox`, Referrer-Policy, Subresource Integrity, mixed-content blocking
-- Cross-origin responses withheld from renderers (ORB), so that a compromised
-  renderer cannot read them
+- Cross-origin responses that a page may not read are withheld from its renderer
+  (ORB), so that a compromised renderer cannot read them either
 - The address bar suggests pages from the history and bookmarks only, and sends
   nothing that is typed to a search engine unless the user picks one in the
   settings

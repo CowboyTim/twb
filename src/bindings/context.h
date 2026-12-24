@@ -34,7 +34,9 @@ struct FetchRequest {
   std::vector<HttpHeader> headers;
   std::string body;
   bool hasBody = false;
-  bool withCredentials = true;
+  enum class Mode : uint8_t { NoCors, Cors, SameOrigin } mode = Mode::Cors;
+  enum class Credentials : uint8_t { Omit, SameOrigin, Include } credentials = Credentials::SameOrigin;
+  url::ReferrerPolicy referrerPolicy = url::ReferrerPolicy::Default;  // that of the page
   enum class Redirect : uint8_t { Follow, Error, Manual } redirect = Redirect::Follow;
   enum class Cache : uint8_t { Default, NoStore, Reload, NoCache, ForceCache } cache = Cache::Default;
 };
@@ -46,6 +48,7 @@ struct ResponseHead {
   bool isRedirected = false;
   // Of another origin, which must not learn anything about it.
   bool isOpaque = false;
+  bool isCors = false;  // of another origin, which has allowed this
 };
 struct FetchHandler {
   std::function<void(const ResponseHead&)> onStart;
@@ -114,6 +117,8 @@ class Client {
   virtual ImageState imageState(const dom::Element& img) = 0;
   // An <img>, perhaps not in the document, has another source now.
   virtual void imageChanged(dom::Element& img) = 0;
+  // A <meta> has come into the document, or has another attribute.
+  virtual void metaChanged(dom::Element& meta, bool isNew) = 0;
 
   virtual void setFocus(dom::Element* e) = 0;  // null: none
   virtual dom::Element* focused() = 0;

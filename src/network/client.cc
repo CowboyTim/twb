@@ -73,7 +73,8 @@ class Client::Fetch final : public Loader::Delegate {
                          .charset = r.charset,
                          .statusText = r.statusText,
                          .isRedirected = r.isRedirected,
-                         .isOpaque = r.isOpaque};
+                         .isOpaque = r.isOpaque,
+                         .isCors = r.isCors};
     for (const net::Header& h : r.headers) m.headers.push_back({h.name, h.value});
     client_.channel_.send(std::move(m));
   }
@@ -176,7 +177,12 @@ void Client::startWaiting() {
       channel_.send(ipc::ResponseEnd{m.fetch, "invalid URL"});
       continue;
     }
-    LoadRequest request{.url = std::move(*url), .page = page_, .cacheMode = cacheMode_};
+    LoadRequest request{.url = std::move(*url),
+                        .page = page_,
+                        .mode = m.kind == ipc::FetchKind::Module && m.mode == ipc::RequestMode::NoCors ? ipc::RequestMode::Cors : m.mode,
+                        .credentials = m.credentials,
+                        .referrerPolicy = m.referrerPolicy,
+                        .cacheMode = cacheMode_};
     switch (m.kind) {
       case ipc::FetchKind::Image: request.kind = LoadKind::Image; break;
       case ipc::FetchKind::Stylesheet: request.kind = LoadKind::Stylesheet; break;
@@ -194,7 +200,6 @@ void Client::startWaiting() {
           }
           request.body.assign(body->bytes().begin(), body->bytes().end());
         }
-        request.withCredentials = m.withCredentials;
         request.redirect = m.redirect;
         if (m.cacheMode != ipc::CacheMode::Normal) request.cacheMode = m.cacheMode;
         break;

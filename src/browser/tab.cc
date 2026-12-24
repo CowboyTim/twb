@@ -87,7 +87,7 @@ void Tab::open(Target target) {
     fail(target, {"This address cannot be opened", shown, "", ""});
     return browser_.onEvent("failed " + shown + ": unsupported address");
   }
-  Navigate request{.url = target.url, .initiator = target.initiator, .cacheMode = target.cacheMode};
+  Navigate request{.url = target.url, .initiator = target.initiator, .cacheMode = target.cacheMode, .referrerPolicy = target.referrerPolicy};
   if (const auto post = std::exchange(target.post, nullptr)) {
     request.post.push_back(std::move(post->body));
     request.contentType = std::move(post->contentType);
@@ -289,7 +289,7 @@ void Tab::createPage(Target target, int32_t status, std::optional<std::string> h
                          .javascript = p->hasScripts,
                          .historyLength = p->historyLength,
                          .state = Bytes::of(p->target.state),
-                         .referrer = url && from ? url::referrerFor(*from, *url) : ""});
+                         .referrer = url && from ? url::referrerFor(*from, *url, p->target.referrerPolicy) : ""});
   nextPage_ = std::move(p);
 }
 
@@ -374,6 +374,7 @@ void Tab::on(Page& page, FollowLink m) {
   }
   Target target{.url = parsed->href()};
   if (!page.isInternal()) target.initiator = page.target.url;
+  target.referrerPolicy = m.referrerPolicy;
   if (!m.post.empty()) target.post = std::make_shared<Post>(Post{std::move(m.post[0]), std::move(m.contentType)});
   if (m.target == LinkTarget::Current) {
     if (!mayNavigate(page)) return;

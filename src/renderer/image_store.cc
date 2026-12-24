@@ -1,5 +1,6 @@
 #include "renderer/image_store.h"
 
+#include "base/strings.h"
 #include "renderer/data_url.h"
 
 namespace twb::renderer {
@@ -35,7 +36,14 @@ layout::ImageInfo ImageStore::imageFor(const dom::Element& img) {
   }
   const auto url = source.empty() ? std::nullopt : url::Url::parse(source, base_ ? &*base_ : nullptr);
   if (!url) return {0, 0, 0, true};
-  return load(url->href(false));
+  ipc::StartFetch request{.kind = ipc::FetchKind::Image,
+                          .url = url->href(false),
+                          .referrerPolicy = url::referrerPolicyFrom(img.attributeOrEmpty("referrerpolicy")).value_or(url::ReferrerPolicy::Default)};
+  if (const std::string* cors = img.attribute("crossorigin")) {
+    request.mode = ipc::RequestMode::Cors;
+    request.credentials = equalsIgnoreAsciiCase(*cors, "use-credentials") ? ipc::Credentials::Include : ipc::Credentials::SameOrigin;
+  }
+  return load(std::move(request));
 }
 
 bindings::ImageState ImageStore::stateOf(const dom::Element& img) {
@@ -44,17 +52,22 @@ bindings::ImageState ImageStore::stateOf(const dom::Element& img) {
   return {info.id != 0 || info.failed, info.failed, static_cast<uint32_t>(info.width), static_cast<uint32_t>(info.height)};
 }
 
-layout::ImageInfo ImageStore::backgroundFor(const std::string& url) { return load(url); }
+layout::ImageInfo ImageStore::backgroundFor(const std::string& url) {
+  return load({.kind = ipc::FetchKind::Image, .url = url});
+}
 
-layout::ImageInfo ImageStore::load(const std::string& url) {
-  auto it = images_.find(url);
+layout::ImageInfo ImageStore::load(ipc::StartFetch request) {
+  const std::string key = request.mode == ipc::RequestMode::NoCors             ? request.url
+                          : request.credentials == ipc::Credentials::Include ? request.url + " +"
+                                                                               : request.url + " -";
+  auto it = images_.find(key);
   if (it == images_.end()) {
     if (images_.size() >= kMaxImages) return {0, 0, 0, true};
-    it = images_.try_emplace(url).first;
+    it = images_.try_emplace(key).first;
     Image& added = it->second;
-    const auto parsed = url::Url::parse(url);
+    const auto parsed = url::Url::parse(request.url);
     if (parsed && parsed->isHttp()) {
-      fetching_[host_.fetch(ipc::FetchKind::Image, url)].image = &added;
+      fetching_[fetch_(std::move(request))].image = &added;
     } else if (const auto data = parsed ? parseDataUrl(*parsed) : std::nullopt) {
       decode(added, data->bytes);
     } else {

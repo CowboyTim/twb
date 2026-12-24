@@ -10,6 +10,7 @@
 #include "gfx/display_list.h"
 #include "ipc/channel.h"
 #include "ipc/shared_blob.h"
+#include "url/url.h"
 
 // Every message that crosses a process boundary, by direction.
 
@@ -338,7 +339,8 @@ struct FollowLink {
   bool replace = false;  // the entry in the history
   std::vector<SharedBlob> post = {};  // at most one, for a POST
   std::string contentType = {};
-  template <typename V> void visit(V& v) { v(url, target, replace, post, contentType); }
+  url::ReferrerPolicy referrerPolicy = url::ReferrerPolicy::Default;
+  template <typename V> void visit(V& v) { v(url, target, replace, post, contentType, referrerPolicy); }
 };
 
 // The same document has another address now: a part of it, or what a script has

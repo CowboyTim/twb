@@ -66,6 +66,23 @@ async def handle(req, out):
             "method": req.method, "version": req.version, "target": req.target,
             "headers": req.headers, "body": req.body.decode("latin-1"),
         }).encode())
+    elif req.path == "/cors":  # like /echo, for other origins as the query says; counts preflights
+        q, isAsked = req.query, req.method == "OPTIONS"
+        origin = q.get("origin", dict(req.headers).get("origin", ""))
+        headers = [("access-control-allow-origin", origin)] if origin and (isAsked or "only-preflight" not in q) else []
+        if "credentials" in q:
+            headers.append(("access-control-allow-credentials", "true"))
+        for name in ("allow-methods", "allow-headers", "max-age") if isAsked else ("expose-headers",):
+            if name in q:
+                headers.append(("access-control-" + name, q[name]))
+        if isAsked:
+            COUNTS[q.get("key", "")] += 1
+            await out.head(int(q.get("preflight", 204)), headers)
+        elif "url" in q:
+            await out.head(302, headers + [("location", q["url"])])
+        else:
+            await out.head(200, headers + [("content-type", q.get("type", "application/json")), ("x-secret", "1")])
+            await out.send(json.dumps({"method": req.method, "headers": req.headers, "preflights": COUNTS[q.get("key", "")]}).encode())
     elif req.path == "/bytes":
         left = int(req.query["n"])
         await out.head(200, [("content-length", str(left))] + typed)

@@ -520,7 +520,11 @@ void Page::afterClick(Element& e, bool isCancelled, bool isTrusted, float x, flo
 
 void Page::follow(const Element& link, bool inNewTab) {
   const auto target = url::Url::parse(link.attributeOrEmpty("href"), baseUrl_ ? &*baseUrl_ : nullptr);
-  if (target) open(*target, inNewTab ? ipc::LinkTarget::BackgroundTab : targetOf(link.attributeOrEmpty("target")), false);
+  if (!target) return;
+  const auto policy = hasWord(link.attributeOrEmpty("rel"), "noreferrer")
+                          ? url::ReferrerPolicy::NoReferrer
+                          : url::referrerPolicyFrom(link.attributeOrEmpty("referrerpolicy")).value_or(url::ReferrerPolicy::Default);
+  open(*target, inNewTab ? ipc::LinkTarget::BackgroundTab : targetOf(link.attributeOrEmpty("target")), false, policy);
 }
 
 // ---- Forms ----

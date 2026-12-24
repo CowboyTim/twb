@@ -19,7 +19,6 @@ class Host : public renderer::PageHost {
   explicit Host(Viewport viewport = {400, 300, 1}, bool javascript = false)
       : page(*this, viewport, {.javascript = javascript}) {}
 
-  using PageHost::fetch;
   FetchId fetch(StartFetch request) override {
     request.fetch = static_cast<FetchId>(fetches.size() + 1);
     fetches.push_back(std::move(request));
@@ -32,6 +31,7 @@ class Host : public renderer::PageHost {
   void requestFont(RequestFont r) override { fonts.push_back(std::move(r)); }
   void followLink(FollowLink link) override {
     links.push_back(link.url);
+    lastPolicy = link.referrerPolicy;
     lastTarget = link.target;
     posted.clear();
     if (!link.post.empty()) {
@@ -54,6 +54,7 @@ class Host : public renderer::PageHost {
   std::string console_, clipboard, cookie;
   bool takesText = false;
   LinkTarget lastTarget = LinkTarget::Current;
+  url::ReferrerPolicy lastPolicy = url::ReferrerPolicy::Default;
   std::vector<std::string> parts;
   void setTitle(const std::string& t) override { title = t; }
   void setCursor(Cursor c) override { cursor = c; }
@@ -818,4 +819,47 @@ TEST(removed_nodes_are_freed) {
   }
   EXPECT_EQ(h.said(), "done");
   EXPECT(h.page.document().nodeCount() < 15000);
+}
+
+TEST(attributes_say_how_to_load) {
+  using url::ReferrerPolicy;
+  Host h({400, 300, 1}, true);
+  h.load("<!DOCTYPE html><meta name=referrer content=origin>"
+         "<link rel=stylesheet href=/a.css><link rel=stylesheet href=/b.css crossorigin>"
+         "<link rel=stylesheet href=/c.css crossorigin=use-credentials referrerpolicy=no-referrer>"
+         "<script async src=/a.js></script><script async src=/b.js crossorigin></script><script async type=module src=/c.js></script>"
+         "<img src=/a.png><img src=/b.png crossorigin=anonymous referrerpolicy=unsafe-url>");
+  const auto is = [&](const std::string& path, RequestMode mode, Credentials credentials, ReferrerPolicy policy = ReferrerPolicy::Origin) {
+    for (const StartFetch& f : h.fetches) {
+      if (f.url == "https://example.com" + path) return f.mode == mode && f.credentials == credentials && f.referrerPolicy == policy;
+    }
+    return false;
+  };
+  EXPECT(is("/a.css", RequestMode::NoCors, Credentials::Include));
+  EXPECT(is("/b.css", RequestMode::Cors, Credentials::SameOrigin));
+  EXPECT(is("/c.css", RequestMode::Cors, Credentials::Include, ReferrerPolicy::NoReferrer));
+  EXPECT(is("/a.js", RequestMode::NoCors, Credentials::Include));
+  EXPECT(is("/b.js", RequestMode::Cors, Credentials::SameOrigin));
+  EXPECT(is("/c.js", RequestMode::Cors, Credentials::SameOrigin));
+  // Images are looked for once the stylesheets are there.
+  for (size_t i = 0; i < h.fetches.size(); ++i) {
+    if (h.fetches[i].kind == FetchKind::Stylesheet) h.respond(h.fetches[i].fetch, "text/css", "");
+  }
+  h.settle();
+  EXPECT_EQ(h.fetches.size(), size_t{8});  // each of them once
+  EXPECT(is("/a.png", RequestMode::NoCors, Credentials::Include));
+  EXPECT(is("/b.png", RequestMode::Cors, Credentials::SameOrigin, ReferrerPolicy::UnsafeUrl));
+}
+
+TEST(links_say_what_the_next_page_learns) {
+  using url::ReferrerPolicy;
+  const auto policyOf = [](const std::string& link) {
+    Host h;
+    h.load("<!DOCTYPE html><style>*{margin:0}a{display:block;height:50px}</style><a href=/next " + link + ">Next</a>");
+    h.click(5, 5);
+    EXPECT_EQ(h.links.size(), size_t{1});
+    return h.lastPolicy;
+  };
+  EXPECT(policyOf("rel='nofollow noreferrer'") == ReferrerPolicy::NoReferrer);
+  EXPECT(policyOf("referrerpolicy=origin") == ReferrerPolicy::Origin);
 }

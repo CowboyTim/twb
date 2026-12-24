@@ -39,6 +39,10 @@ bool prepareHeader(Context& c, const Headers& h, std::string& name, std::string*
     if (value->find_first_of(std::string_view("\0\r\n", 3)) != std::string::npos) return typeError(c, "the value of the header is not valid"), false;
   }
   if (h.guard == Headers::Guard::Immutable) return typeError(c, "these headers cannot be changed"), false;
+  // Without CORS, others get only what a form could send as well.
+  if (h.guard == Headers::Guard::NoCors) {
+    return name == "accept" || name == "accept-language" || name == "content-language" || name == "content-type";
+  }
   return h.guard != Headers::Guard::Request || !isForbidden(name);
 }
 
@@ -348,6 +352,8 @@ Request* Request_new(Context& c, Value input, Value init) {
     r->cache = from->cache;
     r->redirect = from->redirect;
     r->integrity = from->integrity;
+    r->referrer = from->referrer;
+    r->referrerPolicy = from->referrerPolicy;
     r->isKeptAlive = from->isKeptAlive;
     r->signal = from->signal;
   } else {
@@ -366,8 +372,24 @@ Request* Request_new(Context& c, Value input, Value init) {
   if (!takeWord(c, init, "mode", {"cors", "no-cors", "same-origin"}, r->mode) ||
       !takeWord(c, init, "credentials", {"omit", "same-origin", "include"}, r->credentials) ||
       !takeWord(c, init, "cache", {"default", "no-store", "reload", "no-cache", "force-cache", "only-if-cached"}, r->cache) ||
-      !takeWord(c, init, "redirect", {"follow", "error", "manual"}, r->redirect)) {
+      !takeWord(c, init, "redirect", {"follow", "error", "manual"}, r->redirect) ||
+      !takeWord(c, init, "referrerPolicy",
+                {"", "no-referrer", "no-referrer-when-downgrade", "same-origin", "origin", "strict-origin", "origin-when-cross-origin",
+                 "strict-origin-when-cross-origin", "unsafe-url"},
+                r->referrerPolicy)) {
     return nullptr;
+  }
+  if (r->cache == "only-if-cached" && r->mode != "same-origin") return vm.throwTypeError("'only-if-cached' needs the mode 'same-origin'");
+  if (r->mode == "no-cors" && r->method != "GET" && r->method != "HEAD" && r->method != "POST") {
+    return vm.throwTypeError("'" + r->method + "' needs CORS");
+  }
+  TRY(const Value referrer, member(vm, init, "referrer"));
+  if (!referrer.isUndefined()) {
+    TRY(const std::string text, toText(vm, referrer));
+    const auto u = text.empty() ? std::nullopt : c.resolve(text);
+    if (!text.empty() && !u) return vm.throwTypeError("'" + text + "' is no valid URL");
+    const bool isOwn = u && u->origin() == c.url().origin();
+    r->referrer = text.empty() ? "" : isOwn ? u->href(false) : "about:client";
   }
   TRY(const Value integrity, member(vm, init, "integrity"));
   if (!integrity.isUndefined()) {
@@ -382,7 +404,7 @@ Request* Request_new(Context& c, Value input, Value init) {
   }
   if (!r->signal) r->signal = c.make<AbortSignal>(Id::AbortSignal);
   r->headers = c.make<Headers>(Id::Headers);
-  r->headers->guard = Headers::Guard::Request;
+  r->headers->guard = r->mode == "no-cors" ? Headers::Guard::NoCors : Headers::Guard::Request;
   TRY(const Value headers, member(vm, init, "headers"));
   if (headers.isUndefined() && from) {
     r->headers->list = from->headers->list;
@@ -411,8 +433,8 @@ std::string Request_method(Context&, Request& self) { return self.method; }
 std::string Request_url(Context&, Request& self) { return self.url; }
 Headers* Request_headers(Context&, Request& self) { return self.headers; }
 std::string Request_destination(Context&, Request&) { return ""; }
-std::string Request_referrer(Context&, Request&) { return "about:client"; }
-std::string Request_referrerPolicy(Context&, Request&) { return ""; }
+std::string Request_referrer(Context&, Request& self) { return self.referrer; }
+std::string Request_referrerPolicy(Context&, Request& self) { return self.referrerPolicy; }
 std::string Request_mode(Context&, Request& self) { return self.mode; }
 std::string Request_credentials(Context&, Request& self) { return self.credentials; }
 std::string Request_cache(Context&, Request& self) { return self.cache; }
@@ -431,6 +453,8 @@ Request* Request_clone(Context& c, Request& self) {
   r->cache = self.cache;
   r->redirect = self.redirect;
   r->integrity = self.integrity;
+  r->referrer = self.referrer;
+  r->referrerPolicy = self.referrerPolicy;
   r->isKeptAlive = self.isKeptAlive;
   r->signal = self.signal;
   return r;
@@ -560,7 +584,14 @@ FetchRequest toFetch(const Request& r) {
   f.headers = r.headers->list;
   f.body = r.body;
   f.hasBody = r.hasBody;
-  f.withCredentials = r.credentials != "omit";
+  f.mode = r.mode == "no-cors"       ? FetchRequest::Mode::NoCors
+           : r.mode == "same-origin" ? FetchRequest::Mode::SameOrigin
+                                     : FetchRequest::Mode::Cors;
+  f.credentials = r.credentials == "omit"      ? FetchRequest::Credentials::Omit
+                  : r.credentials == "include" ? FetchRequest::Credentials::Include
+                                               : FetchRequest::Credentials::SameOrigin;
+  f.referrerPolicy = r.referrer.empty() ? url::ReferrerPolicy::NoReferrer
+                                        : url::referrerPolicyFrom(r.referrerPolicy).value_or(url::ReferrerPolicy::Default);
   f.redirect = r.redirect == "error"    ? FetchRequest::Redirect::Error
                : r.redirect == "manual" ? FetchRequest::Redirect::Manual
                                         : FetchRequest::Redirect::Follow;
@@ -605,7 +636,7 @@ Value Window_fetch(Context& c, EventTarget&, Value input, Value init) {
   const bool isHead = request->method == "HEAD";
   h.onStart = [&c, l, isHead](const ResponseHead& head) {
     Response* r = makeResponse(c, nullptr, {});
-    r->type = head.isOpaque ? "opaque" : head.status == 0 ? "opaqueredirect" : "basic";
+    r->type = head.isOpaque ? "opaque" : head.status == 0 ? "opaqueredirect" : head.isCors ? "cors" : "basic";
     r->url = head.isOpaque ? "" : head.url;
     r->status = static_cast<uint32_t>(head.status);
     r->statusText = head.statusText;
@@ -938,6 +969,7 @@ void XMLHttpRequest_send(Context& c, Xhr& self, Value body) {
     if (xhr.run == now) progress(c, xhr, "load", size, totalOf(xhr));
     if (xhr.run == now) progress(c, xhr, "loadend", size, totalOf(xhr));
   };
+  self.request.credentials = self.isWithCredentials ? FetchRequest::Credentials::Include : FetchRequest::Credentials::SameOrigin;
   self.fetch = c.fetch(self.request, std::move(h));
   if (self.timeout == 0) return;
   c.postAfter(std::chrono::milliseconds(self.timeout), [&c, x, isCurrent] {

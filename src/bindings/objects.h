@@ -302,7 +302,7 @@ class UrlObject final : public Wrapper {
 class Headers final : public Wrapper {
  public:
   using Wrapper::Wrapper;
-  enum class Guard : uint8_t { None, Request, Immutable } guard = Guard::None;
+  enum class Guard : uint8_t { None, Request, NoCors, Immutable } guard = Guard::None;
   std::vector<HttpHeader> list;  // with names in lower case
 };
 class Blob final : public Wrapper {  // also File
@@ -353,6 +353,7 @@ class Request final : public BodyObject {
   }
   std::string method = "GET", url;
   std::string mode = "cors", credentials = "same-origin", cache = "default", redirect = "follow", integrity;
+  std::string referrer = "about:client", referrerPolicy;
   bool isKeptAlive = false;
   AbortSignal* signal = nullptr;
 };

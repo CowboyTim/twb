@@ -115,9 +115,20 @@ class Page final : private bindings::Client {
   void settleImages();
   bool isDocumentDone() const { return kind_ != Kind::None && documentDone_; }
 
+  // ---- Loading ----
+  // Everything that the page loads goes through here.
+  ipc::FetchId load(ipc::StartFetch request);
+  url::ReferrerPolicy effective(url::ReferrerPolicy p) const { return p == url::ReferrerPolicy::Default ? referrerPolicy_ : p; }
+
   // ---- Stylesheets ----
   void updateSheets();
-  void addSheet(const std::string& url, const std::string& media, int depth,
+  // How to load it; an imported one is loaded like the one that wants it.
+  struct SheetTerms {
+    ipc::RequestMode mode = ipc::RequestMode::NoCors;
+    ipc::Credentials credentials = ipc::Credentials::Include;
+    url::ReferrerPolicy referrerPolicy = url::ReferrerPolicy::Default;
+  };
+  void addSheet(const std::string& url, const std::string& media, const SheetTerms& terms, int depth,
                 std::vector<css::AuthorSheet>& out);
   void addImports(const css::Stylesheet& sheet, int depth, std::vector<css::AuthorSheet>& out);
   std::shared_ptr<const css::Stylesheet> parseSheet(std::string_view text, const std::string& base);
@@ -140,7 +151,8 @@ class Page final : private bindings::Client {
   static const dom::Element* linkAround(const dom::Node* node);
   void follow(const dom::Element& link, bool inNewTab);
   // Wherever a link, a form or a script leads.
-  void open(const url::Url& target, ipc::LinkTarget where, bool replace);
+  void open(const url::Url& target, ipc::LinkTarget where, bool replace,
+            url::ReferrerPolicy policy = url::ReferrerPolicy::Default);
   void moveToFragment(const url::Url& target, bool replace);
   static ipc::LinkTarget targetOf(const std::string& name);
 
@@ -213,6 +225,7 @@ class Page final : private bindings::Client {
   bool matchesMedia(const std::string& query) override { return styles_.matchesMedia(query); }
   bindings::ImageState imageState(const dom::Element& img) override { return images_.stateOf(img); }
   void imageChanged(dom::Element& img) override;
+  void metaChanged(dom::Element& meta, bool isNew) override;
   void setFocus(dom::Element* e) override { focus(e, false); }
   dom::Element* focused() override { return focus_ && focus_->isConnected() ? focus_ : nullptr; }
   void reportInvalid(dom::Element& control) override;
@@ -235,6 +248,8 @@ class Page final : private bindings::Client {
   dom::Document document_;
   std::optional<url::Url> url_;
   std::optional<url::Url> baseUrl_;
+  url::ReferrerPolicy referrerPolicy_ = url::ReferrerPolicy::Default;
+  std::set<const dom::Element*> metas_;  // that have been looked at, without scripts
   Kind kind_ = Kind::None;
   bool documentDone_ = false;  // parsed to its end
   bool inputEnded_ = false;    // all of it is there
@@ -250,6 +265,7 @@ class Page final : private bindings::Client {
   std::unordered_map<ipc::FetchId, std::shared_ptr<bindings::FetchHandler>> scriptFetches_;
   uint32_t lastLocalFetch_ = 0x80000000;  // of data: URLs, which no other process sees
   std::unordered_map<const dom::Element*, WatchedImage> watchedImages_;
+  std::vector<std::shared_ptr<js::Handle<bindings::NodeWrapper>>> changedImages_;  // since the last task
   size_t imageEventsDue_ = 0;
   bool scrollEventIsDue_ = false;
   std::vector<uint8_t> imageFile_;

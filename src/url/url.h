@@ -53,8 +53,25 @@ class Url {
 // if the host is an IP address or itself a public suffix.
 std::string registrableDomain(std::string_view host);
 
-// What a request to the target says about the page that it comes from, by the
-// policy strict-origin-when-cross-origin. Empty for nothing.
-std::string referrerFor(const Url& page, const Url& target);
+// How much requests say about the page that they come from.
+enum class ReferrerPolicy : uint8_t {
+  Default,  // strict-origin-when-cross-origin
+  NoReferrer,
+  NoReferrerWhenDowngrade,
+  SameOrigin,
+  Origin,
+  StrictOrigin,
+  OriginWhenCrossOrigin,
+  StrictOriginWhenCrossOrigin,
+  UnsafeUrl,
+  kLast = UnsafeUrl
+};
+// Nullopt if there is no such policy, also for the empty word.
+std::optional<ReferrerPolicy> referrerPolicyFrom(std::string_view word);
+// The last one in the value of a header that is known.
+std::optional<ReferrerPolicy> referrerPolicyFromHeader(std::string_view value);
+
+// What a request to the target says about the page. Empty for nothing.
+std::string referrerFor(const Url& page, const Url& target, ReferrerPolicy policy = ReferrerPolicy::Default);
 
 }  // namespace twb::url

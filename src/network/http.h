@@ -8,6 +8,7 @@
 #include "ipc/network_messages.h"
 #include "net/transport.h"
 #include "network/cookies.h"
+#include "network/cors.h"
 #include "network/hsts.h"
 #include "network/http_cache.h"
 
@@ -55,6 +56,7 @@ struct Session {
   CookieJar cookies;
   HstsStore hsts;
   HttpCache cache;
+  PermissionCache permissions;
   CachingTransport http;
 };
 

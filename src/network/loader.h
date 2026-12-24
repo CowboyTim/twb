@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "net/transport.h"
+#include "network/cors.h"
 #include "network/http.h"
 #include "url/url.h"
 
@@ -23,11 +24,13 @@ struct LoadRequest {
   // The document that wants this; for navigations the one with the link, and
   // none if the user chose the URL.
   std::optional<url::Url> page;
+  ipc::RequestMode mode = ipc::RequestMode::NoCors;
+  ipc::Credentials credentials = ipc::Credentials::Include;
+  url::ReferrerPolicy referrerPolicy = url::ReferrerPolicy::Default;
   ipc::CacheMode cacheMode = ipc::CacheMode::Normal;
   std::string method = "GET";
   std::vector<net::Header> headers = {};  // those that a script may not set are left out
   std::string body = {};
-  bool withCredentials = true;
   ipc::RedirectMode redirect = ipc::RedirectMode::Follow;
 };
 
@@ -38,7 +41,7 @@ struct Response {
   std::string charset;
   std::string statusText = {};
   std::vector<net::Header> headers = {};
-  bool isRedirected = false, isOpaque = false;
+  bool isRedirected = false, isOpaque = false, isCors = false;
 };
 
 // Loads one resource: follows redirects, chooses request headers, determines
@@ -75,6 +78,7 @@ class Loader final : private net::TransportClient {
 
  private:
   enum class Phase {
+    Preflight,  // asks the server whether the request may be made
     Head,
     Sniffing,  // the type depends on the start of the body, kept in buffer_
     Held,      // waits for release(), with the body going to buffer_
@@ -86,12 +90,24 @@ class Loader final : private net::TransportClient {
   void onDone(net::NetError error, std::string_view detail) override;
 
   void send();
+  void sendRequest();
+  void sendPreflight(const std::vector<std::string>& headers);
+  void onPermission(const net::ResponseHead& head);
+  std::string permissionKey() const;
   CookieContext cookieContext() const;
   void takeCookies(const net::ResponseHead& head);
   std::vector<net::Header> requestHeaders() const;
   void followRedirect(int status, std::string_view location);
-  // Whether scripts may only use it for the page's own origin.
-  bool isSameOriginOnly() const { return kind_ == LoadKind::Module || kind_ == LoadKind::Fetch; }
+  void addContext(std::vector<net::Header>& headers) const;  // who asks, and for what
+  bool isForScripts() const { return kind_ == LoadKind::Module || kind_ == LoadKind::Fetch; }
+  // Whether another origin has a say in it.
+  bool isCors() const { return mode_ == ipc::RequestMode::Cors && distance_ != Relation::SameOrigin; }
+  bool withCredentials() const {
+    return credentials_ == ipc::Credentials::Include ||
+           (credentials_ == ipc::Credentials::SameOrigin && distance_ == Relation::SameOrigin);
+  }
+  std::string origin() const { return page_ && page_->isHttp() && !isTainted_ ? page_->origin() : "null"; }
+  bool takePolicies(const net::ResponseHead& head);
   void sniff();
   bool decideType();
   void respond();
@@ -105,7 +121,9 @@ class Loader final : private net::TransportClient {
   std::string method_;
   std::vector<net::Header> extraHeaders_;
   std::string body_;
-  const bool withCredentials_;
+  const ipc::RequestMode mode_;
+  const ipc::Credentials credentials_;
+  url::ReferrerPolicy referrerPolicy_;
   const ipc::RedirectMode redirectMode_;
   bool isTainted_ = false;  // another origin has sent it on, so ours must not be named
   Delegate* delegate_;
@@ -113,7 +131,7 @@ class Loader final : private net::TransportClient {
   CachingTransport::RequestId request_ = 0;
   int redirects_ = 0;
   // How far the sites of all requests so far are from the page's.
-  enum class Distance { SameOrigin, SameSite, CrossSite } distance_ = Distance::SameOrigin;
+  Relation distance_ = Relation::SameOrigin;
 
   Phase phase_ = Phase::Head;
   bool noSniff_ = false;

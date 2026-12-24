@@ -22,9 +22,6 @@ class PageHost {
   // Returns the number that the response will carry; the one in the request does
   // not matter.
   virtual ipc::FetchId fetch(ipc::StartFetch request) = 0;
-  ipc::FetchId fetch(ipc::FetchKind kind, const std::string& url) {
-    return fetch(ipc::StartFetch{.kind = kind, .url = url});
-  }
   virtual void cancelFetch(ipc::FetchId id) = 0;
   virtual void decodeImage(uint32_t request, std::span<const uint8_t> file) = 0;
   virtual void requestFont(ipc::RequestFont request) = 0;

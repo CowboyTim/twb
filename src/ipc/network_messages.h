@@ -7,6 +7,7 @@
 
 #include "base/unique_fd.h"
 #include "ipc/shared_blob.h"
+#include "url/url.h"
 
 // The network process loads everything. The browser asks it for pages; it alone
 // decides which renderer gets a page, once it knows where redirects have led.
@@ -52,7 +53,8 @@ struct Navigate {
   CacheMode cacheMode = CacheMode::Normal;
   std::vector<SharedBlob> post = {};  // one if this is a POST with that body, else none
   std::string contentType = {};       // of the body
-  template <typename V> void visit(V& v) { v(navigation, url, initiator, cacheMode, post, contentType); }
+  url::ReferrerPolicy referrerPolicy = url::ReferrerPolicy::Default;
+  template <typename V> void visit(V& v) { v(navigation, url, initiator, cacheMode, post, contentType, referrerPolicy); }
 };
 
 // Sends the response, held back until now, to this client. The client's
@@ -121,23 +123,31 @@ using NetworkToBrowser =
 
 // ---- Renderer to network ----
 
-// Module and Fetch only get what is of the page's own origin.
 enum class FetchKind : uint8_t { Image, Stylesheet, Script, Module, Fetch, kLast = Fetch };
 enum class RedirectMode : uint8_t { Follow, Error, Manual, kLast = Manual };
+enum class RequestMode : uint8_t {
+  NoCors,      // other origins may be asked, but scripts learn nothing about the answer
+  Cors,        // only if the other origin allows it
+  SameOrigin,  // no other origins
+  kLast = SameOrigin
+};
+enum class Credentials : uint8_t { Omit, SameOrigin, Include, kLast = Include };
 
 struct StartFetch {
   FetchId fetch = 0;
   FetchKind kind = FetchKind::Image;
   std::string url;
+  RequestMode mode = RequestMode::NoCors;  // never for FetchKind::Module
+  Credentials credentials = Credentials::Include;
+  url::ReferrerPolicy referrerPolicy = url::ReferrerPolicy::Default;
   // The rest is for FetchKind::Fetch only.
   std::string method = "GET";
   std::vector<HttpHeader> headers = {};
   std::vector<SharedBlob> body = {};  // at most one
-  bool withCredentials = true;
   RedirectMode redirect = RedirectMode::Follow;
   CacheMode cacheMode = CacheMode::Normal;
   template <typename V> void visit(V& v) {
-    v(fetch, kind, url, method, headers, body, withCredentials, redirect, cacheMode);
+    v(fetch, kind, url, mode, credentials, referrerPolicy, method, headers, body, redirect, cacheMode);
   }
 };
 
@@ -177,17 +187,19 @@ using RendererToNetwork = std::variant<StartFetch, CancelFetch, DataUsed, GetCoo
 // early, only ResponseEnd.
 struct ResponseStart {
   FetchId fetch = 0;
-  std::string url;  // after redirects
+  std::string url;  // after redirects; empty if an opaque response to FetchKind::Fetch
   int32_t status = 0;
   std::string mimeType;
   std::string charset;  // from Content-Type; may be empty
   std::string statusText = {};
-  // Only for what scripts asked for, and never with cookies.
+  // Only for what scripts asked for and may see, and never with cookies. Of the
+  // page itself, those with its policies.
   std::vector<HttpHeader> headers = {};
   bool isRedirected = false;
   bool isOpaque = false;  // another origin had a part in it, so scripts learn nothing about it
+  bool isCors = false;    // another origin has allowed this
   template <typename V> void visit(V& v) {
-    v(fetch, url, status, mimeType, charset, statusText, headers, isRedirected, isOpaque);
+    v(fetch, url, status, mimeType, charset, statusText, headers, isRedirected, isOpaque, isCors);
   }
 };
 

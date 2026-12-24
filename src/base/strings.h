@@ -22,6 +22,9 @@ std::string_view trimHttpSpace(std::string_view s);
 // the text after `maxBytes` at most, but not within a character.
 std::string cleanText(std::string_view s, size_t maxBytes);
 
+// Whether a list with spaces between its words has this one, in any case.
+bool hasWord(std::string_view list, std::string_view word);
+
 // RFC 9110 token: a method or header field name.
 bool isHttpToken(std::string_view s);
 

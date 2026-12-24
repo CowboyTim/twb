@@ -69,6 +69,23 @@ void Scripts::restart() {
 
 // ---- What kind of script it is ----
 
+Scripts::Terms Scripts::termsOf(const dom::Element& e, bool isModule) {
+  Terms t;
+  const std::string* cors = e.attribute("crossorigin");
+  if (cors || isModule) {
+    t.mode = FetchRequest::Mode::Cors;
+    t.credentials = cors && equalsIgnoreAsciiCase(*cors, "use-credentials") ? FetchRequest::Credentials::Include
+                                                                           : FetchRequest::Credentials::SameOrigin;
+  }
+  t.referrerPolicy = url::referrerPolicyFrom(e.attributeOrEmpty("referrerpolicy")).value_or(url::ReferrerPolicy::Default);
+  return t;
+}
+
+Scripts::Terms Scripts::termsOfModule(const Module* m) const {
+  const auto it = terms_.find(m);
+  return it == terms_.end() ? Terms{.mode = FetchRequest::Mode::Cors, .credentials = FetchRequest::Credentials::SameOrigin} : it->second;
+}
+
 Scripts::ScriptPtr Scripts::prepare(dom::Element& e) {
   if (e.isAlreadyStarted) return nullptr;
   const bool isFromParser = std::exchange(e.isParserInserted, false);
@@ -94,6 +111,7 @@ Scripts::ScriptPtr Scripts::prepare(dom::Element& e) {
   e.isAlreadyStarted = true;
   if (!s->isModule && e.hasAttribute("nomodule")) return nullptr;
   s->element = &e;
+  s->terms = termsOf(e, s->isModule);
   s->isExternal = src != nullptr;
   s->charset = e.attributeOrEmpty("charset");
   s->url = c_.url().href();
@@ -141,9 +159,10 @@ void Scripts::load(const ScriptPtr& s) {
         c_.post([this, s] { ready(s); });
         return;
       }
+      terms_[s->module] = s->terms;
       return graph(s->module);
     }
-    Entry& e = entry(s->url, "");
+    Entry& e = entry(s->url, "", s->terms);
     const auto done = [this, s, graph, found = &e] {
       if (!found->hasFailed) {
         s->module = found->module;
@@ -162,6 +181,9 @@ void Scripts::load(const ScriptPtr& s) {
   }
   FetchRequest request;
   request.kind = FetchRequest::Kind::Script;
+  request.mode = s->terms.mode;
+  request.credentials = s->terms.credentials;
+  request.referrerPolicy = s->terms.referrerPolicy;
   request.url = s->url;
   const auto bytes = std::make_shared<std::string>();
   FetchHandler h;
@@ -356,13 +378,17 @@ std::optional<std::string> Scripts::resolveModule(const std::string& base, const
   return u ? std::optional(u->href()) : std::nullopt;
 }
 
-Scripts::Entry& Scripts::entry(const std::string& url, const std::string& type) {
+Scripts::Entry& Scripts::entry(const std::string& url, const std::string& type, const Terms& terms) {
   auto& slot = modules_[type + " " + url];
   if (slot) return *slot;
   slot = std::make_unique<Entry>();
   Entry& e = *slot;
+  e.terms = terms;
   FetchRequest request;
   request.kind = FetchRequest::Kind::Module;
+  request.mode = terms.mode;
+  request.credentials = terms.credentials;
+  request.referrerPolicy = terms.referrerPolicy;
   request.url = url;
   const auto bytes = std::make_shared<std::string>();
   const auto problem = std::make_shared<std::string>();
@@ -403,7 +429,10 @@ void Scripts::parseModule(Entry& e, const std::string& url, const std::string& t
   } else {
     e.module = Module::parse(vm, fromUtf8(source), url);
   }
-  if (!vm.hasException()) return;
+  if (!vm.hasException()) {
+    terms_[e.module] = e.terms;
+    return;
+  }
   e.hasFailed = true;
   e.module = nullptr;
   e.error = vm.takeException();
@@ -449,7 +478,7 @@ void Scripts::visitModule(const std::shared_ptr<Graph>& g, Module* start) {
         g->error.push(c_.vm().makeError(ErrorType::TypeError, "'" + specifier + "' is no valid name of a module"));
         continue;
       }
-      Entry* const e = &entry(*url, m->requests[i].type);
+      Entry* const e = &entry(*url, m->requests[i].type, termsOfModule(m));
       const auto take = [g, m, i, e] {
         if (e->hasFailed) {
           g->error.push(e->error);
@@ -479,7 +508,7 @@ void Scripts::importModule(Module* referrer, const std::string& specifier, const
     c_.vm().finishImport(token, nullptr);
   };
   if (!url) return fail(vm.makeError(ErrorType::TypeError, "'" + specifier + "' is no valid name of a module"));
-  Entry* const e = &entry(*url, type);
+  Entry* const e = &entry(*url, type, termsOfModule(referrer));
   const auto done = [this, e, token, fail] {
     if (e->hasFailed) return fail(e->error);
     loadGraph(e->module, [this, e, token, fail](bool ok, Value error) {

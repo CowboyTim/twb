@@ -1,5 +1,6 @@
 #pragma once
 
+#include <functional>
 #include <map>
 #include <optional>
 #include <string>
@@ -17,7 +18,8 @@ namespace twb::renderer {
 // them to the GPU process when they are first drawn.
 class ImageStore final : public layout::ImageProvider {
  public:
-  explicit ImageStore(PageHost& host) : host_(host) {}
+  using Fetcher = std::function<ipc::FetchId(ipc::StartFetch)>;
+  ImageStore(PageHost& host, Fetcher fetch) : host_(host), fetch_(std::move(fetch)) {}
 
   void setBaseUrl(url::Url base) { base_ = std::move(base); }
   // Uses this image for the URL instead of loading it.
@@ -58,12 +60,14 @@ class ImageStore final : public layout::ImageProvider {
     std::vector<uint8_t> file;
   };
 
-  layout::ImageInfo load(const std::string& url);
+  // How to load it; the URL is in there.
+  layout::ImageInfo load(ipc::StartFetch request);
   void decode(Image& image, std::span<const uint8_t> file);
 
   PageHost& host_;
+  Fetcher fetch_;
   std::optional<url::Url> base_;
-  std::map<std::string, Image> images_;  // by absolute URL
+  std::map<std::string, Image> images_;  // by absolute URL, and whether it was asked for with CORS
   std::unordered_map<ipc::FetchId, Fetch> fetching_;
   std::unordered_map<ipc::ImageRequestId, Image*> decoding_;
   bool hasDecoder_ = true;

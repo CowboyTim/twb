@@ -61,7 +61,7 @@ runs without a window and takes commands on standard input; see `--help`. TWB ca
 only open its profile, its cache and the fonts, and with `--headless` also the current and the
 temporary directory, for screenshots.
 
-With `--javascript`, the scripts of web pages run. Until CORS, CSP and the like are there
+With `--javascript`, the scripts of web pages run. Until CSP and the like are there
 (milestone M6), use it only for pages that you trust. There are no frames, streams, custom
 elements or `Range` yet, among others.
 

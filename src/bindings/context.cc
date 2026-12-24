@@ -695,6 +695,7 @@ void Context::childrenChanged(const Children& change) {
           scripts_->inserted(*e);
           needsWork_ = true;
         }
+        if (e && e->isHtml("meta")) client_.metaChanged(*e, true);
       }
     }
     dom::Element* parent = dom::asElement(&change.parent);
@@ -721,6 +722,8 @@ void Context::attributeChanged(dom::Element& element, const dom::Attribute& attr
     needsWork_ = true;
   } else if ((name == "src" || name == "srcset") && element.isHtml("img")) {
     client_.imageChanged(element);
+  } else if (element.isHtml("meta") && element.isConnected()) {
+    client_.metaChanged(element, false);
   }
   client_.documentChanged();
 }
