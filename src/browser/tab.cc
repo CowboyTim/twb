@@ -277,7 +277,7 @@ void Tab::createPage(Target target, int32_t status, std::optional<std::string> h
   const auto url = url::Url::parse(p->target.url);
   const auto from = url::Url::parse(p->target.initiator);
   p->origin = url ? url->origin() : "";
-  p->hasScripts = browser_.options().javascript && url && url->isHttp();
+  p->hasScripts = browser_.options().javascript && browser_.profile().settings().runsScripts() && url && url->isHttp();
   const size_t others = p->target.entry ? entries_.size() - 1 : entries_.empty() ? 0 : index_ + 1;
   p->historyLength = static_cast<uint32_t>(std::min(others + 1, kMaxEntries));
   p->channel->send(Start{.viewport = window_.pageViewport(),

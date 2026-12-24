@@ -235,6 +235,7 @@ TEST(settings_have_safe_defaults_and_are_kept) {
     Settings s(path);
     EXPECT(!s.allowsThirdPartyCookies());
     EXPECT(s.keepsHistory());
+    EXPECT(s.runsScripts());
     EXPECT(s.showsBookmarksBar());
     EXPECT(s.suggestsPages());
     EXPECT_EQ(std::string(s.searchEngine().prefix), "");  // nothing typed leaves by itself

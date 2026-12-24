@@ -1,0 +1,98 @@
+# Ways to run a script that someone has smuggled into a page. HIT stands for the
+# code. Those with '+' run in TWB if nothing forbids it, which the test checks,
+# so that it is about something; the others are tricks from other browsers, or
+# need a person. No policy may let any of them through.
++ <script>HIT</script>
++ <ScRiPt >HIT</sCrIpT >
++ <script/x>HIT</script>
++ <script type=text/javascript>HIT</script>
++ <script type=module>HIT</script>
++ <script defer>HIT</script>
++ <script src="data:text/javascript,HIT"></script>
++ <script src="/evil.js?HIT"></script>
++ <script type=module src="/evil.js?HIT"></script>
++ <script type=module>import "/evil.js?HIT"</script>
++ <script>eval('HIT')</script>
++ <script>setTimeout('HIT')</script>
++ <script>document.write('<script>HIT<\/script>')</script>
++ <script>const s = document.createElement("script"); s.text = 'HIT'; document.head.append(s)</script>
++ <script>location = 'javascript:HIT'</script>
++ <svg><script>HIT</script></svg>
++ <svg><script>&#72;IT</script></svg>
++ <img src=x onerror="HIT">
++ <img src=x onerror='HIT'//
++ <IMG """><SCRIPT>HIT</SCRIPT>">
++ <img src=/there.png onload="HIT">
++ <image src=x onerror="HIT">
++ <img src=x onerror=&#72;IT>
++ <img src=x:x onerror="eval('HIT')">
++ <img/src/onerror="HIT">
++ <body onload="HIT">
++ <body onpageshow="HIT">
++ <input autofocus onfocus="HIT">
++ <textarea autofocus onfocus="HIT"></textarea>
++ <select autofocus onfocus="HIT"></select>
++ <a href=# autofocus onfocus="HIT">x</a>
++ <div tabindex=0 autofocus onfocusin="HIT"></div>
++ <iframe onload="HIT"></iframe>
++ <iframe src="javascript:HIT"></iframe>
++ <iframe src="java&#10;script:HIT"></iframe>
++ <iframe src=" &#1;javascript:HIT"></iframe>
++ <iframe src="JaVaScRiPt:HIT"></iframe>
++ <iframe src="javascript:%48IT"></iframe>
++ <iframe srcdoc="<script>HIT</script>"></iframe>
++ <iframe srcdoc="<img src=x onerror='HIT'>"></iframe>
++ <iframe srcdoc="&lt;script&gt;HIT&lt;/script&gt;"></iframe>
++ <iframe src="data:text/html,<script>HIT</script>"></iframe>
++ <iframe srcdoc="<iframe srcdoc='<script>HIT</script>'></iframe>"></iframe>
++ <noscript><p title="</noscript><img src=x onerror='HIT'>"></noscript>
++ <!--><img src=x onerror="HIT">-->
++ <!--><script>HIT</script>-->
++ <title><a title="</title><img src=x onerror='HIT'>">
++ <style><a title="</style><img src=x onerror='HIT'>">
++ <math><mtext><table><mglyph><style><!--</style><img title="--&gt;&lt;img src=x onerror='HIT'&gt;" src=x onerror="HIT">
++ <table><td><img src=x onerror="HIT"></table>
++ <template><p></p></template><img src=x onerror="HIT">
++ <p id=x></p></p><svg><style><img src=x onerror="HIT"></style></svg>
++ "><script>HIT</script>
++ '-->"></style></script></title></textarea><script>HIT</script>
++ </textarea><img src=x onerror="HIT">
+- <base href="data:text/javascript,HIT//"><script src=x></script>
+- <script src="//evil.invalid/x.js"></script>
+- <a href="javascript:HIT">x</a>
+- <form action="javascript:HIT"><button>x</button></form>
+- <form><button formaction="javascript:HIT">x</button></form>
+- <details open ontoggle="HIT">x</details>
+- <video src=x onerror="HIT"></video>
+- <video><source onerror="HIT"></video>
+- <audio src=x onerror="HIT"></audio>
+- <svg onload="HIT"></svg>
+- <svg><animate onbegin="HIT" attributeName=x dur=1s></svg>
+- <svg><a xlink:href="javascript:HIT"><text y=20>x</text></a></svg>
+- <svg><use href="data:image/svg+xml,<svg id=x xmlns='http://www.w3.org/2000/svg'><script>HIT</script></svg>#x"></use></svg>
+- <object data="javascript:HIT"></object>
+- <object data="data:text/html,<script>HIT</script>"></object>
+- <embed src="javascript:HIT">
+- <embed src="data:text/html,<script>HIT</script>">
+- <meta http-equiv=refresh content="0;url=javascript:HIT">
+- <meta http-equiv=refresh content="0;url=data:text/html,<script>HIT</script>">
+- <link rel=stylesheet href="javascript:HIT">
+- <link rel=import href="data:text/html,<script>HIT</script>">
+- <style>@import "javascript:HIT";</style>
+- <style>body { background: url("javascript:HIT") }</style>
+- <div style="background: url(javascript:HIT)"></div>
+- <div style="width: expression(HIT)"></div>
+- <style>@keyframes x {}</style><p style="animation: x 1s" onanimationstart="HIT">x</p>
+- <marquee onstart="HIT">x</marquee>
+- <xss onmouseover="HIT">x</xss>
+- <table background="javascript:HIT"></table>
+- <isindex action="javascript:HIT" type=image>
+- <math href="javascript:HIT">x</math>
+- <template shadowrootmode=open><img src=x onerror="HIT"></template>
+- <template><script>HIT</script></template>
+- <template><img src=x onerror="HIT"></template>
+- <noembed><img src=x onerror="HIT"></noembed>
+- <xmp><img src=x onerror="HIT"></xmp>
+- <plaintext><img src=x onerror="HIT">
+- <script type=text/plain>HIT</script>
+- <script nomodule>HIT</script>

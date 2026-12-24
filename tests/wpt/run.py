@@ -71,7 +71,7 @@ class Browser:
 
     def start(self):
         env = os.environ | {"ASAN_OPTIONS": "detect_leaks=0"}
-        self.process = subprocess.Popen([self.twb, "--headless", "--javascript", "--allow-partial-sandbox"],
+        self.process = subprocess.Popen([self.twb, "--headless", "--allow-partial-sandbox"],
                                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
         self.pending, self.errors = b"", collections.deque(maxlen=30)
         threading.Thread(target=self.errors.extend, args=(self.process.stderr,), daemon=True).start()

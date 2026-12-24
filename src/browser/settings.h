@@ -27,6 +27,7 @@ class Settings {
 
   const SearchEngine& searchEngine() const { return *searchEngine_; }
   bool allowsThirdPartyCookies() const { return thirdPartyCookies_; }
+  bool runsScripts() const { return runsScripts_; }  // those of web pages
   bool keepsHistory() const { return keepsHistory_; }
   // Whether the address bar lists pages that match what is typed.
   bool suggestsPages() const { return suggestsPages_; }
@@ -44,6 +45,7 @@ class Settings {
   storage::Json::Object all_;
   const SearchEngine* searchEngine_ = &kSearchEngines[0];
   bool thirdPartyCookies_ = false;
+  bool runsScripts_ = true;
   bool keepsHistory_ = true;
   bool showsBookmarksBar_ = true;
   bool suggestsPages_ = true;

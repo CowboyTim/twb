@@ -23,7 +23,7 @@ struct Options {
   sandbox::Strictness sandbox = sandbox::Strictness::Full;
   std::string url;  // to open at the start; may be empty
   bool incognito = false;
-  bool javascript = false;  // in web pages
+  bool javascript = true;  // in web pages, unless the settings say no
   std::string profileDirectory, cacheDirectory;  // empty: keep everything in memory
 };
 

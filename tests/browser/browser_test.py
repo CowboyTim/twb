@@ -437,7 +437,7 @@ class BrowserTest(unittest.TestCase):
         b.send("key enter")
 
     def test_logs_in_with_a_form(self):
-        for options in ((), ("--javascript",)):
+        for options in ((), ("--no-javascript",)):
             with self.open("/login", *options) as b:
                 b.click(50, 20)
                 b.send("text ada")
@@ -445,7 +445,7 @@ class BrowserTest(unittest.TestCase):
                 b.expect("title Wrong password")
                 b.expect("loaded .*")
                 self.log_in(b)
-                if options:
+                if not options:
                     b.expect(r"console log cookies \[\]")  # as the cookie is not for scripts
                 b.expect("title Hello ada")
                 b.expect("loaded .*/account")
@@ -457,15 +457,21 @@ class BrowserTest(unittest.TestCase):
                 b.send("reload")  # of what was the answer to a form
                 b.expect("loaded .*/login")
 
-    def test_runs_scripts_only_if_asked_to(self):
-        with self.open("/leave") as b:
-            self.assertEqual(b.tab()["title"], "Leaving")
-        with Browser("--headless", "--javascript", self.url + "/leave") as b:
+    def test_runs_scripts_unless_told_not_to(self):
+        with Browser("--headless", self.url + "/leave") as b:
             b.expect("loaded .*/second")
             self.assertFalse(b.tab()["back"])
+            b.send("resize 1024 1100")
+            b.go("twb:settings")
+            b.click(290, 788)  # do not run
+            b.expect("loaded twb:settings")
+            b.go(self.url + "/leave")
+            self.assertEqual(b.tab()["title"], "Leaving")
+        with self.open("/leave", "--no-javascript") as b:
+            self.assertEqual(b.tab()["title"], "Leaving")
 
     def test_runs_an_app_in_two_tabs(self):
-        with Browser("--headless", "--javascript", self.url + "/app") as b:
+        with Browser("--headless", self.url + "/app") as b:
             b.expect_all(r'console log ready \{"a":1\} POST ', "loaded .*")
             b.send("text milk")
             b.send("key enter")
@@ -484,14 +490,14 @@ class BrowserTest(unittest.TestCase):
             wait_until(lambda: [t["title"] for t in b.state()["tabs"]] == ["2 things /app"] * 2, "both titles")
 
     def test_other_origins_decide_who_reads(self):
-        with Browser("--headless", "--javascript", self.url + "/cors") as b:
+        with Browser("--headless", self.url + "/cors") as b:
             for line in (f"allowed cors 200 null GET {self.url} None", f"put cors 200 null PUT {self.url} None", "refused TypeError",
                          "opaque opaque 0 null ", "own basic 200 1 GET None None", f"xhr 200 null GET {self.url} None"):
                 b.expect(re.escape("console log " + line))
             b.expect_all("console log plain loaded", "console log cors failed")
 
     def test_frames(self):
-        with Browser("--headless", "--javascript", self.url + "/framed") as b:
+        with Browser("--headless", self.url + "/framed") as b:
             b.expect_all("console log message true false a=1", "console log message false true SecurityError",
                          "console log frames Inner,SecurityError,SecurityError,", "loaded .*")
             pixel = b.page()
@@ -503,7 +509,7 @@ class BrowserTest(unittest.TestCase):
             b.expect("loaded .*/second")
 
     def test_policies_are_enforced(self):
-        with Browser("--headless", "--javascript", self.url + "/policy") as b:
+        with Browser("--headless", self.url + "/policy") as b:
             b.expect_all("console log nonce", "console log there", "console log fetch TypeError", "console log EvalError",
                                  "console log violation script-src-elem inline 0", "console log violation script-src-attr inline 0",
                                  rf"console log violation script-src-elem {self.url}/moved.js 0",
@@ -514,7 +520,7 @@ class BrowserTest(unittest.TestCase):
         self.assertEqual({r["document-uri"] for _, r in Handler.reports}, {self.url + "/policy"})
 
     def test_apps_have_a_history(self):
-        with Browser("--headless", "--javascript", self.url + "/app") as b:
+        with Browser("--headless", self.url + "/app") as b:
             b.expect_all("console log ready .*", "loaded .*")
             old = b.renderer()
             b.click(20, 100)
@@ -534,7 +540,7 @@ class BrowserTest(unittest.TestCase):
             self.assertTrue(b.tab()["back"])
 
     def test_keys_and_clipboard_reach_the_page(self):
-        with self.open("/keys", "--javascript") as b:
+        with self.open("/keys") as b:
             b.click(50, 20)
             b.send("key x")
             b.expect("console log keydown x a")
@@ -561,7 +567,7 @@ class BrowserTest(unittest.TestCase):
 
     def test_keeps_what_sites_store(self):
         with tempfile.TemporaryDirectory() as profile:
-            options = ("--javascript", "--profile", profile)
+            options = ("--profile", profile)
             nothing, all_kept = "console log has 0 null null ", "console log has 1 v null c=d"
             with Browser("--headless", *options, self.url + "/storage") as b:
                 b.expect(nothing)
@@ -587,11 +593,11 @@ class BrowserTest(unittest.TestCase):
             self.assertEqual(sorted(files), sorted(os.listdir(os.path.join(profile, "storage"))))
 
     def test_scripts_know_the_time_zone(self):
-        with Browser("--headless", "--javascript", self.url + "/zone", env=environment() | {"TZ": "Asia/Tokyo"}) as b:
+        with Browser("--headless", self.url + "/zone", env=environment() | {"TZ": "Asia/Tokyo"}) as b:
             b.expect("console log -540")
 
     def test_busy_pages_survive_a_storm_of_changes(self):
-        with self.open("/busy", "--javascript") as b:
+        with self.open("/busy") as b:
             b.send("key ctrl+t")
             b.expect("loaded twb:newtab")
             b.send("key ctrl+tab")
@@ -605,12 +611,12 @@ class BrowserTest(unittest.TestCase):
             b.expect("console log awake true 101 yes")
 
     def test_storage_is_limited(self):
-        with Browser("--headless", "--javascript", self.url + "/full") as b:
+        with Browser("--headless", self.url + "/full") as b:
             b.expect("console log a")
             b.expect("console log b QuotaExceededError")
 
     def test_pages_cannot_hold_the_user(self):
-        with Browser("--headless", "--javascript", self.url + "/hostile") as b:
+        with Browser("--headless", self.url + "/hostile") as b:
             b.expect("console log opened")
             b.expect("title Hostile")
             wait_until(lambda: "hostile?" in b.tab()["url"], "it to go on")
@@ -992,9 +998,9 @@ class BrowserTest(unittest.TestCase):
 
     def test_deletes_cookies_after_asking(self):
         with self.open("/cookie-delete1") as b:
-            b.send("resize 1024 1000")
+            b.send("resize 1024 1100")
             b.go("twb:settings")
-            b.click(249, 751)
+            b.click(249, 892)
             b.expect("loaded twb:settings.ask=cookies")
             b.go(self.url + "/cookie-delete2")
             self.assertEqual(Handler.seen["/cookie-delete2"], "secret=crumb")
@@ -1019,13 +1025,13 @@ class BrowserTest(unittest.TestCase):
                 b.expect("saved .*")
 
     def test_deletes_storage_with_the_cookies(self):
-        with self.open("/storage", "--javascript") as b:
+        with self.open("/storage") as b:
             b.send("reload")
             b.expect("console log has 1 v s c=d")
             b.expect("loaded .*")
-            b.send("resize 1024 1000")
+            b.send("resize 1024 1100")
             b.go("twb:settings")
-            b.click(249, 751)
+            b.click(249, 892)
             b.expect("loaded twb:settings.ask=cookies")
             b.click(165, 154)
             b.expect("loaded twb:settings")

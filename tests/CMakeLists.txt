@@ -47,6 +47,12 @@ if(TWB_ALL_MODULES)
     set_tests_properties(browser.${case} PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77)
   endforeach()
 
+  # What someone could smuggle into a page, against every way to keep it out.
+  foreach(way none nonce hash strict default header-sandbox sandbox set-html trusted-types trusted-types-write)
+    add_test(NAME xss.${way} COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/xss/xss_test.py" $<TARGET_FILE:twb> ${way})
+    set_tests_properties(xss.${way} PROPERTIES TIMEOUT 120)
+  endforeach()
+
   # A part of the Web Platform Tests; a sample where everything is slower.
   if(EXISTS "${CMAKE_SOURCE_DIR}/.deps/wpt/dom")
     set(options --limit=10)

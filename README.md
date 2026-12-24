@@ -5,9 +5,9 @@ and JavaScript engines and its own Vulkan renderer.
 
 **Status:** early. It shows the text, images and basic CSS of web pages, in tabs and
 incognito windows, with history, bookmarks, cookies and a cache. Forms work.
-JavaScript in pages works too, but is off unless you start TWB with `--javascript`,
-as sites are not yet protected from each other the way they have to be. Tables,
-flexbox and grid are laid out as plain blocks.
+JavaScript in pages works too, and sites are protected from each other and from scripts
+that someone smuggles in, as their policies demand. Tables, flexbox and grid are laid
+out as plain blocks.
 [docs/PLAN.md](docs/PLAN.md) has the design and the milestones.
 
 ## Goals
@@ -61,9 +61,10 @@ runs without a window and takes commands on standard input; see `--help`. TWB ca
 only open its profile, its cache and the fonts, and with `--headless` also the current and the
 temporary directory, for screenshots.
 
-With `--javascript`, the scripts of web pages run. Frames work if they are
-of the same site as the page; others need processes of their own (milestone M9). There are
-no streams, workers, custom elements or `Range` yet, among others.
+The scripts of web pages run, unless the settings page or `--no-javascript` says
+otherwise. Frames work if they are of the same site as the page; others need processes of
+their own (milestone M9). There are no streams, workers, custom elements or `Range` yet,
+among others.
 
 The profile is in `~/.local/share/twb` and the cache in `~/.cache/twb`, or where the
 XDG variables say. `--profile DIR` keeps both in another directory, and `--incognito`

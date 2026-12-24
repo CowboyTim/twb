@@ -37,6 +37,9 @@ bool Settings::apply(std::string_view name, std::string_view value) {
   } else if (name == "allowThirdPartyCookies" && isYesOrNo) {
     thirdPartyCookies_ = isYes;
     return true;
+  } else if (name == "runScripts" && isYesOrNo) {
+    runsScripts_ = isYes;
+    return true;
   } else if (name == "keepHistory" && isYesOrNo) {
     keepsHistory_ = isYes;
     return true;

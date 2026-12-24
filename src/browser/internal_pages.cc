@@ -190,6 +190,10 @@ std::string settingsPage(const InternalUrl& url, const PageSources& s) {
   const bool bar = s.settings.showsBookmarksBar();
   body += "<h2>Bookmarks bar</h2><p>" + choice("showBookmarksBar", "yes", "Show", bar) +
           choice("showBookmarksBar", "no", "Hide", !bar);
+  const bool scripts = s.settings.runsScripts();
+  body += "<h2>JavaScript</h2><p class=dim>Many sites do not work without it. Pages that are open already "
+          "stay as they are.<p>" +
+          choice("runScripts", "yes", "Run scripts", scripts) + choice("runScripts", "no", "Do not run", !scripts);
   body += "<h2>Delete data</h2><p>" + link("twb:settings?ask=history", "History", "button") +
           link("twb:settings?ask=cookies", "Cookies", "button") + link("twb:settings?ask=cache", "Cache", "button");
   return document("Settings", body, s.incognito);

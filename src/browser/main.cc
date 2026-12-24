@@ -22,8 +22,7 @@ int usage(int code) {
       << "usage: twb [OPTIONS] [ADDRESS]\n"
          "  --incognito              start with an incognito window\n"
          "  --profile DIR            keep everything in this directory, also the cache\n"
-         "  --javascript             run the scripts of web pages. Unfinished: sites are not yet\n"
-         "                           protected from each other as well as in other browsers\n"
+         "  --no-javascript          do not run the scripts of web pages, whatever the settings say\n"
          "  --headless               no window; read commands from standard input.\n"
          "                           Keeps nothing unless there is a --profile\n"
          "  --allow-partial-sandbox  run even if the system denies namespaces\n"
@@ -162,8 +161,8 @@ int main(int argc, char** argv) {
       options.headless = true;
     } else if (arg == "--incognito") {
       options.incognito = true;
-    } else if (arg == "--javascript") {
-      options.javascript = true;
+    } else if (arg == "--no-javascript") {
+      options.javascript = false;
     } else if (arg == "--profile" && i + 1 < argc && argv[i + 1][0] != '\0') {
       profile = std::filesystem::absolute(argv[++i]).lexically_normal().string();
     } else if (arg == "--allow-partial-sandbox") {

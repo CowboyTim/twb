@@ -369,13 +369,17 @@ in CI, and a fuzz target required with every parser and IPC interface.
   what fails; tests that pass although they are in there fail the build, too, so the
   list stays true. Pages that wait for something that never comes, such as a
   worker or a second window, are not run.
+- `tests/xss/vectors.txt` lists attacks that work on a page without protection, and
+  some that only worked elsewhere. `xss_test.py` tries each of them in the real browser against
+  every way to keep them out: nonces, hashes, `strict-dynamic`, `sandbox`, `setHTML()`
+  and Trusted Types. None may get through.
 - Reference-image tests on Mesa's software Vulkan driver, needing no GPU.
 - A local server offering HTTP/1.1, 2 and 3 with broken and slow responses.
 - Sandbox tests that try forbidden operations from inside each process type.
 
 ## 8. Milestones
 
-M0 to M5b are done, and M6c is under way: TWB builds for ARM64 and is tested in an emulator;
+M0 to M6 are done, and M6c is under way: TWB builds for ARM64 and is tested in an emulator;
 the measurements on a Raspberry Pi 5 are still missing. Each one ends with something that runs.
 
 | | Deliverable | Done when |
@@ -401,8 +405,6 @@ the measurements on a Raspberry Pi 5 are still missing. Each one ends with somet
 | **M13** | WebRTC, Web Serial, WebUSB, gamepads and the like, with permissions | A video call works, and a page can talk to a serial port the user has chosen |
 | **M14** | Extensions as Firefox has them (WebExtensions), each in a process of its own; native messaging; security modules (PKCS#11) for client certificates | An ad blocker, a password manager and a login with a Belgian eID work |
 | **M15** | Everyday use: session restore, find, zoom, printing, PDF, devtools, import of Firefox bookmarks; DRM with a Widevine module that the user installs (investigate) | TWB is the only browser its author uses for a month |
-
-JavaScript is not enabled for web pages in released builds before M6.
 
 ## 9. Main risks
 
