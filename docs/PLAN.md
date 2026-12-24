@@ -102,13 +102,16 @@ instead, with the window, input and clipboard, and get only finished images. Tab
 never get a window or connection of their own, as X11 has no rights per window. To
 find out:
 
-- Shared memory first, as it works everywhere: how much does copying each frame cost?
-- Then dma-buf, through DRI3 and Present on X11 and linux-dmabuf on Wayland: which
-  drivers can do it, NVIDIA's above all, and how do both sides know when an image is
-  ready?
+- Frames must stay on the graphics card: only a handle to the image (dma-buf) goes to
+  the window process, through DRI3 and Present on X11 and linux-dmabuf on Wayland.
+  Copying through shared memory is no option: at 4K and 60 Hz each copy is 2 GB/s.
+- Which drivers can do it, NVIDIA's above all, and how do both sides know when an
+  image is ready?
+- Frame times and input delay before and after, on real graphics cards.
 - Whether SDL can still be used for the window without Vulkan in the same process.
 
-If neither way is fast enough, things stay as they are, and Wayland is the advice.
+Where this is not possible or measurably slower, the GPU process keeps the display
+connection as today, and Wayland is the advice.
 
 ## 3. Engines
 
