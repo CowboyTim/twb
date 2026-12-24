@@ -124,7 +124,9 @@ namespaces are missing.
 mount namespace instead, in which only the paths exist that Landlock would allow, and a
 PID namespace, so that it sees no other processes. One list of paths serves both ways.
 Where the system has both, both are used. TWB still refuses to start if neither works.
-Kernels there may also have pages of 16 KiB, so nothing may assume 4.
+Its kernel for the Pi 5 has pages of 16 KiB, so nothing may assume 4. User, PID and
+mount namespaces and seccomp work there without root (checked on 6.18); the kernel for
+the Pi Zero is still to be checked.
 
 **To investigate (M6b): a window process.** The GPU process handles what tabs send
 and also has the display connection. A small process of its own could have that
