@@ -1,0 +1,4 @@
+function* g(a, b = a) { try { const x = yield a; yield* [x, b]; } finally { yield 'end'; } }
+const i = g(1); i.next(); i.next(5); i.return(7); [...g(2)];
+async function f() { for await (const x of g(3)) { await x; } try { await Promise.reject(1); } catch { return 2; } }
+f().then(v => { throw v; }).catch(e => e).finally(() => 0);

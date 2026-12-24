@@ -1,0 +1,1 @@
+export default class {} import.meta; export const a = await 1, { b } = { b: 2 }; import('x').catch(() => {}); export { a as 'c d' };

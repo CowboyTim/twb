@@ -1,0 +1,3 @@
+v
+[\p{L}--[a-z]&&\w]|[\q{abc|d}]|^\P{ASCII}$
+abc d é

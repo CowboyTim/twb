@@ -113,12 +113,12 @@ target_link_libraries(twb-fetch PRIVATE twb_net)
 
 # Each module has its own CMakeLists.txt in src/, tests/ and, for fuzz targets,
 # a file in fuzz/. Leaving some out allows building others on their own.
-set(TWB_MODULES url html css network decoder CACHE STRING "Modules to build")
+set(TWB_MODULES url html css js network decoder CACHE STRING "Modules to build")
 foreach(module ${TWB_MODULES})
   add_subdirectory(src/${module})
 endforeach()
 set(TWB_ALL_MODULES ON)
-foreach(module url html css network decoder)
+foreach(module url html css js network decoder)
   if(NOT module IN_LIST TWB_MODULES)
     set(TWB_ALL_MODULES OFF)
   endif()

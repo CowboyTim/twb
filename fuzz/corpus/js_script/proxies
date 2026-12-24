@@ -1,0 +1,4 @@
+const p = new Proxy([1, 2, 3], { get(t, k, r) { return Reflect.get(t, k, r); }, has: () => true, ownKeys: t => Reflect.ownKeys(t), deleteProperty: () => false });
+p.push(4); [...p].sort(); 'x' in p; Object.keys(p); delete p[0]; p.length = 0; Array.prototype.concat.call(p, p);
+const w = new WeakRef({}), m = new WeakMap([[p, w]]); m.get(p).deref(); new FinalizationRegistry(() => {}).register({}, 1); new Set([1]).union(new Set([2]));
+const o = { get [Symbol.toStringTag]() { return 'o'; }, toString: null }; Object.freeze(o); Object.defineProperty([], 'length', { writable: false });

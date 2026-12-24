@@ -1,0 +1,4 @@
+with ({ x: 1, [Symbol.unscopables]: { y: true } }) { var x = 2; eval('var z = x; let w'); }
+function arguments_(a) { arguments[0] = 9; return a; } arguments_(1); { function hoisted() {} } hoisted();
+delete z; try { throw 1; } catch (e) { var e = 2; } 010 + 0x1F + 0b11 + 0o17 + 1_000 + .5e-3; if (1) function q() {}
+<!-- comment

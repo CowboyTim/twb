@@ -100,8 +100,11 @@ tables, grid. Transforms, animations and transitions follow.
 
 ### JavaScript
 Lexer and parser to AST, then bytecode, run by a register-based interpreter.
-Precise mark-sweep GC covering both JS and DOM objects, so cycles between them
-are collected. Object shapes and inline caches. Then generators, async,
+Mark-sweep GC covering both JS and DOM objects, so cycles between them are
+collected. Objects are traced precisely, and the native stack is searched for
+anything that looks like a pointer to one, so that C++ code can hold them in
+local variables. Everything is compiled at once, not when a function is first
+called. Object shapes and inline caches. Then generators, async,
 modules, `Proxy`, `Intl` basics and an own regex engine with a step limit.
 WebIDL files generate the DOM bindings.
 
@@ -238,13 +241,19 @@ in CI, and a fuzz target required with every parser and IPC interface.
 
 - html5lib-tests for the parser, test262 for JavaScript, Web Platform Tests for
   the rest. Pass lists are checked in, and a regression fails the build.
+- test262 runs without the tests for proposals that are not in the standard,
+  shared memory (`Atomics`, `SharedArrayBuffer`), tail calls, `Temporal` and
+  `using` declarations (both not done yet), and without its `intl402` and
+  `staging` parts. At least 95 % of the rest has to pass, and
+  `tests/js/test262_expected.txt` lists every test that does not. Builds with
+  sanitizers run only a sample.
 - Reference-image tests on Mesa's software Vulkan driver, needing no GPU.
 - A local server offering HTTP/1.1, 2 and 3 with broken and slow responses.
 - Sandbox tests that try forbidden operations from inside each process type.
 
 ## 8. Milestones
 
-M0 to M3 are done. Each one ends with something that runs.
+M0 to M4 are done. JavaScript runs in the `twb-js` program, but not in pages yet. Each one ends with something that runs.
 
 | | Deliverable | Done when |
 |---|---|---|

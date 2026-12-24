@@ -1,0 +1,3 @@
+var { a, b: [c, , ...d], ...rest } = { a: 1, b: 'xyzw', e: 2, f: 3 };
+[a, c] = [c, a]; ({ a: this.q = 5, [`k${a}`]: c } = {}); for (const [k, v] of Object.entries(rest)) label: { if (k) break label; }
+((x, { y } = { y: x }, ...z) => x + y + z.length)(1, undefined, 3, 4);

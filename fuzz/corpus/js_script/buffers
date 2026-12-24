@@ -1,0 +1,3 @@
+const b = new ArrayBuffer(8, { maxByteLength: 16 }), u = new Uint8Array(b), f = new Float64Array(b, 0, 1), v = new DataView(b);
+u.set([1, 2, 3]); u.subarray(1).fill(7); b.resize(4); f.length; v.getUint16(0, true); b.resize(16); u.toSorted((x, y) => y - x);
+structured = b.transfer(3); try { v.getInt8(0); } catch (e) { e.message; } new BigInt64Array(2).with(0, 5n);

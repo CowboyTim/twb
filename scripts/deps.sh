@@ -62,3 +62,17 @@ if ! (cd .deps/html5lib-tests/tree-construction 2>/dev/null &&
   (cd .deps/html5lib-tests/tree-construction &&
     sha256sum --check --quiet "$OLDPWD/tests/html/tree-tests.sha256")
 fi
+
+# test262, the tests of the JavaScript standard. After an update, also rewrite
+# tests/js/test262_expected.txt with `test262 --update`.
+test262=3bdf15a6e251c469fea90cc613486b84272785a7
+if [ "$(cat .deps/test262/commit 2>/dev/null)" != $test262 ]; then
+  rm -rf .deps/test262
+  curl -sSfL --retry 3 https://github.com/tc39/test262/archive/$test262.tar.gz \
+    -o .deps/download/test262-$test262.tar.gz
+  echo "85e9e9fecb4ccfcb45271d563a928643750b6b6a556a97d8571f934999956dd6" \
+    " .deps/download/test262-$test262.tar.gz" | sha256sum --check --quiet
+  mkdir .deps/test262
+  tar -xzf .deps/download/test262-$test262.tar.gz -C .deps/test262 --strip-components=1
+  echo $test262 >.deps/test262/commit
+fi

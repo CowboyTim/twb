@@ -1,0 +1,3 @@
+gi
+(?<year>\d{4})-(?<m>\d\d)|\k<year>|(a|ab)(c|bcd)*?\1
+2020-12 ABCD abcbcd

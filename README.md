@@ -4,9 +4,9 @@ TWB (working name: *Tim's WebBrowser*) is a web browser with its own HTML, CSS
 and JavaScript engines and its own Vulkan renderer.
 
 **Status:** early. It shows the text, images and basic CSS of web pages, in tabs and
-incognito windows, with history, bookmarks, cookies and a cache. There is no
-JavaScript yet, forms do not work, and tables, flexbox and grid are laid out as
-plain blocks.
+incognito windows, with history, bookmarks, cookies and a cache. The
+JavaScript engine works on its own, but pages cannot use it yet. Forms do not work, and
+tables, flexbox and grid are laid out as plain blocks.
 [docs/PLAN.md](docs/PLAN.md) has the design and the milestones.
 
 ## Goals
@@ -28,7 +28,7 @@ sudo apt install build-essential clang cmake ninja-build libclang-rt-18-dev \
   libx11-dev libxext-dev libxcursor-dev libxi-dev libxrandr-dev libxss-dev \
   libxfixes-dev libxtst-dev libxkbcommon-dev libwayland-dev wayland-protocols \
   libegl-dev fonts-dejavu-core xvfb xdotool x11-apps
-scripts/deps.sh                 # once: builds curl, OpenSSL and others in .deps/
+scripts/deps.sh                 # once: builds curl, OpenSSL and others in .deps/, and gets test data
 cmake --preset debug
 cmake --build --preset debug
 ctest --preset debug
@@ -71,6 +71,12 @@ To fetch a page over a given HTTP version:
 
 ```sh
 build/debug/twb-fetch -i --http3 https://cloudflare-quic.com/
+```
+
+To run JavaScript from a file, from the command line, or line by line without arguments:
+
+```sh
+build/release/src/js/twb-js -e '[1, 2, 3].map(x => x ** 2)'
 ```
 
 Set `TWB_LOG=debug` for more log output, and
