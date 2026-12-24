@@ -13,7 +13,7 @@ What it does differently, and has to keep:
 - **The clipboard belongs to the user.** Selecting the address, which a click does,
   copies nothing, also not to the X11 selection for the middle mouse button.
 - **Fast on small computers.** The Raspberry Pi 5 is the reference: what is fast there
-  is fast everywhere. The oldest Pi Zero has to run it too, within its limits.
+  is fast everywhere.
 
 What TWB is to become, and how. [Milestones](#8-milestones) says how far it is.
 
@@ -31,16 +31,18 @@ What TWB is to become, and how. [Milestones](#8-milestones) says how far it is.
 | Window, input, clipboard, IME, audio out | | SDL3 |
 | Storage | file formats, quotas, partitioning | |
 
-First target: Linux x86-64, then Linux on ARM (M6c, M6d). Platform code stays behind an
-interface so that other systems remain possible. All of these are supported equally, and
+First target: Linux x86-64, then Linux on ARM (M6c). Platform code stays behind an
+interface so that other systems remain possible. Both are supported equally, and
 CI builds and tests each:
 
 | | Example | Drawing | JavaScript |
 |---|---|---|---|
 | x86-64 | PCs | Vulkan 1.3 | JIT (M11) |
 | ARM64 | Raspberry Pi 4 and 5 | Vulkan 1.3 | JIT (M11) |
-| ARM64 without Vulkan | Raspberry Pi 3, Zero 2 | on the processor | JIT (M11) |
-| ARMv6, 32-bit | Raspberry Pi 1, Zero | on the processor | interpreter only |
+
+Left out: 32-bit systems such as the first Pi Zero, which are too slow for the web of today,
+and for now computers without Vulkan 1.3, such as the Pi 3 and Zero 2. Those would need a
+painter that works on the processor.
 
 Later, but part of the goal (M11 to M15): a JavaScript JIT, WebAssembly, WebGL, WebGPU,
 WebRTC, Web Serial and other devices, Firefox extensions, devtools, printing, and DRM for
@@ -125,8 +127,7 @@ mount namespace instead, in which only the paths exist that Landlock would allow
 PID namespace, so that it sees no other processes. One list of paths serves both ways.
 Where the system has both, both are used. TWB still refuses to start if neither works.
 Its kernel for the Pi 5 has pages of 16 KiB, so nothing may assume 4. User, PID and
-mount namespaces and seccomp work there without root (checked on 6.18); the kernel for
-the Pi Zero is still to be checked.
+mount namespaces and seccomp work there without root (checked on 6.18).
 
 **To investigate (M6b): a window process.** The GPU process handles what tabs send
 and also has the display connection. A small process of its own could have that
@@ -359,7 +360,6 @@ M0 to M5 are done. Each one ends with something that runs.
 | **M6** | CSP, CORS, Trusted Types, SRI, sandboxed frames, ORB | The matching WPT directories pass, and an XSS test corpus is blocked as each policy demands |
 | **M6b** (investigate) | A window process that alone has the display connection; the GPU process draws off-screen | The GPU process has no connection to X11 or Wayland, and scrolling is as smooth as before |
 | **M6c** | Linux on ARM: a sandbox without Landlock, seccomp filters, dependencies and CI for aarch64; budgets for start, memory, scrolling and disk writes, measured on a Raspberry Pi 5 | All tests pass on a Pi 5, and the numbers are in the repository |
-| **M6d** | The Pi Zero (ARMv6, 32-bit, one core, 512 MB, no Vulkan): 32-bit seccomp filters, cross-compiling, a painter that works on the processor and redraws only what changed, limits that fit the memory | All tests pass on ARMv6, and an article page can be read and scrolled on a Pi Zero |
 | **M7** | Flexbox, grid, tables, transforms, animations, `<canvas>` 2D, SVG, GIF, WebP, AVIF | A chosen list of real sites renders acceptably |
 | **M7b** | What most sites expect of the DOM: shadow DOM, custom elements, `Range` and editing, observers, streams; workers and service workers, `MessageChannel`, WebSocket, IndexedDB; downloads and uploads | The web apps on the list of sites work, if slowly |
 | **M8** | `<video>` and `<audio>` | MP4 and WebM play in sync, with seeking |
@@ -389,8 +389,6 @@ JavaScript is not enabled for web pages in released builds before M6.
   own translators or a library such as ANGLE.
 - **Devices.** The browser process opens the one that the user has chosen and passes
   on only that descriptor, so that renderers still open nothing.
-- **Small computers.** Many of today's web apps need more than the 512 MB of a Pi Zero,
-  whatever the browser does. There, the goal is that pages with mostly text work well.
 - **No Landlock on the Pi.** The kernel of Raspberry Pi OS is built without it (seen on a
   Pi 5 with 6.18). Tabs and decoders lose little, as seccomp keeps them from opening any
   file. The browser, GPU and network processes need another way, see M6c.
