@@ -122,12 +122,25 @@ profile is needed there. If a required layer is unavailable, TWB refuses to
 start unless `--no-sandbox` is given, or `--allow-partial-sandbox` when only
 namespaces are missing.
 
-**Without Landlock (M6c).** Raspberry Pi OS does not have it. There, a process gets a
-mount namespace instead, in which only the paths exist that Landlock would allow, and a
-PID namespace, so that it sees no other processes. One list of paths serves both ways.
-Where the system has both, both are used. TWB still refuses to start if neither works.
-Its kernel for the Pi 5 has pages of 16 KiB, so nothing may assume 4. User, PID and
-mount namespaces and seccomp work there without root (checked on 6.18).
+**Namespaces and Landlock (M5b).** Two ways to limit files, from one list of paths for
+each process:
+
+- *A view of its own:* a mount namespace in which only those paths exist.
+- *Landlock:* rules on top of the file system as it is.
+
+At the start TWB finds out what the system has, and uses all that works. The browser
+process first takes a view with what it and its children need. With Landlock, each
+process then limits itself further; it also forbids mounting, so the children keep the
+browser's view. Without Landlock, as on Raspberry Pi OS, each child makes a smaller view
+of its own instead. Every child also gets a PID namespace, and all but the network process
+have no network. TWB refuses to start if neither way works.
+
+The Pi 5 has pages of 16 KiB, so nothing may assume 4. User, PID and mount namespaces
+and seccomp work there without root (checked on 6.18).
+
+**Wayland and X11 (M5b).** Both have to work. If a Wayland server answers, TWB uses that,
+and the GPU process does not even get to see X11. Otherwise it uses X11. The variable
+`SDL_VIDEO_DRIVER` overrides this.
 
 **To investigate (M6b): a window process.** The GPU process handles what tabs send
 and also has the display connection. A small process of its own could have that
@@ -357,9 +370,10 @@ M0 to M5 are done. Each one ends with something that runs.
 | **M3** | Restarting a crashed GPU process, tabs, address bar, history, bookmarks and their bar, settings, incognito; cookies and HTTP cache | Tabs crash independently, and an incognito session leaves no trace in the profile directory |
 | **M4** | JavaScript core: parser, VM, GC, ES2015+ builtins, promises | An agreed share of test262 passes, and the GC survives stress mode |
 | **M5** | DOM bindings, events, timers, `fetch`, localStorage, forms | A login form and a small JS app work, including `storage` events between tabs |
+| **M5b** | A sandbox from namespaces, with and without Landlock; Wayland as well as X11, chosen at the start | The sandbox and browser tests pass on kernels with and without Landlock, and the window tests on X11 and Wayland |
 | **M6** | CSP, CORS, Trusted Types, SRI, sandboxed frames, ORB | The matching WPT directories pass, and an XSS test corpus is blocked as each policy demands |
 | **M6b** (investigate) | A window process that alone has the display connection; the GPU process draws off-screen | The GPU process has no connection to X11 or Wayland, and scrolling is as smooth as before |
-| **M6c** | Linux on ARM: a sandbox without Landlock, seccomp filters, dependencies and CI for aarch64; budgets for start, memory, scrolling and disk writes, measured on a Raspberry Pi 5 | All tests pass on a Pi 5, and the numbers are in the repository |
+| **M6c** | Linux on ARM: seccomp filters, dependencies and CI for aarch64; budgets for start, memory, scrolling and disk writes, measured on a Raspberry Pi 5 | All tests pass on a Pi 5, and the numbers are in the repository |
 | **M7** | Flexbox, grid, tables, transforms, animations, `<canvas>` 2D, SVG, GIF, WebP, AVIF | A chosen list of real sites renders acceptably |
 | **M7b** | What most sites expect of the DOM: shadow DOM, custom elements, `Range` and editing, observers, streams; workers and service workers, `MessageChannel`, WebSocket, IndexedDB; downloads and uploads | The web apps on the list of sites work, if slowly |
 | **M8** | `<video>` and `<audio>` | MP4 and WebM play in sync, with seeking |
@@ -391,7 +405,7 @@ JavaScript is not enabled for web pages in released builds before M6.
   on only that descriptor, so that renderers still open nothing.
 - **No Landlock on the Pi.** The kernel of Raspberry Pi OS is built without it (seen on a
   Pi 5 with 6.18). Tabs and decoders lose little, as seccomp keeps them from opening any
-  file. The browser, GPU and network processes need another way, see M6c.
+  file. The browser, GPU and network processes need another way, see M5b.
 - **DRM.** Widevine is closed code from Google. TWB may not ship it, sites may refuse a
   browser they do not know, and there may be no version for every system. It would run
   in a sandboxed process of its own.
