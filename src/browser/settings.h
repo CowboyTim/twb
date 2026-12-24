@@ -13,11 +13,11 @@ struct SearchEngine {
   const char* prefix;  // of the URL that searches for the words after it
 };
 inline constexpr SearchEngine kSearchEngines[] = {
+    {"none", "Do not search", ""},
     {"duckduckgo", "DuckDuckGo", "https://duckduckgo.com/?q="},
     {"google", "Google", "https://www.google.com/search?q="},
     {"bing", "Bing", "https://www.bing.com/search?q="},
     {"wikipedia", "Wikipedia", "https://en.wikipedia.org/w/index.php?search="},
-    {"none", "None", ""},
 };
 
 class Settings {
@@ -28,6 +28,7 @@ class Settings {
   const SearchEngine& searchEngine() const { return *searchEngine_; }
   bool allowsThirdPartyCookies() const { return thirdPartyCookies_; }
   bool keepsHistory() const { return keepsHistory_; }
+  bool showsBookmarksBar() const { return showsBookmarksBar_; }
 
   // Changes one by its name in the file. Returns false if there is no such
   // setting or value.
@@ -42,6 +43,7 @@ class Settings {
   const SearchEngine* searchEngine_ = &kSearchEngines[0];
   bool thirdPartyCookies_ = false;
   bool keepsHistory_ = true;
+  bool showsBookmarksBar_ = true;
 };
 
 }  // namespace twb::browser

@@ -171,7 +171,7 @@ There is no database. Two small pieces in `src/storage` cover everything:
   dropped. localStorage uses one log per key, opened on first use.
 
 HTTP cache bodies are separate files. History is capped by age and count, so
-address bar search can run in memory. Each file has one writing process, and a
+it is kept and searched in memory. Each file has one writing process, and a
 lock on the profile stops a second TWB instance from opening it. The network
 process may write only to `network/` in the profile and to the cache.
 
@@ -202,6 +202,8 @@ introduced leaks of their own.
   `sandbox`, Referrer-Policy, Subresource Integrity, mixed-content blocking
 - Cross-origin responses withheld from renderers (ORB), so that a compromised
   renderer cannot read them
+- The address bar takes addresses only: it suggests nothing, and sends nothing
+  that is typed to a search engine unless the user picks one in the settings
 - Internal `twb:` pages (new tab, history, bookmarks, settings) are HTML from the
   browser process, shown by a renderer of their own that has no network. What
   they can do are links to `twb:do`, which the browser accepts from these pages
@@ -260,7 +262,7 @@ M0 to M4 are done. JavaScript runs in the `twb-js` program, but not in pages yet
 | **M0** | Build, CI, pinned dependencies, `base`, test and fuzz harness | A clean checkout builds, and a test program fetches over HTTP/1.1, 2 and 3 |
 | **M1** | Processes, IPC, sandbox; window and Vulkan rectangles, images and text | A sandboxed renderer's display list shows on screen, and killing it leaves the browser running |
 | **M2** | Network process, fontconfig, HTML parser, DOM, basic CSS, block and inline layout, PNG and JPEG | html5lib tree tests pass, and a static article page is readable with working links and scrolling |
-| **M3** | Restarting a crashed GPU process, tabs, address bar, history, bookmarks, settings, incognito; cookies and HTTP cache | Tabs crash independently, and an incognito session leaves no trace in the profile directory |
+| **M3** | Restarting a crashed GPU process, tabs, address bar, history, bookmarks and their bar, settings, incognito; cookies and HTTP cache | Tabs crash independently, and an incognito session leaves no trace in the profile directory |
 | **M4** | JavaScript core: parser, VM, GC, ES2015+ builtins, promises | An agreed share of test262 passes, and the GC survives stress mode |
 | **M5** | DOM bindings, events, timers, `fetch`, localStorage, forms | A login form and a small JS app work, including `storage` events between tabs |
 | **M6** | CSP, CORS, Trusted Types, SRI, sandboxed frames, ORB | The matching WPT directories pass, and an XSS test corpus is blocked as each policy demands |

@@ -22,15 +22,15 @@ using gfx::Rect;
 constexpr size_t kMaxScreenshotBytes = 1u << 30;
 constexpr size_t kMaxTabs = 500;
 constexpr size_t kMaxClosedTabs = 25;
-constexpr size_t kMaxSuggestions = 8;
 constexpr size_t kMaxText = kMaxMessageSize / 2;
 // A GPU process that ends more often than this will not do better next time.
 constexpr size_t kMaxGpuCrashes = 3;
 constexpr std::chrono::seconds kGpuCrashPeriod{60};
 
 // In CSS pixels.
-constexpr float kStripHeight = 36, kToolbarHeight = 40;
-constexpr float kChromeHeight = kStripHeight + kToolbarHeight;
+constexpr float kStripHeight = 36, kToolbarHeight = 40, kBookmarksBarHeight = 30;
+constexpr float kRowHeight = 30;  // in the menu and in folders
+constexpr float kMaxBarItemWidth = 180;
 constexpr float kMaxTabWidth = 220;
 constexpr float kTextSize = 13.5f;
 constexpr float kPadding = 10;
@@ -58,14 +58,9 @@ constexpr MenuItem kMenu[] = {
     {"Quit", "Ctrl+Q"},
 };
 
-bool contains(const Rect& r, float x, float y) { return x >= r.x && x < r.right() && y >= r.y && y < r.bottom(); }
+const std::string& labelOf(const Bookmark& b) { return b.title.empty() ? b.url : b.title; }
 
-void collect(const std::vector<Bookmark>& in, std::string_view query, std::vector<const Bookmark*>& out) {
-  for (const Bookmark& b : in) {
-    if (!b.isFolder() && matchesWords(query, b.url, b.title)) out.push_back(&b);
-    collect(b.children, query, out);
-  }
-}
+bool contains(const Rect& r, float x, float y) { return x >= r.x && x < r.right() && y >= r.y && y < r.bottom(); }
 
 }  // namespace
 
@@ -143,9 +138,18 @@ UniqueFd Window::addSurface(uint32_t id) {
   return std::move(theirs);
 }
 
+bool Window::hasBookmarksBar() const {
+  Profile& profile = browser_.profile();
+  return profile.settings().showsBookmarksBar() && !profile.bookmarks().items().empty();
+}
+
+float Window::chromeHeight() const {
+  return kStripHeight + kToolbarHeight + (hasBookmarksBar() ? kBookmarksBarHeight : 0);
+}
+
 Viewport Window::pageViewport() const {
   if (viewport_.width == 0) return {};
-  const auto chrome = static_cast<uint32_t>(std::lround(kChromeHeight * viewport_.scale));
+  const auto chrome = static_cast<uint32_t>(std::lround(chromeHeight() * viewport_.scale));
   return {viewport_.width, viewport_.height > chrome ? viewport_.height - chrome : 1, viewport_.scale};
 }
 
@@ -157,6 +161,17 @@ void Window::on(WindowResized m) {
   // Keeps the tabs if one of them closes the window.
   for (const auto& t : std::vector(tabs_)) t->onResized();
   if (isFirst) browser_.onEvent("ready");
+  hadBookmarksBar_ = hasBookmarksBar();
+  update();
+}
+
+void Window::onBookmarksBarChanged() {
+  if (!hasBookmarksBar()) openFolder_.reset();
+  if (hadBookmarksBar_ != hasBookmarksBar()) {
+    hadBookmarksBar_ = !hadBookmarksBar_;
+    // Pages have more or less room now.
+    for (const auto& t : std::vector(tabs_)) t->onResized();
+  }
   update();
 }
 
@@ -193,7 +208,7 @@ void Window::on(Screenshot m) {
 
 std::string Window::describe() const {
   using storage::Json;
-  Json::Array tabs, suggestions;
+  Json::Array tabs, bookmarks;
   for (const auto& t : tabs_) {
     const Tab::Notice* n = t->notice();
     tabs.push_back(Json::Object{{"title", t->title()},
@@ -205,13 +220,21 @@ std::string Window::describe() const {
                                 {"button", n ? n->button : ""},
                                 {"renderer", static_cast<int64_t>(t->rendererPid())}});
   }
-  for (const Suggestion& s : suggestions_) suggestions.push_back(s.url);
+  // Those in the bar and in the open folder, and where to click on them.
+  for (const Spot& s : spots_) {
+    if (s.part != Part::BarItem && s.part != Part::FolderItem && s.part != Part::BarMore) continue;
+    const Bookmark* b = browser_.profile().bookmarks().find(static_cast<uint32_t>(s.index));
+    bookmarks.push_back(Json::Object{{"title", b ? b->title : ""},
+                                     {"inFolder", s.part == Part::FolderItem},
+                                     {"x", static_cast<int64_t>(s.rect.x + s.rect.w / 2)},
+                                     {"y", static_cast<int64_t>(s.rect.y + s.rect.h / 2)}});
+  }
   return Json(Json::Object{{"incognito", isIncognito_},
                            {"active", static_cast<int64_t>(active_)},
                            {"tabs", std::move(tabs)},
                            {"address", address_.text()},
                            {"typing", addressHasFocus_},
-                           {"suggestions", std::move(suggestions)},
+                           {"bookmarks", std::move(bookmarks)},
                            {"menu", menuIsOpen_},
                            {"prompt", prompt_ ? prompt_->label : ""}})
       .toString();
@@ -322,40 +345,77 @@ void Window::layOut() {
   }
   add(Part::NewTab, {12 + static_cast<float>(tabs_.size()) * tabWidth, 6, 28, 26});
 
-  add(Part::Toolbar, {0, kStripHeight, w, kToolbarHeight});
+  const float chrome = chromeHeight();
+  add(Part::Toolbar, {0, kStripHeight, w, chrome - kStripHeight});
   const float y = kStripHeight + 4;
   add(Part::Back, {6, y, 32, 32});
   add(Part::Forward, {40, y, 32, 32});
   add(Part::Reload, {74, y, 32, 32});
-  const Rect address{112, y + 1, std::max(0.f, w - 76 - 112), 30};
-  add(Part::Address, address);
+  add(Part::Address, {112, y + 1, std::max(0.f, w - 76 - 112), 30});
   add(Part::Star, {w - 72, y, 32, 32});
   add(Part::Menu, {w - 38, y, 32, 32});
 
   if (const Tab* tab = activeTab(); tab && tab->notice() && !tab->notice()->button.empty()) {
-    add(Part::NoticeButton, {w / 2 - 110, (kChromeHeight + h) / 2 + 48, 220, 34});
+    add(Part::NoticeButton, {w / 2 - 110, (chrome + h) / 2 + 48, 220, 34});
   }
-  if (addressHasFocus_ && !suggestions_.empty()) {
-    const float top = address.bottom() + 2;
-    add(Part::Overlay, {address.x, top, address.w, 8 + 30 * static_cast<float>(suggestions_.size())});
-    for (size_t i = 0; i < suggestions_.size(); ++i) {
-      add(Part::Suggestion, {address.x + 4, top + 4 + 30 * static_cast<float>(i), address.w - 8, 30}, i);
-    }
-  }
+  if (hasBookmarksBar()) layOutBookmarks();
   if (menuIsOpen_) {
-    const Rect all{w - 266, kChromeHeight - 2, 260, 8 + 30 * static_cast<float>(std::size(kMenu))};
+    const Rect all{w - 266, kStripHeight + kToolbarHeight - 2, 260, 8 + kRowHeight * static_cast<float>(std::size(kMenu))};
     add(Part::Overlay, all);
     for (size_t i = 0; i < std::size(kMenu); ++i) {
-      add(Part::MenuItem, {all.x + 4, all.y + 4 + 30 * static_cast<float>(i), all.w - 8, 30}, i);
+      add(Part::MenuItem, {all.x + 4, all.y + 4 + kRowHeight * static_cast<float>(i), all.w - 8, kRowHeight}, i);
     }
   }
   if (prompt_) {
     const float width = std::min(420.f, w - 16);
-    const Rect all{(w - width) / 2, kChromeHeight + 8, width, 120};
+    const Rect all{(w - width) / 2, kStripHeight + kToolbarHeight + 8, width, 120};
     add(Part::Overlay, all);
     add(Part::PromptField, {all.x + 14, all.y + 38, all.w - 28, 30});
     add(Part::PromptAccept, {all.right() - 94, all.y + 78, 80, 30});
     add(Part::PromptCancel, {all.right() - 182, all.y + 78, 80, 30});
+  }
+}
+
+void Window::layOutBookmarks() {
+  const Bookmarks& bookmarks = browser_.profile().bookmarks();
+  const auto& items = bookmarks.items();
+  const float top = kStripHeight + kToolbarHeight, right = cssWidth() - 6;
+  constexpr float kMoreWidth = 28;
+  float x = 6;
+  size_t shown = 0;
+  for (; shown < items.size(); ++shown) {
+    const Bookmark& b = items[shown];
+    const float text = browser_.fonts().shape(labelOf(b), (kTextSize - 1) * viewport_.scale).width / viewport_.scale;
+    const float width = std::min(kMaxBarItemWidth, std::ceil(text) + 17 + (b.isFolder() ? kIconSize + 5 : 0));
+    if (x + width > right - (shown + 1 < items.size() ? kMoreWidth : 0)) break;
+    spots_.push_back({Part::BarItem, b.id, {x, top, width, kBookmarksBarHeight - 4}});
+    x += width + 2;
+  }
+  if (shown < items.size()) {
+    spots_.push_back({Part::BarMore, 0, {right - kMoreWidth, top, kMoreWidth, kBookmarksBarHeight - 4}});
+  }
+
+  if (!openFolder_) return;
+  std::vector<uint32_t> rows;
+  if (*openFolder_ == kNotInBar) {
+    for (size_t i = shown; i < items.size(); ++i) rows.push_back(items[i].id);
+  } else if (const Bookmark* folder = bookmarks.find(*openFolder_)) {
+    for (const Bookmark& b : folder->children) rows.push_back(b.id);
+  } else {
+    return openFolder_.reset();
+  }
+  // What does not fit is on the page that the last row leads to.
+  const float below = top + kBookmarksBarHeight - 2;
+  const auto room = static_cast<size_t>(std::max(1.f, (cssHeight() - below - 12) / kRowHeight));
+  if (rows.size() >= room) rows.resize(room - 1);
+  rows.push_back(kAllBookmarks);
+  const float width = std::min(300.f, cssWidth() - 12);
+  const Rect all{std::clamp(folderX_, 6.f, std::max(6.f, right - width)), below, width,
+                 8 + kRowHeight * static_cast<float>(rows.size())};
+  spots_.push_back({Part::Overlay, 0, all});
+  for (size_t i = 0; i < rows.size(); ++i) {
+    spots_.push_back({Part::FolderItem, rows[i],
+                      {all.x + 4, all.y + 4 + kRowHeight * static_cast<float>(i), all.w - 8, kRowHeight}});
   }
 }
 
@@ -478,7 +538,7 @@ void Window::paint(gfx::Canvas& c) {
     c.embed(tab.surface(), pageRect);
   } else if (const Tab::Notice* notice = tab.notice()) {
     c.fillRect(pageRect, Color::rgb(0x3A3F44));
-    const float middle = (kChromeHeight + cssHeight()) / 2;
+    const float middle = (chromeHeight() + cssHeight()) / 2;
     drawLine(c, notice->title, 26, {8, middle - 40, cssWidth() - 16, 40}, Color::rgb(0xFFFFFF), true);
     drawLine(c, notice->text, 15, {8, middle + 8, cssWidth() - 16, 26}, Color::rgb(0xB8BEC4), true);
   } else {
@@ -557,14 +617,24 @@ void Window::paint(gfx::Canvas& c) {
         drawPanel(r);
         if (prompt_) drawLine(c, prompt_->label, kTextSize, {r.x + 14, r.y + 8, r.w - 28, 26}, theme.text);
         break;
-      case Part::Suggestion: {
-        if (isHovered || chosenSuggestion_ == spot.index) c.fillRoundedRect(scaled(r), 4 * s, theme.hover);
-        const Suggestion& g = suggestions_[spot.index];
-        const float half = g.title.empty() ? 0 : std::round((r.w - 20) * 0.45f);
-        if (half > 0) drawLine(c, g.title, kTextSize, {r.x + 8, r.y, half - 10, r.h}, theme.text);
-        drawLine(c, g.url, kTextSize, {r.x + 8 + half, r.y, r.w - 16 - half, r.h}, theme.dim);
+      case Part::BarItem:
+      case Part::FolderItem: {
+        const bool isOpen = openFolder_ == spot.index;
+        if (isHovered || isOpen) c.fillRoundedRect(scaled(r), 4 * s, theme.hover);
+        const Bookmark* b = browser_.profile().bookmarks().find(static_cast<uint32_t>(spot.index));
+        Rect inside = inset(r, 8);
+        if (b && b->isFolder()) {
+          drawIcon(c, Icon::Folder, {inside.x, inside.y, kIconSize, inside.h}, true);
+          inside.x += kIconSize + 5;
+          inside.w = std::max(0.f, inside.w - kIconSize - 5);
+        }
+        drawLine(c, b ? labelOf(*b) : "All bookmarks", kTextSize - 1, inside, b ? theme.text : theme.dim);
         break;
       }
+      case Part::BarMore:
+        if (isHovered || openFolder_ == kNotInBar) c.fillRoundedRect(scaled(r), 4 * s, theme.hover);
+        drawLine(c, "\u00BB", kTextSize + 2, r, theme.text, true);
+        break;
       case Part::MenuItem: {
         if (isHovered) c.fillRoundedRect(scaled(r), 4 * s, theme.hover);
         drawLine(c, kMenu[spot.index].text, kTextSize, inset(r, kPadding), theme.text);
@@ -634,8 +704,6 @@ void Window::focusAddress() {
 
 void Window::leaveAddress() {
   addressHasFocus_ = addressIsEdited_ = isSelecting_ = false;
-  suggestions_.clear();
-  chosenSuggestion_.reset();
   showAddress();
   updateTextInput();
   update();
@@ -653,47 +721,10 @@ void Window::acceptAddress(bool inNewTab) {
   openTyped(text);
 }
 
-void Window::setSuggestions() {
-  addressIsEdited_ = true;
-  chosenSuggestion_.reset();
-  suggestions_.clear();
-  typed_ = address_.text();
-  if (typed_.find_first_not_of(' ') != std::string::npos) {
-    Profile& profile = browser_.profile();
-    std::vector<const Bookmark*> bookmarks;
-    collect(profile.bookmarks().items(), typed_, bookmarks);
-    for (const HistoryItem& i : profile.history().suggest(typed_, kMaxSuggestions - 2, std::time(nullptr))) {
-      suggestions_.push_back({i.visited.title, i.url});
-    }
-    for (const Bookmark* b : bookmarks) {
-      if (suggestions_.size() >= kMaxSuggestions) break;
-      const bool isNew = std::none_of(suggestions_.begin(), suggestions_.end(),
-                                      [&](const Suggestion& s) { return s.url == b->url; });
-      if (isNew) suggestions_.push_back({b->title, b->url});
-    }
-  }
-  update();
-}
-
-void Window::chooseSuggestion(int step) {
-  if (suggestions_.empty()) return;
-  const auto count = static_cast<int>(suggestions_.size());
-  // One place more, for what the user has typed.
-  int at = chosenSuggestion_ ? static_cast<int>(*chosenSuggestion_) : count;
-  at = (at + step + count + 1) % (count + 1);
-  if (at == count) {
-    chosenSuggestion_.reset();
-    address_.setText(typed_);
-  } else {
-    chosenSuggestion_ = static_cast<size_t>(at);
-    address_.setText(suggestions_[*chosenSuggestion_].url);
-  }
-  update();
-}
-
 void Window::prompt(std::string label, std::string initial, std::function<void(const std::string&)> onAnswer) {
   leaveAddress();
   menuIsOpen_ = false;
+  openFolder_.reset();
   prompt_ = Prompt{std::move(label), {}, std::move(onAnswer)};
   prompt_->field.setText(std::move(initial));
   prompt_->field.selectAll();
@@ -710,6 +741,7 @@ void Window::answerPrompt(bool accept) {
 
 void Window::dismissOverlays() {
   menuIsOpen_ = false;
+  openFolder_.reset();
   prompt_.reset();
   isSelecting_ = false;
   updateTextInput();
@@ -783,7 +815,9 @@ void Window::onInput(const PointerEvent& m) {
 
   if (m.action == PointerAction::Press) {
     const bool isInOverlay = spot.part >= Part::MenuItem && spot.part <= Part::Overlay;
-    if (!isInOverlay && spot.part != Part::Menu) dismissOverlays();
+    // These close what they opened when they are clicked again.
+    const bool isOpener = spot.part == Part::Menu || spot.part == Part::BarItem || spot.part == Part::BarMore;
+    if (!isInOverlay && !isOpener) dismissOverlays();
     if (!isInOverlay && spot.part != Part::Address && addressHasFocus_) leaveAddress();
     if (isForPage) {
       pageHasPointer_ = true;
@@ -823,11 +857,8 @@ void Window::press(const Spot& spot, const PointerEvent& m) {
 void Window::click(const Spot& spot, const PointerEvent& m) {
   const bool isMiddle = m.button == PointerButton::Middle;
   if (isMiddle && (spot.part == Part::Tab || spot.part == Part::CloseTab)) return closeTab(spot.index);
-  if (spot.part == Part::Suggestion && spot.index < suggestions_.size()) {
-    const std::string url = suggestions_[spot.index].url;
-    if (isMiddle || m.ctrl) return openTab({.url = url}, true);
-    if (m.button == PointerButton::Left) openTyped(url);
-    return;
+  if (spot.part == Part::BarItem || spot.part == Part::FolderItem) {
+    return clickBookmark(spot, isMiddle || m.ctrl, isMiddle || m.button == PointerButton::Left);
   }
   if (m.button != PointerButton::Left) return;
   Tab& tab = *activeTab();
@@ -844,6 +875,7 @@ void Window::click(const Spot& spot, const PointerEvent& m) {
       menuIsOpen_ = open;
       return;
     }
+    case Part::BarMore: return showFolder(kNotInBar, spot.rect.x);
     case Part::MenuItem: return runMenuItem(spot.index);
     case Part::PromptAccept: return answerPrompt(true);
     case Part::PromptCancel: return answerPrompt(false);
@@ -852,6 +884,30 @@ void Window::click(const Spot& spot, const PointerEvent& m) {
       return;
     default: return;
   }
+}
+
+void Window::showFolder(uint32_t id, float x) {
+  const bool open = openFolder_ != id;
+  dismissOverlays();
+  if (!open) return;
+  openFolder_ = id;
+  folderX_ = x;
+}
+
+void Window::clickBookmark(const Spot& spot, bool inNewTab, bool isMainButton) {
+  if (!isMainButton) return;
+  if (spot.index == kAllBookmarks) {
+    dismissOverlays();
+    return openInternalPage("twb:bookmarks");
+  }
+  const Bookmark* b = browser_.profile().bookmarks().find(static_cast<uint32_t>(spot.index));
+  if (!b) return;
+  // A folder within a folder takes its place.
+  if (b->isFolder()) return showFolder(b->id, spot.part == Part::BarItem ? spot.rect.x : folderX_);
+  const std::string url = b->url;
+  dismissOverlays();
+  if (inNewTab) return openTab({.url = url}, true);
+  openTyped(url);
 }
 
 void Window::onInput(const WheelEvent& m) {
@@ -868,7 +924,7 @@ void Window::onInput(const KeyPressed& m) {
   if (!activeTab() || onShortcut(m)) return;
   if (isEditing()) return onFieldKey(m);
   if (m.key == Key::Escape) {
-    if (menuIsOpen_) return dismissOverlays();
+    if (menuIsOpen_ || openFolder_) return dismissOverlays();
     if (activeTab()->isLoading()) return activeTab()->stop();
   }
   activeTab()->onInput(m);
@@ -876,6 +932,7 @@ void Window::onInput(const KeyPressed& m) {
 
 bool Window::onShortcut(const KeyPressed& m) {
   Tab& tab = *activeTab();
+  Settings& settings = browser_.profile().settings();
   if (m.key == Key::F5) return tab.reload(m.ctrl), true;
   if (m.key == Key::F6) return focusAddress(), true;
   if (m.alt && !m.ctrl) {
@@ -904,6 +961,10 @@ bool Window::onShortcut(const KeyPressed& m) {
     case 'o':
       if (m.shift) openInternalPage("twb:bookmarks");
       return true;
+    case 'b':
+      if (!m.shift) return false;
+      settings.set("showBookmarksBar", settings.showsBookmarksBar() ? "no" : "yes");
+      return browser_.onSettingsChanged(), true;
     case 'q': return browser_.quit(0), true;
     case '9': return activate(count - 1), true;
     default:
@@ -918,21 +979,18 @@ void Window::onFieldKey(const KeyPressed& m) {
   if (m.key == Key::Enter) return isAddress ? acceptAddress(m.alt) : answerPrompt(true);
   if (m.key == Key::Escape) {
     if (!isAddress) return answerPrompt(false);
-    if (suggestions_.empty() && !addressIsEdited_) return leaveAddress();
-    suggestions_.clear();
-    chosenSuggestion_.reset();
+    if (!addressIsEdited_) return leaveAddress();
     addressIsEdited_ = false;
     showAddress();
     return update();
   }
-  if (isAddress && (m.key == Key::Up || m.key == Key::Down)) return chooseSuggestion(m.key == Key::Up ? -1 : 1);
   if (m.ctrl && !m.alt && m.key == Key::Character) {
     if (m.character == 'a') field.selectAll();
     if ((m.character == 'c' || m.character == 'x') && field.hasSelection()) {
       gpuChannel_->send(SetClipboard{field.selectedText().substr(0, kMaxText)});
       if (m.character == 'x') {
         field.insert("");
-        if (isAddress) setSuggestions();
+        if (isAddress) addressIsEdited_ = true;
       }
     }
     if (m.character == 'v' && gpuChannel_) {
@@ -943,7 +1001,7 @@ void Window::onFieldKey(const KeyPressed& m) {
   }
   const std::string before = field.text();
   if (field.onKey(m)) {
-    if (isAddress && field.text() != before) setSuggestions();
+    if (isAddress && field.text() != before) addressIsEdited_ = true;
     update();
   }
 }
@@ -951,7 +1009,7 @@ void Window::onFieldKey(const KeyPressed& m) {
 void Window::onInput(const TextInput& m) {
   if (!isEditing()) return;
   focusedField().insert(m.text);
-  if (!prompt_) setSuggestions();
+  if (!prompt_) addressIsEdited_ = true;
   update();
 }
 

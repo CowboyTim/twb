@@ -92,10 +92,11 @@ std::vector<std::shared_ptr<Network>> Browser::networks() const {
 
 void Browser::onSettingsChanged() {
   for (const auto& n : networks()) n->applySettings();
+  onBookmarksChanged();
 }
 
 void Browser::onBookmarksChanged() {
-  for (const auto& w : windows_) w->update();
+  for (const auto& w : std::vector(windows_)) w->onBookmarksBarChanged();
 }
 
 void Browser::clearNetworkData(bool cookies, bool cache) {

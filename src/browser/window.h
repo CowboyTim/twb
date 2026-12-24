@@ -49,6 +49,7 @@ class Window {
   // answer is empty.
   void prompt(std::string label, std::string initial, std::function<void(const std::string&)> onAnswer);
 
+  void onBookmarksBarChanged();  // what is in it, or whether it is there
   void update();  // draws the browser's own part of the window soon
   bool onPageMisbehaved(uint32_t page, const std::string& reason);
 
@@ -69,12 +70,13 @@ class Window {
  private:
   enum class Part {
     None, Tab, CloseTab, NewTab, Strip, Back, Forward, Reload, Address, Star, Menu, Toolbar,
-    MenuItem, Suggestion, PromptField, PromptAccept, PromptCancel, Overlay, NoticeButton
+    BarItem, BarMore,
+    MenuItem, FolderItem, PromptField, PromptAccept, PromptCancel, Overlay, NoticeButton
   };
   // Something that reacts to the pointer. In CSS pixels.
   struct Spot {
     Part part = Part::None;
-    size_t index = 0;
+    size_t index = 0;  // of a tab or menu item, or the id of a bookmark
     gfx::Rect rect;
     bool operator==(const Spot& o) const { return part == o.part && index == o.index; }
   };
@@ -83,9 +85,8 @@ class Window {
     TextField field;
     std::function<void(const std::string&)> onAnswer;
   };
-  struct Suggestion {
-    std::string title, url;
-  };
+  // In place of a bookmark's id, which is never one of these.
+  static constexpr uint32_t kAllBookmarks = 0, kNotInBar = 0xFFFFFFFF;
   // How a text field is drawn, for finding positions in it.
   struct FieldView {
     float textX = 0;   // CSS pixels, of the start of the visible part
@@ -115,7 +116,10 @@ class Window {
   // ---- What is where ----
   float cssWidth() const { return static_cast<float>(viewport_.width) / viewport_.scale; }
   float cssHeight() const { return static_cast<float>(viewport_.height) / viewport_.scale; }
+  bool hasBookmarksBar() const;
+  float chromeHeight() const;  // of all that is above the page
   void layOut();
+  void layOutBookmarks();
   Spot spotAt(float x, float y) const;
   const Spot* find(Part part, size_t index = 0) const;
 
@@ -135,13 +139,13 @@ class Window {
   void focusAddress();
   void leaveAddress();  // and forget what was typed
   void acceptAddress(bool inNewTab);
-  void chooseSuggestion(int step);
   bool isEditing() const { return prompt_ || addressHasFocus_; }
   TextField& focusedField() { return prompt_ ? prompt_->field : address_; }
-  void setSuggestions();
   size_t offsetIn(const FieldView& view, const TextField& field) const;
   void answerPrompt(bool accept);
-  void dismissOverlays();  // the menu and the prompt
+  void dismissOverlays();  // the menu, a folder and the prompt
+  void showFolder(uint32_t id, float x);  // or closes it if it is open
+  void clickBookmark(const Spot& spot, bool inNewTab, bool isMainButton);
   void toggleBookmark();
   void openInternalPage(const std::string& url);
 
@@ -170,10 +174,10 @@ class Window {
   TextField address_;
   bool addressHasFocus_ = false;
   bool addressIsEdited_ = false;
-  std::string typed_;  // while a suggestion is in the field
-  std::vector<Suggestion> suggestions_;
-  std::optional<size_t> chosenSuggestion_;
   bool menuIsOpen_ = false;
+  std::optional<uint32_t> openFolder_;  // its id, or kNotInBar
+  float folderX_ = 0;
+  bool hadBookmarksBar_ = false;  // when pages were last told their size
   std::optional<Prompt> prompt_;
   size_t pastesWanted_ = 0;
 

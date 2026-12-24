@@ -165,15 +165,6 @@ TEST(history_has_a_limit) {
   EXPECT_EQ(h.find("", 0, 1)[0].url, "https://a.test/" + std::to_string(History::kMaxItems));
 }
 
-TEST(suggestions_prefer_what_was_typed) {
-  History h("", 0);
-  for (int i = 0; i < 20; ++i) h.add("https://news.test/about-example", "", false, 1000);
-  h.add("https://www.example.com/", "Example", true, 1000);
-  const auto found = h.suggest("exam", 5, 1000);
-  EXPECT(found.size() == 2 && found[0].url == "https://www.example.com/");
-  EXPECT(h.suggest(" ", 5, 1000).empty());
-}
-
 TEST(bookmarks_are_arranged_and_kept) {
   TempDir dir;
   {
@@ -230,6 +221,8 @@ TEST(settings_have_safe_defaults_and_are_kept) {
     Settings s(path);
     EXPECT(!s.allowsThirdPartyCookies());
     EXPECT(s.keepsHistory());
+    EXPECT(s.showsBookmarksBar());
+    EXPECT_EQ(std::string(s.searchEngine().prefix), "");  // nothing typed leaves by itself
     EXPECT(!std::filesystem::exists(path));
     EXPECT(s.set("allowThirdPartyCookies", "yes"));
     EXPECT(s.set("searchEngine", "wikipedia"));

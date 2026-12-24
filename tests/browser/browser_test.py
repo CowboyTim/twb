@@ -25,6 +25,7 @@ HEADER = (0x1F, 0x3A, 0x5F)
 BACKGROUND = (0xF4, 0xF1, 0xEA)
 PICTURE = (0xC0, 0x20, 0x20)
 CHROME = 76  # height of the tab strip and the toolbar
+BOOKMARKS_BAR = 30  # below them if there are bookmarks
 NOTICE_BACKGROUND = (0x3A, 0x3F, 0x44)  # of what the browser itself has to say
 
 
@@ -468,12 +469,16 @@ class BrowserTest(unittest.TestCase):
             b.send("text article")
             state = b.state()
             self.assertEqual(state["address"], "article")
-            self.assertEqual(state["suggestions"], [self.url + "/"])
             b.send("key escape")
             self.assertEqual(b.state()["address"], self.url + "/second")
-            b.send("text article")
+            # Only what is typed counts, and words go nowhere.
+            b.send("text an article")
             b.send("key down")
-            self.assertEqual(b.state()["address"], self.url + "/")
+            self.assertEqual(b.state()["address"], "an article")
+            b.send("key enter")
+            b.expect("failed an article: unsupported address")
+            b.send("key ctrl+l")
+            b.send(f"text {self.url[len('http://'):]}")
             b.send("key enter")
             b.expect("loaded .*")
             self.assertArticle(b)
@@ -511,7 +516,7 @@ class BrowserTest(unittest.TestCase):
                 b.send("key ctrl+shift+o")
                 b.expect("loaded twb:bookmarks")
                 self.assertEqual(b.state()["address"], "twb:bookmarks")
-                b.click(172, 93)  # new folder
+                b.click(172, 93 + BOOKMARKS_BAR)  # new folder
                 wait_until(lambda: b.state()["prompt"], "the prompt")
                 b.send("text My <b>folder</b>")
                 b.send("key enter")
@@ -526,6 +531,59 @@ class BrowserTest(unittest.TestCase):
                 b.quit()
             with open(os.path.join(profile, "bookmarks.json")) as f:
                 self.assertEqual(len(json.load(f)["items"]), 1)
+
+    def test_bookmarks_bar(self):
+        def bookmark(path, title=None):
+            return {"title": title or path, "url": self.url + path}
+        folder = {"title": "Folder", "items": [bookmark("/parts"), {"title": "Inner", "items": [bookmark("/second")]}]}
+        many = [bookmark("/none", f"A page with a long title {i}") for i in range(20)]
+        with tempfile.TemporaryDirectory() as profile:
+            with open(os.path.join(profile, "bookmarks.json"), "w") as f:
+                json.dump({"version": 1, "items": [bookmark("/second", "Second"), folder, *many]}, f)
+            with Browser("--headless", "--profile", profile, self.url) as b:
+                b.expect("loaded http.*")
+
+                def titles(in_folder):
+                    b.screenshot()  # draws first
+                    return [i["title"] for i in b.state()["bookmarks"] if i["inFolder"] == in_folder]
+
+                def click(title, button=""):
+                    b.screenshot()
+                    i = next(i for i in b.state()["bookmarks"] if i["title"] == title)
+                    b.send(f"click {i['x']} {i['y']} {button}")
+
+                shown = titles(False)
+                self.assertEqual(shown[:2], ["Second", "Folder"])
+                self.assertEqual(shown[-1], "")  # what leads to the rest
+                self.assertLess(len(shown), 12)
+                click("")
+                self.assertEqual(titles(True)[0], many[len(shown) - 3]["title"])
+                self.assertEqual(titles(True)[-1], "")  # all bookmarks
+                click("Folder")
+                self.assertEqual(titles(True), ["/parts", "Inner", ""])
+                click("Folder")
+                self.assertEqual(titles(True), [])
+                click("Folder")
+                click("Inner")
+                self.assertEqual(titles(True), ["/second", ""])
+                click("/second", "middle")
+                b.expect("loaded .*/second")
+                state = b.state()
+                self.assertEqual((len(state["tabs"]), state["active"]), (2, 0))
+                click("Folder")
+                b.send("key escape")
+                self.assertEqual(titles(True), [])
+                click("Second")
+                b.expect("loaded .*/second")
+                self.assertEqual(b.state()["address"], self.url + "/second")
+                # The page gets the room when the bar goes.
+                green = (0x20, 0xC0, 0x20)
+                self.assertNotEqual(b.page()(500, 10), green)
+                b.send("key ctrl+shift+b")
+                wait_until(lambda: b.page()(500, 10) == green and b.page()(500, 767 - CHROME) == green, "the page")
+                self.assertEqual(titles(False), [])
+                with open(os.path.join(profile, "settings.json")) as f:
+                    self.assertEqual(json.load(f)["showBookmarksBar"], "no")
 
     def test_web_pages_cannot_reach_internal_pages(self):
         for link in ("twb:settings", "twb:do?what=set&name=allowThirdPartyCookies&value=yes"):
@@ -551,7 +609,7 @@ class BrowserTest(unittest.TestCase):
             self.assertEqual(third_party(1), "")
             self.assertEqual(Handler.seen["/cookie11"], "secret=crumb")
             b.go("twb:settings")
-            b.click(230, 312)  # allow
+            b.click(230, 350)  # allow
             b.expect("loaded twb:settings")
             with open(os.path.join(profile, "settings.json")) as f:
                 self.assertEqual(json.load(f)["allowThirdPartyCookies"], "yes")
@@ -561,7 +619,7 @@ class BrowserTest(unittest.TestCase):
             wait_until(lambda: "twb-network" not in children(b.process.pid), "its end")
             self.assertEqual(third_party(3), "secret=crumb")
             b.go("twb:settings")
-            b.click(170, 312)  # block
+            b.click(170, 350)  # block
             b.expect("loaded twb:settings")
             self.assertEqual(third_party(4), "")
 
@@ -574,13 +632,15 @@ class BrowserTest(unittest.TestCase):
                     b.quit()
             with Browser("--headless", "--profile", profile) as b:
                 b.expect("loaded .*")
-                b.send("text crumb")
-                self.assertEqual(b.state()["suggestions"], [self.url + "/cookie14"])
+                b.send("key ctrl+h")
+                b.expect("loaded twb:history")
+                b.click(180, 195)  # the last one visited
+                b.expect(f"loaded {self.url}/cookie14")
 
     def test_deletes_cookies_after_asking(self):
         with self.open("/cookie-delete1") as b:
             b.go("twb:settings")
-            b.click(249, 521)
+            b.click(249, 664)
             b.expect("loaded twb:settings.ask=cookies")
             b.go(self.url + "/cookie-delete2")
             self.assertEqual(Handler.seen["/cookie-delete2"], "secret=crumb")
@@ -617,9 +677,6 @@ class BrowserTest(unittest.TestCase):
                 b.go(self.url + "/cookie-again")
                 self.assertEqual(Handler.seen["/cookie-again"], "secret=crumb")
                 b.go(self.url)
-                b.send("key ctrl+l")
-                b.send("text incognito")
-                self.assertEqual(b.state()["suggestions"], [])
                 b.send("key ctrl+w")
                 self.assertEqual(b.process.wait(TIMEOUT), 0)
             self.assertEqual(contents(profile), before)

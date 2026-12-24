@@ -30,18 +30,7 @@ bool hasAll(const std::vector<std::string>& words, std::string_view url, std::st
   });
 }
 
-// Without what people leave out when they type.
-std::string_view shortened(std::string_view url) {
-  if (const size_t slashes = url.find("://"); slashes != std::string_view::npos) url.remove_prefix(slashes + 3);
-  if (url.starts_with("www.")) url.remove_prefix(4);
-  return url;
-}
-
 }  // namespace
-
-bool matchesWords(std::string_view query, std::string_view url, std::string_view title) {
-  return hasAll(wordsOf(query), url, title);
-}
 
 History::History(const std::string& path, int64_t now) {
   if (path.empty()) return;
@@ -120,31 +109,6 @@ std::vector<HistoryItem> History::find(std::string_view query, size_t skip, size
   });
   std::vector<HistoryItem> out;
   for (size_t i = skip; i < found.size() && out.size() < count; ++i) out.push_back({found[i]->first, found[i]->second});
-  return out;
-}
-
-std::vector<HistoryItem> History::suggest(std::string_view typed, size_t count, int64_t now) const {
-  const auto words = wordsOf(typed);
-  const std::string start(shortened(toAsciiLower(typed)));
-  if (words.empty()) return {};
-  std::vector<std::pair<double, const std::pair<const std::string, Visited>*>> found;
-  for (const auto& i : items_) {
-    const Visited& v = i.second;
-    if (!hasAll(words, i.first, v.title)) continue;
-    const double age = static_cast<double>(std::max<int64_t>(0, now - v.last)) / 86400;
-    double score = (v.count + 4.0 * v.typed) / (1 + age / 7);
-    if (!start.empty() && toAsciiLower(shortened(i.first)).starts_with(start)) score = score * 10 + 10;
-    found.emplace_back(score, &i);
-  }
-  const auto better = [](const auto& a, const auto& b) {
-    if (a.first != b.first) return a.first > b.first;
-    return a.second->first.size() != b.second->first.size() ? a.second->first.size() < b.second->first.size()
-                                                            : a.second->first < b.second->first;
-  };
-  count = std::min(count, found.size());
-  std::partial_sort(found.begin(), found.begin() + static_cast<std::ptrdiff_t>(count), found.end(), better);
-  std::vector<HistoryItem> out;
-  for (size_t i = 0; i < count; ++i) out.push_back({found[i].second->first, found[i].second->second});
   return out;
 }
 

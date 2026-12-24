@@ -103,7 +103,7 @@ std::string newTab(const PageSources& s, int64_t now) {
     }
     body += "<p>" + link("twb:history", "All history");
   }
-  if (body.empty()) body = "<p>Type an address or words to search for above.";
+  if (body.empty()) body = "<p>Type an address above.";
   return document("New tab", body, false);
 }
 
@@ -173,7 +173,7 @@ std::string settingsPage(const InternalUrl& url, const PageSources& s) {
   const auto choice = [](const std::string& name, const std::string& value, const std::string& text, bool isOn) {
     return link("twb:do?what=set&name=" + name + "&value=" + value, text, isOn ? "'button on'" : "button");
   };
-  body += "<h2>Search from the address bar with</h2><p>";
+  body += "<h2>Address bar</h2><p class=dim>What is not an address can go to a search engine.<p>";
   for (const SearchEngine& e : kSearchEngines) {
     body += choice("searchEngine", e.id, e.name, &e == &s.settings.searchEngine());
   }
@@ -184,6 +184,9 @@ std::string settingsPage(const InternalUrl& url, const PageSources& s) {
           choice("allowThirdPartyCookies", "yes", "Allow", cookies);
   body += "<h2>History</h2><p>" + choice("keepHistory", "yes", "Remember pages", history) +
           choice("keepHistory", "no", "Do not remember", !history);
+  const bool bar = s.settings.showsBookmarksBar();
+  body += "<h2>Bookmarks bar</h2><p>" + choice("showBookmarksBar", "yes", "Show", bar) +
+          choice("showBookmarksBar", "no", "Hide", !bar);
   body += "<h2>Delete data</h2><p>" + link("twb:settings?ask=history", "History", "button") +
           link("twb:settings?ask=cookies", "Cookies", "button") + link("twb:settings?ask=cache", "Cache", "button");
   return document("Settings", body, s.incognito);
