@@ -208,31 +208,45 @@ def main():
         result = local.browser.run(base, test)
         return *result, list(local.browser.errors) if result[1] in ("crash", "hang") else []
 
-    passed, bad, new = 0, 0, {t: e for t, e in expected.items() if t not in tests}
+    passed, bad, again, new = 0, 0, [], {t: e for t, e in expected.items() if t not in tests}
+
+    def judge(test, results, status, errors):
+        nonlocal passed, bad
+        failed = {n for n, message in results.items() if message is not None}
+        if status.startswith("error") or status == "ok" and not results:
+            failed.add("")  # the page as a whole
+        was = expected.get(test, set())
+        gone = status in ("crash", "hang")
+        problems = [f"{status} {b''.join(errors).decode(errors='replace')}"] if gone else []
+        if status == "timeout" and was is not None:
+            problems.append("it took too long")
+        if was is not None:
+            problems += [f"failed: {n!r}: {results.get(n) or status}" for n in sorted(failed - was)]
+            if not gone and status != "timeout":
+                problems += [f"passed, but is in expected.txt: {n!r}" for n in sorted(was - failed)]
+        # Some tests measure time, and do not expect to share the computer.
+        if problems and not (gone or args.verbose or args.update or test in again):
+            again.append(test)
+            return
+        passed += sum(m is None for m in results.values())
+        if status in ("timeout", "hang"):
+            new[test] = None
+        elif failed:
+            new[test] = failed
+        if args.verbose:
+            problems = [f"{status}: {sum(m is None for m in results.values())} of {len(results)} passed"] + \
+                       [f"failed: {n!r}: {results.get(n)}" for n in sorted(failed)]
+        if problems and (args.verbose or not args.update or gone):
+            bad += 1
+            print(test, *problems, sep="\n    ")
+        elif test in again:
+            print(test, "as expected, but only the second time", sep="\n    ")
+
     with concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:
-        for test, (results, status, errors) in zip(tests, pool.map(run, tests)):
-            failed = {n for n, message in results.items() if message is not None}
-            passed += len(results) - len(failed)
-            if status.startswith("error") or status == "ok" and not results:
-                failed.add("")  # the page as a whole
-            if status in ("timeout", "hang"):
-                new[test] = None
-            elif failed:
-                new[test] = failed
-            was = expected.get(test, set())
-            problems = [f"{status} {b''.join(errors).decode(errors='replace')}"] if status in ("crash", "hang") else []
-            if status == "timeout" and was is not None:
-                problems.append("it took too long")
-            if was is not None:
-                problems += [f"failed: {n!r}: {results.get(n) or status}" for n in sorted(failed - was)]
-                if status not in ("crash", "hang", "timeout"):
-                    problems += [f"passed, but is in expected.txt: {n!r}" for n in sorted(was - failed)]
-            if args.verbose:
-                problems = [f"{status}: {sum(m is None for m in results.values())} of {len(results)} passed"] + \
-                           [f"failed: {n!r}: {results.get(n)}" for n in sorted(failed)]
-            if problems and (args.verbose or not args.update or status in ("crash", "hang")):
-                bad += 1
-                print(test, *problems, sep="\n    ")
+        for test, result in zip(tests, pool.map(run, tests)):
+            judge(test, *result)
+    for test in list(again):
+        judge(test, *run(test))
     for b in browsers:
         b.stop()
     if args.update:

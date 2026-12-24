@@ -1,5 +1,6 @@
 #include "sandbox/sandbox.h"
 
+#include <dirent.h>
 #include <fcntl.h>
 #include <linux/audit.h>
 #include <linux/filter.h>
@@ -21,6 +22,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <initializer_list>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -52,6 +54,8 @@ constexpr uint64_t kReadWrite = kRead | LANDLOCK_ACCESS_FS_WRITE_FILE |
                                 LANDLOCK_ACCESS_FS_MAKE_REG | LANDLOCK_ACCESS_FS_REMOVE_FILE |
                                 LANDLOCK_ACCESS_FS_TRUNCATE | kIoctlDev;
 
+constexpr uint64_t kReadOnly = LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_READ_DIR;
+
 void allowPath(int ruleset, const std::string& path, uint64_t access) {
   const UniqueFd fd(::open(path.c_str(), O_PATH | O_CLOEXEC));
   if (!fd) return;  // absent on this system
@@ -63,6 +67,68 @@ void allowPath(int ruleset, const std::string& path, uint64_t access) {
       << path << ": " << std::strerror(errno);
 }
 
+// What /proc says about the system and this process, but not about others: their
+// command lines are there for everybody.
+void allowOwnProc(int ruleset) {
+  const std::unique_ptr<DIR, int (*)(DIR*)> proc(::opendir("/proc"), &::closedir);
+  while (const dirent* e = proc ? ::readdir(proc.get()) : nullptr) {
+    // Links such as "net" lead to this process.
+    if (e->d_name[0] == '.' || (e->d_name[0] >= '0' && e->d_name[0] <= '9') || e->d_type == DT_LNK) continue;
+    allowPath(ruleset, std::string("/proc/") + e->d_name, kReadOnly);
+  }
+  allowPath(ruleset, "/proc/self", kReadOnly);
+  // The rule is for the directory as the kernel has it in memory. Stays open for
+  // good, or the kernel could forget that and make another.
+  [[maybe_unused]] const int pinned = ::open("/proc/self", O_PATH | O_CLOEXEC);
+}
+
+void allowGpu(int ruleset, uint64_t known, Policy policy) {
+  // Notably absent: /home, /root, /run and /var.
+  for (const char* path : {"/usr", "/lib", "/lib64", "/opt", "/etc", "/sys"}) {
+    allowPath(ruleset, path, kRead & known);
+  }
+  if (policy == Policy::Gpu) {
+    allowOwnProc(ruleset);
+  } else {
+    allowPath(ruleset, "/proc", kReadOnly);  // it cannot know the numbers of its children yet
+  }
+  for (const char* path : {"/dev/dri", "/dev/shm", "/dev/null", "/dev/zero", "/dev/nvidiactl",
+                           "/dev/nvidia0", "/dev/nvidia-modeset", "/dev/nvidia-uvm", "/dev/udmabuf"}) {
+    allowPath(ruleset, path, kReadWrite & known);
+  }
+  // Connecting to the display server needs no rights to files, but proving to X11
+  // who we are does.
+  if (const char* file = std::getenv("XAUTHORITY")) {
+    allowPath(ruleset, file, LANDLOCK_ACCESS_FS_READ_FILE);
+  } else if (const char* home = std::getenv("HOME")) {
+    allowPath(ruleset, std::string(home) + "/.Xauthority", LANDLOCK_ACCESS_FS_READ_FILE);
+  }
+}
+
+void allowNetwork(int ruleset, uint64_t known) {
+  for (const char* path : {"/usr/lib", "/usr/lib64", "/lib", "/lib64"}) {
+    allowPath(ruleset, path, kRead & known);
+  }
+  // All of /etc, because a rule for a single file ends when that file is
+  // replaced, as happens to resolv.conf when the computer changes networks.
+  // It may be a link to one of the directories in /run.
+  for (const char* path : {"/etc", "/run/systemd/resolve", "/run/NetworkManager",
+                           "/run/resolvconf", "/run/connman", "/usr/share/ca-certificates",
+                           "/usr/share/pki", "/var/lib/ca-certificates"}) {
+    allowPath(ruleset, path, kReadOnly);
+  }
+}
+
+// The programs of the other processes, wherever they are installed. The directory,
+// so that an update does not end the rule.
+void allowBrowser(int ruleset, uint64_t known) {
+  char path[4096];
+  const ssize_t n = ::readlink("/proc/self/exe", path, sizeof path);
+  TWB_CHECK(n > 0 && n < static_cast<ssize_t>(sizeof path)) << std::strerror(errno);
+  const std::string self(path, static_cast<size_t>(n));
+  allowPath(ruleset, self.substr(0, self.rfind('/') + 1), kRead & known);
+}
+
 void restrictFiles(Policy policy, const std::vector<std::string>& readable,
                    const std::vector<std::string>& writable) {
   const long abi = ::syscall(SYS_landlock_create_ruleset, nullptr, 0, LANDLOCK_CREATE_RULESET_VERSION);
@@ -72,56 +138,28 @@ void restrictFiles(Policy policy, const std::vector<std::string>& readable,
   attr.fs = (1ull << 13) - 1;
   if (abi >= 2) attr.fs |= LANDLOCK_ACCESS_FS_REFER;
   if (abi >= 3) attr.fs |= LANDLOCK_ACCESS_FS_TRUNCATE;
-  // The network process needs any port to connect to, and cannot listen anyway.
-  if (abi >= 4 && policy != Policy::Network) attr.net = LANDLOCK_ACCESS_NET_BIND_TCP | LANDLOCK_ACCESS_NET_CONNECT_TCP;
+  if (abi >= 4) {
+    attr.net = LANDLOCK_ACCESS_NET_BIND_TCP;
+    // The network process needs any port to connect to.
+    if (policy != Policy::Network && policy != Policy::Browser) attr.net |= LANDLOCK_ACCESS_NET_CONNECT_TCP;
+  }
   if (abi >= 5) attr.fs |= kIoctlDev;
   if (abi >= 6) {
     attr.scoped = kScopeSignals;
     // X11 clients connect to an abstract socket, and libxcb does not go on to
     // the socket file if that is denied.
-    const bool usesX11 = policy == Policy::Gpu && std::getenv("DISPLAY");
+    const bool usesX11 = (policy == Policy::Gpu || policy == Policy::Browser) && std::getenv("DISPLAY");
     if (!usesX11) attr.scoped |= kScopeAbstractSockets;
   }
   const UniqueFd ruleset(
       static_cast<int>(::syscall(SYS_landlock_create_ruleset, &attr, sizeof attr, 0)));
   TWB_CHECK(ruleset) << std::strerror(errno);
 
-  if (policy == Policy::Gpu) {
-    // Notably absent: /home, /root and /var.
-    for (const char* path : {"/usr", "/lib", "/lib64", "/opt", "/etc", "/sys", "/proc"}) {
-      allowPath(ruleset.get(), path, kRead & attr.fs);
-    }
-    for (const char* path : {"/dev/dri", "/dev/shm", "/dev/null", "/dev/zero", "/dev/nvidiactl",
-                             "/dev/nvidia0", "/dev/nvidia-modeset", "/dev/nvidia-uvm", "/dev/udmabuf"}) {
-      allowPath(ruleset.get(), path, kReadWrite & attr.fs);
-    }
-    // Display server sockets; connecting needs no file rights, but listing
-    // and the X authority file do.
-    if (const char* dir = std::getenv("XDG_RUNTIME_DIR")) {
-      allowPath(ruleset.get(), dir, kRead & attr.fs);
-    }
-    if (const char* file = std::getenv("XAUTHORITY")) {
-      allowPath(ruleset.get(), file, kRead & attr.fs);
-    } else if (const char* home = std::getenv("HOME")) {
-      allowPath(ruleset.get(), std::string(home) + "/.Xauthority", kRead & attr.fs);
-    }
-  }
-  if (policy == Policy::Network) {
-    for (const char* path : {"/usr/lib", "/usr/lib64", "/lib", "/lib64"}) {
-      allowPath(ruleset.get(), path, kRead & attr.fs);
-    }
-    // All of /etc, because a rule for a single file ends when that file is
-    // replaced, as happens to resolv.conf when the computer changes networks.
-    // It may be a link to one of the directories in /run.
-    constexpr uint64_t kReadOnly = LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_READ_DIR;
-    for (const char* path : {"/etc", "/run/systemd/resolve", "/run/NetworkManager",
-                             "/run/resolvconf", "/run/connman", "/usr/share/ca-certificates",
-                             "/usr/share/pki", "/var/lib/ca-certificates"}) {
-      allowPath(ruleset.get(), path, kReadOnly);
-    }
-  }
+  if (policy == Policy::Browser) allowBrowser(ruleset.get(), attr.fs);
+  if (policy == Policy::Gpu || policy == Policy::Browser) allowGpu(ruleset.get(), attr.fs, policy);
+  if (policy == Policy::Network || policy == Policy::Browser) allowNetwork(ruleset.get(), attr.fs);
   for (const std::string& path : readable) {
-    allowPath(ruleset.get(), path, LANDLOCK_ACCESS_FS_READ_FILE);
+    allowPath(ruleset.get(), path, kReadOnly);
   }
   for (const std::string& path : writable) {
     allowPath(ruleset.get(), path, kReadWrite & ~(kIoctlDev | LANDLOCK_ACCESS_FS_EXECUTE) & attr.fs);
@@ -199,6 +237,15 @@ class Filter {
     }
     ret(action);
     load(offsetof(seccomp_data, nr));
+  }
+
+  // For threads that are already running, too.
+  void installForAll(uint32_t otherwise) {
+    ret(otherwise);
+    sock_fprog program{static_cast<unsigned short>(code_.size()), code_.data()};
+    // More than 0 is the thread that could not follow.
+    const long result = ::syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_TSYNC, &program);
+    TWB_CHECK(result == 0) << (result < 0 ? std::strerror(errno) : "a thread has another filter");
   }
 
   void install(uint32_t otherwise) {
@@ -342,8 +389,11 @@ void restrictNetwork() {
 void enter(Policy policy, const std::vector<std::string>& readable,
            const std::vector<std::string>& writable) {
   TWB_CHECK(::prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0) << std::strerror(errno);
-  // Other processes of this user may not attach to or inspect this one.
-  TWB_CHECK(::prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) == 0) << std::strerror(errno);
+  // Other processes of this user may not attach to or inspect this one. The browser
+  // process stays open to debuggers, as it handles no content of pages itself.
+  if (policy != Policy::Browser) {
+    TWB_CHECK(::prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) == 0) << std::strerror(errno);
+  }
   restrictFiles(policy, readable, writable);
   switch (policy) {
     case Policy::Renderer:
@@ -352,7 +402,15 @@ void enter(Policy policy, const std::vector<std::string>& readable,
       return restrictGpu();
     case Policy::Network:
       return restrictNetwork();
+    case Policy::Browser:
+      return;
   }
+}
+
+void forbidConnections() {
+  Filter f;
+  f.on({SYS_socket, SYS_connect, SYS_bind, SYS_listen, SYS_accept, SYS_accept4}, fail(EACCES));
+  f.installForAll(kAllow);
 }
 
 }  // namespace twb::sandbox

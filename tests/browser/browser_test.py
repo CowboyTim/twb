@@ -9,6 +9,7 @@ import re
 import select
 import shutil
 import signal
+import socket
 import struct
 import subprocess
 import sys
@@ -910,6 +911,19 @@ class BrowserTest(unittest.TestCase):
             b.go(self.url + "/cookie-delete3")
             self.assertEqual(Handler.seen["/cookie-delete3"], "")
 
+    def test_the_browser_process_has_few_files(self):
+        with tempfile.TemporaryDirectory(dir="/var/tmp") as outside:
+            path = os.path.join(outside, "shot.png")
+            with self.open("/storage") as b:
+                b.send(f"screenshot {path}")
+                b.expect("cannot write .*")
+            self.assertEqual(os.listdir(outside), [])
+            # The rest works from there, if it is where the profile is.
+            with Browser("--headless", "--profile", outside, self.url + "/storage") as b:
+                b.expect("loaded http.*")
+                b.send(f"screenshot {path}")
+                b.expect("saved .*")
+
     def test_deletes_storage_with_the_cookies(self):
         with self.open("/storage", "--javascript") as b:
             b.send("reload")
@@ -1020,10 +1034,28 @@ class BrowserTest(unittest.TestCase):
                 b, g, r = data[at:at + 3]
                 return r, g, b
 
+            # Whoever can connect to D-Bus can start programs outside the sandbox.
+            runtime = tempfile.TemporaryDirectory()
+            self.addCleanup(runtime.cleanup)
+            bus = socket.socket(socket.AF_UNIX)
+            self.addCleanup(bus.close)
+            bus.bind(os.path.join(runtime.name, "bus"))
+            bus.listen()
+            bus.setblocking(False)
+            self.addCleanup(lambda: self.assertRaises(BlockingIOError, bus.accept))
+            env["XDG_RUNTIME_DIR"] = runtime.name
+
             with tempfile.TemporaryDirectory() as profile, Browser("--profile", profile, self.url, env=env) as b:
                 window = wait_until(lambda: tool("search", "--name", "^An article - TWB$").split(),
                                     "a window with the page's title")[0]
                 wait_until(lambda: shown(window, 50, 226) == PICTURE, "the page")
+
+                def filters(pid):
+                    with open(f"/proc/{pid}/status") as f:
+                        return int(re.search(r"^Seccomp_filters:\s*(\d+)", f.read(), re.M)[1])
+
+                # Its sandbox, and the one that ends new connections. This may run under others.
+                self.assertEqual(filters(children(b.process.pid)["twb-gpu"]), filters(b.process.pid) + 2)
 
                 tool("windowsize", window, "640", "480")
                 wait_until(lambda: "640x480" in tool("getwindowgeometry", window), "the new size")

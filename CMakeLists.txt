@@ -131,7 +131,7 @@ if(TWB_ALL_MODULES)
     src/browser/icons.cc src/browser/internal_pages.cc src/browser/profile.cc src/browser/settings.cc
     src/browser/site_storage.cc src/browser/text_field.cc
     src/browser/ui_text.cc)
-  target_link_libraries(twb_browser PUBLIC twb_font_matcher twb_gfx twb_storage twb_url)
+  target_link_libraries(twb_browser PUBLIC twb_sandbox twb_font_matcher twb_gfx twb_storage twb_url)
   add_executable(twb src/browser/browser.cc src/browser/main.cc src/browser/network.cc src/browser/tab.cc
     src/browser/window.cc)
   target_link_libraries(twb PRIVATE twb_browser twb_sandbox)

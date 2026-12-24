@@ -17,13 +17,23 @@ enum class Policy {
   // the modules for name resolution, system configuration and certificates. It
   // writes only the files it is given, starts no processes and accepts no connections.
   Network,
+  // Starts the others, which can never have more rights than it does. So it may do
+  // what any of them may, but has only the user's files that it is given. System
+  // calls are not limited.
+  Browser,
 };
 
 // Confines the calling process for good. Call it before starting threads and
 // before reading any input. Ends the process if a layer cannot be applied.
-// In addition to what the policy allows, files in `readable` may be read, and
-// those in the directories in `writable` created, changed and removed.
+// In addition to what the policy allows, the files and directories in `readable`
+// may be read, and files in the directories in `writable` created, changed and
+// removed. Those that do not exist yet are left out.
 void enter(Policy policy, const std::vector<std::string>& readable = {},
            const std::vector<std::string>& writable = {});
+
+// After this, no thread of the process can open a connection to anything. Those it
+// has stay. For the GPU process once it has reached the display server: any other
+// socket of the user, above all D-Bus, would give access to all the user can do.
+void forbidConnections();
 
 }  // namespace twb::sandbox

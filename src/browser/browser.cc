@@ -2,12 +2,15 @@
 
 #include <algorithm>
 #include <climits>
+#include <filesystem>
+#include <system_error>
 
 #include <unistd.h>
 
 #include "base/log.h"
 #include "browser/session.h"
 #include "browser/window.h"
+#include "sandbox/sandbox.h"
 
 namespace twb::browser {
 namespace {
@@ -55,11 +58,27 @@ bool Browser::start() {
     exitCode_ = 1;
     return false;
   }
+  if (options_.sandbox != sandbox::Strictness::Off) enterSandbox();
   fonts_ = std::make_unique<UiFonts>(fontMatcher_);
   session_ = std::make_shared<Session>(*this, profile_->networkDirectory(), profile_->cacheDirectory(),
                                        profile_->storageDirectory());
   openWindow(options_.incognito, options_.url);
   return exitCode_ == 0;
+}
+
+void Browser::enterSandbox() {
+  std::vector<std::string> writable;
+  for (const std::string& d : {options_.profileDirectory, options_.cacheDirectory}) {
+    if (!d.empty()) writable.push_back(d);
+  }
+  if (options_.headless) {
+    // For screenshots.
+    std::error_code error;
+    for (const auto& d : {std::filesystem::current_path(error), std::filesystem::temp_directory_path(error)}) {
+      if (!d.empty()) writable.push_back(d.string());
+    }
+  }
+  sandbox::enter(sandbox::Policy::Browser, fontMatcher_.directories(), writable);
 }
 
 void Browser::quit(int code) {

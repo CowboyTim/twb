@@ -7,6 +7,7 @@
 #include <fcntl.h>
 #include <netdb.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <signal.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
@@ -14,11 +15,13 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/uio.h>
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <cstddef>
 #include <cstdlib>
@@ -154,6 +157,129 @@ TEST(gpu_has_no_user_files_network_or_programs) {
   EXPECT_EQ(inSandbox(Policy::Gpu, [] { return ::unshare(CLONE_NEWUSER) == 0; }), Denied);
 }
 
+TEST(gpu_sees_no_other_processes) {
+  EXPECT_EQ(inSandbox(Policy::Gpu, [] {
+    return canOpen("/proc/self/maps", O_RDONLY) && canOpen("/proc/thread-self/stat", O_RDONLY) &&
+           canOpen("/proc/cpuinfo", O_RDONLY) && canOpen("/proc/sys/kernel/osrelease", O_RDONLY);
+  }), Allowed);
+  const std::string other = "/proc/" + std::to_string(::getpid());
+  EXPECT(canOpen(other + "/cmdline", O_RDONLY));
+  EXPECT_EQ(inSandbox(Policy::Gpu, [&] { return canOpen(other + "/cmdline", O_RDONLY); }), Denied);
+  EXPECT_EQ(inSandbox(Policy::Gpu, [] { return canOpen("/proc", O_RDONLY | O_DIRECTORY); }), Denied);
+}
+
+TEST(gpu_can_give_up_connections) {
+  EXPECT_EQ(inSandbox(Policy::Gpu, [] {
+    int pair[2];
+    if (::socketpair(AF_UNIX, SOCK_STREAM, 0, pair) != 0) return true;
+    std::atomic<bool> go = false, open = true;
+    std::thread before([&] {
+      while (!go) std::this_thread::yield();
+      open = canSocket(AF_UNIX, SOCK_STREAM);
+    });
+    sandbox::forbidConnections();
+    go = true;
+    before.join();
+    char c = 'x';
+    const bool keepsOld = ::write(pair[0], &c, 1) == 1 && ::read(pair[1], &c, 1) == 1;
+    sockaddr_un to{};
+    to.sun_family = AF_UNIX;
+    const bool connects = ::connect(pair[0], reinterpret_cast<sockaddr*>(&to), sizeof to) == 0 || errno != EACCES;
+    return open || canSocket(AF_UNIX, SOCK_STREAM) || connects || !keepsOld;
+  }), Denied);
+}
+
+// What one tab, or a process that serves them, can do to another tab.
+TEST(processes_cannot_reach_each_other) {
+  int ready[2];
+  EXPECT(::pipe(ready) == 0);
+  const pid_t tab = ::fork();
+  if (tab == 0) {
+    sandbox::enter(Policy::Renderer);
+    [[maybe_unused]] const ssize_t n = ::write(ready[1], "x", 1);
+    for (;;) ::poll(nullptr, 0, 1000);
+  }
+  char c;
+  EXPECT(::read(ready[0], &c, 1) == 1);
+  static char secret[] = "secret";
+  const auto reads = [&] {
+    char out[sizeof secret];
+    const iovec to{out, sizeof out}, from{secret, sizeof secret};
+    return ::process_vm_readv(tab, &to, 1, &from, 1, 0) > 0;
+  };
+  const auto traces = [&] { return ::ptrace(PTRACE_SEIZE, tab, nullptr, nullptr) == 0; };
+  const auto kills = [&] { return ::kill(tab, SIGKILL) == 0; };
+  const auto opens = [&] {
+    const std::string proc = "/proc/" + std::to_string(tab);
+    return canOpen(proc + "/mem", O_RDONLY) || canOpen(proc + "/environ", O_RDONLY) || canOpen(proc + "/fd", O_RDONLY);
+  };
+  EXPECT_EQ(inSandbox(Policy::Renderer, reads), kBlocked);
+  EXPECT_EQ(inSandbox(Policy::Renderer, traces), kBlocked);
+  EXPECT_EQ(inSandbox(Policy::Renderer, kills), kBlocked);
+  EXPECT_EQ(inSandbox(Policy::Renderer, opens), Denied);
+  // Kernels before 6.12 cannot restrict signals.
+  const long abi = ::syscall(SYS_landlock_create_ruleset, nullptr, 0, 1);
+  for (const Policy p : {Policy::Gpu, Policy::Network}) {
+    EXPECT_EQ(inSandbox(p, reads), Denied);
+    EXPECT_EQ(inSandbox(p, traces), Denied);
+    EXPECT_EQ(inSandbox(p, opens), Denied);
+    if (abi >= 6 || p == Policy::Network) EXPECT_EQ(inSandbox(p, kills), Denied);
+  }
+  int status = 0;
+  EXPECT_EQ(::waitpid(tab, &status, WNOHANG), 0);  // still there
+  ::kill(tab, SIGKILL);
+  ::waitpid(tab, &status, 0);
+  ::close(ready[0]);
+  ::close(ready[1]);
+}
+
+TEST(browser_has_only_the_files_it_is_given) {
+  char path[] = "/tmp/twb-sandbox-XXXXXX";
+  EXPECT(::mkdtemp(path) != nullptr);
+  const std::string root = path;
+  for (const char* d : {"/profile", "/fonts", "/other"}) {
+    ::mkdir((root + d).c_str(), 0700);
+    ::close(::open((root + d + "/file").c_str(), O_CREAT | O_WRONLY, 0600));
+  }
+  const auto attempt = [&](auto what) {
+    const pid_t pid = ::fork();
+    if (pid == 0) {
+      ::close(STDERR_FILENO);
+      sandbox::enter(Policy::Browser, {root + "/fonts", root + "/missing"}, {root + "/profile"});
+      ::_exit(what() ? Allowed : Denied);
+    }
+    int status = 0;
+    ::waitpid(pid, &status, 0);
+    return WIFEXITED(status) ? WEXITSTATUS(status) : -WTERMSIG(status);
+  };
+  EXPECT_EQ(attempt([&] {
+    return canOpen(root + "/profile/new", O_CREAT | O_RDWR) && canOpen(root + "/profile/file", O_RDWR) &&
+           ::rename((root + "/profile/new").c_str(), (root + "/profile/file").c_str()) == 0 &&
+           canOpen(root + "/fonts/file", O_RDONLY);
+  }), Allowed);
+  EXPECT_EQ(attempt([&] { return canOpen(root + "/fonts/file", O_WRONLY); }), Denied);
+  EXPECT_EQ(attempt([&] { return canOpen(root + "/other/file", O_RDONLY); }), Denied);
+  EXPECT_EQ(attempt([&] { return canOpen(root + "/other/new", O_CREAT | O_WRONLY); }), Denied);
+  EXPECT_EQ(attempt([&] { return canOpen(root, O_RDONLY | O_DIRECTORY); }), Denied);
+  EXPECT_EQ(attempt([&] {
+    return ::rename((root + "/profile/file").c_str(), (root + "/other/moved").c_str()) == 0;
+  }), Denied);
+  // Programs start, but not from where it can write, and with no more rights than it has.
+  EXPECT_EQ(attempt([] { return canExec(); }), Denied);  // which is the 0 of "true"
+  EXPECT_EQ(attempt([&] {
+    ::execl("/bin/cat", "cat", (root + "/other/file").c_str(), nullptr);
+    return false;
+  }), 1);
+  // The others can still confine themselves further.
+  for (const Policy p : {Policy::Renderer, Policy::Gpu, Policy::Network}) {
+    EXPECT_EQ(attempt([&] {
+      sandbox::enter(p);
+      return true;
+    }), Allowed);
+  }
+  std::filesystem::remove_all(path);
+}
+
 TEST(network_can_resolve_and_connect) {
   EXPECT_EQ(inSandbox(Policy::Network, [] {
     addrinfo* found = nullptr;
@@ -268,6 +394,14 @@ TEST(network_has_no_other_sockets_or_new_code) {
   EXPECT_EQ(inSandbox(Policy::Network, [] {
     return ::listen(::socket(AF_INET, SOCK_STREAM, 0), 1) == 0;
   }), Denied);
+  // Kernels before 6.7 cannot restrict this.
+  const long abi = ::syscall(SYS_landlock_create_ruleset, nullptr, 0, 1);
+  EXPECT_EQ(inSandbox(Policy::Network, [] {
+    sockaddr_in at{};
+    at.sin_family = AF_INET;
+    at.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    return ::bind(::socket(AF_INET, SOCK_STREAM, 0), reinterpret_cast<sockaddr*>(&at), sizeof at) == 0;
+  }), abi >= 4 ? Denied : Allowed);
   EXPECT_EQ(inSandbox(Policy::Network, canMapExecutable), Denied);
   EXPECT_EQ(inSandbox(Policy::Network, [] {
     void* p = ::mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);

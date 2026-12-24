@@ -9,6 +9,7 @@
 #include <array>
 #include <cerrno>
 #include <chrono>
+#include <cstdlib>
 #include <memory>
 #include <optional>
 #include <semaphore>
@@ -34,8 +35,9 @@ constexpr size_t kMaxText = kMaxMessageSize / 2;
 
 class GpuProcess {
  public:
-  explicit GpuProcess(bool headless)
+  GpuProcess(bool headless, bool sandboxed)
       : headless_(headless),
+        sandboxed_(sandboxed),
         browser_(
             loop_, UniqueFd(sandbox::kChannelFd),
             [this](BrowserToGpu m) {
@@ -46,6 +48,9 @@ class GpuProcess {
 
   void run() {
     if (headless_) return loop_.run();
+    // SDL would connect to D-Bus, and keep that. Nothing here needs it.
+    ::setenv("DBUS_SESSION_BUS_ADDRESS", "disabled:", 1);
+    ::setenv("DBUS_SYSTEM_BUS_ADDRESS", "disabled:", 1);
     TWB_CHECK(SDL_Init(SDL_INIT_VIDEO)) << SDL_GetError();
     // SDL only waits for its own events, so a thread turns activity on our
     // loop into one of those. It pauses until the main thread has handled it.
@@ -106,6 +111,8 @@ class GpuProcess {
       painter_ = gpu::Painter::open(&hooks);
       readViewport();
     }
+    // Before anything arrives that comes from a page.
+    if (sandboxed_) sandbox::forbidConnections();
     compositor_ = std::make_unique<gpu::Compositor>(*painter_);
     compositor_->addSurface(gpu::Compositor::kRoot);
     browser_.send(WindowResized{viewport_});
@@ -343,6 +350,7 @@ class GpuProcess {
   }
 
   const bool headless_;
+  const bool sandboxed_;
   EventLoop loop_;
   Channel<BrowserToGpu, GpuToBrowser> browser_;
   SDL_Window* window_ = nullptr;
@@ -367,5 +375,5 @@ int main(int argc, char** argv) {
     if (arg == "--no-sandbox") sandboxed = false;
   }
   if (sandboxed) sandbox::enter(sandbox::Policy::Gpu);
-  GpuProcess(headless).run();
+  GpuProcess(headless, sandboxed).run();
 }

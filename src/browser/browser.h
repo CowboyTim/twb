@@ -81,6 +81,8 @@ class Browser {
 
  private:
   std::vector<std::shared_ptr<Session>> sessions() const;
+  // Gives up all files of the user but the profile and the fonts.
+  void enterSandbox();
 
   EventLoop& loop_;
   const Options options_;

@@ -76,11 +76,21 @@ memory is sealed before it is sent, so it cannot change while it is being
 validated. The browser binds each channel to its process's site and derives
 the origin from that, never from what a renderer claims.
 
-**Sandbox (Linux):** `no_new_privs`, seccomp-bpf and Landlock everywhere. The
+**Sandbox (Linux):** `no_new_privs` and Landlock everywhere, and seccomp-bpf in all
+but the browser process. That one gives up the user's files too, except for the
+profile, the cache and the fonts, before it starts the others. It needs what they
+need, as nobody gets more rights than the process that started it. Downloads and
+uploads will need a way around this, such as the desktop's file chooser portal. The
 renderer also gets its own user, PID, network, IPC and UTS namespaces, a short
 list of allowed system calls, and no executable memory. The GPU process keeps
 access to drivers and the display server, so its filter lists what is forbidden
-instead: user files, the network, and starting programs. Some distributions,
+instead: user files, other processes in `/proc`, the network, and starting programs.
+Once it has reached the display server, and before it gets anything from a page, it
+gives up making connections, as D-Bus would let it start programs outside the
+sandbox. Whatever else the sandboxed processes need from the user's session, such as
+the file chooser, camera and microphone, the browser process will hand to them as
+open descriptors. X11 lets every client read the keyboard and act on other windows;
+only Wayland closes that. Some distributions,
 including Ubuntu 24.04, restrict unprivileged user namespaces, so an AppArmor
 profile is needed there. If a required layer is unavailable, TWB refuses to
 start unless `--no-sandbox` is given, or `--allow-partial-sandbox` when only

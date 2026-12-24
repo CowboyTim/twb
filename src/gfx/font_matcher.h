@@ -4,6 +4,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <vector>
 
 #include "base/unique_fd.h"
 
@@ -24,6 +25,9 @@ class FontMatcher {
   ~FontMatcher();
   FontMatcher(const FontMatcher&) = delete;
   FontMatcher& operator=(const FontMatcher&) = delete;
+
+  // Where the fonts are that this may open from now on.
+  std::vector<std::string> directories() const;
 
   // Returns nullopt if the family is not installed, nor one that fontconfig is
   // configured to treat as the same, such as Liberation Sans for Arial. The

@@ -4,7 +4,10 @@
 #include <fontconfig/fontconfig.h>
 
 #include <algorithm>
+#include <filesystem>
 #include <map>
+#include <set>
+#include <system_error>
 #include <tuple>
 #include <unordered_map>
 #include <vector>
@@ -201,6 +204,18 @@ FontMatcher::FontMatcher() : impl_(std::make_unique<Impl>()) {
   }
 }
 FontMatcher::~FontMatcher() = default;
+
+std::vector<std::string> FontMatcher::directories() const {
+  std::set<std::string> out;
+  const FcFontSet* all = impl_->config ? FcConfigGetFonts(impl_->config.get(), FcSetSystem) : nullptr;
+  for (int i = 0; all && i < all->nfont; ++i) {
+    // Links lead to the directory that counts.
+    std::error_code error;
+    const auto file = std::filesystem::canonical(stringOf(all->fonts[i], FC_FILE), error);
+    if (!error) out.insert(file.parent_path().string());
+  }
+  return {out.begin(), out.end()};
+}
 
 std::optional<FontFile> FontMatcher::match(const std::string& family, uint16_t weight,
                                            bool italic) {

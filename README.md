@@ -47,7 +47,9 @@ build/debug/twb example.com
 It needs Vulkan 1.3 and Landlock (Linux 5.13 or later). It refuses to start if
 the system denies unprivileged user namespaces, as Ubuntu 24.04 does by default;
 `--allow-partial-sandbox` then runs it with the remaining layers. `--headless`
-runs without a window and takes commands on standard input; see `--help`.
+runs without a window and takes commands on standard input; see `--help`. TWB can
+only open its profile, its cache and the fonts, and with `--headless` also the current and the
+temporary directory, for screenshots.
 
 With `--javascript`, the scripts of web pages run. Until CORS, CSP and the like are there
 (milestone M6), use it only for pages that you trust. There are no frames, streams, custom
