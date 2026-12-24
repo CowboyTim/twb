@@ -8,6 +8,7 @@
 #include <unistd.h>
 
 #include "base/log.h"
+#include "browser/display.h"
 #include "browser/session.h"
 #include "browser/window.h"
 #include "sandbox/sandbox.h"
@@ -34,7 +35,9 @@ std::unique_ptr<sandbox::Process> Browser::launch(const char* name, Isolation is
                                                   sandbox::Process::ExitHandler onExit) {
   sandbox::LaunchOptions o;
   o.path = siblingPath(name);
-  o.isolate = isolation == Isolation::Full;
+  o.isolate = true;
+  o.keepNetwork = isolation == Isolation::Network;
+  o.keepIpc = isolation == Isolation::Gpu;
   o.strictness = options_.sandbox;
   o.args = std::move(args);
   if (options_.sandbox == sandbox::Strictness::Off) o.args.push_back("--no-sandbox");
@@ -58,7 +61,15 @@ bool Browser::start() {
     exitCode_ = 1;
     return false;
   }
-  if (options_.sandbox != sandbox::Strictness::Off) enterSandbox();
+  if (options_.headless) {
+    useNoDisplay();
+  } else {
+    useDisplay(chooseDisplay());
+  }
+  if (options_.sandbox != sandbox::Strictness::Off && !enterSandbox()) {
+    exitCode_ = 1;
+    return false;
+  }
   fonts_ = std::make_unique<UiFonts>(fontMatcher_);
   session_ = std::make_shared<Session>(*this, profile_->networkDirectory(), profile_->cacheDirectory(),
                                        profile_->storageDirectory());
@@ -66,7 +77,7 @@ bool Browser::start() {
   return exitCode_ == 0;
 }
 
-void Browser::enterSandbox() {
+bool Browser::enterSandbox() {
   std::vector<std::string> writable;
   for (const std::string& d : {options_.profileDirectory, options_.cacheDirectory}) {
     if (!d.empty()) writable.push_back(d);
@@ -78,7 +89,7 @@ void Browser::enterSandbox() {
       if (!d.empty()) writable.push_back(d.string());
     }
   }
-  sandbox::enter(sandbox::Policy::Browser, fontMatcher_.directories(), writable);
+  return sandbox::enter(sandbox::Policy::Browser, fontMatcher_.directories(), writable, options_.sandbox);
 }
 
 void Browser::quit(int code) {

@@ -15,6 +15,7 @@
 #include <cstring>
 
 #include "base/log.h"
+#include "sandbox/view.h"
 
 namespace twb::sandbox {
 namespace {
@@ -24,7 +25,12 @@ constexpr auto kPidfd = static_cast<idtype_t>(3);
 
 // Runs in the child between clone and exec, where only async-signal-safe calls
 // are allowed.
-[[noreturn]] void execChild(const char* path, char* const* argv, char* const* envp, int channel) {
+[[noreturn]] void execChild(const char* path, char* const* argv, char* const* envp, int channel,
+                            const IdMaps* maps) {
+  if (maps) {
+    if (!mapIds(*maps)) ::_exit(125);
+    keepCapabilities();  // until it enters its sandbox
+  }
   ::prctl(PR_SET_PDEATHSIG, SIGKILL);
   ::prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
   const rlimit none{0, 0};
@@ -65,19 +71,23 @@ std::unique_ptr<Process> Process::launch(EventLoop& loop, const LaunchOptions& o
   const auto argv = pointers(args);
   const auto envp = pointers(environment);
 
+  const IdMaps maps;
+
   // The raw call, because clone() needs a stack and fork() takes no flags.
-  const auto spawn = [&](unsigned long namespaces, int* pidfd) {
+  const auto spawn = [&](unsigned long flags, int* pidfd) {
     const long pid =
-        ::syscall(SYS_clone, namespaces | CLONE_PIDFD | SIGCHLD, nullptr, pidfd, nullptr, 0);
-    if (pid == 0) execChild(options.path.c_str(), argv.data(), envp.data(), channel.get());
+        ::syscall(SYS_clone, flags | CLONE_PIDFD | SIGCHLD, nullptr, pidfd, nullptr, 0);
+    if (pid == 0) execChild(options.path.c_str(), argv.data(), envp.data(), channel.get(),
+                            flags ? &maps : nullptr);
     return static_cast<pid_t>(pid);
   };
 
   const bool isolate = options.isolate && options.strictness != Strictness::Off;
-  constexpr unsigned long kNamespaces =
-      CLONE_NEWUSER | CLONE_NEWPID | CLONE_NEWNET | CLONE_NEWIPC | CLONE_NEWUTS;
+  const unsigned long namespaces = CLONE_NEWUSER | CLONE_NEWPID | CLONE_NEWUTS |
+                                   (options.keepNetwork ? 0ul : CLONE_NEWNET) |
+                                   (options.keepIpc ? 0ul : CLONE_NEWIPC);
   int pidfd = -1;
-  pid_t pid = spawn(isolate ? kNamespaces : 0, &pidfd);
+  pid_t pid = spawn(isolate ? namespaces : 0, &pidfd);
   if (pid < 0 && isolate) {
     const std::string reason = std::strerror(errno);
     if (options.strictness == Strictness::Full) {

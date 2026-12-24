@@ -12,7 +12,9 @@ jobs:
            python3-venv nasm gperf glslc libvulkan-dev vulkan-validationlayers mesa-vulkan-drivers \
            libx11-dev libxext-dev libxcursor-dev libxi-dev libxrandr-dev libxss-dev \
            libxfixes-dev libxtst-dev libxkbcommon-dev libwayland-dev wayland-protocols \
-           libegl-dev fonts-dejavu-core xvfb xdotool x11-apps
+           libegl-dev fonts-dejavu-core xvfb xdotool x11-apps labwc grim wtype
+          # For the sandbox, which Ubuntu does not allow by default.
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - uses: actions/cache@v4
         with:
           path: .deps

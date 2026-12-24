@@ -54,7 +54,7 @@ class Browser {
   // For pages, surfaces and navigations: unique in this browser, and never 0.
   uint32_t newId() { return ++lastId_; }
 
-  enum class Isolation { None, Full, Gpu };
+  enum class Isolation { Full, Network, Gpu };
   std::unique_ptr<sandbox::Process> launch(const char* name, Isolation isolation, std::vector<std::string> args,
                                            UniqueFd channel, sandbox::Process::ExitHandler onExit);
 
@@ -82,7 +82,7 @@ class Browser {
  private:
   std::vector<std::shared_ptr<Session>> sessions() const;
   // Gives up all files of the user but the profile and the fonts.
-  void enterSandbox();
+  bool enterSandbox();
 
   EventLoop& loop_;
   const Options options_;

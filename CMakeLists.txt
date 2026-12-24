@@ -73,7 +73,8 @@ target_link_libraries(twb_ipc PUBLIC twb_base)
 
 add_subdirectory(src/storage)
 
-add_library(twb_sandbox STATIC src/sandbox/process.cc src/sandbox/sandbox.cc)
+add_library(twb_sandbox STATIC src/sandbox/process.cc src/sandbox/sandbox.cc
+  src/sandbox/view.cc)
 target_link_libraries(twb_sandbox PUBLIC twb_base)
 
 add_library(twb_net STATIC src/net/alt_svc.cc src/net/curl_transport.cc)
@@ -127,7 +128,8 @@ endforeach()
 
 if(TWB_ALL_MODULES)
   # The browser and its child processes. They must stay in one directory.
-  add_library(twb_browser STATIC src/browser/address.cc src/browser/bookmarks.cc src/browser/history.cc
+  add_library(twb_browser STATIC src/browser/address.cc src/browser/bookmarks.cc src/browser/display.cc
+    src/browser/history.cc
     src/browser/icons.cc src/browser/internal_pages.cc src/browser/profile.cc src/browser/settings.cc
     src/browser/site_storage.cc src/browser/text_field.cc
     src/browser/ui_text.cc)

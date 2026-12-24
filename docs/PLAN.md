@@ -139,8 +139,10 @@ The Pi 5 has pages of 16 KiB, so nothing may assume 4. User, PID and mount names
 and seccomp work there without root (checked on 6.18).
 
 **Wayland and X11 (M5b).** Both have to work. If a Wayland server answers, TWB uses that,
-and the GPU process does not even get to see X11. Otherwise it uses X11. The variable
-`SDL_VIDEO_DRIVER` overrides this.
+and the GPU process does not even get to see X11. Otherwise it uses X11, and also if
+the server leaves title bars to the program, as GNOME's does. For those TWB should draw
+its own (M7), so that they can use Wayland too. The variable `SDL_VIDEO_DRIVER`
+overrides this.
 
 **To investigate (M6b): a window process.** The GPU process handles what tabs send
 and also has the display connection. A small process of its own could have that

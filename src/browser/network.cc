@@ -17,7 +17,7 @@ void Network::start() {
   std::vector<std::string> args;
   if (!dataDirectory_.empty()) args.insert(args.end(), {"--data-dir", dataDirectory_});
   if (!cacheDirectory_.empty()) args.insert(args.end(), {"--cache-dir", cacheDirectory_});
-  process_ = browser_.launch("twb-network", Browser::Isolation::None, std::move(args), std::move(theirs),
+  process_ = browser_.launch("twb-network", Browser::Isolation::Network, std::move(args), std::move(theirs),
                              [this](const std::string& how) {
                                TWB_LOG(Error) << "the network process ended with " << how;
                                channel_ = nullptr;

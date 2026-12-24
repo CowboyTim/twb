@@ -557,9 +557,10 @@ class BrowserTest(unittest.TestCase):
 
     def test_survives_a_killed_renderer(self):
         with self.open() as b:
-            for sig in (signal.SIGKILL, signal.SIGSEGV):
+            # Other signals from outside do nothing to the first process of a PID namespace.
+            for _ in range(2):
                 old = b.renderer()
-                os.kill(old, sig)
+                os.kill(old, signal.SIGKILL)
                 b.expect("crashed")
                 self.assertNotice(b)
                 self.assertEqual(b.renderer(), 0)
@@ -636,7 +637,7 @@ class BrowserTest(unittest.TestCase):
             b.expect("loaded .*/second")
             first, second = (t["renderer"] for t in b.state()["tabs"])
             self.assertNotEqual(first, second)
-            os.kill(second, signal.SIGSEGV)  # in the background
+            os.kill(second, signal.SIGKILL)  # in the background
             b.expect("crashed")
             self.assertArticle(b)
             self.assertEqual(b.renderer(), first)
@@ -1006,6 +1007,50 @@ class BrowserTest(unittest.TestCase):
                 _, errors = p.communicate(timeout=TIMEOUT)
                 self.assertEqual(p.returncode, 1)
                 self.assertIn("cannot create namespaces", errors)
+
+    def test_window_on_wayland(self):
+        if not all(map(shutil.which, ("labwc", "grim", "wtype"))):
+            self.skipTest("needs labwc, grim and wtype")
+        with tempfile.TemporaryDirectory() as runtime, tempfile.TemporaryDirectory() as profile:
+            env = environment() | {"XDG_RUNTIME_DIR": runtime, "WLR_BACKENDS": "headless", "WLR_RENDERER": "pixman",
+                                   "WLR_LIBINPUT_NO_DEVICES": "1"}
+            for name in ("DISPLAY", "WAYLAND_DISPLAY", "SDL_VIDEO_DRIVER"):
+                env.pop(name, None)
+            server = subprocess.Popen(["labwc"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            try:
+                # Nobody listens at this X11 display, so that using it would fail.
+                env |= {"DISPLAY": ":987", "WAYLAND_DISPLAY": wait_until(
+                    lambda: [f for f in os.listdir(runtime) if re.fullmatch(r"wayland-\d+", f)], "labwc")[0]}
+
+                # Each wtype is a keyboard of its own. This one only stays, as real ones do:
+                # keys of the first to appear would be gone before a program knows of it.
+                keyboard = subprocess.Popen(["wtype", "-s", "600000"], env=env)
+                self.addCleanup(keyboard.wait)
+                self.addCleanup(keyboard.kill)
+
+                def shows(color):
+                    picture = subprocess.run(["grim", "-t", "ppm", "-"], env=env, capture_output=True).stdout
+                    pixels = picture.split(b"\n", 3)[-1]
+                    at = pixels.find(bytes(color))
+                    while at >= 0 and at % 3:
+                        at = pixels.find(bytes(color), at + 1)
+                    return at >= 0
+
+                with Browser("--profile", profile, self.url, env=env) as b:
+                    wait_until(lambda: shows(PICTURE), "the page")
+                    subprocess.run(["wtype", "-M", "ctrl", "t", "-m", "ctrl"], env=env, check=True)
+                    wait_until(lambda: not shows(PICTURE), "a new tab")
+                    subprocess.run(["wtype", self.url + "/"], env=env, check=True)
+                    subprocess.run(["wtype", "-k", "Return"], env=env, check=True)
+                    wait_until(lambda: shows(PICTURE), "the typed address")
+                    old = children(b.process.pid)["twb-gpu"]
+                    os.kill(old, signal.SIGKILL)
+                    wait_until(lambda: children(b.process.pid).get("twb-gpu", old) != old and shows(PICTURE),
+                               "a new window")
+                    self.assertIsNone(b.process.poll())
+            finally:
+                server.terminate()
+                server.wait()
 
     def test_window_on_x11(self):
         if not all(map(shutil.which, ("Xvfb", "xdotool", "xwd"))):

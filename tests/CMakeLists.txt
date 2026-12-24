@@ -18,6 +18,10 @@ add_test(NAME ipc COMMAND ipc_test)
 twb_test(sandbox_test twb_sandbox sandbox/sandbox_test.cc)
 target_link_libraries(sandbox_test PRIVATE twb_ipc)
 add_test(NAME sandbox COMMAND sandbox_test)
+# Once more as on a system without Landlock, where namespaces take its place.
+add_test(NAME sandbox.namespaces COMMAND sh -c "unshare -Urm true 2>/dev/null || exit 77; exec \"$0\""
+  $<TARGET_FILE:sandbox_test>)
+set_tests_properties(sandbox.namespaces PROPERTIES SKIP_RETURN_CODE 77 ENVIRONMENT TWB_TEST_WITHOUT_LANDLOCK=1)
 twb_test(gfx_test twb_gfx gfx/gfx_test.cc)
 add_test(NAME gfx COMMAND gfx_test)
 twb_test(compositor_test twb_compositor gpu/compositor_test.cc)

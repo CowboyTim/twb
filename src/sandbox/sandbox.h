@@ -3,6 +3,8 @@
 #include <string>
 #include <vector>
 
+#include "sandbox/process.h"
+
 namespace twb::sandbox {
 
 enum class Policy {
@@ -24,12 +26,18 @@ enum class Policy {
 };
 
 // Confines the calling process for good. Call it before starting threads and
-// before reading any input. Ends the process if a layer cannot be applied.
+// before reading any input. Files are limited by a mount namespace, by Landlock, or
+// by both, as far as the system has them. Ends the process if a layer cannot be
+// applied. Only for Browser it returns false instead, and logs the reason; and with
+// Partial strictness that one goes on without namespaces if there is Landlock.
 // In addition to what the policy allows, the files and directories in `readable`
 // may be read, and files in the directories in `writable` created, changed and
 // removed. Those that do not exist yet are left out.
-void enter(Policy policy, const std::vector<std::string>& readable = {},
-           const std::vector<std::string>& writable = {});
+bool enter(Policy policy, const std::vector<std::string>& readable = {},
+           const std::vector<std::string>& writable = {}, Strictness strictness = Strictness::Full);
+
+// As if the kernel had none, for this process and those it forks.
+void ignoreLandlockForTests();
 
 // After this, no thread of the process can open a connection to anything. Those it
 // has stay. For the GPU process once it has reached the display server: any other

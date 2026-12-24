@@ -5,9 +5,11 @@
 
 #include <dlfcn.h>
 #include <fcntl.h>
+#include <linux/landlock.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <poll.h>
+#include <sched.h>
 #include <signal.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
@@ -28,9 +30,11 @@
 #include <filesystem>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include "ipc/shared_blob.h"
 #include "sandbox/process.h"
+#include "sandbox/view.h"
 #include "test.h"
 
 using namespace twb;
@@ -41,13 +45,36 @@ namespace {
 constexpr int kBlocked = 128 + SIGSYS;
 enum Outcome { Denied = 0, Allowed = 1 };
 
+// All tests run once more as on a kernel without Landlock.
+const bool withoutLandlock = std::getenv("TWB_TEST_WITHOUT_LANDLOCK") != nullptr ||
+                             ::syscall(SYS_landlock_create_ruleset, nullptr, 0, LANDLOCK_CREATE_RULESET_VERSION) < 1;
+long landlockVersion() {
+  return withoutLandlock ? 0 : ::syscall(SYS_landlock_create_ruleset, nullptr, 0, LANDLOCK_CREATE_RULESET_VERSION);
+}
+
+// A child process, without Landlock in the namespaces that launch() would give it.
+pid_t startChild(Policy policy) {
+  if (!withoutLandlock) return ::fork();
+  const sandbox::IdMaps maps;
+  const unsigned long flags = CLONE_NEWUSER | CLONE_NEWPID | (policy == Policy::Network ? 0ul : CLONE_NEWNET);
+  const auto pid = static_cast<pid_t>(::syscall(SYS_clone, flags | SIGCHLD, nullptr, nullptr, nullptr, 0));
+  if (pid == 0) {
+    if (!sandbox::mapIds(maps)) ::_exit(99);
+    sandbox::ignoreLandlockForTests();
+  }
+  return pid;
+}
+
 // Exit status of the child, or -signal. `attempt` returns true on success.
 template <typename F>
-int inSandbox(Policy policy, F attempt) {
-  const pid_t pid = ::fork();
+int inSandbox(Policy policy, F attempt, const std::vector<std::string>& readable = {},
+              const std::vector<std::string>& writable = {}) {
+  const pid_t pid = policy == Policy::Browser ? ::fork() : startChild(policy);
+  if (pid < 0) return -1000;
   if (pid == 0) {
+    if (withoutLandlock) sandbox::ignoreLandlockForTests();
     ::close(STDERR_FILENO);
-    sandbox::enter(policy);
+    if (!sandbox::enter(policy, readable, writable, sandbox::Strictness::Partial)) ::_exit(98);
     ::_exit(attempt() ? Allowed : Denied);
   }
   int status = 0;
@@ -61,9 +88,15 @@ bool canMapExecutable() {
   return ::mmap(nullptr, 4096, PROT_READ | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) !=
          MAP_FAILED;
 }
+// The first process of a PID namespace ignores its own signals, and ends by an
+// instruction that is not allowed.
+bool aborts(Policy policy) {
+  const int status = inSandbox(policy, [] { std::abort(); return false; });
+  return status == -SIGABRT || (withoutLandlock && status == -SIGSEGV);
+}
 bool canExec() {
   char* argv[] = {const_cast<char*>("true"), nullptr};
-  ::execv("/bin/true", argv);
+  ::execv("/usr/bin/true", argv);
   return false;
 }
 
@@ -93,7 +126,7 @@ TEST(renderer_has_no_sockets_or_processes) {
   EXPECT_EQ(inSandbox(Policy::Renderer, [] { return ::fork() >= 0; }), kBlocked);
   EXPECT_EQ(inSandbox(Policy::Renderer, [] { return ::kill(::getppid(), 0) == 0; }), kBlocked);
   EXPECT_EQ(inSandbox(Policy::Renderer, [] {
-    return ::syscall(SYS_tgkill, 1, 1, 0) == 0 || errno != EPERM;
+    return ::syscall(SYS_tgkill, 2, 2, 0) == 0 || errno != EPERM;
   }), Denied);
 }
 
@@ -106,8 +139,7 @@ TEST(renderer_has_no_executable_memory) {
 }
 
 TEST(renderer_abort_still_works) {
-  const int status = inSandbox(Policy::Renderer, [] { std::abort(); return false; });
-  EXPECT_EQ(status, -SIGABRT);
+  EXPECT(aborts(Policy::Renderer));
 }
 
 TEST(gpu_can_use_libraries_and_threads) {
@@ -135,10 +167,12 @@ TEST(gpu_reaches_abstract_sockets_only_for_x11) {
   };
   ::unsetenv("DISPLAY");
   // Kernels before 6.12 cannot restrict this.
-  const long abi = ::syscall(SYS_landlock_create_ruleset, nullptr, 0, 1);
-  EXPECT_EQ(inSandbox(Policy::Gpu, connects), abi >= 6 ? Denied : Allowed);
+  const long abi = landlockVersion();
+  EXPECT_EQ(inSandbox(Policy::Gpu, connects), abi >= 6 || withoutLandlock ? Denied : Allowed);
   ::setenv("DISPLAY", ":0", 1);
-  EXPECT_EQ(inSandbox(Policy::Gpu, connects), Allowed);
+  // In its own network namespace there are no others. The socket file remains.
+  EXPECT_EQ(inSandbox(Policy::Gpu, connects), withoutLandlock ? Denied : Allowed);
+  ::unsetenv("DISPLAY");
 }
 
 TEST(gpu_has_no_user_files_network_or_programs) {
@@ -150,7 +184,7 @@ TEST(gpu_has_no_user_files_network_or_programs) {
   EXPECT_EQ(inSandbox(Policy::Gpu, [&] { return canOpen(file, O_RDONLY); }), Denied);
   EXPECT_EQ(inSandbox(Policy::Gpu, [&] { return canOpen(file + "2", O_CREAT | O_WRONLY); }), Denied);
   ::unlink(path);
-  EXPECT_EQ(inSandbox(Policy::Gpu, [] { return canOpen("/usr/bin/env", O_WRONLY) || errno != EACCES; }), Denied);
+  EXPECT_EQ(inSandbox(Policy::Gpu, [] { return canOpen("/usr/bin/env", O_WRONLY); }), Denied);
   EXPECT_EQ(inSandbox(Policy::Gpu, [] { return canSocket(AF_INET, SOCK_STREAM); }), Denied);
   EXPECT_EQ(inSandbox(Policy::Gpu, [] { return canSocket(AF_INET6, SOCK_DGRAM); }), Denied);
   EXPECT_EQ(inSandbox(Policy::Gpu, canExec), Denied);
@@ -165,7 +199,38 @@ TEST(gpu_sees_no_other_processes) {
   const std::string other = "/proc/" + std::to_string(::getpid());
   EXPECT(canOpen(other + "/cmdline", O_RDONLY));
   EXPECT_EQ(inSandbox(Policy::Gpu, [&] { return canOpen(other + "/cmdline", O_RDONLY); }), Denied);
+  if (withoutLandlock) return;  // it has a /proc of its own, without others
   EXPECT_EQ(inSandbox(Policy::Gpu, [] { return canOpen("/proc", O_RDONLY | O_DIRECTORY); }), Denied);
+}
+
+TEST(gpu_finds_the_display_and_no_other_sockets) {
+  char path[] = "/tmp/twb-sandbox-XXXXXX";
+  EXPECT(::mkdtemp(path) != nullptr);
+  const std::string root = path;
+  std::vector<UniqueFd> servers;
+  const auto addressOf = [&](const char* name) {
+    sockaddr_un a{};
+    a.sun_family = AF_UNIX;
+    (root + "/" + name).copy(a.sun_path, sizeof a.sun_path - 1);
+    return a;
+  };
+  for (const char* name : {"wayland-7", "bus"}) {
+    const sockaddr_un a = addressOf(name);
+    servers.emplace_back(::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0));
+    EXPECT(::bind(servers.back().get(), reinterpret_cast<const sockaddr*>(&a), sizeof a) == 0);
+    EXPECT(::listen(servers.back().get(), 5) == 0);
+  }
+  const auto connects = [&](const char* name) {
+    const sockaddr_un a = addressOf(name);
+    return ::connect(::socket(AF_UNIX, SOCK_STREAM, 0), reinterpret_cast<const sockaddr*>(&a), sizeof a) == 0;
+  };
+  ::setenv("XDG_RUNTIME_DIR", root.c_str(), 1);
+  ::setenv("WAYLAND_DISPLAY", "wayland-7", 1);
+  EXPECT_EQ(inSandbox(Policy::Gpu, [&] { return connects("wayland-7"); }), Allowed);
+  // Landlock knows no rule for sockets, but in a view of its own the others are not there.
+  if (withoutLandlock) EXPECT_EQ(inSandbox(Policy::Gpu, [&] { return connects("bus"); }), Denied);
+  ::unsetenv("WAYLAND_DISPLAY");
+  std::filesystem::remove_all(root);
 }
 
 TEST(gpu_can_give_up_connections) {
@@ -193,7 +258,7 @@ TEST(gpu_can_give_up_connections) {
 TEST(processes_cannot_reach_each_other) {
   int ready[2];
   EXPECT(::pipe(ready) == 0);
-  const pid_t tab = ::fork();
+  const pid_t tab = startChild(Policy::Renderer);
   if (tab == 0) {
     sandbox::enter(Policy::Renderer);
     [[maybe_unused]] const ssize_t n = ::write(ready[1], "x", 1);
@@ -218,12 +283,12 @@ TEST(processes_cannot_reach_each_other) {
   EXPECT_EQ(inSandbox(Policy::Renderer, kills), kBlocked);
   EXPECT_EQ(inSandbox(Policy::Renderer, opens), Denied);
   // Kernels before 6.12 cannot restrict signals.
-  const long abi = ::syscall(SYS_landlock_create_ruleset, nullptr, 0, 1);
+  const long abi = landlockVersion();
   for (const Policy p : {Policy::Gpu, Policy::Network}) {
     EXPECT_EQ(inSandbox(p, reads), Denied);
     EXPECT_EQ(inSandbox(p, traces), Denied);
     EXPECT_EQ(inSandbox(p, opens), Denied);
-    if (abi >= 6 || p == Policy::Network) EXPECT_EQ(inSandbox(p, kills), Denied);
+    if (abi >= 6 || withoutLandlock || p == Policy::Network) EXPECT_EQ(inSandbox(p, kills), Denied);
   }
   int status = 0;
   EXPECT_EQ(::waitpid(tab, &status, WNOHANG), 0);  // still there
@@ -242,15 +307,7 @@ TEST(browser_has_only_the_files_it_is_given) {
     ::close(::open((root + d + "/file").c_str(), O_CREAT | O_WRONLY, 0600));
   }
   const auto attempt = [&](auto what) {
-    const pid_t pid = ::fork();
-    if (pid == 0) {
-      ::close(STDERR_FILENO);
-      sandbox::enter(Policy::Browser, {root + "/fonts", root + "/missing"}, {root + "/profile"});
-      ::_exit(what() ? Allowed : Denied);
-    }
-    int status = 0;
-    ::waitpid(pid, &status, 0);
-    return WIFEXITED(status) ? WEXITSTATUS(status) : -WTERMSIG(status);
+    return inSandbox(Policy::Browser, what, {root + "/fonts", root + "/missing"}, {root + "/profile"});
   };
   EXPECT_EQ(attempt([&] {
     return canOpen(root + "/profile/new", O_CREAT | O_RDWR) && canOpen(root + "/profile/file", O_RDWR) &&
@@ -260,21 +317,24 @@ TEST(browser_has_only_the_files_it_is_given) {
   EXPECT_EQ(attempt([&] { return canOpen(root + "/fonts/file", O_WRONLY); }), Denied);
   EXPECT_EQ(attempt([&] { return canOpen(root + "/other/file", O_RDONLY); }), Denied);
   EXPECT_EQ(attempt([&] { return canOpen(root + "/other/new", O_CREAT | O_WRONLY); }), Denied);
-  EXPECT_EQ(attempt([&] { return canOpen(root, O_RDONLY | O_DIRECTORY); }), Denied);
+  EXPECT_EQ(attempt([&] {
+    if (!canOpen(root, O_RDONLY | O_DIRECTORY)) return false;
+    return std::filesystem::exists(root + "/other");  // in a view of its own, only what it is given
+  }), Denied);
   EXPECT_EQ(attempt([&] {
     return ::rename((root + "/profile/file").c_str(), (root + "/other/moved").c_str()) == 0;
   }), Denied);
   // Programs start, but not from where it can write, and with no more rights than it has.
   EXPECT_EQ(attempt([] { return canExec(); }), Denied);  // which is the 0 of "true"
   EXPECT_EQ(attempt([&] {
-    ::execl("/bin/cat", "cat", (root + "/other/file").c_str(), nullptr);
+    ::execl("/usr/bin/cat", "cat", (root + "/other/file").c_str(), nullptr);
     return false;
   }), 1);
   // The others can still confine themselves further.
   for (const Policy p : {Policy::Renderer, Policy::Gpu, Policy::Network}) {
+    EXPECT_EQ(attempt([&] { return inSandbox(p, [] { return true; }) == Allowed; }), Allowed);
     EXPECT_EQ(attempt([&] {
-      sandbox::enter(p);
-      return true;
+      return inSandbox(p, [&] { return canOpen(root + "/profile/file", O_RDONLY); }) == Denied;
     }), Allowed);
   }
   std::filesystem::remove_all(path);
@@ -327,14 +387,7 @@ TEST(network_has_no_user_files) {
   EXPECT_EQ(inSandbox(Policy::Network, [] { return canOpen("/proc/self/environ", O_RDONLY); }), Denied);
   // Unless named by the caller, and then only for reading.
   const auto withFile = [&](int flags) {
-    const pid_t pid = ::fork();
-    if (pid == 0) {
-      sandbox::enter(Policy::Network, {file});
-      ::_exit(canOpen(file, flags) ? Allowed : Denied);
-    }
-    int status = 0;
-    ::waitpid(pid, &status, 0);
-    return WEXITSTATUS(status);
+    return inSandbox(Policy::Network, [&] { return canOpen(file, flags); }, {file});
   };
   EXPECT_EQ(withFile(O_RDONLY), Allowed);
   EXPECT_EQ(withFile(O_WRONLY), Denied);
@@ -347,17 +400,7 @@ TEST(network_can_write_only_where_it_is_told) {
   const std::string ours = std::string(path) + "/ours", other = std::string(path) + "/other";
   ::mkdir(ours.c_str(), 0700);
   ::mkdir(other.c_str(), 0700);
-  const auto attempt = [&](auto what) {
-    const pid_t pid = ::fork();
-    if (pid == 0) {
-      ::close(STDERR_FILENO);
-      sandbox::enter(Policy::Network, {}, {ours});
-      ::_exit(what() ? Allowed : Denied);
-    }
-    int status = 0;
-    ::waitpid(pid, &status, 0);
-    return WEXITSTATUS(status);
-  };
+  const auto attempt = [&](auto what) { return inSandbox(Policy::Network, what, {}, {ours}); };
   EXPECT_EQ(attempt([&] {
     return canOpen(ours + "/a", O_CREAT | O_RDWR) && ::rename((ours + "/a").c_str(), (ours + "/b").c_str()) == 0 &&
            canOpen(ours + "/b", O_RDONLY) && ::unlink((ours + "/b").c_str()) == 0;
@@ -385,7 +428,7 @@ TEST(network_cannot_start_or_reach_processes) {
     return ::ptrace(PTRACE_ATTACH, ::getppid(), nullptr, nullptr) == 0;
   }), Denied);
   EXPECT_EQ(inSandbox(Policy::Network, [] { return ::unshare(CLONE_NEWUSER) == 0; }), Denied);
-  EXPECT_EQ(inSandbox(Policy::Network, [] { std::abort(); return false; }), -SIGABRT);
+  EXPECT(aborts(Policy::Network));
 }
 
 TEST(network_has_no_other_sockets_or_new_code) {
@@ -395,7 +438,7 @@ TEST(network_has_no_other_sockets_or_new_code) {
     return ::listen(::socket(AF_INET, SOCK_STREAM, 0), 1) == 0;
   }), Denied);
   // Kernels before 6.7 cannot restrict this.
-  const long abi = ::syscall(SYS_landlock_create_ruleset, nullptr, 0, 1);
+  const long abi = landlockVersion();
   EXPECT_EQ(inSandbox(Policy::Network, [] {
     sockaddr_in at{};
     at.sin_family = AF_INET;
@@ -415,7 +458,7 @@ TEST(network_has_no_other_sockets_or_new_code) {
 
 namespace {
 std::string runShell(const std::string& script, bool isolate = false,
-                     sandbox::Strictness strictness = sandbox::Strictness::Full) {
+                     sandbox::Strictness strictness = sandbox::Strictness::Full, bool keepNetwork = false) {
   EventLoop loop;
   std::string how = "not started";
   sandbox::LaunchOptions o;
@@ -423,6 +466,7 @@ std::string runShell(const std::string& script, bool isolate = false,
   o.args = {"-c", script};
   o.environment = {"HOME"};
   o.isolate = isolate;
+  o.keepNetwork = keepNetwork;
   o.strictness = strictness;
   int fds[2];
   if (::socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, fds) != 0) return "no socket";
@@ -446,6 +490,21 @@ TEST(launch_passes_only_the_channel_and_named_variables) {
   // The shell itself may open 10 and up; ls opens the directory it lists.
   EXPECT_EQ(runShell("test -e /proc/self/fd/3 && test ! -e /proc/self/fd/4"), "exit status 0");
   EXPECT_EQ(runShell("test -z \"$TWB_SECRET\" && test -n \"$HOME\""), "exit status 0");
+}
+
+TEST(launch_keeps_the_user_and_the_network_if_told) {
+  const auto run = [](const std::string& script, bool keepNetwork) {
+    return runShell(script, true, sandbox::Strictness::Full, keepNetwork);
+  };
+  if (run("true", true) == "not started") return;
+  const std::string user = "test $(id -u) = " + std::to_string(::getuid());
+  EXPECT_EQ(run(user, false), "exit status 0");
+  EXPECT_EQ(run("test $(tail -n +3 /proc/net/dev | wc -l) = 1", false), "exit status 0");
+  char here[256];
+  const ssize_t n = ::readlink("/proc/self/ns/net", here, sizeof here);
+  EXPECT(n > 0);
+  EXPECT_EQ(run("test \"$(readlink /proc/self/ns/net)\" = '" + std::string(here, static_cast<size_t>(n)) + "'", true),
+            "exit status 0");
 }
 
 TEST(launch_isolates_or_refuses) {

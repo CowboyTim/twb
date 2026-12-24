@@ -24,8 +24,10 @@ inline constexpr int kChannelFd = 3;
 struct LaunchOptions {
   std::string path;
   std::vector<std::string> args;
-  // New user, PID, network, IPC and UTS namespaces.
+  // New user, PID, network, IPC and UTS namespaces. Two of them can stay as they
+  // are: the network, and shared memory, through which X11 gets images.
   bool isolate = false;
+  bool keepNetwork = false, keepIpc = false;
   Strictness strictness = Strictness::Full;
   // Names of variables to pass on; the rest of the environment is withheld.
   std::vector<std::string> environment;

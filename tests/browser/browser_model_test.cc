@@ -1,3 +1,5 @@
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -5,9 +7,11 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <thread>
 
 #include "browser/address.h"
 #include "browser/bookmarks.h"
+#include "browser/display.h"
 #include "browser/history.h"
 #include "browser/icons.h"
 #include "browser/internal_pages.h"
@@ -382,4 +386,87 @@ TEST(site_storage_file_names) {
     EXPECT(name.empty() || name.starts_with("http_80_"));
   }
   EXPECT_EQ(SiteStorage::fileNameFor("https://" + std::string(300, 'a')), std::string());
+}
+
+namespace {
+// A Wayland server that has these interfaces, for one client.
+struct WaylandServer {
+  WaylandServer(const std::string& path, std::vector<std::string> interfaces, bool finishes = true)
+      : socket(::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0)) {
+    sockaddr_un a{};
+    a.sun_family = AF_UNIX;
+    path.copy(a.sun_path, sizeof a.sun_path - 1);
+    EXPECT(::bind(socket.get(), reinterpret_cast<const sockaddr*>(&a), sizeof a) == 0 && ::listen(socket.get(), 1) == 0);
+    thread = std::thread([this, interfaces = std::move(interfaces), finishes] {
+      const UniqueFd client(::accept(socket.get(), nullptr, nullptr));
+      uint32_t request[6];
+      EXPECT_EQ(::recv(client.get(), request, sizeof request, MSG_WAITALL), ssize_t{sizeof request});
+      std::vector<uint32_t> out;
+      for (const std::string& name : interfaces) {
+        const auto words = static_cast<uint32_t>(name.size() / 4 + 1);
+        out.insert(out.end(), {request[2], (8 + 4 + 4 + words * 4 + 4) << 16, 1, static_cast<uint32_t>(name.size() + 1)});
+        out.resize(out.size() + words);
+        name.copy(reinterpret_cast<char*>(&out[out.size() - words]), name.size());
+        out.push_back(1);
+      }
+      if (finishes) out.insert(out.end(), {request[5], 12u << 16, 0});
+      EXPECT(::send(client.get(), out.data(), out.size() * 4, MSG_NOSIGNAL) > 0);
+    });
+  }
+  ~WaylandServer() { thread.join(); }
+  UniqueFd socket;
+  std::thread thread;
+};
+}  // namespace
+
+TEST(display_is_wayland_if_it_draws_title_bars) {
+  const TempDir dir;
+  const std::vector<std::string> plain = {"wl_compositor", "wl_shm", "abc"};
+  std::vector<std::string> decorating = plain;
+  decorating.push_back("zxdg_decoration_manager_v1");
+  ::unsetenv("SDL_VIDEO_DRIVER");
+  ::setenv("DISPLAY", ":0", 1);
+  ::setenv("XDG_RUNTIME_DIR", dir.path.c_str(), 1);
+  ::unsetenv("WAYLAND_DISPLAY");
+  EXPECT(chooseDisplay() == Display::X11);
+  ::setenv("WAYLAND_DISPLAY", "missing", 1);
+  EXPECT(chooseDisplay() == Display::X11);
+  {
+    const WaylandServer server(dir.file("one"), plain);
+    EXPECT(waylandInterfaces(dir.file("one")) == plain);
+  }
+  {
+    const WaylandServer server(dir.file("two"), decorating);
+    ::setenv("WAYLAND_DISPLAY", "two", 1);
+    EXPECT(chooseDisplay() == Display::Wayland);
+  }
+  {
+    const WaylandServer server(dir.file("three"), plain);
+    ::setenv("WAYLAND_DISPLAY", dir.file("three").c_str(), 1);
+    EXPECT(chooseDisplay() == Display::X11);
+  }
+  {
+    const WaylandServer server(dir.file("four"), decorating, false);
+    ::setenv("WAYLAND_DISPLAY", "four", 1);
+    EXPECT(chooseDisplay() == Display::X11);  // it broke off
+  }
+  ::unsetenv("DISPLAY");
+  {
+    const WaylandServer server(dir.file("five"), plain);
+    ::setenv("WAYLAND_DISPLAY", "five", 1);
+    EXPECT(chooseDisplay() == Display::Wayland);  // better than nothing
+  }
+  ::setenv("SDL_VIDEO_DRIVER", "x11", 1);
+  EXPECT(chooseDisplay() == Display::X11);
+  ::setenv("SDL_VIDEO_DRIVER", "wayland", 1);
+  EXPECT(chooseDisplay() == Display::Wayland);
+
+  ::setenv("DISPLAY", ":0", 1);
+  useDisplay(Display::Wayland);
+  EXPECT(!std::getenv("DISPLAY") && std::getenv("WAYLAND_DISPLAY"));
+  ::setenv("DISPLAY", ":0", 1);
+  useDisplay(Display::X11);
+  EXPECT(std::getenv("DISPLAY") && !std::getenv("WAYLAND_DISPLAY"));
+  useNoDisplay();
+  EXPECT(!std::getenv("DISPLAY"));
 }

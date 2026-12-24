@@ -30,7 +30,7 @@ sudo apt install build-essential clang cmake ninja-build libclang-rt-18-dev \
   python3-venv nasm gperf glslc libvulkan-dev vulkan-validationlayers mesa-vulkan-drivers \
   libx11-dev libxext-dev libxcursor-dev libxi-dev libxrandr-dev libxss-dev \
   libxfixes-dev libxtst-dev libxkbcommon-dev libwayland-dev wayland-protocols \
-  libegl-dev fonts-dejavu-core xvfb xdotool x11-apps
+  libegl-dev fonts-dejavu-core xvfb xdotool x11-apps labwc grim wtype
 scripts/deps.sh                 # once: builds curl, OpenSSL and others in .deps/, and gets test data
 cmake --preset debug
 cmake --build --preset debug
@@ -46,9 +46,11 @@ To start the browser:
 build/debug/twb example.com
 ```
 
-It needs Vulkan 1.3 and Landlock (Linux 5.13 or later). It refuses to start if
-the system denies unprivileged user namespaces, as Ubuntu 24.04 does by default;
-`--allow-partial-sandbox` then runs it with the remaining layers. `--headless`
+It needs Vulkan 1.3, and a system that allows unprivileged user namespaces for its
+sandbox; Landlock is used too if the kernel has it. Ubuntu 24.04 denies the namespaces by
+default. TWB then refuses to start, unless `--allow-partial-sandbox` tells it to make do with
+Landlock and the other layers. It uses Wayland if the server draws title bars, and
+otherwise X11; `SDL_VIDEO_DRIVER=wayland` or `x11` overrides that. `--headless`
 runs without a window and takes commands on standard input; see `--help`. TWB can
 only open its profile, its cache and the fonts, and with `--headless` also the current and the
 temporary directory, for screenshots.
