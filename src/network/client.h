@@ -37,16 +37,18 @@ class Client {
   void on(ipc::DataUsed m);
   void on(ipc::GetCookies m);
   void on(ipc::SetCookie m);
+  void on(ipc::AddPolicy m);
   // The page's URL as the renderer gives it, if it can be true.
   std::optional<url::Url> ownUrl(const std::string& url) const;
 
   void startWaiting();
-  void fetchEnded(ipc::FetchId id, const std::string& error);
+  void fetchEnded(ipc::FetchId id, const std::string& error, uint64_t forbiddenBy);
   void misbehave(std::string_view what);
 
   Session& session_;
   GoneHandler onGone_;
   std::optional<url::Url> page_;
+  std::shared_ptr<const csp::Policies> policies_;  // of the page; null if there are none
   ipc::CacheMode cacheMode_ = ipc::CacheMode::Normal;  // for what belongs to the page
   // Fetches that are running or have data that was not acknowledged yet.
   std::unordered_map<ipc::FetchId, std::unique_ptr<Fetch>> fetches_;

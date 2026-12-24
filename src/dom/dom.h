@@ -175,6 +175,17 @@ class Element final : public Node {
     return *control_;
   }
 
+  // The nonce of a script or stylesheet. Where stylesheets could find it out,
+  // the attribute is made empty.
+  const std::string& nonce() const { return hiddenNonce_ ? *hiddenNonce_ : attributeOrEmpty("nonce"); }
+  void setNonce(std::string nonce) { hiddenNonce_ = std::make_unique<std::string>(std::move(nonce)); }
+  void hideNonce();
+
+  // Whether the policy of the page lets the `style` attribute count. What a
+  // script has set through `style` always does.
+  enum class StyleCheck : uint8_t { Pending, Allowed, Forbidden };
+  StyleCheck styleCheck = StyleCheck::Pending;
+
   // For <script>.
   bool isParserInserted = false;
   bool isAlreadyStarted = false;
@@ -196,6 +207,7 @@ class Element final : public Node {
   std::vector<Atom> classes_;
   DocumentFragment* templateContents_ = nullptr;
   std::unique_ptr<ControlState> control_;
+  std::unique_ptr<std::string> hiddenNonce_;
 };
 
 class Text final : public Node {
@@ -265,6 +277,9 @@ enum class QuirksMode { None, Limited, Full };
 
 class Document final : public Node {
  public:
+  // While a script changes a `style` attribute through its declarations.
+  bool isStyleFromScript = false;
+
   Document() : Node(*this, NodeType::Document) {}
   ~Document() override;
 

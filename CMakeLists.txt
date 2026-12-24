@@ -58,7 +58,7 @@ foreach(lib curl ngtcp2_crypto_ossl ngtcp2 nghttp3 nghttp2 ssl crypto brotlidec 
 endforeach()
 target_link_libraries(curl INTERFACE Threads::Threads ${CMAKE_DL_LIBS})
 
-add_library(twb_base STATIC src/base/atom.cc src/base/event_loop.cc src/base/log.cc src/base/strings.cc)
+add_library(twb_base STATIC src/base/atom.cc src/base/event_loop.cc src/base/form_header.cc src/base/log.cc src/base/sha2.cc src/base/strings.cc)
 target_link_libraries(twb_base PUBLIC twb_flags Threads::Threads)
 
 add_library(icu INTERFACE)
@@ -117,13 +117,18 @@ target_link_libraries(twb-fetch PRIVATE twb_net)
 
 # Each module has its own CMakeLists.txt in src/, tests/ and, for fuzz targets,
 # a file in fuzz/. Leaving some out allows building others on their own.
-set(TWB_MODULES url html css js bindings network decoder CACHE STRING "Modules to build")
-foreach(module ${TWB_MODULES})
+set(TWB_EVERY_MODULE url csp html css js bindings network decoder)
+set(TWB_ONLY_MODULES "" CACHE STRING "Modules to build; empty for all")
+set(TWB_BUILT_MODULES ${TWB_EVERY_MODULE})
+if(TWB_ONLY_MODULES)
+  set(TWB_BUILT_MODULES ${TWB_ONLY_MODULES})
+endif()
+foreach(module ${TWB_BUILT_MODULES})
   add_subdirectory(src/${module})
 endforeach()
 set(TWB_ALL_MODULES ON)
-foreach(module url html css js bindings network decoder)
-  if(NOT module IN_LIST TWB_MODULES)
+foreach(module ${TWB_EVERY_MODULE})
+  if(NOT module IN_LIST TWB_BUILT_MODULES)
     set(TWB_ALL_MODULES OFF)
   endif()
 endforeach()
@@ -140,7 +145,7 @@ if(TWB_ALL_MODULES)
     src/browser/window.cc)
   target_link_libraries(twb PRIVATE twb_browser twb_sandbox)
   add_library(twb_page STATIC src/renderer/data_url.cc src/renderer/font_set.cc
-    src/renderer/image_store.cc src/renderer/page.cc src/renderer/page_input.cc src/renderer/page_scripts.cc
+    src/renderer/image_store.cc src/renderer/page.cc src/renderer/page_input.cc src/renderer/page_policy.cc src/renderer/page_scripts.cc
     src/renderer/storage_copy.cc src/renderer/text_edit.cc)
   target_link_libraries(twb_page PUBLIC twb_bindings twb_css twb_html twb_layout twb_url)
   add_executable(twb-renderer src/renderer/main.cc)

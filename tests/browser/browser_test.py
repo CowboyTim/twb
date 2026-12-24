@@ -96,8 +96,8 @@ localStorage.k = 'v'; sessionStorage.k = 's'; document.cookie = 'c=d; max-age=10
 open('/second'); console.log('opened')
 let n = 0; setInterval(() => { location.href = '/hostile?' + ++n }, 50)</script>"""),
     "/busy": ("text/html", b"""<script>let n = 0; addEventListener('storage', () => ++n)
-onclick = () => { console.log('busy'); const end = Date.now() + 2500; while (Date.now() < end); setTimeout(() =>
-  console.log('awake', n < 9000, localStorage.length, localStorage.last), 500) }</script>"""),
+onclick = () => { console.log('busy'); const end = Date.now() + 2500; while (Date.now() < end); const look = () =>
+  localStorage.last ? console.log('awake', n < 9000, localStorage.length, localStorage.last) : setTimeout(look, 100); look() }</script>"""),
     "/storm": ("text/html", b"""<script>for (let i = 0; i < 9000; ++i) localStorage['k' + i % 100] = i
 localStorage.last = 'yes'; console.log('done')</script>"""),
     "/zone": ("text/html", b"<script>console.log(new Date().getTimezoneOffset())</script>"),
@@ -116,6 +116,14 @@ const x = new XMLHttpRequest; x.open('GET', other + '/shared'); x.onload = () =>
     i.onload = () => console.log(name, 'loaded'); i.onerror = () => console.log(name, 'failed'); i.src = other + '/picture.png'
   }
 }; x.send()</script>"""),
+    "/policy": ("text/html", b"""<!DOCTYPE html><title>Policy</title><script nonce=abc>
+addEventListener('securitypolicyviolation', e => console.log('violation', e.effectiveDirective, e.blockedURI, e.lineNumber))
+console.log('nonce')</script>
+<script>console.log('injected')</script><img src=/picture.png onload="console.log('handler')">
+<script src=/moved.js></script><script nonce=abc src=/moved.js></script>
+<script nonce=abc>fetch('/shared').catch(e => console.log('fetch', e.name))
+try { eval('1') } catch (e) { console.log(e.name) }</script>""",
+        {"Content-Security-Policy": "default-src 'self'; script-src 'nonce-abc' http://127.0.0.1:*/moved.js; connect-src 'none'; report-uri /report"}),
     "/full": ("text/html", b"""<script>const big = 'x'.repeat(3 << 20)
 for (const k of ['a', 'b']) try { localStorage[k] = big; console.log(k) } catch (e) { console.log(k, e.name) }</script>"""),
     "/": ("text/html", ARTICLE.encode()),
@@ -131,6 +139,7 @@ for (const k of ['a', 'b']) try { localStorage[k] = big; console.log(k) } catch 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     seen = {}
+    reports = []
 
     def answer(self, status, headers, body=b""):
         self.send_response(status)
@@ -149,6 +158,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         body = self.rfile.read(int(self.headers["Content-Length"])).decode()
+        if self.path == "/report":
+            self.reports.append((self.headers["Content-Type"], json.loads(body)["csp-report"]))
+            return self.answer(204, {}, b"")
         if self.path == "/echo":
             answer = {"body": body, "method": self.command}
             return self.answer(200, {"Content-Type": "application/json"}, json.dumps(answer).encode())
@@ -161,6 +173,10 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path == "/shared":
             return self.shared()
+        if self.path == "/moved.js":
+            return self.answer(302, {"Location": f"http://localhost:{self.server.server_port}/there.js"})
+        if self.path == "/there.js":
+            return self.answer(200, {"Content-Type": "text/javascript"}, b"console.log('there')")
         if self.path == "/account":
             cookies = self.headers.get("Cookie", "")
             if "user=" not in cookies:
@@ -189,9 +205,11 @@ class Handler(BaseHTTPRequestHandler):
             return self.end_headers()
         path = self.path.split("?")[0]
         found = path in FILES
-        kind, body = FILES.get(path, ("text/html", b"<title>Not found</title>"))
+        kind, body, *more = FILES.get(path, ("text/html", b"<title>Not found</title>"))
         self.send_response(200 if found else 404)
         self.send_header("Content-Type", kind)
+        for name, value in more[0].items() if more else ():
+            self.send_header(name, value)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
@@ -269,9 +287,11 @@ class Browser:
     def expect(self, pattern):
         """Reads events until one matches."""
         seen, end = [], time.monotonic() + TIMEOUT
+        self.lines = getattr(self, "lines", [])  # all so far
         while True:
             while b"\n" in self.pending:
                 line, self.pending = self.pending.split(b"\n", 1)
+                self.lines.append(line.decode())
                 if match := re.fullmatch(pattern, line.decode()):
                     return match
                 seen.append(line.decode())
@@ -450,6 +470,17 @@ class BrowserTest(unittest.TestCase):
                          "opaque opaque 0 null ", "own basic 200 1 GET None None", f"xhr 200 null GET {self.url} None"):
                 b.expect(re.escape("console log " + line))
             b.expect_all("console log plain loaded", "console log cors failed")
+
+    def test_policies_are_enforced(self):
+        with Browser("--headless", "--javascript", self.url + "/policy") as b:
+            b.expect_all("console log nonce", "console log there", "console log fetch TypeError", "console log EvalError",
+                                 "console log violation script-src-elem inline 0", "console log violation script-src-attr inline 0",
+                                 rf"console log violation script-src-elem {self.url}/moved.js 0",
+                                 rf"console log violation connect-src {self.url}/shared 1", "console log violation script-src eval 2")
+            self.assertEqual([l for l in b.lines if "injected" in l or "handler" in l], [])
+            wait_until(lambda: len(Handler.reports) == 5, "the reports")
+        self.assertEqual({t for t, _ in Handler.reports}, {"application/csp-report"})
+        self.assertEqual({r["document-uri"] for _, r in Handler.reports}, {self.url + "/policy"})
 
     def test_apps_have_a_history(self):
         with Browser("--headless", "--javascript", self.url + "/app") as b:

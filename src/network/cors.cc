@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <charconv>
 
+#include "base/form_header.h"
 #include "base/strings.h"
 
 namespace twb::network {
@@ -10,7 +11,7 @@ namespace {
 
 constexpr size_t kMaxPermissions = 1000;
 constexpr Time kDefaultAge = 5, kMaxAge = 7200;
-constexpr size_t kMaxSafeValue = 128, kMaxSafeValues = 1024;
+constexpr size_t kMaxSafeValues = 1024;
 
 std::vector<std::string> itemsOf(const std::optional<std::string>& list) {
   std::vector<std::string> out;
@@ -21,13 +22,6 @@ std::vector<std::string> itemsOf(const std::optional<std::string>& list) {
     rest.remove_prefix(std::min(end + 1, rest.size()));
   }
   return out;
-}
-
-bool hasUnsafeByte(std::string_view s) {
-  return std::any_of(s.begin(), s.end(), [](char c) {
-    const auto b = static_cast<uint8_t>(c);
-    return (b < 0x20 && b != '\t') || b == 0x7F || std::string_view("\"():<>?@[\\]{}").find(c) != std::string_view::npos;
-  });
 }
 
 bool isSimpleRange(std::string_view s) {
@@ -48,19 +42,7 @@ bool isSimpleRange(std::string_view s) {
 bool isSafelistedMethod(std::string_view m) { return m == "GET" || m == "HEAD" || m == "POST"; }
 
 bool isSafelistedHeader(const net::Header& h) {
-  if (h.value.size() > kMaxSafeValue) return false;
-  const std::string name = toAsciiLower(h.name);
-  if (name == "accept") return !hasUnsafeByte(h.value);
-  if (name == "accept-language" || name == "content-language") {
-    return std::all_of(h.value.begin(), h.value.end(),
-                       [](char c) { return isAsciiAlnum(c) || std::string_view(" *,-.;=").find(c) != std::string_view::npos; });
-  }
-  if (name == "content-type") {
-    if (hasUnsafeByte(h.value)) return false;
-    const std::string type = toAsciiLower(trimHttpSpace(std::string_view(h.value).substr(0, h.value.find(';'))));
-    return type == "application/x-www-form-urlencoded" || type == "multipart/form-data" || type == "text/plain";
-  }
-  return name == "range" && isSimpleRange(h.value);
+  return isFormHeader(h.name, h.value) || (h.value.size() <= kMaxFormHeader && equalsIgnoreAsciiCase(h.name, "range") && isSimpleRange(h.value));
 }
 
 std::vector<std::string> unsafeHeaderNames(const std::vector<net::Header>& headers) {

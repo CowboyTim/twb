@@ -53,6 +53,8 @@ Id interfaceOf(const Element& e) {
 Dataset* HTMLOrSVGElement_dataset(Context& c, Element& self) {
   return c.part(self, "dataset", [&] { return c.make<Dataset>(Id::DOMStringMap, c.wrap(self)); });
 }
+std::string HTMLOrSVGElement_nonce(Context&, Element& self) { return self.nonce(); }
+void HTMLOrSVGElement_set_nonce(Context&, Element& self, const std::string& value) { self.setNonce(value); }
 int32_t HTMLOrSVGElement_tabIndex(Context&, Element& self) {
   const bool isFocusable = dom::isListed(self) || (self.isHtml("a") && self.hasAttribute("href")) || self.isHtml("iframe") || self.isHtml("summary");
   return reflectNumber(self, "tabindex", isFocusable ? 0 : -1, true);

@@ -82,6 +82,7 @@ struct Renderer {
     std::optional<ResponseStart> start;
     std::string body;
     std::optional<std::string> error;  // set at the end
+    uint64_t forbiddenBy = 0;
     size_t messages = 0, largest = 0;
   };
 
@@ -110,6 +111,7 @@ struct Renderer {
     Result& r = results[m.fetch];
     EXPECT(!r.error);
     r.error = std::move(m.error);
+    r.forbiddenBy = m.forbiddenBy;
   }
 
   void on(Cookies m) { cookies.push_back(std::move(m.text)); }
@@ -1083,6 +1085,43 @@ TEST(pages_come_with_their_policies) {
   EXPECT_EQ(page.start->headers.size(), 1u);
   EXPECT_EQ(page.start->headers[0].name, "Content-Security-Policy");
   EXPECT_EQ(page.start->headers[0].value, "default-src 'self', img-src *");
+}
+
+TEST(policies_hold_for_redirects) {
+  Fixture f;
+  const auto r = f.open(https(withHeaders("content-security-policy: script-src 'self' 'nonce-n'; connect-src " + elsewhere(https("/nowhere")) +
+                                          "|content-security-policy-report-only: default-src 'none'")));
+  const auto to = [](const std::string& url) { return https("/redirect-to?url=" + escape(url)); };
+  const auto script = [&](const std::string& url, const std::string& nonce = "") {
+    StartFetch m{.kind = FetchKind::Script, .url = url};
+    m.nonce = nonce;
+    return f.finish(*r, r->start(std::move(m)));
+  };
+  const std::string file = content("text/javascript", "x");
+  EXPECT_EQ(*script(to(https(file))).error, "");
+  const auto refused = script(to(elsewhere(https(file))));
+  EXPECT_EQ(*refused.error, "blocked");
+  EXPECT_EQ(refused.forbiddenBy, uint64_t{1});  // the other one only reports
+  EXPECT_EQ(*script(to(elsewhere(https(file))), "n").error, "");
+  // Where a redirect may lead is a question of the host alone.
+  EXPECT_EQ(*f.fetch(*r, FetchKind::Fetch, to(https("/hello"))).error, "blocked");
+  EXPECT_EQ(*f.fetch(*r, FetchKind::Fetch, to(elsewhere(https("/cors?origin=*")))).error, "");
+  EXPECT_EQ(*f.fetch(*r, FetchKind::Image, to(https(content("image/png", kPng)))).error, "");
+  // One from a <meta> comes on top.
+  r->channel.send(AddPolicy{"img-src 'none'; report-uri /x"});
+  const auto image = f.fetch(*r, FetchKind::Image, to(https(content("image/png", kPng))));
+  EXPECT_EQ(image.forbiddenBy, uint64_t{4});
+}
+
+TEST(reports_say_only_so_much) {
+  Fixture f;
+  const auto r = f.open(https("/hello"));
+  StartFetch m = request(elsewhere(https("/echo")), "DELETE", {{"X-Mine", "1"}}, "{}");
+  m.kind = FetchKind::Report;
+  const auto answer = f.finish(*r, r->start(std::move(m)));
+  // It was sent, and nobody hears of the answer.
+  EXPECT_EQ(*answer.error, "");
+  EXPECT(answer.start->isOpaque && answer.start->status == 0 && answer.body.empty());
 }
 
 TEST(redirects_of_requests_with_a_body) {

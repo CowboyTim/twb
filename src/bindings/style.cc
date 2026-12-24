@@ -12,8 +12,15 @@ using css::Prop;
 
 namespace {
 
-InlineStyle inlineStyle(const StyleDeclaration& s) { return InlineStyle::parse(s.element().attributeOrEmpty("style")); }
-void store(StyleDeclaration& s, const InlineStyle& style) { s.element().setAttribute(Atom("style"), style.text()); }
+InlineStyle inlineStyle(Context& c, const StyleDeclaration& s) {
+  return InlineStyle::parse(c.client().allowsStyle(s.element()) ? s.element().attributeOrEmpty("style") : "");
+}
+void store(StyleDeclaration& s, const InlineStyle& style) {
+  dom::Document& d = s.element().document();
+  const bool before = std::exchange(d.isStyleFromScript, true);
+  s.element().setAttribute(Atom("style"), style.text());
+  d.isStyleFromScript = before;
+}
 
 // "backgroundColor" and "WebkitBoxSizing" as CSS writes them.
 std::string dashed(const std::string& name) {
@@ -67,7 +74,7 @@ void useLayout(Context& c, const dom::Element& e, css::ComputedStyle& s) {
 }
 
 std::string valueOf(Context& c, StyleDeclaration& s, const std::string& name) {
-  if (!s.isComputed) return inlineStyle(s).get(name);
+  if (!s.isComputed) return inlineStyle(c, s).get(name);
   const auto prop = css::propertyFromName(name);
   if (!prop || *prop == Prop::Custom) return "";
   auto style = c.client().style(s.element(), s.pseudo);
@@ -80,7 +87,7 @@ std::string valueOf(Context& c, StyleDeclaration& s, const std::string& name) {
 }
 
 std::vector<std::string> namesOf(Context& c, const StyleDeclaration& s) {
-  if (!s.isComputed) return inlineStyle(s).names();
+  if (!s.isComputed) return inlineStyle(c, s).names();
   std::vector<std::string> out;
   if (!c.client().style(s.element(), s.pseudo)) return out;
   for (size_t i = 0; i < css::kPhysicalCount; ++i) out.emplace_back(css::nameOf(static_cast<Prop>(i)));
@@ -110,7 +117,7 @@ void StyleDeclaration::setNamed(Context& c, String* name, Value v) {
   if (!c.vm().hasException()) CSSStyleDeclaration_setProperty(c, *this, property, value, "");
 }
 
-std::string CSSStyleDeclaration_cssText(Context&, StyleDeclaration& self) { return self.isComputed ? "" : inlineStyle(self).text(); }
+std::string CSSStyleDeclaration_cssText(Context& c, StyleDeclaration& self) { return self.isComputed ? "" : inlineStyle(c, self).text(); }
 void CSSStyleDeclaration_set_cssText(Context& c, StyleDeclaration& self, const std::string& value) {
   if (!isReadOnly(c, self)) store(self, InlineStyle::parse(value));
 }
@@ -120,8 +127,8 @@ std::string CSSStyleDeclaration_item(Context& c, StyleDeclaration& self, uint32_
   return index < names.size() ? names[index] : "";
 }
 std::string CSSStyleDeclaration_getPropertyValue(Context& c, StyleDeclaration& self, const std::string& name) { return valueOf(c, self, name); }
-std::string CSSStyleDeclaration_getPropertyPriority(Context&, StyleDeclaration& self, const std::string& name) {
-  return !self.isComputed && inlineStyle(self).isImportant(name) ? "important" : "";
+std::string CSSStyleDeclaration_getPropertyPriority(Context& c, StyleDeclaration& self, const std::string& name) {
+  return !self.isComputed && inlineStyle(c, self).isImportant(name) ? "important" : "";
 }
 void CSSStyleDeclaration_setProperty(Context& c, StyleDeclaration& self, const std::string& name, const std::string& value,
                                      const std::string& priority) {
@@ -131,12 +138,12 @@ void CSSStyleDeclaration_setProperty(Context& c, StyleDeclaration& self, const s
     return;
   }
   if (!priority.empty() && !equalsIgnoreAsciiCase(priority, "important")) return;
-  InlineStyle style = inlineStyle(self);
+  InlineStyle style = inlineStyle(c, self);
   if (style.set(name, value, !priority.empty())) store(self, style);
 }
 std::string CSSStyleDeclaration_removeProperty(Context& c, StyleDeclaration& self, const std::string& name) {
   if (isReadOnly(c, self)) return "";
-  InlineStyle style = inlineStyle(self);
+  InlineStyle style = inlineStyle(c, self);
   const std::string old = style.get(name);
   if (style.remove(name)) store(self, style);
   return old;

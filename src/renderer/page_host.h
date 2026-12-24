@@ -23,6 +23,8 @@ class PageHost {
   // not matter.
   virtual ipc::FetchId fetch(ipc::StartFetch request) = 0;
   virtual void cancelFetch(ipc::FetchId id) = 0;
+  // Holds for everything that is fetched later; see ipc::AddPolicy.
+  virtual void addPolicy(const std::string& text) = 0;
   virtual void decodeImage(uint32_t request, std::span<const uint8_t> file) = 0;
   virtual void requestFont(ipc::RequestFont request) = 0;
 

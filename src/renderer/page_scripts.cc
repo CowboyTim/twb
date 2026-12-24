@@ -213,7 +213,10 @@ uint32_t Page::fetch(FetchRequest request, bindings::FetchHandler handler) {
                       .referrerPolicy = request.referrerPolicy,
                       .method = request.method,
                       .redirect = modeOf(request.redirect),
-                      .cacheMode = modeOf(request.cache)};
+                      .cacheMode = modeOf(request.cache),
+                      .nonce = request.policy.nonce,
+                      .integrity = request.policy.integrity,
+                      .isParserInserted = request.policy.isParserInserted};
     for (bindings::HttpHeader& h : request.headers) m.headers.push_back({std::move(h.name), std::move(h.value)});
     if (request.hasBody) m.body.push_back(blobOf(request.body));
     const ipc::FetchId id = load(std::move(m));
@@ -222,7 +225,12 @@ uint32_t Page::fetch(FetchRequest request, bindings::FetchHandler handler) {
   }
   const uint32_t id = ++lastLocalFetch_;
   scriptFetches_.emplace(id, own);
-  auto data = url ? parseDataUrl(*url) : std::nullopt;
+  const bool isAllowed = mayLoad({.kind = kindOf(request.kind),
+                                  .url = request.url,
+                                  .nonce = request.policy.nonce,
+                                  .integrity = request.policy.integrity,
+                                  .isParserInserted = request.policy.isParserInserted});
+  auto data = url && isAllowed ? parseDataUrl(*url) : std::nullopt;
   runAfter(std::chrono::milliseconds(0), [this, id, own, data = std::move(data), address = request.url] {
     if (!scriptFetches_.contains(id)) return;
     if (data) {
@@ -240,6 +248,7 @@ uint32_t Page::fetch(FetchRequest request, bindings::FetchHandler handler) {
 }
 
 void Page::cancelFetch(uint32_t id) {
+  policyFetches_.erase(id);
   if (scriptFetches_.erase(id) && id < 0x80000000) host_.cancelFetch(id);
 }
 
@@ -406,6 +415,7 @@ void Page::submit(dom::Element& form, dom::Element* submitter) {
   }
   auto target = s.url.empty() ? url_ : url::Url::parse(s.url, baseUrl_ ? &*baseUrl_ : nullptr);
   if (!target) return;
+  if (!allowsTarget("form-action", *target)) return;
   if (target->scheme() == "javascript") return open(*target, targetOf(s.target), false);
   if (!target->isHttp()) return;
   ipc::FollowLink link{.target = targetOf(s.target), .referrerPolicy = effective(url::ReferrerPolicy::Default)};

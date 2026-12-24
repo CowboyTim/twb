@@ -165,6 +165,11 @@ class Fake final : public Client {
   ImageState imageState(const dom::Element&) override { return {}; }
   void imageChanged(dom::Element&) override {}
   void metaChanged(dom::Element&, bool) override {}
+  bool allowsInline(csp::Inline, const std::string&, const csp::Credentials&, dom::Element*, bool) override { return true; }
+  bool allowsEval(const std::string&) override { return true; }
+  bool allowsStyle(dom::Element&) override { return true; }
+  bool allowsConnection(const std::string&) override { return true; }
+  bool hidesNonces() override { return false; }
   void setFocus(dom::Element* e) override { focus = e; }
   dom::Element* focused() override { return focus; }
   void reportInvalid(dom::Element& e) override { focus = &e; }

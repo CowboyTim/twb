@@ -13,4 +13,4 @@ add_library(twb_bindings STATIC clone.cc collection.cc console.cc context.cc ele
   form_elements.cc glue.cc html.cc mutation.cc node.cc scripts.cc style.cc url.cc window.cc wrapper.cc
   "${generated}/bindings/interfaces.h" "${generated}/bindings/interfaces.cc")
 target_include_directories(twb_bindings PUBLIC "${generated}")
-target_link_libraries(twb_bindings PUBLIC twb_css twb_dom twb_gfx twb_html twb_js twb_url)
+target_link_libraries(twb_bindings PUBLIC twb_csp twb_css twb_dom twb_gfx twb_html twb_js twb_url)

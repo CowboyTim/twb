@@ -6,6 +6,7 @@
 #include <string_view>
 #include <vector>
 
+#include "csp/policy.h"
 #include "net/transport.h"
 #include "network/cors.h"
 #include "network/http.h"
@@ -16,7 +17,7 @@ namespace twb::network {
 // Longer URLs fail. They would not fit in a message.
 inline constexpr size_t kMaxUrlLength = 32 * 1024;
 
-enum class LoadKind { Navigation, Image, Stylesheet, Script, Module, Fetch };
+enum class LoadKind { Navigation, Image, Stylesheet, Script, Module, Fetch, Report };
 
 struct LoadRequest {
   LoadKind kind = LoadKind::Navigation;
@@ -32,6 +33,10 @@ struct LoadRequest {
   std::vector<net::Header> headers = {};  // those that a script may not set are left out
   std::string body = {};
   ipc::RedirectMode redirect = ipc::RedirectMode::Follow;
+  // Those of the page. The renderer has applied them to `url`; here they count
+  // for where redirects lead. Null if there are none.
+  std::shared_ptr<const csp::Policies> policies = nullptr;
+  csp::Credentials policyCredentials = {};
 };
 
 struct Response {
@@ -73,6 +78,9 @@ class Loader final : private net::TransportClient {
   // the rest: the body so far, and if it has ended already, that.
   void release(Delegate* delegate);
 
+  // A bit for each policy that forbids where a redirect leads.
+  uint64_t forbiddenBy() const { return forbiddenBy_; }
+
   void pause() { session_.http.pause(request_); }
   void resume() { session_.http.resume(request_); }
 
@@ -107,6 +115,7 @@ class Loader final : private net::TransportClient {
            (credentials_ == ipc::Credentials::SameOrigin && distance_ == Relation::SameOrigin);
   }
   std::string origin() const { return page_ && page_->isHttp() && !isTainted_ ? page_->origin() : "null"; }
+  bool isAllowedByPolicies();
   bool takePolicies(const net::ResponseHead& head);
   void sniff();
   bool decideType();
@@ -125,6 +134,9 @@ class Loader final : private net::TransportClient {
   const ipc::Credentials credentials_;
   url::ReferrerPolicy referrerPolicy_;
   const ipc::RedirectMode redirectMode_;
+  const std::shared_ptr<const csp::Policies> policies_;
+  const csp::Credentials policyCredentials_;
+  uint64_t forbiddenBy_ = 0;
   bool isTainted_ = false;  // another origin has sent it on, so ours must not be named
   Delegate* delegate_;
 

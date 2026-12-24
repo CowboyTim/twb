@@ -206,6 +206,8 @@ ComputedStyle ComputedStyle::inheritedFrom(const ComputedStyle& parent) {
 struct StyleEngine::Impl {
   Impl(const dom::Document& d, UrlResolver r) : document(d), resolve(std::move(r)) {}
 
+  std::function<bool(const Element&)> mayUseStyle;
+
   struct Sheet {
     std::shared_ptr<const Stylesheet> sheet;
     ImportConditions conditions;
@@ -377,7 +379,7 @@ struct StyleEngine::Impl {
 
   std::shared_ptr<const DeclarationBlock> inlineStyle(const Element& e) const {
     const std::string* text = e.attribute("style");
-    if (!text || text->empty()) return nullptr;
+    if (!text || text->empty() || (mayUseStyle && !mayUseStyle(e))) return nullptr;
     if (const auto it = inlineStyles.find(*text); it != inlineStyles.end()) return it->second;
     auto block = parseInlineStyle(*text, resolve);
     // The parsed form is several times larger than the text.
@@ -731,6 +733,8 @@ void StyleEngine::setViewport(const Viewport& viewport) {
   impl_->viewport = viewport;
   impl_->mediaMayHaveChanged();
 }
+
+void StyleEngine::setStyleFilter(std::function<bool(const Element&)> mayUse) { impl_->mayUseStyle = std::move(mayUse); }
 
 void StyleEngine::setInteraction(const Interaction& interaction) {
   impl_->interaction = interaction;

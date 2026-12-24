@@ -1,0 +1,3 @@
+https://a.example:8080/dir/x
+sha256-qznLcsROx4GACP2dm0UCKCzCG+HiZ1guq6ZZDob/Tng=
+default-src 'self' https: *.a.example:* a.example/dir/; script-src 'nonce-abc' 'strict-dynamic' 'unsafe-eval', img-src data: *

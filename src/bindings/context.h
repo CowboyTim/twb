@@ -8,11 +8,13 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
 #include "bindings/wrapper.h"
+#include "csp/policy.h"
 #include "css/style_engine.h"
 #include "dom/dom.h"
 #include "gfx/geometry.h"
@@ -39,6 +41,7 @@ struct FetchRequest {
   url::ReferrerPolicy referrerPolicy = url::ReferrerPolicy::Default;  // that of the page
   enum class Redirect : uint8_t { Follow, Error, Manual } redirect = Redirect::Follow;
   enum class Cache : uint8_t { Default, NoStore, Reload, NoCache, ForceCache } cache = Cache::Default;
+  csp::Credentials policy = {};
 };
 struct ResponseHead {
   std::string url;
@@ -119,6 +122,15 @@ class Client {
   virtual void imageChanged(dom::Element& img) = 0;
   // A <meta> has come into the document, or has another attribute.
   virtual void metaChanged(dom::Element& meta, bool isNew) = 0;
+
+  // The policy of the page. These report what they do not allow, unless they are
+  // to be quiet about it. `element` is the one with the code, if there is one.
+  virtual bool allowsInline(csp::Inline what, const std::string& source, const csp::Credentials& credentials, dom::Element* element,
+                            bool isQuiet = false) = 0;
+  virtual bool allowsEval(const std::string& source) = 0;
+  virtual bool allowsStyle(dom::Element& e) = 0;  // its attribute
+  virtual bool allowsConnection(const std::string& url) = 0;
+  virtual bool hidesNonces() = 0;
 
   virtual void setFocus(dom::Element* e) = 0;  // null: none
   virtual dom::Element* focused() = 0;
@@ -229,6 +241,8 @@ class Context final : public js::Host, private dom::Observer {
   bool isRunning() const { return depth_ > 0; }
   void reportException();  // the one that the VM has, if any
   void report(js::Value error, bool isRejection = false);
+  // Which script is running, and where in it.
+  std::tuple<std::string, int, int> position() const;
   // Runs it soon, as a task of its own.
   void post(std::function<void()> task);
   // Unless this is gone by then.
@@ -330,6 +344,7 @@ class Context final : public js::Host, private dom::Observer {
   void onRejection(js::PromiseObject* p, bool isHandled) override;
   void loadModule(js::VM& vm, js::Module* referrer, js::String* specifier, const std::string& type,
                   uint32_t token) override;
+  bool allowsEval(js::VM& vm, js::Realm* realm, js::String* text) override;
   void fillImportMeta(js::VM& vm, js::Module* m, js::Object* meta) override;
 
   // dom::Observer
@@ -361,6 +376,8 @@ class Context final : public js::Host, private dom::Observer {
   std::unordered_set<const dom::Node*> tracedRoots_;
   size_t tracedBy_ = SIZE_MAX;
 
+  std::unordered_set<std::string> handlerNames_;  // such as "onclick"
+  bool isCompilingHandler_ = false;
   int depth_ = 0;
   bool needsWork_ = false;
   std::vector<js::PromiseObject*> rejections_;   // that nobody has handled yet

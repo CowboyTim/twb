@@ -68,7 +68,7 @@ layout::ImageInfo ImageStore::load(ipc::StartFetch request) {
     const auto parsed = url::Url::parse(request.url);
     if (parsed && parsed->isHttp()) {
       fetching_[fetch_(std::move(request))].image = &added;
-    } else if (const auto data = parsed ? parseDataUrl(*parsed) : std::nullopt) {
+    } else if (const auto data = parsed && mayLoad_(request) ? parseDataUrl(*parsed) : std::nullopt) {
       decode(added, data->bytes);
     } else {
       added.state = Image::State::Failed;

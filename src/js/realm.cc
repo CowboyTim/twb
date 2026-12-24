@@ -83,7 +83,7 @@ Value VM::runScriptUtf8(std::string_view text, const std::string& name) { return
 
 Value evaluate(VM& vm, Value text, bool isDirect, bool isStrictCaller, Environment* env, Value thisValue) {
   if (!text.isString()) return text;
-  if (!vm.host().allowsEval(vm, vm.realm())) return vm.throwError(ErrorType::EvalError, "eval is not allowed here");
+  if (!vm.host().allowsEval(vm, vm.realm(), text.asString())) return vm.throwError(ErrorType::EvalError, "eval is not allowed here");
   EvalContext context;
   context.isDirect = isDirect;
   context.isStrict = isDirect && isStrictCaller;
@@ -118,7 +118,7 @@ Value functionFromText(VM& vm, Args& args, bool isAsync, bool isGenerator) {
   if (args.count > 0) {
     TRY(body, toString(vm, args[count]));
   }
-  if (!vm.host().allowsEval(vm, vm.realm())) return vm.throwError(ErrorType::EvalError, "functions from text are not allowed here");
+  if (!vm.host().allowsEval(vm, vm.realm(), body)) return vm.throwError(ErrorType::EvalError, "functions from text are not allowed here");
   TRY(const String* list, parameters.finish(vm));
   const std::u16string parameterText = list->toU16(), bodyText = u"\n" + body->toU16() + u"\n";
   std::u16string text = isAsync ? u"async function" : u"function";

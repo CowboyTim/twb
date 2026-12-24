@@ -36,6 +36,15 @@ std::string_view trimmed(std::string_view s) {
   return s;
 }
 
+// Someone may have put an unfinished tag before a script, so that the script
+// became a part of it, together with its nonce.
+bool isMadeUp(const dom::Element& e) {
+  return std::any_of(e.attributes().begin(), e.attributes().end(), [](const dom::Attribute& a) {
+    const std::string all = toAsciiLower(a.name.str() + "=" + a.value);
+    return all.find("<script") != std::string::npos || all.find("<style") != std::string::npos;
+  });
+}
+
 }  // namespace
 
 Scripts::~Scripts() = default;
@@ -78,6 +87,7 @@ Scripts::Terms Scripts::termsOf(const dom::Element& e, bool isModule) {
                                                                            : FetchRequest::Credentials::SameOrigin;
   }
   t.referrerPolicy = url::referrerPolicyFrom(e.attributeOrEmpty("referrerpolicy")).value_or(url::ReferrerPolicy::Default);
+  t.policy = {.nonce = isMadeUp(e) ? "" : e.nonce(), .integrity = e.attributeOrEmpty("integrity"), .isParserInserted = e.isParserInserted};
   return t;
 }
 
@@ -125,6 +135,7 @@ Scripts::ScriptPtr Scripts::prepare(dom::Element& e) {
     s->when = isFromParser && c_.client().hasPendingSheets() ? Script::When::Blocking : Script::When::Now;
   }
   if (!src) {
+    if (!c_.client().allowsInline(csp::Inline::Script, source, s->terms.policy, &e)) return nullptr;
     s->source = std::move(source);
     return s;
   }
@@ -160,6 +171,7 @@ void Scripts::load(const ScriptPtr& s) {
         return;
       }
       terms_[s->module] = s->terms;
+      terms_[s->module].policy.integrity = "";
       return graph(s->module);
     }
     Entry& e = entry(s->url, "", s->terms);
@@ -184,6 +196,7 @@ void Scripts::load(const ScriptPtr& s) {
   request.mode = s->terms.mode;
   request.credentials = s->terms.credentials;
   request.referrerPolicy = s->terms.referrerPolicy;
+  request.policy = s->terms.policy;
   request.url = s->url;
   const auto bytes = std::make_shared<std::string>();
   FetchHandler h;
@@ -198,6 +211,10 @@ void Scripts::load(const ScriptPtr& s) {
   h.onEnd = [this, s, bytes](const std::string& error) {
     s->fetch = 0;
     if (!error.empty() || bytes->size() > kMaxScript) s->hasFailed = true;
+    if (const csp::Integrity integrity(s->terms.policy.integrity); !s->hasFailed && !integrity.isEmpty() && (s->isMuted || !integrity.matches(*bytes))) {
+      c_.client().console("error", "The script " + s->url + " is not what its 'integrity' says.");
+      s->hasFailed = true;
+    }
     if (!s->hasFailed) {
       const std::span<const uint8_t> all(reinterpret_cast<const uint8_t*>(bytes->data()), bytes->size());
       s->source = html::decodeText(all, s->charset, html::encodingFromLabel(c_.document().encoding).value_or("UTF-8"));
@@ -384,11 +401,13 @@ Scripts::Entry& Scripts::entry(const std::string& url, const std::string& type, 
   slot = std::make_unique<Entry>();
   Entry& e = *slot;
   e.terms = terms;
+  e.terms.policy.integrity = "";  // only of this one, not of what it imports
   FetchRequest request;
   request.kind = FetchRequest::Kind::Module;
   request.mode = terms.mode;
   request.credentials = terms.credentials;
   request.referrerPolicy = terms.referrerPolicy;
+  request.policy = terms.policy;
   request.url = url;
   const auto bytes = std::make_shared<std::string>();
   const auto problem = std::make_shared<std::string>();
@@ -403,10 +422,11 @@ Scripts::Entry& Scripts::entry(const std::string& url, const std::string& type, 
   h.onData = [bytes](std::span<const uint8_t> data) {
     if (bytes->size() <= kMaxScript) bytes->append(reinterpret_cast<const char*>(data.data()), data.size());
   };
-  h.onEnd = [this, &e, url, type, bytes, problem, name](const std::string& error) {
+  h.onEnd = [this, &e, url, type, bytes, problem, name, integrity = terms.policy.integrity](const std::string& error) {
     e.isLoading = false;
     if (!error.empty()) *problem = error;
     if (bytes->size() > kMaxScript) *problem = "it is too large";
+    if (!csp::Integrity(integrity).matches(*bytes)) *problem = "it is not what 'integrity' says";
     if (type != "" && type != "json") *problem = "modules of the type '" + type + "' are not supported";
     if (problem->empty()) {
       const std::span<const uint8_t> all(reinterpret_cast<const uint8_t*>(bytes->data()), bytes->size());
@@ -508,7 +528,10 @@ void Scripts::importModule(Module* referrer, const std::string& specifier, const
     c_.vm().finishImport(token, nullptr);
   };
   if (!url) return fail(vm.makeError(ErrorType::TypeError, "'" + specifier + "' is no valid name of a module"));
-  Entry* const e = &entry(*url, type, termsOfModule(referrer));
+  // Code that may run decides itself what else it needs.
+  Terms terms = termsOfModule(referrer);
+  terms.policy.isParserInserted = false;
+  Entry* const e = &entry(*url, type, terms);
   const auto done = [this, e, token, fail] {
     if (e->hasFailed) return fail(e->error);
     loadGraph(e->module, [this, e, token, fail](bool ok, Value error) {

@@ -80,7 +80,7 @@ fi
 # The Web Platform Tests that tests/wpt/run.py runs in the browser. git checks
 # that the content fits the commit. After an update, also rewrite
 # tests/wpt/expected.txt with `run.py --update`.
-if [ "$(git -C .deps/wpt rev-parse HEAD 2>/dev/null)" != $wpt_html ]; then
+if [ "$(git -C .deps/wpt rev-parse HEAD 2>/dev/null)" != $wpt_html ] || [ ! -d .deps/wpt/tools ]; then
   rm -rf .deps/wpt
   git init --quiet .deps/wpt
   (cd .deps/wpt
@@ -88,7 +88,9 @@ if [ "$(git -C .deps/wpt rev-parse HEAD 2>/dev/null)" != $wpt_html ]; then
     git sparse-checkout set --no-cone '/resources/*.js' '/common/*.js' /dom/ /domparsing/ /webstorage/ \
       /html/webappapis/timers/ /html/webappapis/microtask-queuing/ /html/webappapis/structured-clone/ \
       /html/webappapis/atob/ /html/semantics/forms/ /html/browsers/history/the-history-interface/ \
-      /html/browsers/history/the-location-interface/ /url/ /fetch/api/headers/ /FileAPI/
+      /html/browsers/history/the-location-interface/ /url/ /fetch/ /FileAPI/ \
+      /content-security-policy/ /trusted-types/ /sanitizer-api/ /subresource-integrity/ /cors/ /referrer-policy/ \
+      /x-frame-options/ /html/semantics/embedded-content/the-iframe-element/ /common/ /tools/ /config.json '/resources/*'
     git fetch --quiet --depth 1 --filter=blob:none origin $wpt_html
     git -c advice.detachedHead=false checkout --quiet FETCH_HEAD)
 fi

@@ -1,6 +1,6 @@
 interface mixin HTMLOrSVGElement {
   readonly attribute DOMStringMap dataset;
-  [Reflect] attribute DOMString nonce;
+  attribute DOMString nonce;
   [Reflect] attribute boolean autofocus;
   attribute long tabIndex;
   undefined focus(optional any options);

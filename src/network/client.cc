@@ -109,7 +109,7 @@ class Client::Fetch final : public Loader::Delegate {
     if (!error.empty()) {
       TWB_LOG(Info) << loader_->url().href() << ": " << error << ": " << detail;
     }
-    client_.fetchEnded(id_, error);  // destroys this
+    client_.fetchEnded(id_, error, loader_ ? loader_->forbiddenBy() : 0);  // destroys this
   }
 
   Client& client_;
@@ -143,6 +143,12 @@ Client::~Client() = default;
 void Client::deliver(std::unique_ptr<Loader> navigation) {
   TWB_CHECK(!page_);
   page_ = navigation->url();
+  csp::Policies policies;
+  // In this order the renderer has them, too, and it counts for `forbiddenBy`.
+  for (const net::Header& h : navigation->response().headers) {
+    if (h.name.starts_with("Content-Security-Policy")) policies.addHeader(h.value, h.name.ends_with("Report-Only"));
+  }
+  if (!policies.isEmpty()) policies_ = std::make_shared<const csp::Policies>(std::move(policies));
   // Asking again about a page says nothing about its images, which rarely change.
   if (navigation->cacheMode() != ipc::CacheMode::Validate) cacheMode_ = navigation->cacheMode();
   Fetch& fetch = *fetches_.emplace(0, std::make_unique<Fetch>(*this, 0)).first->second;
@@ -182,14 +188,22 @@ void Client::startWaiting() {
                         .mode = m.kind == ipc::FetchKind::Module && m.mode == ipc::RequestMode::NoCors ? ipc::RequestMode::Cors : m.mode,
                         .credentials = m.credentials,
                         .referrerPolicy = m.referrerPolicy,
-                        .cacheMode = cacheMode_};
+                        .cacheMode = cacheMode_,
+                        .policies = policies_,
+                        .policyCredentials = {std::move(m.nonce), std::move(m.integrity), m.isParserInserted}};
     switch (m.kind) {
       case ipc::FetchKind::Image: request.kind = LoadKind::Image; break;
       case ipc::FetchKind::Stylesheet: request.kind = LoadKind::Stylesheet; break;
       case ipc::FetchKind::Script: request.kind = LoadKind::Script; break;
       case ipc::FetchKind::Module: request.kind = LoadKind::Module; break;
+      case ipc::FetchKind::Report:
+        // Not more than what any page can send to anyone.
+        request.mode = ipc::RequestMode::NoCors;
+        m.method = "POST";
+        m.headers = {{"Content-Type", "application/csp-report"}};
+        [[fallthrough]];
       case ipc::FetchKind::Fetch: {
-        request.kind = LoadKind::Fetch;
+        request.kind = m.kind == ipc::FetchKind::Report ? LoadKind::Report : LoadKind::Fetch;
         request.method = m.method;
         for (ipc::HttpHeader& h : m.headers) request.headers.push_back({std::move(h.name), std::move(h.value)});
         if (!m.body.empty()) {
@@ -211,9 +225,16 @@ void Client::startWaiting() {
   }
 }
 
-void Client::fetchEnded(ipc::FetchId id, const std::string& error) {
-  channel_.send(ipc::ResponseEnd{id, error});
+void Client::fetchEnded(ipc::FetchId id, const std::string& error, uint64_t forbiddenBy) {
+  channel_.send(ipc::ResponseEnd{id, error, forbiddenBy});
   on(ipc::CancelFetch{id});  // what remains to be done is the same
+}
+
+void Client::on(ipc::AddPolicy m) {
+  if (!page_) return misbehave("a policy before it has a page");
+  auto policies = policies_ ? std::make_shared<csp::Policies>(*policies_) : std::make_shared<csp::Policies>();
+  policies->addMeta(m.text);
+  policies_ = std::move(policies);
 }
 
 void Client::on(ipc::CancelFetch m) {

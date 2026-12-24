@@ -41,6 +41,7 @@ class Host final : public renderer::PageHost {
     return lastFetch;
   }
   void cancelFetch(ipc::FetchId id) override { std::erase(fetches, id); }
+  void addPolicy(const std::string&) override {}
   void decodeImage(uint32_t request, std::span<const uint8_t>) override { decodes.push_back(request); }
   void requestFont(ipc::RequestFont r) override { fonts.push_back(std::move(r)); }
   void followLink(ipc::FollowLink) override {}
@@ -107,7 +108,13 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
   static auto* watchdog = new Watchdog();
 #endif
   Host h;
-  h.page.onResponseStart({0, "https://example.com/", 200, "text/html", "utf-8"});
+  ipc::ResponseStart start{0, "https://example.com/", 200, "text/html", "utf-8"};
+  // Everything is a violation, and yet goes on, so that both paths are taken.
+  if (size % 4 == 1) {
+    start.headers = {{"Content-Security-Policy", "img-src data:; style-src-attr 'none'"},
+                     {"Content-Security-Policy-Report-Only", "default-src 'report-sample'; report-uri /tell"}};
+  }
+  h.page.onResponseStart(start);
 #ifdef TWB_FUZZ_SCRIPTS
   js::VM& vm = h.page.context()->vm();
   vm.heap().setLimit(size_t{64} << 20);

@@ -86,6 +86,6 @@ endif()
 twb_test(dom_test twb_dom dom/dom_test.cc dom/forms_test.cc)
 add_test(NAME dom COMMAND dom_test)
 
-foreach(module ${TWB_MODULES})
+foreach(module ${TWB_BUILT_MODULES})
   add_subdirectory(${module})
 endforeach()

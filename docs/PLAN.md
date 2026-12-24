@@ -284,7 +284,9 @@ introduced leaks of their own.
 
 - **Same-origin policy** in DOM, storage and fetch, plus CORS with preflight
 - **Content Security Policy** level 3: nonces, hashes, `strict-dynamic`,
-  `frame-ancestors`, reporting
+  `frame-ancestors`, reporting. The renderer checks what it loads and runs, and
+  the network process where redirects lead. Reports go to `report-uri`, but not
+  to `report-to` yet
 - **Trusted Types**, and a built-in HTML sanitizer behind `setHTML()`
 - `HttpOnly` cookies that never enter a renderer
 - `<script>` inserted through `innerHTML` does not run; `javascript:` URLs are
@@ -312,6 +314,7 @@ src/ipc       messages, channels, shared memory
 src/sandbox   process launch and confinement
 src/storage   JSON, atomic files, record log
 src/url       URLs, sites and the Public Suffix List
+src/csp       Content Security Policy and Subresource Integrity
 src/net       transport
 src/network   the network process: fetch policy, cookies, cache
 src/html      tokenizer, tree construction, encodings

@@ -123,7 +123,15 @@ using NetworkToBrowser =
 
 // ---- Renderer to network ----
 
-enum class FetchKind : uint8_t { Image, Stylesheet, Script, Module, Fetch, kLast = Fetch };
+enum class FetchKind : uint8_t {
+  Image,
+  Stylesheet,
+  Script,
+  Module,
+  Fetch,
+  Report,  // of a violation of the policy; the body is JSON, and nobody hears of the answer
+  kLast = Report
+};
 enum class RedirectMode : uint8_t { Follow, Error, Manual, kLast = Manual };
 enum class RequestMode : uint8_t {
   NoCors,      // other origins may be asked, but scripts learn nothing about the answer
@@ -146,8 +154,11 @@ struct StartFetch {
   std::vector<SharedBlob> body = {};  // at most one
   RedirectMode redirect = RedirectMode::Follow;
   CacheMode cacheMode = CacheMode::Normal;
+  // What the Content Security Policy goes by, for scripts and stylesheets.
+  std::string nonce = {}, integrity = {};
+  bool isParserInserted = true;
   template <typename V> void visit(V& v) {
-    v(fetch, kind, url, mode, credentials, referrerPolicy, method, headers, body, redirect, cacheMode);
+    v(fetch, kind, url, mode, credentials, referrerPolicy, method, headers, body, redirect, cacheMode, nonce, integrity, isParserInserted);
   }
 };
 
@@ -179,7 +190,14 @@ struct SetCookie {
   template <typename V> void visit(V& v) { v(url, cookie); }
 };
 
-using RendererToNetwork = std::variant<StartFetch, CancelFetch, DataUsed, GetCookies, SetCookie>;
+// A Content Security Policy from a <meta>, besides those that came with the
+// page. The network process applies them to where redirects lead.
+struct AddPolicy {
+  std::string text;
+  template <typename V> void visit(V& v) { v(text); }
+};
+
+using RendererToNetwork = std::variant<StartFetch, CancelFetch, DataUsed, GetCookies, SetCookie, AddPolicy>;
 
 // ---- Network to renderer ----
 
@@ -212,7 +230,8 @@ struct ResponseData {
 struct ResponseEnd {
   FetchId fetch = 0;
   std::string error;  // empty if complete
-  template <typename V> void visit(V& v) { v(fetch, error); }
+  uint64_t forbiddenBy = 0;  // a bit for each policy that does not allow a redirect
+  template <typename V> void visit(V& v) { v(fetch, error, forbiddenBy); }
 };
 
 struct Cookies {

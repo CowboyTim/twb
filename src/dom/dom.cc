@@ -172,6 +172,8 @@ namespace {
 
 void copyState(const Element& from, Element& to) {
   to.isAlreadyStarted = from.isAlreadyStarted;
+  to.styleCheck = from.styleCheck;
+  if (!from.nonce().empty()) to.setNonce(from.nonce());
   if (const ControlState* c = from.controlState()) {
     to.control() = *c;
     to.control().isOpen = false;
@@ -364,9 +366,21 @@ void Element::removeAttribute(std::string_view name) {
   if (Observer* o = document().observer) o->attributeChanged(*this, old, &value);
 }
 
+void Element::hideNonce() {
+  for (Attribute& a : attributes_) {
+    if (a.name != "nonce" || a.value.empty()) continue;
+    hiddenNonce_ = std::make_unique<std::string>(std::exchange(a.value, ""));
+    document().touch();
+  }
+}
+
 void Element::attributeChanged(const Atom& name) {
   document().touch();
-  if (name == "id") {
+  if (name == "style") {
+    styleCheck = document().isStyleFromScript ? StyleCheck::Allowed : StyleCheck::Pending;
+  } else if (name == "nonce") {
+    hiddenNonce_ = nullptr;
+  } else if (name == "id") {
     const std::string* value = attribute("id");
     document().hasIds_ = false;
     id_ = value ? Atom(*value) : Atom();

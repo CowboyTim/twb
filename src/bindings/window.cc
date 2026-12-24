@@ -104,6 +104,7 @@ int32_t startTimer(Context& c, Value handler, Value timeout, std::span<const Val
   Context::Timer t;
   if (!isCallable(handler)) {
     TRY(handler, js::toString(vm, handler));
+    if (!c.client().allowsEval(handler.asString()->toUtf8())) return 0;
   }
   TRY(const int32_t delay, toLong(vm, timeout));
   t.callback = handler;

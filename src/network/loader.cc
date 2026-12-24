@@ -78,6 +78,8 @@ Loader::Loader(Session& session, LoadRequest request, Delegate* delegate)
       credentials_(request.credentials),
       referrerPolicy_(request.referrerPolicy),
       redirectMode_(request.redirect),
+      policies_(std::move(request.policies)),
+      policyCredentials_(std::move(request.policyCredentials)),
       delegate_(delegate) {
   TWB_CHECK(url_.isHttp() && (kind_ == LoadKind::Navigation || page_));
   std::erase_if(extraHeaders_, [](const net::Header& h) { return isForbiddenHeader(h.name); });
@@ -202,7 +204,8 @@ std::vector<net::Header> Loader::requestHeaders() const {
       break;
     case LoadKind::Script:
     case LoadKind::Module:
-    case LoadKind::Fetch: break;
+    case LoadKind::Fetch:
+    case LoadKind::Report: break;
   }
   const auto setsItself = [&](std::string_view name) {
     return std::any_of(extraHeaders_.begin(), extraHeaders_.end(),
@@ -251,6 +254,7 @@ void Loader::addContext(std::vector<net::Header>& headers) const {
       case LoadKind::Stylesheet: destination = "style"; break;
       case LoadKind::Script:
       case LoadKind::Module: destination = "script"; break;
+      case LoadKind::Report: destination = "report"; break;
       case LoadKind::Fetch: break;
     }
     headers.push_back({"Sec-Fetch-Dest", destination});
@@ -294,7 +298,29 @@ void Loader::followRedirect(int status, std::string_view location) {
     std::erase_if(extraHeaders_, [](const net::Header& h) { return equalsIgnoreAsciiCase(h.name, "authorization"); });
   }
   url_ = std::move(*target);
+  if (!isAllowedByPolicies()) return fail("blocked", "the policy of the page forbids where a redirect leads");
   send();
+}
+
+bool Loader::isAllowedByPolicies() {
+  if (!policies_) return true;
+  csp::Load what = csp::Load::Connect;
+  switch (kind_) {
+    case LoadKind::Navigation:
+    case LoadKind::Report: return true;
+    case LoadKind::Image: what = csp::Load::Image; break;
+    case LoadKind::Stylesheet: what = csp::Load::Style; break;
+    case LoadKind::Script:
+    case LoadKind::Module: what = csp::Load::Script; break;
+    case LoadKind::Fetch: break;
+  }
+  if (policies_->upgradesRequests() && url_.scheme() == "http") url_ = upgradeToHttps(url_);
+  std::vector<csp::Violation> violations;
+  if (policies_->allowsLoad(what, url_, *page_, policyCredentials_, &violations, true)) return true;
+  for (const csp::Violation& v : violations) {
+    if (!v.isReportOnly) forbiddenBy_ |= uint64_t{1} << v.index;
+  }
+  return false;
 }
 
 void Loader::onHead(const net::ResponseHead& head) {
@@ -320,7 +346,7 @@ void Loader::onHead(const net::ResponseHead& head) {
                .isRedirected = redirects_ > 0,
                .isOpaque = mode_ == ipc::RequestMode::NoCors && distance_ != Relation::SameOrigin,
                .isCors = isCors()};
-  if (kind_ == LoadKind::Fetch && response_.isOpaque) {
+  if ((kind_ == LoadKind::Fetch && response_.isOpaque) || kind_ == LoadKind::Report) {
     // The page could not do anything with it, so its process does not get it.
     response_ = {.isOpaque = true};
     session_.http.cancel(std::exchange(request_, 0));
@@ -357,7 +383,8 @@ void Loader::onHead(const net::ResponseHead& head) {
       if (isNoScript(response_.mimeType, noSniff_, !response_.isOpaque)) return fail("blocked", "not a script");
       return respond();
     case LoadKind::Module:
-    case LoadKind::Fetch: return respond();
+    case LoadKind::Fetch:
+    case LoadKind::Report: return respond();
     case LoadKind::Image:
       if (isDocumentType(response_.mimeType)) return fail("blocked", "not an image");
       // SVG is text, so its bytes cannot confirm that it is an image.

@@ -75,6 +75,18 @@ constexpr FieldSpec kFields[] = {
     {Id::HashChangeEvent, "oldURL", FieldSpec::Text},
     {Id::HashChangeEvent, "newURL", FieldSpec::Text},
     {Id::PageTransitionEvent, "persisted", FieldSpec::False},
+    {Id::SecurityPolicyViolationEvent, "documentURI", FieldSpec::Text},
+    {Id::SecurityPolicyViolationEvent, "referrer", FieldSpec::Text},
+    {Id::SecurityPolicyViolationEvent, "blockedURI", FieldSpec::Text},
+    {Id::SecurityPolicyViolationEvent, "violatedDirective", FieldSpec::Text},
+    {Id::SecurityPolicyViolationEvent, "effectiveDirective", FieldSpec::Text},
+    {Id::SecurityPolicyViolationEvent, "originalPolicy", FieldSpec::Text},
+    {Id::SecurityPolicyViolationEvent, "sourceFile", FieldSpec::Text},
+    {Id::SecurityPolicyViolationEvent, "sample", FieldSpec::Text},
+    {Id::SecurityPolicyViolationEvent, "disposition", FieldSpec::Text},
+    {Id::SecurityPolicyViolationEvent, "statusCode", FieldSpec::Integer},
+    {Id::SecurityPolicyViolationEvent, "lineNumber", FieldSpec::Integer},
+    {Id::SecurityPolicyViolationEvent, "columnNumber", FieldSpec::Integer},
     {Id::ProgressEvent, "lengthComputable", FieldSpec::False},
     {Id::ProgressEvent, "loaded", FieldSpec::Number},
     {Id::ProgressEvent, "total", FieldSpec::Number},
@@ -338,6 +350,14 @@ Value Context::compileHandler(EventTarget& target, Listener& l) {
   std::string parameters = isError ? "event, source, lineno, colno, error" : "event";
   const std::string name = "on" + type.str();
   l.callback = Value::null();
+  dom::Element* const element = target.isA(Id::Node) ? dom::asElement(static_cast<NodeWrapper&>(target).node) : nullptr;
+  if (!client_.allowsInline(csp::Inline::ScriptAttribute, l.source, {}, element, true)) return Value::null();
+  const auto compile = [this](Args& from) {
+    isCompilingHandler_ = true;
+    const Value made = functionFromText(vm_, from, false, false);
+    isCompilingHandler_ = false;
+    return made;
+  };
   // The names of the element, its form and the document can be used as if they
   // were variables. A function around the handler has them in its scope.
   std::string text = "with(this[0])with(this[1])with(this[2]){return function " + name + "(" + parameters + ") {\n" + l.source + "\n}}";
@@ -346,7 +366,7 @@ Value Context::compileHandler(EventTarget& target, Listener& l) {
   Value parts[] = {vm_.string(parameters), vm_.string(l.source)};
   check.values = parts;
   check.count = 2;
-  functionFromText(vm_, check, false, false);
+  compile(check);
   if (vm_.hasException()) {
     reportException();
     return Value::null();
@@ -355,7 +375,7 @@ Value Context::compileHandler(EventTarget& target, Listener& l) {
   Value body[] = {vm_.string(text)};
   args.values = body;
   args.count = 1;
-  const Value maker = functionFromText(vm_, args, false, false);
+  const Value maker = compile(args);
   if (vm_.hasException()) {
     reportException();
     return Value::null();

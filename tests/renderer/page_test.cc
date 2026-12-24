@@ -2,6 +2,7 @@
 
 #include "renderer/page.h"
 
+#include <algorithm>
 #include <deque>
 
 #include "dom/forms.h"
@@ -25,6 +26,8 @@ class Host : public renderer::PageHost {
     return fetches.back().fetch;
   }
   void cancelFetch(FetchId) override {}
+  void addPolicy(const std::string& text) override { policies.push_back(text); }
+  std::vector<std::string> policies;
   void decodeImage(uint32_t request, std::span<const uint8_t> file) override {
     decodes.emplace_back(request, std::string(file.begin(), file.end()));
   }
@@ -862,4 +865,185 @@ TEST(links_say_what_the_next_page_learns) {
   };
   EXPECT(policyOf("rel='nofollow noreferrer'") == ReferrerPolicy::NoReferrer);
   EXPECT(policyOf("referrerpolicy=origin") == ReferrerPolicy::Origin);
+}
+
+namespace {
+
+// A page with a policy, and scripts.
+struct Guarded {
+  explicit Guarded(const std::string& policy, bool javascript = true, bool isReportOnly = false) : h({400, 300, 1}, javascript) {
+    ResponseStart m{0, "https://example.com/dir/page", 200, "text/html", "utf-8"};
+    m.headers.push_back({isReportOnly ? "Content-Security-Policy-Report-Only" : "Content-Security-Policy", policy});
+    h.page.onResponseStart(m);
+  }
+  void body(std::string_view html) {
+    h.send(html);
+    h.end();
+    h.settle();
+  }
+  bool asksFor(const std::string& url) const {
+    return std::any_of(h.fetches.begin(), h.fetches.end(), [&](const StartFetch& f) { return f.url == url; });
+  }
+  Host h;
+};
+const std::string kNoise = "<script nonce=n>addEventListener('securitypolicyviolation', e => console.log(e.effectiveDirective, e.blockedURI))</script>";
+
+}  // namespace
+
+TEST(policies_stop_code_in_the_page) {
+  Guarded g("script-src 'nonce-n'");
+  g.body("<!DOCTYPE html><body onload='console.log(1)'>"
+         "<script nonce=n>console.log('ok'); addEventListener('securitypolicyviolation', e => console.log(e.effectiveDirective, e.blockedURI, e.target === document.querySelector('#a')))</script>"
+         "<script>console.log(2)</script><script nonce=m>console.log(3)</script>"
+         "<div id=a onclick='console.log(4)'></div><a id=l href='javascript:console.log(5)'>x</a>"
+         "<script nonce=n>document.getElementById('a').click(); document.getElementById('l').click();"
+         "document.body.innerHTML += '<img src=data:, onerror=console.log(6)>';"
+         "try { eval('console.log(7)') } catch (e) { console.log(e.name) }"
+         "try { new Function('console.log(8)') } catch (e) { console.log(e.name) }"
+         "setTimeout('console.log(9)'); location = 'javascript:console.log(10)';"
+         "const s = document.createElement('script'); s.text = 'console.log(11)'; document.head.append(s)</script>"
+         "<svg><script>console.log(12)</script></svg>");
+  const std::string said = g.h.said();
+  for (int i = 1; i <= 12; ++i) {
+    EXPECT(("|" + said + "|").find("|" + std::to_string(i) + "|") == std::string::npos);
+  }
+  EXPECT(said.find("ok") != std::string::npos);
+  EXPECT(said.find("script-src-attr inline true") != std::string::npos);
+  EXPECT(said.find("script-src-elem inline false") != std::string::npos);
+  EXPECT(said.find("EvalError|") != std::string::npos);
+  EXPECT(said.find("script-src eval false") != std::string::npos);
+}
+
+TEST(policies_allow_what_they_name) {
+  Guarded g("script-src 'nonce-n' 'strict-dynamic' https://ignored.example 'unsafe-eval'; img-src 'self'; connect-src 'none'; base-uri 'none'");
+  g.body("<!DOCTYPE html><base href=https://evil.example/>" + kNoise +
+         "<script nonce=n>eval('console.log(\"eval\")');"
+         "const s = document.createElement('script'); s.src = 'https://any.example/a.js'; document.head.append(s);"
+         "document.write('<script src=https://any.example/b.js><\\/script>');"
+         "fetch('https://example.com/data').catch(e => console.log('fetch', e.name));"
+         "new Image().src = 'https://other.example/i.png'; new Image().src = '/i.png'; new Image().src = 'data:image/png,x'</script>"
+         "<script src=https://ignored.example/c.js></script>");
+  EXPECT(g.asksFor("https://any.example/a.js"));
+  EXPECT(!g.asksFor("https://any.example/b.js"));
+  EXPECT(!g.asksFor("https://ignored.example/c.js"));
+  EXPECT(!g.asksFor("https://example.com/data"));
+  EXPECT(!g.asksFor("https://other.example/i.png"));
+  EXPECT(g.asksFor("https://example.com/i.png"));
+  const std::string said = g.h.said();
+  for (const char* line : {"base-uri https://evil.example/", "|eval|", "script-src-elem https://any.example/b.js", "connect-src https://example.com/data",
+                           "fetch TypeError", "img-src https://other.example/i.png", "img-src data"}) {
+    EXPECT(said.find(line) != std::string::npos);
+  }
+}
+
+TEST(policies_hold_for_styles) {
+  for (const bool javascript : {true, false}) {
+    const std::string page =
+        "<!DOCTYPE html><style nonce=n>*{margin:0}div{height:20px}</style><style>#a{background:#ff0000}</style>"
+        "<div id=a></div><div id=b style='background:#00ff00'></div><div id=c></div>"
+        "<link rel=stylesheet href='data:text/css,%23c{background:%230000ff}'><link rel=stylesheet href=/s.css nonce=n>"
+        "<script nonce=n>b.style.color = 'red'; c.style.background = '#123456'; console.log(b.style.cssText)</script>";
+    Guarded g("style-src 'nonce-n'; script-src 'nonce-n'", javascript);
+    g.body(page);
+    EXPECT(g.asksFor("https://example.com/s.css"));
+    for (size_t i = 0; i < g.h.fetches.size(); ++i) g.h.respond(g.h.fetches[i].fetch, "text/css", "body{background:#abcdef}");
+    g.h.settle();
+    EXPECT(g.h.shows(0xabcdef));
+    EXPECT(!g.h.shows(0xff0000));
+    EXPECT(!g.h.shows(0x00ff00));
+    EXPECT(!g.h.shows(0x0000ff));
+    EXPECT_EQ(g.h.shows(0x123456), javascript);
+    EXPECT_EQ(g.h.said().find("color: red;") != std::string::npos, javascript);
+  }
+}
+
+TEST(policies_in_the_page_itself) {
+  Host h({400, 300, 1}, true);
+  h.load("<!DOCTYPE html><head><script>console.log('before')</script>"
+         "<meta http-equiv=Content-Security-Policy content=\"script-src 'nonce-n'\"><script>console.log('after')</script>"
+         "<script nonce=n>document.querySelector('meta').remove();"
+         "document.head.insertAdjacentHTML('beforeend', '<meta http-equiv=content-security-policy content=\"img-src x.example\">');"
+         "new Image().src = '/i.png'</script><script>console.log('still')</script>"
+         "<body><meta http-equiv=content-security-policy content=\"connect-src 'none'\"><script nonce=n>fetch('/data')</script>");
+  const std::string said = h.said();
+  EXPECT(said.starts_with("before|"));
+  EXPECT(said.find("after") == std::string::npos && said.find("still") == std::string::npos);
+  EXPECT_EQ(h.policies.size(), size_t{2});  // the one in the body does not count
+  EXPECT_EQ(h.fetches.size(), size_t{1});
+  EXPECT_EQ(h.fetches[0].url, "https://example.com/data");
+}
+
+TEST(policies_that_only_report) {
+  Guarded g("script-src 'none'; report-uri /tell", true, true);
+  g.body("<!DOCTYPE html><title>T</title><script>console.log('runs')</script>");
+  EXPECT(g.h.said().find("runs") != std::string::npos);
+  EXPECT_EQ(g.h.fetches.size(), size_t{1});
+  const StartFetch& f = g.h.fetches[0];
+  EXPECT(f.kind == FetchKind::Report);
+  EXPECT_EQ(f.url, "https://example.com/tell");
+  const auto map = f.body[0].map(10000);
+  const std::string body(map->bytes().begin(), map->bytes().end());
+  EXPECT_EQ(body,
+            "{\"csp-report\":{\"document-uri\":\"https://example.com/dir/page\",\"referrer\":\"\",\"violated-directive\":\"script-src-elem\","
+            "\"effective-directive\":\"script-src-elem\",\"original-policy\":\"script-src 'none'; report-uri /tell\",\"disposition\":\"report\","
+            "\"blocked-uri\":\"inline\",\"status-code\":200,\"script-sample\":\"\"}}");
+}
+
+TEST(policies_for_where_forms_lead) {
+  for (const char* policy : {"form-action 'self'", "form-action https://other.example"}) {
+    Guarded g(policy, false);
+    g.body("<!DOCTYPE html><style>*{margin:0}input{width:100px;height:50px}</style>"
+           "<form action=https://other.example/x><input type=submit></form>");
+    g.h.click(5, 5);
+    EXPECT_EQ(g.h.links.size(), std::string(policy).ends_with("'self'") ? size_t{0} : size_t{1});
+  }
+}
+
+TEST(nonces_are_not_shown) {
+  Guarded g("script-src 'nonce-n'; img-src *");
+  g.body("<!DOCTYPE html><style>script[nonce=n]{display:block;background:url(/leak.png)}</style>"
+         "<script nonce=n id=s>console.log('[' + s.getAttribute('nonce') + ']', s.nonce, s.cloneNode().nonce);"
+         "s.nonce = 'x'; console.log(s.nonce, s.matches('[nonce=x]'))</script>");
+  EXPECT_EQ(g.h.said(), "[] n n|x false");
+  EXPECT(!g.asksFor("https://example.com/leak.png"));
+  // One that swallowed another tag.
+  Guarded m("script-src 'nonce-n'");
+  m.body("<!DOCTYPE html><script src=data:text/javascript,console.log(1) x=\"<script\" nonce=n></script>");
+  EXPECT(m.h.said().find("|1") == std::string::npos);
+}
+
+TEST(integrity_of_scripts_and_sheets) {
+  // What the files below hash to.
+  const std::string script = "console.log('right')", sheet = "body{background:#abcdef}";
+  const auto hash = [](const std::string& s) {
+    // Base64 of it; the policy module checks the same against known values.
+    const std::string raw = sha2(Sha2::Sha384, s);
+    constexpr char kDigits[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out = "sha384-";
+    for (size_t i = 0; i < raw.size(); i += 3) {
+      const uint32_t bits = static_cast<uint32_t>(static_cast<uint8_t>(raw[i])) << 16 | static_cast<uint32_t>(static_cast<uint8_t>(raw[i + 1])) << 8 |
+                            static_cast<uint8_t>(raw[i + 2]);
+      for (int shift = 18; shift >= 0; shift -= 6) out += kDigits[bits >> shift & 63];
+    }
+    return out;
+  };
+  Host h({400, 300, 1}, true);
+  h.start();
+  h.send("<!DOCTYPE html><link rel=stylesheet href=/a.css integrity='" + hash(sheet) + "'><link rel=stylesheet href=/b.css integrity='" + hash("x") +
+         "'><script async src=/a.js integrity='" + hash(script) + "' onload=console.log('loaded')></script>"
+         "<script async src=/b.js integrity='" + hash("x") + "' onerror=console.log('refused')></script>"
+         "<script async type=module src=/c.js integrity='" + hash("x") + "' onerror=console.log('module')></script>"
+         "<script>fetch('/d', {integrity: '" + hash("x") + "'}).catch(e => console.log('fetch')); fetch('/e', {integrity: '" + hash("e") +
+         "'}).then(r => r.text()).then(t => console.log(t))</script>");
+  h.end();
+  for (size_t i = 0; i < h.fetches.size(); ++i) {
+    const std::string path = h.fetches[i].url.substr(19);
+    h.respond(h.fetches[i].fetch, path.ends_with("css") ? "text/css" : "text/javascript",
+              path == "/b.css" ? "body{background:#ff0000}" : path.ends_with("css") ? sheet : path.ends_with("js") ? script : path == "/e" ? "e" : "y");
+  }
+  h.settle();
+  EXPECT(h.shows(0xabcdef) && !h.shows(0xff0000));
+  const std::string said = h.said();
+  for (const char* line : {"right|loaded", "refused", "module", "fetch", "|e"}) EXPECT(said.find(line) != std::string::npos);
+  EXPECT_EQ(said.find("right"), said.rfind("right"));  // once
 }

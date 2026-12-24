@@ -80,11 +80,13 @@ class Page final : private bindings::Client {
     std::shared_ptr<const css::Stylesheet> sheet;  // null while loading or if it failed
     bool isLoading = false;
     std::string bytes, charset, url;  // as they arrive
-    bool isCss = false;
+    bool isCss = false, isOpaque = false;
+    std::string integrity = {};
   };
   struct InlineSheet {
     std::string text;
-    std::shared_ptr<const css::Stylesheet> sheet;
+    std::shared_ptr<const css::Stylesheet> sheet;  // null if the policy forbids it
+    bool isKnown = false;
   };
 
   // An image whose `load` event is still to come.
@@ -118,7 +120,22 @@ class Page final : private bindings::Client {
   // ---- Loading ----
   // Everything that the page loads goes through here.
   ipc::FetchId load(ipc::StartFetch request);
+  // Asked by load(), and for URLs that need no fetch.
+  bool mayLoad(const ipc::StartFetch& request);
   url::ReferrerPolicy effective(url::ReferrerPolicy p) const { return p == url::ReferrerPolicy::Default ? referrerPolicy_ : p; }
+
+  // ---- The policy of the page ----
+  void takePolicies(const std::vector<ipc::HttpHeader>& headers);
+  void addMetaPolicy(const std::string& text);
+  void checkEnd(const ipc::ResponseEnd& m);
+  bool allowsTarget(const char* directive, const url::Url& target);
+  void report(const std::vector<csp::Violation>& violations, dom::Element* element);
+  bool allowsInline(csp::Inline what, const std::string& source, const csp::Credentials& credentials, dom::Element* element,
+                    bool isQuiet) override;
+  bool allowsEval(const std::string& source) override;
+  bool allowsStyle(dom::Element& e) override;
+  bool allowsConnection(const std::string& address) override;
+  bool hidesNonces() override { return policies_.hasHeader(); }
 
   // ---- Stylesheets ----
   void updateSheets();
@@ -127,6 +144,7 @@ class Page final : private bindings::Client {
     ipc::RequestMode mode = ipc::RequestMode::NoCors;
     ipc::Credentials credentials = ipc::Credentials::Include;
     url::ReferrerPolicy referrerPolicy = url::ReferrerPolicy::Default;
+    std::string nonce = {}, integrity = {};
   };
   void addSheet(const std::string& url, const std::string& media, const SheetTerms& terms, int depth,
                 std::vector<css::AuthorSheet>& out);
@@ -250,6 +268,11 @@ class Page final : private bindings::Client {
   std::optional<url::Url> baseUrl_;
   url::ReferrerPolicy referrerPolicy_ = url::ReferrerPolicy::Default;
   std::set<const dom::Element*> metas_;  // that have been looked at, without scripts
+  csp::Policies policies_;
+  std::unordered_map<ipc::FetchId, std::pair<csp::Load, std::string>> policyFetches_;  // with their first addresses
+  int reports_ = 0;                                                                      // sent
+  std::optional<std::string> refusedBase_;                                               // so that it is reported once
+  int status_ = 0;                                                                       // of the page
   Kind kind_ = Kind::None;
   bool documentDone_ = false;  // parsed to its end
   bool inputEnded_ = false;    // all of it is there

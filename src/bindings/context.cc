@@ -212,6 +212,7 @@ void Context::install() {
           break;
         }
         case Member::Handler: {
+          handlerNames_.insert(m.name);
           auto& [get, set] = handlers[m.name];
           if (!get) {
             String* type = vm_.string(Chars(std::string_view(m.name).substr(2)));
@@ -532,6 +533,24 @@ void Context::report(Value error, bool isRejection) {
   client_.console("error", (isRejection ? "Uncaught (in promise) " : "Uncaught ") + message);
 }
 
+std::tuple<std::string, int, int> Context::position() const {
+  // The first line with an address, as in "at name (https://…:12:34)".
+  const std::string trace = vm_.stackTrace();
+  std::string line = trace.substr(0, trace.find('\n'));
+  if (line.ends_with(')')) line = line.substr(line.rfind('(') + 1, line.size() - line.rfind('(') - 2);
+  if (const size_t at = line.find("at "); at != std::string::npos && line.starts_with(' ')) line.erase(0, at + 3);
+  const size_t second = line.rfind(':');
+  const size_t first = second == std::string::npos || second == 0 ? std::string::npos : line.rfind(':', second - 1);
+  if (first == std::string::npos) return {};
+  const auto number = [](const std::string& s) { return static_cast<int>(std::strtol(s.c_str(), nullptr, 10)); };
+  return {line.substr(0, first), number(line.substr(first + 1)), number(line.substr(second + 1))};
+}
+
+bool Context::allowsEval(VM&, js::Realm*, String* text) {
+  // Handlers in attributes have a rule of their own.
+  return isCompilingHandler_ || client_.allowsEval(text->toUtf8());
+}
+
 void Context::checkpoint() {
   ++depth_;
   do {
@@ -677,6 +696,7 @@ void Context::runUrl(const std::string& url) {
       out += source[i];
     }
   }
+  if (!client_.allowsInline(csp::Inline::Navigation, u->href(), {}, nullptr)) return;
   const Entry entry(*this);
   vm_.runScriptUtf8(out, url_.href());
   reportException();
@@ -688,6 +708,7 @@ void Context::childrenChanged(const Children& change) {
   observers_->childrenChanged(*this, change);
   if (&change.parent.document() != &document_) return;
   if (change.parent.isConnected()) {
+    const bool hidesNonces = client_.hidesNonces();
     for (dom::Node* a : change.added) {
       for (dom::Node* n = a; n; n = n->next(a)) {
         dom::Element* e = dom::asElement(n);
@@ -696,6 +717,7 @@ void Context::childrenChanged(const Children& change) {
           needsWork_ = true;
         }
         if (e && e->isHtml("meta")) client_.metaChanged(*e, true);
+        if (e && hidesNonces) e->hideNonce();
       }
     }
     dom::Element* parent = dom::asElement(&change.parent);
@@ -714,6 +736,7 @@ void Context::attributeChanged(dom::Element& element, const dom::Attribute& attr
   if (name.starts_with("on")) {
     const std::string type = name.substr(2);
     const std::string* value = element.attribute(name);
+    if (value && handlerNames_.contains(name) && !client_.allowsInline(csp::Inline::ScriptAttribute, *value, {}, &element)) value = nullptr;
     EventTarget* t = static_cast<NodeWrapper*>(element.wrapper);
     if (element.isHtml("body") && isForwardedToWindow(type)) t = window_;
     if (t) t->setHandler(Atom(type), value ? Value() : Value::null(), value ? *value : "");
@@ -722,6 +745,8 @@ void Context::attributeChanged(dom::Element& element, const dom::Attribute& attr
     needsWork_ = true;
   } else if ((name == "src" || name == "srcset") && element.isHtml("img")) {
     client_.imageChanged(element);
+  } else if (name == "style") {
+    client_.allowsStyle(element);  // now, so that it is reported
   } else if (element.isHtml("meta") && element.isConnected()) {
     client_.metaChanged(element, false);
   }

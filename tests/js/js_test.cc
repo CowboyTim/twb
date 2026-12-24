@@ -39,7 +39,7 @@ class TestHost final : public Host {
     for (const auto& a : std::exchange(asked, {})) vm.finishImport(a.token, load(vm, a.specifier));
     vm.runJobs();
   }
-  bool allowsEval(VM&, Realm*) override { return isEvalAllowed; }
+  bool allowsEval(VM&, Realm*, String*) override { return isEvalAllowed; }
   void onRejection(PromiseObject*, bool isHandled) override { rejections += isHandled ? "handled " : "rejected "; }
   void clear() { loaded_.clear(); }
 

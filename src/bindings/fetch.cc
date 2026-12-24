@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <cstring>
 
+#include "base/form_header.h"
 #include "base/strings.h"
 #include "bindings/glue.h"
 #include "dom/forms.h"
@@ -41,7 +42,7 @@ bool prepareHeader(Context& c, const Headers& h, std::string& name, std::string*
   if (h.guard == Headers::Guard::Immutable) return typeError(c, "these headers cannot be changed"), false;
   // Without CORS, others get only what a form could send as well.
   if (h.guard == Headers::Guard::NoCors) {
-    return name == "accept" || name == "accept-language" || name == "content-language" || name == "content-type";
+    return value ? isFormHeader(name, *value) : isFormHeaderName(name);
   }
   return h.guard != Headers::Guard::Request || !isForbidden(name);
 }
@@ -252,7 +253,13 @@ Headers* Headers_new(Context& c, Value init) {
 }
 void Headers_append(Context& c, Headers& self, const std::string& name, const std::string& value) {
   std::string n = name, v = value;
-  if (prepareHeader(c, self, n, &v)) self.list.push_back({n, v});
+  if (!prepareHeader(c, self, n, &v)) return;
+  if (self.guard == Headers::Guard::NoCors) {
+    // Several small values must not make a large one.
+    const auto old = headerValue(self.list, n);
+    if (old && !isFormHeader(n, *old + ", " + v)) return;
+  }
+  self.list.push_back({n, v});
 }
 void Headers_delete(Context& c, Headers& self, const std::string& name) {
   std::string n = name;
@@ -577,6 +584,31 @@ void fail(Context& c, Loading& l, Value error) {
 
 Value failed(Context& c, const std::string& why) { return c.vm().makeError(ErrorType::TypeError, "Failed to fetch" + (why.empty() ? "" : ": " + why)); }
 
+// Gives the page nothing before all of it is there and right.
+FetchHandler checked(const std::string& integrity, FetchHandler then) {
+  if (csp::Integrity(integrity).isEmpty()) return then;
+  struct Held {
+    std::optional<ResponseHead> head;
+    std::string body;
+  };
+  const auto held = std::make_shared<Held>();
+  const auto next = std::make_shared<FetchHandler>(std::move(then));
+  FetchHandler h;
+  h.onStart = [held](const ResponseHead& head) { held->head = head; };
+  h.onData = [held](std::span<const uint8_t> data) {
+    if (held->body.size() <= kMaxBody) held->body.append(reinterpret_cast<const char*>(data.data()), data.size());
+  };
+  h.onEnd = [held, next, integrity](const std::string& error) {
+    if (!error.empty() || !held->head) return next->onEnd(error);
+    if (held->body.size() > kMaxBody) return next->onEnd("the response is too large");
+    if (held->head->isOpaque || !csp::Integrity(integrity).matches(held->body)) return next->onEnd("it is not what 'integrity' says");
+    next->onStart(*held->head);
+    if (!held->body.empty()) next->onData({reinterpret_cast<const uint8_t*>(held->body.data()), held->body.size()});
+    next->onEnd("");
+  };
+  return h;
+}
+
 FetchRequest toFetch(const Request& r) {
   FetchRequest f;
   f.method = r.method;
@@ -617,7 +649,8 @@ Value Window_fetch(Context& c, EventTarget&, Value input, Value init) {
   const auto l = std::make_shared<Loading>(vm, p);
   if (request->url.starts_with("blob:")) {
     const auto it = c.objectUrls.find(request->url.substr(0, request->url.find('#')));
-    const auto* blob = it == c.objectUrls.end() || request->method != "GET" ? nullptr : objectOf<Blob>(c, it->second, Id::Blob);
+    const bool isAllowed = c.client().allowsConnection(request->url);
+    const auto* blob = !isAllowed || it == c.objectUrls.end() || request->method != "GET" ? nullptr : objectOf<Blob>(c, it->second, Id::Blob);
     if (!blob) {
       rejectPromise(vm, p, failed(c, "there is nothing at this URL"));
       return p;
@@ -660,7 +693,7 @@ Value Window_fetch(Context& c, EventTarget&, Value input, Value init) {
     if (!error.empty() || !l->response.get()) return fail(c, *l, failed(c, error));
     withCopies(*l->response.get(), [&](Response& one) { finishBody(c, one, {}); });
   };
-  l->fetch = c.fetch(toFetch(*request), std::move(h));
+  l->fetch = c.fetch(toFetch(*request), checked(request->integrity, std::move(h)));
   request->signal->algorithms.push_back([&c, weak = std::weak_ptr<Loading>(l), signal = request->signal] {
     const auto still = weak.lock();
     if (!still) return;

@@ -151,6 +151,21 @@ interface Event {
   readonly attribute any oldURL;
   readonly attribute any newURL;
 };
+[Cpp=Event, Fields] interface SecurityPolicyViolationEvent : Event {
+  constructor(DOMString type, optional any init);
+  readonly attribute any documentURI;
+  readonly attribute any referrer;
+  readonly attribute any blockedURI;
+  readonly attribute any violatedDirective;
+  readonly attribute any effectiveDirective;
+  readonly attribute any originalPolicy;
+  readonly attribute any sourceFile;
+  readonly attribute any sample;
+  readonly attribute any disposition;
+  readonly attribute any statusCode;
+  readonly attribute any lineNumber;
+  readonly attribute any columnNumber;
+};
 [Cpp=Event, Fields] interface PageTransitionEvent : Event {
   constructor(DOMString type, optional any init);
   readonly attribute any persisted;
@@ -247,6 +262,7 @@ interface mixin GlobalEventHandlers {
   attribute EventHandler onreset;
   attribute EventHandler onresize;
   attribute EventHandler onscroll;
+  attribute EventHandler onsecuritypolicyviolation;
   attribute EventHandler onselect;
   attribute EventHandler onsubmit;
   attribute EventHandler ontoggle;

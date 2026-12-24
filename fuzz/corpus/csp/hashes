@@ -1,0 +1,3 @@
+data:text/css,x
+sha512-AAAA?x md5-1
+style-src 'unsafe-inline' 'unsafe-hashes' 'report-sample' 'sha384-AAAA'; report-uri /x; form-action http://[::1]:80; upgrade-insecure-requests

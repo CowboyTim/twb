@@ -144,7 +144,7 @@ class Host {
   virtual void loadModule(VM& vm, Module* referrer, String* specifier, const std::string& type, uint32_t token);
   virtual void fillImportMeta(VM&, Module*, Object* /*meta*/) {}
   // Text that a script may not turn into code, as decided by a policy.
-  virtual bool allowsEval(VM&, Realm*) { return true; }
+  virtual bool allowsEval(VM&, Realm*, String* /*text*/) { return true; }
 };
 
 struct Frame;

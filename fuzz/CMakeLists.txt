@@ -24,7 +24,7 @@ twb_fuzz(messages twb_gfx)
 twb_fuzz(frame twb_compositor)
 twb_fuzz(storage twb_storage)
 
-foreach(module ${TWB_MODULES})
+foreach(module ${TWB_BUILT_MODULES})
   include(${module}.cmake OPTIONAL)
 endforeach()
 

@@ -142,7 +142,7 @@ class RendererProcess final : public renderer::PageHost {
 
   FetchId fetch(StartFetch request) override {
     const FetchId id = request.fetch = nextFetch_++;
-    size_t size = request.url.size() + request.method.size();
+    size_t size = request.url.size() + request.method.size() + request.nonce.size() + request.integrity.size();
     for (const HttpHeader& h : request.headers) size += h.name.size() + h.value.size() + 8;
     openFetches_.insert(id);
     if (size < kMaxMessageSize / 2) {
@@ -156,6 +156,9 @@ class RendererProcess final : public renderer::PageHost {
   }
   void cancelFetch(FetchId id) override {
     if (openFetches_.erase(id)) network_->send(CancelFetch{id});
+  }
+  void addPolicy(const std::string& text) override {
+    if (text.size() < kMaxMessageSize / 2) network_->send(AddPolicy{text});
   }
   void decodeImage(uint32_t request, std::span<const uint8_t> file) override {
     decoder_->send(DecodeImage{request, SharedBlob::create(file)});

@@ -81,13 +81,14 @@ Page::Page(PageHost& host, const ipc::Viewport& viewport, PageOptions options)
       options_(std::move(options)),
       viewport_(viewport),
       fonts_(host),
-      images_(host, [this](ipc::StartFetch m) { return load(std::move(m)); }),
+      images_(host, [this](ipc::StartFetch m) { return load(std::move(m)); }, [this](const ipc::StartFetch& m) { return mayLoad(m); }),
       styles_(document_, [this](std::string_view u) {
         // For style attributes, whose URLs are relative to the document.
         const auto parsed = url::Url::parse(u, baseUrl_ ? &*baseUrl_ : nullptr);
         return parsed ? parsed->href() : std::string();
       }) {
   styles_.setViewport(cssViewport());
+  styles_.setStyleFilter([this](const dom::Element& e) { return allowsStyle(const_cast<dom::Element&>(e)); });
 }
 
 Page::~Page() {
@@ -99,11 +100,6 @@ Page::~Page() {
 }
 
 // ---- Loading ----
-
-ipc::FetchId Page::load(ipc::StartFetch request) {
-  request.referrerPolicy = effective(request.referrerPolicy);
-  return host_.fetch(std::move(request));
-}
 
 void Page::onResponseStart(const ipc::ResponseStart& m) {
   if (m.fetch != 0) {
@@ -126,6 +122,7 @@ void Page::onResponseStart(const ipc::ResponseStart& m) {
       LinkedSheet& s = *it->second;
       s.url = m.url;
       s.charset = m.charset;
+      s.isOpaque = m.isOpaque;
       // Another site's page or data must not be read by treating it as CSS.
       s.isCss = m.status < 400 && (m.mimeType == "text/css" ||
                                    (document_.quirksMode == dom::QuirksMode::Full && url_ &&
@@ -138,9 +135,7 @@ void Page::onResponseStart(const ipc::ResponseStart& m) {
   baseUrl_ = url_;
   document_.url = m.url;
   if (url_) images_.setBaseUrl(*url_);
-  for (const ipc::HttpHeader& h : m.headers) {
-    if (h.name == "Referrer-Policy") referrerPolicy_ = url::referrerPolicyFromHeader(h.value).value_or(referrerPolicy_);
-  }
+  status_ = m.status;
   if (m.mimeType == "text/html" || m.mimeType == "application/xhtml+xml") {
     kind_ = Kind::Html;
   } else if (m.mimeType.starts_with("image/") && m.mimeType != "image/svg+xml") {
@@ -150,6 +145,8 @@ void Page::onResponseStart(const ipc::ResponseStart& m) {
   } else {
     kind_ = Kind::Unsupported;
   }
+  // The rest is shown in a page of our own, which has nothing to be forbidden.
+  if (kind_ == Kind::Html) takePolicies(m.headers);
   if (options_.javascript && kind_ == Kind::Html && url_ && url_->isHttp()) startScripts();
   parser_ = std::make_unique<html::Parser>(document_, html::ParserOptions{.scripting = context_ != nullptr});
   if (kind_ == Kind::Html || kind_ == Kind::Text) {
@@ -181,6 +178,7 @@ void Page::onResponseData(const ipc::ResponseData& m) {
 }
 
 void Page::onResponseEnd(const ipc::ResponseEnd& m) {
+  checkEnd(m);
   if (m.fetch != 0) {
     if (images_.onResponseEnd(m)) {
       changed();
@@ -277,6 +275,10 @@ std::shared_ptr<const css::Stylesheet> Page::parseSheet(std::string_view text,
 
 void Page::finishSheet(LinkedSheet& s) {
   s.isLoading = false;
+  if (const csp::Integrity integrity(s.integrity); s.isCss && !integrity.isEmpty() && (s.isOpaque || !integrity.matches(s.bytes))) {
+    host_.console("error", "The stylesheet " + s.url + " is not what its 'integrity' says.");
+    s.isCss = false;
+  }
   if (s.isCss) {
     const std::span bytes(reinterpret_cast<const uint8_t*>(s.bytes.data()), s.bytes.size());
     s.sheet = parseSheet(html::decodeText(bytes, s.charset), s.url);
@@ -286,21 +288,25 @@ void Page::finishSheet(LinkedSheet& s) {
 
 void Page::addSheet(const std::string& address, const std::string& media, const SheetTerms& terms, int depth,
                     std::vector<css::AuthorSheet>& out) {
-  const std::string key = terms.mode == ipc::RequestMode::NoCors ? address : address + (terms.credentials == ipc::Credentials::Include ? " +" : " -");
+  std::string key = terms.mode == ipc::RequestMode::NoCors ? address : address + (terms.credentials == ipc::Credentials::Include ? " +" : " -");
+  if (!terms.nonce.empty() || !terms.integrity.empty()) key += " " + terms.nonce + " " + terms.integrity;
   auto it = linkedSheets_.find(key);
   if (it == linkedSheets_.end()) {
     if (linkedSheets_.size() >= kMaxSheets) return;
     it = linkedSheets_.try_emplace(key).first;
     LinkedSheet& s = it->second;
+    s.integrity = terms.integrity;
     const auto parsed = url::Url::parse(address);
+    ipc::StartFetch request{.kind = ipc::FetchKind::Stylesheet,
+                            .url = address,
+                            .mode = terms.mode,
+                            .credentials = terms.credentials,
+                            .referrerPolicy = terms.referrerPolicy,
+                            .nonce = terms.nonce};
     if (parsed && parsed->isHttp()) {
       s.isLoading = true;
-      sheetFetches_[load({.kind = ipc::FetchKind::Stylesheet,
-                          .url = address,
-                          .mode = terms.mode,
-                          .credentials = terms.credentials,
-                          .referrerPolicy = terms.referrerPolicy})] = &s;
-    } else if (const auto data = parsed ? parseDataUrl(*parsed) : std::nullopt;
+      sheetFetches_[load(std::move(request))] = &s;
+    } else if (const auto data = parsed && mayLoad(request) ? parseDataUrl(*parsed) : std::nullopt;
                data && data->mimeType == "text/css") {
       s.isCss = true;
       s.charset = data->charset;
@@ -324,7 +330,11 @@ void Page::addImports(const css::Stylesheet& sheet, int depth, std::vector<css::
   }
 }
 
-void Page::metaChanged(dom::Element& meta, bool) {
+void Page::metaChanged(dom::Element& meta, bool isNew) {
+  if (isNew && lower(meta.attributeOrEmpty("http-equiv")) == "content-security-policy" && meta.parentElement() &&
+      meta.parentElement()->isHtml("head")) {
+    addMetaPolicy(meta.attributeOrEmpty("content"));
+  }
   if (lower(meta.attributeOrEmpty("name")) != "referrer") return;
   // Some old pages use other names.
   const std::string word = lower(meta.attributeOrEmpty("content"));
@@ -347,10 +357,15 @@ void Page::updateSheets() {
     if (!e) continue;
     const std::string* mediaAttribute = e->attribute("media");
     const std::string media = mediaAttribute ? *mediaAttribute : "";
+    if (!context_ && policies_.hasHeader()) e->hideNonce();
     if (e->isHtml("base") && !hasBase) {
       const std::string* href = e->attribute("href");
       auto base = href ? url::Url::parse(*href, url_ ? &*url_ : nullptr) : std::nullopt;
-      if (base && base->isHttp()) {
+      if (base && base->isHttp() && refusedBase_ != base->href()) {
+        if (!allowsTarget("base-uri", *base)) {
+          refusedBase_ = base->href();
+          continue;
+        }
         hasBase = true;
         baseUrl_ = base;
         images_.setBaseUrl(*base);
@@ -360,11 +375,11 @@ void Page::updateSheets() {
     } else if (e->isHtml("style")) {
       const std::string text = e->textContent();
       InlineSheet& s = inlineSheets_[e];
-      if (!s.sheet || s.text != text) {
-        s.sheet = parseSheet(text, baseUrl_ ? baseUrl_->href() : "");
-        s.text = text;
+      if (!s.isKnown || s.text != text) {
+        const bool isAllowed = allowsInline(csp::Inline::Style, text, {.nonce = e->nonce()}, e, false);
+        s = {.text = text, .sheet = isAllowed ? parseSheet(text, baseUrl_ ? baseUrl_->href() : "") : nullptr, .isKnown = true};
       }
-      if (!styles_.matchesMedia(media)) continue;
+      if (!s.sheet || !styles_.matchesMedia(media)) continue;
       addImports(*s.sheet, 0, sheets);
       sheets.push_back({s.sheet, media});
     } else if (context_ && e->isHtml("img")) {
@@ -383,6 +398,8 @@ void Page::updateSheets() {
         terms.mode = ipc::RequestMode::Cors;
         terms.credentials = lower(*cors) == "use-credentials" ? ipc::Credentials::Include : ipc::Credentials::SameOrigin;
       }
+      terms.nonce = e->nonce();
+      terms.integrity = e->attributeOrEmpty("integrity");
       addSheet(address->href(false), media, terms, 0, sheets);
     }
   }

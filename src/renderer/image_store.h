@@ -19,7 +19,9 @@ namespace twb::renderer {
 class ImageStore final : public layout::ImageProvider {
  public:
   using Fetcher = std::function<ipc::FetchId(ipc::StartFetch)>;
-  ImageStore(PageHost& host, Fetcher fetch) : host_(host), fetch_(std::move(fetch)) {}
+  // For data: URLs, whether the page may use them.
+  using Filter = std::function<bool(const ipc::StartFetch&)>;
+  ImageStore(PageHost& host, Fetcher fetch, Filter mayLoad) : host_(host), fetch_(std::move(fetch)), mayLoad_(std::move(mayLoad)) {}
 
   void setBaseUrl(url::Url base) { base_ = std::move(base); }
   // Uses this image for the URL instead of loading it.
@@ -66,6 +68,7 @@ class ImageStore final : public layout::ImageProvider {
 
   PageHost& host_;
   Fetcher fetch_;
+  Filter mayLoad_;
   std::optional<url::Url> base_;
   std::map<std::string, Image> images_;  // by absolute URL, and whether it was asked for with CORS
   std::unordered_map<ipc::FetchId, Fetch> fetching_;

@@ -50,6 +50,7 @@ class Scripts {
     FetchRequest::Mode mode = FetchRequest::Mode::NoCors;
     FetchRequest::Credentials credentials = FetchRequest::Credentials::Include;
     url::ReferrerPolicy referrerPolicy = url::ReferrerPolicy::Default;
+    csp::Credentials policy = {};
   };
 
   struct Script {

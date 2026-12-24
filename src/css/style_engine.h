@@ -71,6 +71,9 @@ class StyleEngine {
   // In the order of the cascade. Replaces the previous list.
   void setAuthorSheets(std::vector<AuthorSheet> sheets);
 
+  // Asked before a style attribute counts.
+  void setStyleFilter(std::function<bool(const dom::Element&)> mayUse);
+
   // `parent` is the parent element's style, or null for the root element.
   // Reads the document as it is now, and keeps no per-element state.
   ComputedStyle styleFor(const dom::Element& element, const ComputedStyle* parent) const;
