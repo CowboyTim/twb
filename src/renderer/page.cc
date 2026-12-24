@@ -18,6 +18,8 @@ constexpr auto kMaxSheetWait = 2s;
 // While loading, layouts are at least this far apart, and take at most a
 // quarter of the time.
 constexpr auto kMinLayoutInterval = 50ms;
+// How long a script that wants to know a size waits for fonts.
+constexpr auto kMaxFontWait = 1s;
 constexpr int kMaxImportDepth = 8;
 constexpr size_t kMaxSheets = 1000;
 constexpr size_t kMaxSheetBytes = 32u << 20;
@@ -572,6 +574,14 @@ void Page::ensureLayout() {
   if (layout_ && layoutChanges_ == changes_) return;
   updateSheets();
   layOut(true);
+  // Scripts measure text once, and do not come back when its fonts are here.
+  const auto deadline = Clock::now() + kMaxFontWait;
+  for (int i = 0; i < 3 && fonts_.isWaiting(); ++i) {
+    while (fonts_.isWaiting()) {
+      if (Clock::now() > deadline || !host_.waitForFont()) return;
+    }
+    layOut(true);
+  }
 }
 
 std::optional<gfx::Frame> Page::paint() {

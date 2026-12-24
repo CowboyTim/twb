@@ -30,6 +30,8 @@ class PageHost {
   virtual void removeDocument(ipc::DocumentId document) = 0;
   virtual void decodeImage(uint32_t request, std::span<const uint8_t> file) = 0;
   virtual void requestFont(ipc::RequestFont request) = 0;
+  // Blocks until the answer to one of these is in. Returns false if none comes.
+  virtual bool waitForFont() = 0;
 
   virtual void followLink(ipc::FollowLink link) = 0;
   // The document has another address now; see ipc::WentToPart.

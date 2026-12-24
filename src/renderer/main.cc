@@ -172,6 +172,12 @@ class RendererProcess final : public renderer::PageHost {
     decoder_->send(DecodeImage{request, SharedBlob::create(file)});
   }
   void requestFont(RequestFont request) override { browser_.send(std::move(request)); }
+  bool waitForFont() override {
+    auto m = browser_.waitForAny<FontFound, FontMissing>();
+    if (!m) return false;
+    std::visit([this](auto&& message) { on(std::move(message)); }, std::move(*m));
+    return true;
+  }
   void followLink(FollowLink link) override {
     if (link.url.size() < kMaxMessageSize / 2) browser_.send(std::move(link));
   }

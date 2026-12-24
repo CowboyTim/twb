@@ -37,6 +37,17 @@ class Host : public renderer::PageHost {
     decodes.emplace_back(request, std::string(file.begin(), file.end()));
   }
   void requestFont(RequestFont r) override { fonts.push_back(std::move(r)); }
+  bool waitForFont() override {
+    if (fonts.empty()) return false;
+    const RequestFont r = std::move(fonts.front());
+    fonts.erase(fonts.begin());
+    serve(r);
+    return true;
+  }
+  void serve(const RequestFont& r) {
+    ++fontsServed;
+    page.onFont(r.request, r.codepoint ? UniqueFd() : gfx::openSystemFont(), {});
+  }
   void followLink(FollowLink link) override {
     links.push_back(link.url);
     lastPolicy = link.referrerPolicy;
@@ -88,10 +99,7 @@ class Host : public renderer::PageHost {
   // Answers font requests and paints until nothing changes.
   void settle() {
     for (int i = 0; i < 20; ++i) {
-      for (const RequestFont& r : std::exchange(fonts, {})) {
-        ++fontsServed;
-        page.onFont(r.request, r.codepoint ? UniqueFd() : gfx::openSystemFont(), {});
-      }
+      for (const RequestFont& r : std::exchange(fonts, {})) serve(r);
       for (const auto& task : std::exchange(timers, {})) {
         task();
       }
@@ -671,6 +679,13 @@ TEST(no_scripts_unless_they_are_allowed) {
   internal.end();
   internal.settle();
   EXPECT_EQ(internal.said(), "");
+}
+
+TEST(scripts_get_sizes_in_the_right_font) {
+  ScriptHost h;
+  h.start();
+  h.send("<span id=a>some text</span><script>console.log(a.offsetWidth > 20)</script>");
+  EXPECT_EQ(h.said(), "true");
 }
 
 TEST(scripts_run_while_the_page_loads) {

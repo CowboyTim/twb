@@ -47,6 +47,7 @@ class Host final : public renderer::PageHost {
   ipc::DocumentId lastDocument = 0;
   void decodeImage(uint32_t request, std::span<const uint8_t>) override { decodes.push_back(request); }
   void requestFont(ipc::RequestFont r) override { fonts.push_back(std::move(r)); }
+  bool waitForFont() override { return false; }
   void followLink(ipc::FollowLink) override {}
   void wentToPart(ipc::WentToPart) override {}
   void goInHistory(int) override {}

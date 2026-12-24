@@ -105,19 +105,24 @@ class Channel {
   // Only for asking someone who is trusted to answer at once.
   template <typename T>
   std::optional<T> waitFor(std::chrono::milliseconds limit = std::chrono::seconds(10)) {
-    uint32_t wanted = static_cast<uint32_t>(In(std::in_place_type<T>).index());
+    auto message = waitForAny<T>(limit);
+    if (!message) return std::nullopt;
+    return std::get<T>(std::move(*message));
+  }
+
+  // The same for the first message that is one of these.
+  template <typename... T>
+  std::optional<In> waitForAny(std::chrono::milliseconds limit = std::chrono::seconds(10)) {
     auto m = raw_.waitFor(
-        [wanted](std::span<const uint8_t> bytes) {
+        [](std::span<const uint8_t> bytes) {
           uint32_t index = 0;
           if (bytes.size() < sizeof index) return false;
           std::memcpy(&index, bytes.data(), sizeof index);
-          return index == wanted;
+          return ((index == In(std::in_place_type<T>).index()) || ...);
         },
         limit);
     if (!m) return std::nullopt;
-    auto message = decode<In>(m->bytes, m->fds);
-    if (!message) return std::nullopt;
-    return std::get<T>(std::move(*message));
+    return decode<In>(m->bytes, m->fds);
   }
 
  private:
