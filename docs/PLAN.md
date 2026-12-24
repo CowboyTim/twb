@@ -90,11 +90,25 @@ gives up making connections, as D-Bus would let it start programs outside the
 sandbox. Whatever else the sandboxed processes need from the user's session, such as
 the file chooser, camera and microphone, the browser process will hand to them as
 open descriptors. X11 lets every client read the keyboard and act on other windows;
-only Wayland closes that. Some distributions,
+only Wayland closes that. M6b looks into it. Some distributions,
 including Ubuntu 24.04, restrict unprivileged user namespaces, so an AppArmor
 profile is needed there. If a required layer is unavailable, TWB refuses to
 start unless `--no-sandbox` is given, or `--allow-partial-sandbox` when only
 namespaces are missing.
+
+**To investigate (M6b): a window process.** The GPU process handles what tabs send
+and also has the display connection. A small process of its own could have that
+instead, with the window, input and clipboard, and get only finished images. Tabs
+never get a window or connection of their own, as X11 has no rights per window. To
+find out:
+
+- Shared memory first, as it works everywhere: how much does copying each frame cost?
+- Then dma-buf, through DRI3 and Present on X11 and linux-dmabuf on Wayland: which
+  drivers can do it, NVIDIA's above all, and how do both sides know when an image is
+  ready?
+- Whether SDL can still be used for the window without Vulkan in the same process.
+
+If neither way is fast enough, things stay as they are, and Wayland is the advice.
 
 ## 3. Engines
 
@@ -307,6 +321,7 @@ M0 to M4 are done. JavaScript runs in the `twb-js` program, but not in pages yet
 | **M4** | JavaScript core: parser, VM, GC, ES2015+ builtins, promises | An agreed share of test262 passes, and the GC survives stress mode |
 | **M5** | DOM bindings, events, timers, `fetch`, localStorage, forms | A login form and a small JS app work, including `storage` events between tabs |
 | **M6** | CSP, CORS, Trusted Types, SRI, sandboxed frames, ORB | The matching WPT directories pass, and an XSS test corpus is blocked as each policy demands |
+| **M6b** (investigate) | A window process that alone has the display connection; the GPU process draws off-screen | The GPU process has no connection to X11 or Wayland, and scrolling is as smooth as before |
 | **M7** | Flexbox, grid, tables, transforms, animations, `<canvas>` 2D, SVG, GIF, WebP, AVIF | A chosen list of real sites renders acceptably |
 | **M8** | `<video>` and `<audio>` | MP4 and WebM play in sync, with seeking |
 | **M8b** | Microphone and camera through PipeWire and V4L2, with permissions | A page shows the camera and records sound after the user has allowed it, and cannot before |
