@@ -23,7 +23,8 @@ WPT = os.path.join(HERE, "../../.deps/wpt")
 EXPECTED = os.path.join(HERE, "expected.txt")
 DIRECTORIES = ["dom", "domparsing", "webstorage", "html/webappapis", "html/semantics/forms", "html/browsers/history",
                "url", "fetch/api", "FileAPI", "trusted-types", "sanitizer-api", "content-security-policy", "subresource-integrity", "cors",
-               "referrer-policy", "x-frame-options", "html/semantics/embedded-content/the-iframe-element"]
+               "referrer-policy", "x-frame-options", "html/semantics/embedded-content/the-iframe-element", "css/css-flexbox",
+               "css/css-align", "css/css-sizing", "css/css-display", "css/css-tables"]
 # Tests that need workers, certificates, a remote control, or a person; and
 # suggestions that are not in a standard.
 LEFT_OUT = re.compile(r"\.(https|tentative|serviceworker|sharedworker|worker)\.|-manual\.|/(resources|support|tools|crashtests)/|"
@@ -31,6 +32,8 @@ LEFT_OUT = re.compile(r"\.(https|tentative|serviceworker|sharedworker|worker)\.|
                       r"(Dedicated|Shared|Service)Worker|/gen/.*worker|/README\.html")
 # Made by a program, by the thousand and all alike: one in so many is enough.
 GENERATED, ONE_IN = re.compile(r"/gen/"), 4
+# Lines of text that run from top to bottom are not supported, which would fail all of these.
+VERTICAL = re.compile(r"writing-mode|vertical-(lr|rl)|sideways-|vertWM|-vert\b|wmvert|orthogonal")
 NEEDS = re.compile(r"testdriver\.js|importScripts|META: global=(?!.*window)")
 REPORT = """
 const here = location.pathname + location.search  // tests may change it
@@ -55,6 +58,8 @@ def find_tests():
                     continue
                 with open(os.path.join(root, name), encoding="utf-8", errors="replace") as f:
                     source = f.read()
+                if directory.startswith("css/") and VERTICAL.search(path + source):
+                    continue
                 if NEEDS.search(source) or not (script or "testharness.js" in source):
                     continue
                 variants = re.findall(r"""<meta name=["']?variant["']? content=["']([^"']*)["']""", source) or [""]

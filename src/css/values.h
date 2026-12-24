@@ -55,6 +55,7 @@ struct ValueData {
   std::vector<CalcOp> calc;
   std::vector<std::string> strings;  // font families, or one URL
   std::vector<ContentPart> content;
+  std::vector<double> numbers;
 };
 
 // A specified value.

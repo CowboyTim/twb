@@ -350,8 +350,7 @@ std::optional<bool> evaluate(const MediaCondition& c, const Viewport& viewport) 
 bool isUnsupportedDisplay(const Declaration& d) {
   if (d.prop != Prop::Display || d.raw || d.wide != Wide::None) return false;
   const auto display = static_cast<Display>(d.value.keyword);
-  return display == Display::Flex || display == Display::InlineFlex || display == Display::Grid ||
-         display == Display::InlineGrid;
+  return display == Display::Grid || display == Display::InlineGrid;
 }
 
 MediaCondition parseSupportsOperand(Tokens tokens, int depth) {

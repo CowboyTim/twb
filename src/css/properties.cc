@@ -69,6 +69,13 @@ constexpr Named kNames[] = {
     {"border-block-style", Prop::BorderBlockStyle},
     {"border-block-color", Prop::BorderBlockColor},
     {"border-radius", Prop::BorderRadius},
+    {"border-spacing", Prop::BorderSpacing},
+    {"flex", Prop::Flex},
+    {"flex-flow", Prop::FlexFlow},
+    {"gap", Prop::Gap},
+    {"place-content", Prop::PlaceContent},
+    {"place-items", Prop::PlaceItems},
+    {"place-self", Prop::PlaceSelf},
     {"background", Prop::Background},
     {"font", Prop::Font},
     {"list-style", Prop::ListStyle},
@@ -107,6 +114,23 @@ constexpr Named kNames[] = {
     {"-webkit-border-radius", Prop::BorderRadius},
     {"-moz-border-radius", Prop::BorderRadius},
     {"-webkit-opacity", Prop::Opacity},
+    {"grid-gap", Prop::Gap},
+    {"grid-row-gap", Prop::RowGap},
+    {"grid-column-gap", Prop::ColumnGap},
+    {"-webkit-flex", Prop::Flex},
+    {"-webkit-flex-flow", Prop::FlexFlow},
+    {"-webkit-flex-direction", Prop::FlexDirection},
+    {"-webkit-flex-wrap", Prop::FlexWrap},
+    {"-webkit-flex-grow", Prop::FlexGrow},
+    {"-webkit-flex-shrink", Prop::FlexShrink},
+    {"-webkit-flex-basis", Prop::FlexBasis},
+    {"-webkit-order", Prop::Order},
+    {"-webkit-align-content", Prop::AlignContent},
+    {"-webkit-justify-content", Prop::JustifyContent},
+    {"-webkit-align-items", Prop::AlignItems},
+    {"-webkit-align-self", Prop::AlignSelf},
+    // From before there was flexbox. Goes with display: -webkit-box, which is a flex container here.
+    {"-webkit-box-orient", Prop::FlexDirection},
 };
 
 struct Keyword {
@@ -252,6 +276,40 @@ constexpr Keyword kVerticalAlign[] = {
     kw("super", VerticalAlign::Super),       kw("top", VerticalAlign::Top),
     kw("text-top", VerticalAlign::TextTop),  kw("middle", VerticalAlign::Middle),
     kw("bottom", VerticalAlign::Bottom),     kw("text-bottom", VerticalAlign::TextBottom)};
+// The names that were there before are taken, but not listed first, so they are not written.
+constexpr Keyword kSize[] = {{"auto", 0},
+                             kw("min-content", Intrinsic::MinContent),
+                             kw("max-content", Intrinsic::MaxContent),
+                             kw("fit-content", Intrinsic::FitContent),
+                             kw("stretch", Intrinsic::Stretch),
+                             kw("-moz-min-content", Intrinsic::MinContent),
+                             kw("-webkit-min-content", Intrinsic::MinContent),
+                             kw("-moz-max-content", Intrinsic::MaxContent),
+                             kw("-webkit-max-content", Intrinsic::MaxContent),
+                             kw("-moz-fit-content", Intrinsic::FitContent),
+                             kw("-webkit-fit-content", Intrinsic::FitContent),
+                             kw("-moz-available", Intrinsic::Stretch),
+                             kw("-webkit-fill-available", Intrinsic::Stretch),
+                             kw("content", Intrinsic::Content)};
+constexpr std::span<const Keyword> kBoxSize = std::span(kSize).first(std::size(kSize) - 1);
+constexpr auto kMaxSize = [] {
+  std::array<Keyword, std::size(kSize) - 1> a{};
+  for (size_t i = 0; i < a.size(); ++i) a[i] = kSize[i];
+  a[0].name = "none";
+  return a;
+}();
+constexpr Keyword kBorderCollapse[] = {kw("separate", BorderCollapse::Separate), kw("collapse", BorderCollapse::Collapse)};
+constexpr Keyword kCaptionSide[] = {kw("top", CaptionSide::Top), kw("bottom", CaptionSide::Bottom)};
+constexpr Keyword kEmptyCells[] = {kw("show", EmptyCells::Show), kw("hide", EmptyCells::Hide)};
+constexpr Keyword kTableLayout[] = {kw("auto", TableLayoutMode::Auto), kw("fixed", TableLayoutMode::Fixed)};
+constexpr Keyword kFlexDirection[] = {kw("row", FlexDirection::Row), kw("row-reverse", FlexDirection::RowReverse),
+                                      kw("column", FlexDirection::Column),
+                                      kw("column-reverse", FlexDirection::ColumnReverse),
+                                      // -webkit-box-orient
+                                      kw("horizontal", FlexDirection::Row), kw("inline-axis", FlexDirection::Row),
+                                      kw("vertical", FlexDirection::Column), kw("block-axis", FlexDirection::Column)};
+constexpr Keyword kFlexWrap[] = {kw("nowrap", FlexWrap::Nowrap), kw("wrap", FlexWrap::Wrap),
+                                 kw("wrap-reverse", FlexWrap::WrapReverse)};
 constexpr Keyword kAuto[] = {{"auto", 0}};
 constexpr Keyword kNone[] = {{"none", 0}};
 constexpr Keyword kNormal[] = {{"normal", 0}};
@@ -285,7 +343,18 @@ std::span<const Keyword> keywordsOf(Prop prop) {
     case Prop::Width:
     case Prop::Height:
     case Prop::MinWidth:
-    case Prop::MinHeight:
+    case Prop::MinHeight: return kBoxSize;
+    case Prop::FlexBasis: return kSize;
+    case Prop::MaxWidth:
+    case Prop::MaxHeight: return kMaxSize;
+    case Prop::BorderCollapse: return kBorderCollapse;
+    case Prop::CaptionSide: return kCaptionSide;
+    case Prop::EmptyCells: return kEmptyCells;
+    case Prop::TableLayout: return kTableLayout;
+    case Prop::FlexDirection: return kFlexDirection;
+    case Prop::FlexWrap: return kFlexWrap;
+    case Prop::RowGap:
+    case Prop::ColumnGap: return kNormal;
     case Prop::MarginTop:
     case Prop::MarginRight:
     case Prop::MarginBottom:
@@ -295,8 +364,6 @@ std::span<const Keyword> keywordsOf(Prop prop) {
     case Prop::Bottom:
     case Prop::Left:
     case Prop::ZIndex: return kAuto;
-    case Prop::MaxWidth:
-    case Prop::MaxHeight:
     case Prop::BackgroundImage: return kNone;
     case Prop::BorderTopStyle:
     case Prop::BorderRightStyle:
@@ -552,6 +619,82 @@ bool parseBorderWidth(Reader& c, ParseContext& context, Value& out) {
   return true;
 }
 
+// ---- Alignment ----
+
+constexpr unsigned bit(Alignment::Kind k) { return 1u << static_cast<unsigned>(k); }
+
+// What a property can have, apart from the names of positions that all of them share.
+unsigned alignmentsOf(Prop prop) {
+  using Kind = Alignment::Kind;
+  constexpr unsigned kDistribution = bit(Kind::SpaceBetween) | bit(Kind::SpaceAround) | bit(Kind::SpaceEvenly);
+  constexpr unsigned kBaseline = bit(Kind::Baseline) | bit(Kind::LastBaseline);
+  constexpr unsigned kSides = bit(Kind::Left) | bit(Kind::Right), kSelf = bit(Kind::SelfStart) | bit(Kind::SelfEnd);
+  constexpr unsigned kAll = bit(Kind::Normal) | bit(Kind::Stretch) | bit(Kind::Start) | bit(Kind::End) |
+                            bit(Kind::Center) | bit(Kind::FlexStart) | bit(Kind::FlexEnd);
+  switch (prop) {
+    case Prop::AlignContent: return kAll | kDistribution | kBaseline;
+    case Prop::JustifyContent: return kAll | kDistribution | kSides;
+    case Prop::AlignItems: return kAll | kBaseline | kSelf;
+    case Prop::JustifyItems: return kAll | kBaseline | kSelf | kSides;
+    case Prop::AlignSelf: return kAll | kBaseline | kSelf | bit(Kind::Auto);
+    case Prop::JustifySelf: return kAll | kBaseline | kSelf | kSides | bit(Kind::Auto);
+    default: return 0;
+  }
+}
+
+constexpr std::string_view kAlignments[] = {
+    "auto",       "normal",   "stretch", "baseline", "last baseline", "start",         "end",          "self-start",
+    "self-end",   "flex-start", "flex-end", "left",  "right",         "center",        "space-between", "space-around",
+    "space-evenly"};
+
+bool parseAlignment(Prop prop, Reader& c, Value& out) {
+  using Kind = Alignment::Kind;
+  using Safety = Alignment::Safety;
+  const unsigned allowed = alignmentsOf(prop);
+  const auto use = [&](Kind k, Safety s = Safety::Default) {
+    out = Value::ofKeyword(static_cast<uint8_t>(static_cast<unsigned>(k) | static_cast<unsigned>(s) << 6));
+    return true;
+  };
+  if (prop == Prop::JustifyItems && c.consumeIdent("legacy")) {
+    // Differs only in how it is inherited.
+    return use(c.consumeIdent("left") ? Kind::Left : c.consumeIdent("right") ? Kind::Right
+                                                 : c.consumeIdent("center")  ? Kind::Center
+                                                                             : Kind::Normal);
+  }
+  if (allowed & bit(Kind::Baseline)) {
+    if (c.consumeIdent("first")) return c.consumeIdent("baseline") && use(Kind::Baseline);
+    if (c.consumeIdent("last")) return c.consumeIdent("baseline") && use(Kind::LastBaseline);
+  }
+  const Safety safety = c.consumeIdent("safe")     ? Safety::Safe
+                        : c.consumeIdent("unsafe") ? Safety::Unsafe
+                                                   : Safety::Default;
+  for (size_t i = 0; i < std::size(kAlignments); ++i) {
+    const auto kind = static_cast<Kind>(i);
+    if (!(allowed & bit(kind)) || !c.consumeIdent(kAlignments[i])) continue;
+    // Only positions can be safe.
+    if (safety != Safety::Default && (kind < Kind::Start || kind > Kind::Center)) return false;
+    return use(kind, safety);
+  }
+  return false;
+}
+
+// "16 / 9", perhaps with "auto". A keyword of 0 stands for auto alone.
+bool parseAspectRatio(Reader& c, ParseContext& context, Value& out) {
+  bool isAuto = c.consumeIdent("auto");
+  Value width, height = Value::numeric(1, Unit::Number);
+  out = Value::ofKeyword(uint8_t{0});
+  if (!parseNumeric(c, kNumber | kNonNegative, context, width)) return isAuto;
+  if (c.consumeDelim('/') && !parseNumeric(c, kNumber | kNonNegative, context, height)) return false;
+  if (!isAuto) isAuto = c.consumeIdent("auto");
+  const double w = toNumber(width), h = toNumber(height);
+  auto data = std::make_shared<ValueData>();
+  data->numbers = {w, h};
+  out.kind = Value::Kind::Data;
+  out.keyword = isAuto;
+  out.data = std::move(data);
+  return true;
+}
+
 // Consumes one value of a physical longhand. May leave the cursor anywhere on
 // failure unless the property is a keyword, a number or a color.
 bool parseLonghand(Prop prop, Reader& c, ParseContext& context, Value& out) {
@@ -651,6 +794,20 @@ bool parseLonghand(Prop prop, Reader& c, ParseContext& context, Value& out) {
       }
       return false;
     }
+    case Prop::BorderSpacingX:
+    case Prop::BorderSpacingY: return parseNumeric(c, kLength | kNonNegative | kQuirkyLength, context, out);
+    case Prop::AspectRatio: return parseAspectRatio(c, context, out);
+    case Prop::AlignContent:
+    case Prop::JustifyContent:
+    case Prop::AlignItems:
+    case Prop::JustifyItems:
+    case Prop::AlignSelf:
+    case Prop::JustifySelf: return parseAlignment(prop, c, out);
+    case Prop::FlexGrow:
+    case Prop::FlexShrink: return parseNumeric(c, kNumber | kNonNegative, context, out);
+    case Prop::FlexBasis:
+    case Prop::RowGap:
+    case Prop::ColumnGap: return parseNumeric(c, kLength | kPercent | kNonNegative, context, out);
     case Prop::Width:
     case Prop::Height:
     case Prop::MinWidth:
@@ -699,6 +856,7 @@ bool parseLonghand(Prop prop, Reader& c, ParseContext& context, Value& out) {
         out = Value::numeric(out.number / 100, Unit::Number);
       }
       return true;
+    case Prop::Order:
     case Prop::ZIndex: {
       const bool literal = c.peek()->is(TokenType::Number);
       if (literal && !c.peek()->isInteger) return false;
@@ -951,6 +1109,67 @@ bool parseTextDecoration(Reader& c, ParseContext& context, List& out) {
   return true;
 }
 
+bool parseFlex(Reader& c, ParseContext& context, List& out) {
+  context.allowQuirks = false;
+  Value grow = Value::numeric(1, Unit::Number), shrink = grow, basis = Value::numeric(0, Unit::Percent);
+  bool hasGrow = false, hasBasis = false;
+  if (c.consumeIdent("none")) {
+    grow = shrink = Value::numeric(0, Unit::Number);
+    basis = Value::ofKeyword(uint8_t{0});
+  } else {
+    if (c.done()) return false;
+    while (!c.done()) {
+      if (!hasGrow && parseNumeric(c, kNumber | kNonNegative, context, grow)) {
+        hasGrow = true;
+        parseNumeric(c, kNumber | kNonNegative, context, shrink);
+      } else if (!hasBasis && parseLonghand(Prop::FlexBasis, c, context, basis)) {
+        hasBasis = true;
+      } else {
+        return false;
+      }
+    }
+  }
+  if (!c.done()) return false;
+  emit(out, Prop::FlexGrow, std::move(grow));
+  emit(out, Prop::FlexShrink, std::move(shrink));
+  emit(out, Prop::FlexBasis, std::move(basis));
+  return true;
+}
+
+bool parseFlexFlow(Reader& c, ParseContext& context, List& out) {
+  Value direction = Value::ofKeyword(FlexDirection::Row), wrap = Value::ofKeyword(FlexWrap::Nowrap);
+  bool hasDirection = false, hasWrap = false;
+  if (c.done()) return false;
+  while (!c.done()) {
+    if (!hasDirection && parseLonghand(Prop::FlexDirection, c, context, direction)) {
+      hasDirection = true;
+    } else if (!hasWrap && parseLonghand(Prop::FlexWrap, c, context, wrap)) {
+      hasWrap = true;
+    } else {
+      return false;
+    }
+  }
+  emit(out, Prop::FlexDirection, std::move(direction));
+  emit(out, Prop::FlexWrap, std::move(wrap));
+  return true;
+}
+
+// One value for both axes, or one each. `props` has the block axis first.
+bool parsePlace(std::span<const Prop> props, Reader& c, ParseContext& context, List& out) {
+  Value block, inlineAxis;
+  Reader again = c;
+  if (!parseLonghand(props[0], c, context, block)) return false;
+  if (!c.done()) {
+    if (!parseLonghand(props[1], c, context, inlineAxis) || !c.done()) return false;
+  } else if (!parseLonghand(props[1], again, context, inlineAxis)) {
+    // Contents are not aligned to baselines sideways.
+    inlineAxis = Value::ofKeyword(Alignment::Kind::Start);
+  }
+  emit(out, props[0], std::move(block));
+  emit(out, props[1], std::move(inlineAxis));
+  return true;
+}
+
 bool parseUnchecked(Prop prop, Tokens value, ParseContext& context, List& out) {
   Reader c(value);
   const std::span<const Prop> longhands = longhandsOf(prop);
@@ -975,7 +1194,14 @@ bool parseUnchecked(Prop prop, Tokens value, ParseContext& context, List& out) {
     case Prop::BorderBlockWidth:
     case Prop::BorderBlockStyle:
     case Prop::BorderBlockColor:
+    case Prop::Gap:
+    case Prop::BorderSpacing:
     case Prop::Overflow: return parseSides(longhands, c, context, out);
+    case Prop::Flex: return parseFlex(c, context, out);
+    case Prop::FlexFlow: return parseFlexFlow(c, context, out);
+    case Prop::PlaceContent:
+    case Prop::PlaceItems:
+    case Prop::PlaceSelf: return parsePlace(longhands, c, context, out);
     case Prop::Border:
     case Prop::BorderTop:
     case Prop::BorderRight:
@@ -1086,6 +1312,10 @@ float borderWidth(const Value& v, const LengthContext& lengths) {
   return device <= 0 ? 0 : std::max(1.f, std::floor(device)) / scale;
 }
 
+Alignment alignment(const Value& v) {
+  return {static_cast<Alignment::Kind>(v.keyword & 63), static_cast<Alignment::Safety>(v.keyword >> 6)};
+}
+
 template <typename E>
 void set(E& field, const Value& v) {
   field = static_cast<E>(v.keyword);
@@ -1106,7 +1336,7 @@ std::optional<Prop> propertyFromName(std::string_view name) {
     for (const Named& n : kNames) m->emplace(n.name, n.prop);
     return m;
   }();
-  constexpr size_t kLongest = 32;
+  constexpr size_t kLongest = 40;
   if (name.size() > kLongest) return std::nullopt;
   char lower[kLongest];
   std::transform(name.begin(), name.end(), lower, asciiLower);
@@ -1119,6 +1349,13 @@ std::string_view nameOf(Prop prop) {
     if (n.prop == prop) return n.name;
   }
   return {};
+}
+
+std::string alignmentText(Alignment a) {
+  const auto kind = static_cast<size_t>(a.kind);
+  std::string out = a.safety == Alignment::Safety::Safe ? "safe " : a.safety == Alignment::Safety::Unsafe ? "unsafe " : "";
+  if (kind < std::size(kAlignments)) out += kAlignments[kind];
+  return out;
 }
 
 std::string_view keywordName(Prop longhand, uint8_t keyword) {
@@ -1188,6 +1425,13 @@ std::span<const Prop> longhandsOf(Prop prop) {
     case Prop::BorderBlockStyle: return std::span(kBlock).subspan(2, 2);
     case Prop::BorderBlockColor: return std::span(kBlock).subspan(4, 2);
     case Prop::BorderRadius: return range(Prop::RadiusTopLeft, 4);
+    case Prop::BorderSpacing: return range(Prop::BorderSpacingX, 2);
+    case Prop::Flex: return range(Prop::FlexGrow, 3);
+    case Prop::FlexFlow: return range(Prop::FlexDirection, 2);
+    case Prop::Gap: return range(Prop::RowGap, 2);
+    case Prop::PlaceContent: return range(Prop::AlignContent, 2);
+    case Prop::PlaceItems: return range(Prop::AlignItems, 2);
+    case Prop::PlaceSelf: return range(Prop::AlignSelf, 2);
     case Prop::Background: return range(Prop::BackgroundColor, 3);
     case Prop::Font: return kFont;
     case Prop::ListStyle: return range(Prop::ListStyleType, 2);
@@ -1311,6 +1555,9 @@ const ComputedStyle& initialStyle() {
 void applyValue(Prop prop, const Value& v, ComputeContext& c, ComputedStyle& s) {
   const bool keyword = v.kind == Value::Kind::Keyword;
   const auto length = [&] { return keyword ? Length::automatic() : toLength(v, c.lengths); };
+  const auto size = [&] {
+    return keyword && v.keyword ? Length::ofContent(static_cast<Intrinsic>(v.keyword)) : length();
+  };
   const auto pixels = [&] { return keyword ? 0 : toLength(v, c.lengths).px; };
   const auto color = [&] { return v.kind == Value::Kind::CurrentColor ? s.color : v.color; };
   switch (prop) {
@@ -1355,6 +1602,12 @@ void applyValue(Prop prop, const Value& v, ComputeContext& c, ComputedStyle& s) 
     case Prop::ListStyleType: return set(s.listStyleType, v);
     case Prop::ListStylePosition: return set(s.listStylePosition, v);
     case Prop::Cursor: return set(s.cursor, v);
+    case Prop::BorderCollapse: return set(s.borderCollapse, v);
+    case Prop::BorderSpacingX: s.borderSpacingX = pixels(); return;
+    case Prop::BorderSpacingY: s.borderSpacingY = pixels(); return;
+    case Prop::CaptionSide: return set(s.captionSide, v);
+    case Prop::EmptyCells: return set(s.emptyCells, v);
+    case Prop::TableLayout: return set(s.tableLayout, v);
     case Prop::Display: return set(s.display, v);
     case Prop::Position: return set(s.position, v);
     case Prop::Float: return set(s.floating, v);
@@ -1363,12 +1616,33 @@ void applyValue(Prop prop, const Value& v, ComputeContext& c, ComputedStyle& s) 
     case Prop::Appearance: return set(s.appearance, v);
     case Prop::OverflowX: return set(s.overflowX, v);
     case Prop::OverflowY: return set(s.overflowY, v);
-    case Prop::Width: s.width = length(); return;
-    case Prop::Height: s.height = length(); return;
-    case Prop::MinWidth: s.minWidth = keyword ? Length{} : length(); return;
-    case Prop::MinHeight: s.minHeight = keyword ? Length{} : length(); return;
-    case Prop::MaxWidth: s.maxWidth = length(); return;
-    case Prop::MaxHeight: s.maxHeight = length(); return;
+    case Prop::Width: s.width = size(); return;
+    case Prop::Height: s.height = size(); return;
+    case Prop::MinWidth: s.minWidth = size(); return;
+    case Prop::MinHeight: s.minHeight = size(); return;
+    case Prop::MaxWidth: s.maxWidth = size(); return;
+    case Prop::MaxHeight: s.maxHeight = size(); return;
+    case Prop::AspectRatio: {
+      const bool usable = !keyword && v.data->numbers[0] > 0 && v.data->numbers[1] > 0;
+      s.aspectRatio = usable ? finite(v.data->numbers[0] / v.data->numbers[1]) : 0;
+      s.aspectRatioAuto = keyword || v.keyword;
+      for (size_t i = 0; i < 2; ++i) s.aspectTerms[i] = keyword ? 0 : finite(v.data->numbers[i]);
+      return;
+    }
+    case Prop::FlexDirection: return set(s.flexDirection, v);
+    case Prop::FlexWrap: return set(s.flexWrap, v);
+    case Prop::FlexGrow: s.flexGrow = finite(std::max(0.0, toNumber(v))); return;
+    case Prop::FlexShrink: s.flexShrink = finite(std::max(0.0, toNumber(v))); return;
+    case Prop::FlexBasis: s.flexBasis = size(); return;
+    case Prop::Order: s.order = static_cast<int>(std::lround(std::clamp(toNumber(v), -2147483647.0, 2147483647.0))); return;
+    case Prop::AlignContent: s.alignContent = alignment(v); return;
+    case Prop::JustifyContent: s.justifyContent = alignment(v); return;
+    case Prop::AlignItems: s.alignItems = alignment(v); return;
+    case Prop::JustifyItems: s.justifyItems = alignment(v); return;
+    case Prop::AlignSelf: s.alignSelf = alignment(v); return;
+    case Prop::JustifySelf: s.justifySelf = alignment(v); return;
+    case Prop::RowGap: s.rowGap = length(); return;
+    case Prop::ColumnGap: s.columnGap = length(); return;
     case Prop::MarginTop: s.margin.top = length(); return;
     case Prop::MarginRight: s.margin.right = length(); return;
     case Prop::MarginBottom: s.margin.bottom = length(); return;
@@ -1458,6 +1732,12 @@ void copyProperty(Prop prop, const ComputedStyle& from, ComputedStyle& to) {
     X(ListStyleType, listStyleType)
     X(ListStylePosition, listStylePosition)
     X(Cursor, cursor)
+    X(BorderCollapse, borderCollapse)
+    X(BorderSpacingX, borderSpacingX)
+    X(BorderSpacingY, borderSpacingY)
+    X(CaptionSide, captionSide)
+    X(EmptyCells, emptyCells)
+    X(TableLayout, tableLayout)
     X(Display, display)
     X(Position, position)
     X(Float, floating)
@@ -1472,6 +1752,20 @@ void copyProperty(Prop prop, const ComputedStyle& from, ComputedStyle& to) {
     X(MinHeight, minHeight)
     X(MaxWidth, maxWidth)
     X(MaxHeight, maxHeight)
+    X(FlexDirection, flexDirection)
+    X(FlexWrap, flexWrap)
+    X(FlexGrow, flexGrow)
+    X(FlexShrink, flexShrink)
+    X(FlexBasis, flexBasis)
+    X(Order, order)
+    X(AlignContent, alignContent)
+    X(JustifyContent, justifyContent)
+    X(AlignItems, alignItems)
+    X(JustifyItems, justifyItems)
+    X(AlignSelf, alignSelf)
+    X(JustifySelf, justifySelf)
+    X(RowGap, rowGap)
+    X(ColumnGap, columnGap)
     X(MarginTop, margin.top)
     X(MarginRight, margin.right)
     X(MarginBottom, margin.bottom)
@@ -1512,6 +1806,11 @@ void copyProperty(Prop prop, const ComputedStyle& from, ComputedStyle& to) {
       to.textDecoration.color = color;
       return;
     }
+    case Prop::AspectRatio:
+      to.aspectRatio = from.aspectRatio;
+      to.aspectRatioAuto = from.aspectRatioAuto;
+      std::copy(std::begin(from.aspectTerms), std::end(from.aspectTerms), to.aspectTerms);
+      return;
     case Prop::VerticalAlign:
       to.verticalAlign = from.verticalAlign;
       to.verticalAlignLength = from.verticalAlignLength;

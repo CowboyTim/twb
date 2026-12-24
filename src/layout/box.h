@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -44,6 +45,49 @@ struct Line {
   bool endsHard = false;  // with a line break
 };
 
+struct ContentSizes {
+  float min = 0, max = 0;  // of the border box
+};
+
+// Where the rows and columns of a table are; see table.cc.
+struct TableGrid {
+  struct Cell {
+    Box* box = nullptr;
+    int row = 0, column = 0, rowSpan = 1, columnSpan = 1;
+  };
+  struct Column {
+    Box* box = nullptr;     // <col>, if there is one
+    float min = 0, max = 0, percent = 0;
+    bool isFixed = false;   // has a width of its own
+    bool isCollapsed = false;
+    float x = 0, width = 0;  // from the start of the grid, as used
+  };
+  struct Row {
+    Box* box = nullptr;
+    Box* group = nullptr;
+    float y = 0, height = 0, ascent = 0;
+    bool isCollapsed = false;
+  };
+  struct Group {
+    Box* box = nullptr;
+    size_t begin = 0, end = 0;  // its rows
+  };
+  std::vector<Column> columns;
+  std::vector<Row> rows;
+  std::vector<Cell> cells;
+  std::vector<Box*> captions;
+  std::vector<Group> groups;           // in the order in which they are shown
+  bool isMeasured = false;             // the columns have their sizes
+  // A piece of a border that cells share.
+  struct Edge {
+    css::BorderSide side;
+    bool isHorizontal = false;
+    int row = 0, column = 0, length = 1;  // where it starts, in rows and columns
+    gfx::Rect rect;                       // relative to the table
+  };
+  std::vector<Edge> edges;
+};
+
 // A node of the layout tree. It lives until the next layout, which starts
 // over from the document.
 struct Box {
@@ -56,7 +100,12 @@ struct Box {
     WordBreak,  // <wbr>
   };
 
+  // How a Block arranges its children.
+  enum class Inside : uint8_t { Flow, Flex, Table, TableGroup, TableRow, TableColumns };
+
   Kind kind = Kind::Block;
+  Inside inside = Inside::Flow;
+  bool isItem = false;  // of a container that is not Flow; then neither float nor inline-level
   const dom::Node* node = nullptr;  // for anonymous boxes, whose content it is
   std::shared_ptr<const css::ComputedStyle> style;  // Text: that of the parent
   Box* parent = nullptr;
@@ -85,6 +134,38 @@ struct Box {
   std::vector<Box*> floats;
   std::vector<Box*> positioned;
 
+  // What the height of a Block would be if only its contents counted.
+  float naturalHeight = 0;
+  // The height of the border box, if the container has decided it; else negative.
+  float givenHeight = -1;
+  // How the contents are moved down in a cell that is higher than they are: by
+  // this part of the free space, and this distance.
+  float freeAbove = 0, contentOffset = 0;
+
+  std::unique_ptr<TableGrid> table;
+  // Of a table or cell whose borders are shared with others.
+  std::optional<css::Edges<float>> sharedBorder;
+  bool isCut = false;  // a cell of which rows or columns are not shown
+  float captionAbove = 0, captionBelow = 0;  // Table: the room around the grid
+  bool hasGaps = false;  // rows, columns and groups: does not fill the gaps between cells
+
+  // What the contents need, without the box's own limits.
+  std::optional<ContentSizes> contentSizes;
+  // What a box was laid out with as the root of a formatting context, and what
+  // came out. Doing it again with the same would not change anything.
+  struct LaidOut {
+    float width, containerHeight, givenHeight;
+    css::Edges<float> padding;
+    float freeAbove, contentOffset;
+    bool usesHeight;  // whether anything inside depends on the two heights
+    float naturalHeight;
+    std::optional<float> baseline;  // of the first line
+  };
+  std::optional<LaidOut> laidOut;  // as it is now
+  // All that were tried. Without them, every container that lays out its
+  // children twice would double the work for those further in.
+  std::vector<LaidOut> measured;
+
   std::unique_ptr<InlineContent> inlineContent;
   mutable signed char inlineState = -1;  // cached by hasInlineContent()
 
@@ -98,7 +179,7 @@ struct Box {
   bool hasOwnStyle() const {
     return !anonymous && kind != Kind::Text && kind != Kind::Break && kind != Kind::WordBreak;
   }
-  bool isFloating() const { return hasOwnStyle() && style->floating != css::Float::None && !isOutOfFlow(); }
+  bool isFloating() const { return !isItem && hasOwnStyle() && style->floating != css::Float::None && !isOutOfFlow(); }
   bool isOutOfFlow() const {
     return hasOwnStyle() && (style->position == css::Position::Absolute ||
                           style->position == css::Position::Fixed);

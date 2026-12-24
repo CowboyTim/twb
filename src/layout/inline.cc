@@ -585,6 +585,7 @@ class LineBuilder {
   // The distance from an inline-block's margin top to its baseline: that of
   // its last line, or its bottom edge if it has none.
   static std::optional<float> lastBaseline(const Box& box) {
+    if (box.inside != Box::Inside::Flow) return firstBaseline(box);
     if (!box.lines.empty()) return box.lines.back().baseline;
     for (auto it = box.blocks.rbegin(); it != box.blocks.rend(); ++it) {
       if (const auto b = lastBaseline(**it)) return (*it)->y + *b;

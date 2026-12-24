@@ -59,7 +59,7 @@ ol { list-style-type: decimal; }
 :is(dir, menu, ol, ul) :is(dir, menu, ul) { list-style-type: circle; }
 :is(dir, menu, ol, ul) :is(dir, menu, ol, ul) :is(dir, menu, ul) { list-style-type: square; }
 
-table { display: table; box-sizing: border-box; text-indent: initial; }
+table { display: table; box-sizing: border-box; border-spacing: 2px; border-collapse: separate; text-indent: initial; }
 caption { display: table-caption; text-align: -webkit-center; }
 colgroup { display: table-column-group; }
 colgroup[hidden] { visibility: collapse; }

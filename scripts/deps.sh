@@ -80,7 +80,7 @@ fi
 # The Web Platform Tests that tests/wpt/run.py runs in the browser. git checks
 # that the content fits the commit. After an update, also rewrite
 # tests/wpt/expected.txt with `run.py --update`.
-if [ "$(git -C .deps/wpt rev-parse HEAD 2>/dev/null)" != $wpt_html ] || [ ! -d .deps/wpt/tools ]; then
+if [ "$(git -C .deps/wpt rev-parse HEAD 2>/dev/null)" != $wpt_html ] || [ ! -d .deps/wpt/css/css-grid ]; then
   rm -rf .deps/wpt
   git init --quiet .deps/wpt
   (cd .deps/wpt
@@ -91,7 +91,10 @@ if [ "$(git -C .deps/wpt rev-parse HEAD 2>/dev/null)" != $wpt_html ] || [ ! -d .
       /html/browsers/history/the-location-interface/ /url/ /fetch/ /FileAPI/ \
       /content-security-policy/ /trusted-types/ /sanitizer-api/ /subresource-integrity/ /cors/ /referrer-policy/ \
       /x-frame-options/ /html/semantics/embedded-content/the-iframe-element/ /common/ /tools/ /config.json '/resources/*' \
-      /mathml/support/ /reporting/resources/
+      /mathml/support/ /reporting/resources/ /fonts/ /css/support/ /css/reference/ /css/CSS2/ /css/cssom-view/ \
+      /css/css-align/ /css/css-animations/ /css/css-backgrounds/ /css/css-display/ /css/css-flexbox/ /css/css-fonts/ \
+      /css/css-grid/ /css/css-images/ /css/css-overflow/ /css/css-position/ /css/css-sizing/ /css/css-tables/ \
+      /css/css-transforms/ /css/css-transitions/ /css/css-values/ /html/canvas/ /svg/ /web-animations/
     git fetch --quiet --depth 1 --filter=blob:none origin $wpt_html
     git -c advice.detachedHead=false checkout --quiet FETCH_HEAD)
 fi

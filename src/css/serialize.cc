@@ -26,6 +26,7 @@ std::string quoted(std::string_view s) {
 }
 
 std::string lengthText(const Length& l, std::string_view automatic) {
+  if (l.intrinsic != Intrinsic::None) return std::string(keywordName(Prop::FlexBasis, static_cast<uint8_t>(l.intrinsic)));
   if (l.isAuto) return std::string(automatic);
   if (l.percent == 0) return pixels(l.px);
   if (l.px == 0) return serialize(static_cast<double>(l.percent)) + "%";
@@ -93,6 +94,12 @@ std::string longhand(Prop p, const ComputedStyle& s) {
     case Prop::ListStylePosition: return keyword(p, s.listStylePosition);
     // Which of the others it was is not kept.
     case Prop::Cursor: return s.cursor == Cursor::Other ? "default" : keyword(p, s.cursor);
+    case Prop::BorderCollapse: return keyword(p, s.borderCollapse);
+    case Prop::BorderSpacingX: return pixels(s.borderSpacingX);
+    case Prop::BorderSpacingY: return pixels(s.borderSpacingY);
+    case Prop::CaptionSide: return keyword(p, s.captionSide);
+    case Prop::EmptyCells: return keyword(p, s.emptyCells);
+    case Prop::TableLayout: return keyword(p, s.tableLayout);
     case Prop::Display: return keyword(p, s.display);
     case Prop::Position: return keyword(p, s.position);
     case Prop::Float: return keyword(p, s.floating);
@@ -103,10 +110,29 @@ std::string longhand(Prop p, const ComputedStyle& s) {
     case Prop::OverflowY: return keyword(p, s.overflowY);
     case Prop::Width: return lengthText(s.width, "auto");
     case Prop::Height: return lengthText(s.height, "auto");
-    case Prop::MinWidth: return lengthText(s.minWidth, "0px");
-    case Prop::MinHeight: return lengthText(s.minHeight, "0px");
+    case Prop::MinWidth: return lengthText(s.minWidth, "auto");
+    case Prop::MinHeight: return lengthText(s.minHeight, "auto");
     case Prop::MaxWidth: return lengthText(s.maxWidth, "none");
     case Prop::MaxHeight: return lengthText(s.maxHeight, "none");
+    case Prop::AspectRatio: {
+      if (s.aspectTerms[0] == 0 && s.aspectTerms[1] == 0 && s.aspectRatioAuto) return "auto";
+      return (s.aspectRatioAuto ? "auto " : "") + serialize(static_cast<double>(s.aspectTerms[0])) + " / " +
+             serialize(static_cast<double>(s.aspectTerms[1]));
+    }
+    case Prop::FlexDirection: return keyword(p, s.flexDirection);
+    case Prop::FlexWrap: return keyword(p, s.flexWrap);
+    case Prop::FlexGrow: return serialize(static_cast<double>(s.flexGrow));
+    case Prop::FlexShrink: return serialize(static_cast<double>(s.flexShrink));
+    case Prop::FlexBasis: return lengthText(s.flexBasis, "auto");
+    case Prop::Order: return std::to_string(s.order);
+    case Prop::AlignContent: return alignmentText(s.alignContent);
+    case Prop::JustifyContent: return alignmentText(s.justifyContent);
+    case Prop::AlignItems: return alignmentText(s.alignItems);
+    case Prop::JustifyItems: return alignmentText(s.justifyItems);
+    case Prop::AlignSelf: return alignmentText(s.alignSelf);
+    case Prop::JustifySelf: return alignmentText(s.justifySelf);
+    case Prop::RowGap: return lengthText(s.rowGap, "normal");
+    case Prop::ColumnGap: return lengthText(s.columnGap, "normal");
     case Prop::MarginTop: return lengthText(s.margin.top, "auto");
     case Prop::MarginRight: return lengthText(s.margin.right, "auto");
     case Prop::MarginBottom: return lengthText(s.margin.bottom, "auto");
@@ -186,6 +212,11 @@ std::string shorthand(Prop prop, std::span<const Prop> parts, Get get) {
     case Prop::BorderBlockWidth:
     case Prop::BorderBlockStyle:
     case Prop::BorderBlockColor:
+    case Prop::Gap:
+    case Prop::BorderSpacing:
+    case Prop::PlaceContent:
+    case Prop::PlaceItems:
+    case Prop::PlaceSelf:
     case Prop::Overflow: return v[0] == v[1] ? v[0] : v[0] + " " + v[1];
     case Prop::BorderTop:
     case Prop::BorderRight:
@@ -201,6 +232,10 @@ std::string shorthand(Prop prop, std::span<const Prop> parts, Get get) {
     case Prop::Font:  // family, size, weight, style, line height
       return (v[3] == "normal" ? "" : v[3] + " ") + (v[2] == "400" || v[2] == "normal" ? "" : v[2] + " ") + v[1] +
              (v[4] == "normal" ? "" : " / " + v[4]) + " " + v[0];
+    case Prop::Display:
+    case Prop::AspectRatio: return v[0];
+    case Prop::Flex: return v[0] + " " + v[1] + " " + v[2];
+    case Prop::FlexFlow: return v[1] == "nowrap" ? v[0] : v[0] == "row" ? v[1] : v[0] + " " + v[1];
     case Prop::ListStyle: return v[1] + " " + v[0];
     case Prop::TextDecoration: return v[0] == "none" ? v[0] : v[0] + " " + v[1];
     case Prop::Background: return v[0] + " " + v[1] + " " + v[2];
@@ -294,6 +329,27 @@ std::string normalized(const TokenList& list, Tokens tokens, Prop prop, const st
   return out;
 }
 
+// Names that mean exactly the same as a newer one, which is then the one that is written.
+bool isOldName(std::string_view name) {
+  return (name.starts_with("-webkit-") && name != "-webkit-box-orient" && !name.ends_with("-spacing")) || name.starts_with("grid-") || name == "word-wrap";
+}
+
+// Whether a shorthand is put together from its parts again, rather than kept as it was written.
+bool isRewritten(Prop p) {
+  switch (p) {
+    case Prop::Display:
+    case Prop::AspectRatio:
+    case Prop::BorderSpacing:
+    case Prop::Flex:
+    case Prop::FlexFlow:
+    case Prop::Gap:
+    case Prop::PlaceContent:
+    case Prop::PlaceItems:
+    case Prop::PlaceSelf: return true;
+    default: return false;
+  }
+}
+
 bool parseEntry(std::string_view name, const TokenList& list, Tokens value, InlineStyle::Entry& out) {
   const auto prop = propertyFromName(name);
   if (!prop) return false;
@@ -309,9 +365,20 @@ bool parseEntry(std::string_view name, const TokenList& list, Tokens value, Inli
     value = trimSpace(value.first(value.size() - 1));
   }
   out.name = *prop == Prop::Custom ? std::string(name) : toAsciiLower(name);
+  if (isOldName(out.name)) out.name = nameOf(*prop);
   out.prop = *prop;
   out.parsed = std::move(block.list);
   out.value = normalized(list, value, *prop, out.parsed);
+  if (isRewritten(*prop) && std::none_of(out.parsed.begin(), out.parsed.end(),
+                                         [](const Declaration& d) { return d.raw || d.wide != Wide::None; })) {
+    const std::string parts = shorthand(*prop, longhandsOf(*prop), [&](Prop p) {
+      for (const Declaration& d : out.parsed) {
+        if (d.prop == p) return specified(d);
+      }
+      return std::string();
+    });
+    if (!parts.empty()) out.value = parts;
+  }
   return true;
 }
 

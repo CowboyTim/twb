@@ -13,6 +13,7 @@ using namespace css;
 using gfx::Rect;
 
 bool Box::clipsContents() const {
+  if (isCut) return true;
   if (anonymous || !parent || kind == Kind::Inline || kind == Kind::Text) return false;
   const dom::Element* e = dom::asElement(node);
   if (e && dom::isTextControl(*e)) return true;  // whatever the page says
@@ -20,8 +21,12 @@ bool Box::clipsContents() const {
   return style->overflowX != Overflow::Visible || style->overflowY != Overflow::Visible;
 }
 
+static bool hasOwnZIndex(const Box& b) {
+  return !b.style->zIndexAuto && (b.isPositioned() || (b.isItem && b.parent->inside == Box::Inside::Flex));
+}
+
 bool isLayer(const Box& box) {
-  return !box.anonymous && (box.isPositioned() || box.style->opacity < 1);
+  return !box.anonymous && (box.isPositioned() || box.style->opacity < 1 || hasOwnZIndex(box));
 }
 
 bool isStackingContext(const Box& box) {
@@ -29,6 +34,14 @@ bool isStackingContext(const Box& box) {
   const ComputedStyle& s = *box.style;
   return s.opacity < 1 || !s.zIndexAuto || s.position == Position::Fixed ||
          s.position == Position::Sticky;
+}
+
+std::optional<float> firstBaseline(const Box& box) {
+  if (!box.lines.empty()) return box.lines.front().baseline;
+  for (const Box* b : box.blocks) {
+    if (const auto y = firstBaseline(*b)) return b->y + *y;
+  }
+  return std::nullopt;
 }
 
 namespace {
@@ -62,7 +75,7 @@ void collectLayers(const Placed& parent, const std::optional<Rect>& outerClip, f
       p.y += scrollY;
       itsClip.reset();
     }
-    if (isLayer(b)) out.push_back({p, itsClip, b.style->zIndexAuto || !b.isPositioned() ? 0 : b.style->zIndex});
+    if (isLayer(b)) out.push_back({p, itsClip, hasOwnZIndex(b) ? b.style->zIndex : 0});
     if (!isStackingContext(b)) collectLayers(p, itsClip, scrollX, scrollY, out);
   });
 }
@@ -152,14 +165,6 @@ class Finisher {
   }
 
  private:
-  static std::optional<float> firstBaseline(const Box& box) {
-    if (!box.lines.empty()) return box.lines.front().baseline;
-    for (const Box* b : box.blocks) {
-      if (const auto y = firstBaseline(*b)) return b->y + *y;
-    }
-    return std::nullopt;
-  }
-
   void placeMarker(Box& box) {
     const ComputedStyle& s = *box.style;
     const gfx::Font* font = fonts_.fontFor(s, U'0');

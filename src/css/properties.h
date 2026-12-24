@@ -32,6 +32,12 @@ namespace twb::css {
   X(ListStyleType, "list-style-type", true)             \
   X(ListStylePosition, "list-style-position", true)     \
   X(Cursor, "cursor", true)                             \
+  X(BorderCollapse, "border-collapse", true)            \
+  X(BorderSpacingX, "-webkit-border-horizontal-spacing", true) \
+  X(BorderSpacingY, "-webkit-border-vertical-spacing", true)   \
+  X(CaptionSide, "caption-side", true)                  \
+  X(EmptyCells, "empty-cells", true)                    \
+  X(TableLayout, "table-layout", false)                 \
   X(Display, "display", false)                          \
   X(Position, "position", false)                        \
   X(Float, "float", false)                              \
@@ -46,6 +52,21 @@ namespace twb::css {
   X(MinHeight, "min-height", false)                     \
   X(MaxWidth, "max-width", false)                       \
   X(MaxHeight, "max-height", false)                     \
+  X(AspectRatio, "aspect-ratio", false)                 \
+  X(FlexDirection, "flex-direction", false)             \
+  X(FlexWrap, "flex-wrap", false)                       \
+  X(FlexGrow, "flex-grow", false)                       \
+  X(FlexShrink, "flex-shrink", false)                   \
+  X(FlexBasis, "flex-basis", false)                     \
+  X(Order, "order", false)                              \
+  X(AlignContent, "align-content", false)               \
+  X(JustifyContent, "justify-content", false)           \
+  X(AlignItems, "align-items", false)                   \
+  X(JustifyItems, "justify-items", false)               \
+  X(AlignSelf, "align-self", false)                     \
+  X(JustifySelf, "justify-self", false)                 \
+  X(RowGap, "row-gap", false)                           \
+  X(ColumnGap, "column-gap", false)                     \
   X(MarginTop, "margin-top", false)                     \
   X(MarginRight, "margin-right", false)                 \
   X(MarginBottom, "margin-bottom", false)               \
@@ -98,7 +119,7 @@ enum class Prop : uint8_t {
   InsetBlock, Border, BorderTop, BorderRight, BorderBottom, BorderLeft, BorderInline,
   BorderBlock, BorderInlineStart, BorderInlineEnd, BorderWidth, BorderStyle, BorderColor,
   BorderInlineWidth, BorderInlineStyle, BorderInlineColor, BorderBlockWidth, BorderBlockStyle,
-  BorderBlockColor, BorderRadius, Background, Font, ListStyle, TextDecoration, Overflow,
+  BorderBlockColor, BorderRadius, BorderSpacing, Flex, FlexFlow, Gap, PlaceContent, PlaceItems, PlaceSelf, Background, Font, ListStyle, TextDecoration, Overflow,
   // --anything
   Custom,
 };
@@ -129,6 +150,7 @@ std::optional<Prop> propertyFromName(std::string_view name);
 std::string_view nameOf(Prop prop);
 // How a keyword of the property is written, or "".
 std::string_view keywordName(Prop longhand, uint8_t keyword);
+std::string alignmentText(Alignment a);
 // The longhands that a property sets: itself if it is one.
 std::span<const Prop> longhandsOf(Prop prop);
 bool isInherited(Prop longhand);

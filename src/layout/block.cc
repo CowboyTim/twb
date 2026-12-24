@@ -1,3 +1,4 @@
+#include <charconv>
 #include <cmath>
 #include <limits>
 
@@ -11,13 +12,27 @@ using namespace css;
 
 namespace {
 
-constexpr float kIndefinite = -1;  // for heights
 // What browsers use for replaced elements without a size of their own.
 constexpr float kDefaultWidth = 300, kDefaultHeight = 150;
 
 // Controls with one line have it in the middle.
 bool centersContents(const dom::Element& e) {
   return e.isHtml("input") || e.isHtml("button") || (e.isHtml("select") && dom::isDropDown(e));
+}
+
+float numberAttribute(const dom::Element& e, std::string_view name, float fallback) {
+  const std::string* text = e.attribute(name);
+  unsigned n = 0;
+  if (!text || std::from_chars(text->data(), text->data() + text->size(), n).ec != std::errc()) return fallback;
+  return std::min(static_cast<float>(n), 32767.f);
+}
+
+bool hasNoLeast(const ComputedStyle& s) { return s.minHeight.isAuto || s.minHeight == Length(); }
+
+// Whether the contents of a block may be moved as a whole.
+bool hasAlignedContent(const Box& b) {
+  return !b.anonymous && b.inside == Box::Inside::Flow && b.style->alignContent.kind != Alignment::Kind::Normal &&
+         b.style->display != Display::TableCell;
 }
 
 bool isFlowChild(const Box& b) { return !b.isFloating() && !b.isOutOfFlow(); }
@@ -80,6 +95,8 @@ float Floats::clearance(Clear clear) const {
 // ---- Sizes ----
 
 void BlockLayout::resolveEdges(Box& box, float containerWidth) {
+  if (box.inside == Box::Inside::Table && !box.table) prepareTable(box);
+  if (box.sharedBorder) box.borderWidth = *box.sharedBorder;
   if (box.anonymous) return;
   const ComputedStyle& s = *box.style;
   const auto resolve = [&](const Edges<Length>& in) {
@@ -88,53 +105,133 @@ void BlockLayout::resolveEdges(Box& box, float containerWidth) {
   };
   box.margin = resolve(s.margin);
   box.padding = resolve(s.padding);
-  box.borderWidth = {s.border.top.width, s.border.right.width, s.border.bottom.width,
-                     s.border.left.width};
+  if (box.sharedBorder) {
+    if (box.inside == Box::Inside::Table) box.padding = {};
+  } else {
+    box.borderWidth = {s.border.top.width, s.border.right.width, s.border.bottom.width, s.border.left.width};
+  }
+  if (s.display == Display::TableCell) box.margin = {};
 }
 
-float BlockLayout::constrainWidth(const Box& box, float width, float containerWidth) const {
+float BlockLayout::intrinsicWidth(Box& box, Intrinsic kind, float containerWidth) {
+  const float available = std::max(0.f, containerWidth - box.margin.left - box.margin.right);
+  if (kind == Intrinsic::Stretch) return available;
+  const ContentSizes sizes = innerContentSizes(box);
+  resolveEdges(box, containerWidth);
+  switch (kind) {
+    case Intrinsic::MinContent: return sizes.min;
+    case Intrinsic::FitContent: return std::min(std::max(sizes.min, available), sizes.max);
+    default: return sizes.max;
+  }
+}
+
+std::optional<float> BlockLayout::ownWidth(Box& box, const Length& width, float containerWidth) {
+  if (width.intrinsic != Intrinsic::None) return intrinsicWidth(box, width.intrinsic, containerWidth);
+  if (width.isAuto) return std::nullopt;
+  const float extra = box.style->boxSizing == BoxSizing::BorderBox ? 0 : box.horizontalEdges();
+  return std::max(width.resolve(containerWidth) + extra, box.horizontalEdges());
+}
+
+std::optional<float> BlockLayout::widthFromHeight(Box& box, float containerHeight) {
   const ComputedStyle& s = *box.style;
-  const float extra = s.boxSizing == BoxSizing::BorderBox ? 0 : box.horizontalEdges();
-  if (!s.maxWidth.isAuto) width = std::min(width, s.maxWidth.resolve(containerWidth) + extra);
-  width = std::max(width, s.minWidth.resolve(containerWidth) + extra);
+  if (box.anonymous || s.aspectRatio <= 0 || !s.width.isAuto || s.width.intrinsic != Intrinsic::None) return std::nullopt;
+  const bool isBorderBox = s.boxSizing == BoxSizing::BorderBox;
+  float height = box.givenHeight;
+  if (height < 0) {
+    if (!isUsable(s.height, containerHeight)) return std::nullopt;
+    height = constrainHeight(box, s.height.resolve(containerHeight) + (isBorderBox ? 0 : box.verticalEdges()), containerHeight);
+  }
+  if (isBorderBox) return std::max(height * s.aspectRatio, box.horizontalEdges());
+  return std::max(0.f, height - box.verticalEdges()) * s.aspectRatio + box.horizontalEdges();
+}
+
+float BlockLayout::constrainWidth(Box& box, float width, float containerWidth) {
+  if (!box.anonymous) {
+    const ComputedStyle& s = *box.style;
+    if (const auto most = ownWidth(box, s.maxWidth, containerWidth)) width = std::min(width, *most);
+    if (const auto least = ownWidth(box, s.minWidth, containerWidth)) width = std::max(width, *least);
+  }
+  if (box.inside == Box::Inside::Table) {
+    width = std::max(width, innerContentSizes(box).min);
+    resolveEdges(box, containerWidth);
+  }
   return std::max(width, box.horizontalEdges());
 }
 
-std::optional<float> BlockLayout::definiteHeight(const Box& box, float containerHeight) const {
-  const Length& h = box.style->height;
-  if (box.anonymous || h.isAuto || (h.percent != 0 && containerHeight < 0)) return std::nullopt;
-  const float extra = box.style->boxSizing == BoxSizing::BorderBox ? 0 : box.verticalEdges();
-  return std::max(h.resolve(containerHeight) + extra, box.verticalEdges());
+bool BlockLayout::isUsable(const Length& l, float containerHeight) {
+  if (l.isAuto) return false;
+  if (l.percent == 0) return true;
+  usesHeight_ = true;
+  return containerHeight >= 0;
 }
 
-float BlockLayout::constrainHeight(const Box& box, float height, float containerHeight) const {
+std::optional<float> BlockLayout::definiteHeight(const Box& box, float containerHeight) {
+  if (box.givenHeight >= 0) return box.givenHeight;
+  if (box.anonymous) return std::nullopt;
+  const ComputedStyle& s = *box.style;
+  const bool isBorderBox = s.boxSizing == BoxSizing::BorderBox;
+  const float extra = isBorderBox ? 0 : box.verticalEdges();
+  if (isUsable(s.height, containerHeight)) {
+    return std::max(s.height.resolve(containerHeight) + extra, box.verticalEdges());
+  }
+  if (s.height.intrinsic == Intrinsic::Stretch) {
+    usesHeight_ = true;
+    if (containerHeight >= 0) return std::max(containerHeight - box.margin.top - box.margin.bottom, box.verticalEdges());
+  }
+  if (s.aspectRatio > 0 && box.kind == Box::Kind::Block) {
+    const float width = isBorderBox ? box.width : box.contentWidth();
+    return std::max(width / s.aspectRatio + extra, box.verticalEdges());
+  }
+  return std::nullopt;
+}
+
+float BlockLayout::constrainHeight(const Box& box, float height, float containerHeight) {
   if (box.anonymous) return height;
   const ComputedStyle& s = *box.style;
   const float extra = s.boxSizing == BoxSizing::BorderBox ? 0 : box.verticalEdges();
-  const auto usable = [&](const Length& l) {
-    return !l.isAuto && (l.percent == 0 || containerHeight >= 0);
-  };
-  if (usable(s.maxHeight)) height = std::min(height, s.maxHeight.resolve(containerHeight) + extra);
-  if (usable(s.minHeight)) height = std::max(height, s.minHeight.resolve(containerHeight) + extra);
+  if (isUsable(s.maxHeight, containerHeight)) height = std::min(height, s.maxHeight.resolve(containerHeight) + extra);
+  if (isUsable(s.minHeight, containerHeight)) height = std::max(height, s.minHeight.resolve(containerHeight) + extra);
   return std::max(height, box.verticalEdges());
 }
 
-ContentSizes BlockLayout::contentSizes(Box& box) {
-  // Percentages refer to a width that is not known here, and count as zero.
-  resolveEdges(box, 0);
-  const float edges = box.horizontalEdges();
-  if (box.kind == Box::Kind::Replaced) {
-    sizeReplaced(box, 0, kIndefinite);
-    return {box.width, box.width};
+// The height of a box whose contents have been laid out.
+void BlockLayout::setHeight(Box& box, float containerHeight) {
+  if (box.inside == Box::Inside::Table) {  // has taken everything into account
+    box.height = box.naturalHeight;
+    return;
   }
+  if (box.givenHeight >= 0) {
+    box.height = box.givenHeight;
+    return;
+  }
+  const auto definite = definiteHeight(box, containerHeight);
+  float height = definite.value_or(box.naturalHeight);
+  // Proportions do not cut off what is inside.
   const ComputedStyle& s = *box.style;
-  if (!box.anonymous && !s.width.isAuto && s.width.percent == 0) {
-    const float w = constrainWidth(
-        box, s.width.px + (s.boxSizing == BoxSizing::BorderBox ? 0 : edges), 0);
-    return {w, w};
+  if (!box.anonymous && s.aspectRatio > 0 && s.height.isAuto && s.minHeight.isAuto && s.overflowY == Overflow::Visible) {
+    height = std::max(height, box.naturalHeight);
   }
+  box.height = constrainHeight(box, height, containerHeight);
+}
+
+ContentSizes BlockLayout::innerContentSizes(Box& box) {
+  resolveEdges(box, 0);
+  if (box.contentSizes) return *box.contentSizes;
+  box.laidOut.reset();  // changes the edges of what is inside
   ContentSizes out;
-  if (hasInlineContent(box)) {
+  if (box.kind == Box::Kind::Replaced) {
+    sizeReplaced(box, kIndefinite, kIndefinite);
+    out = {box.width, box.width};
+    // One that adapts to its container may become as small as that.
+    if (box.style->width.percent != 0 || box.style->maxWidth.percent != 0) out.min = box.horizontalEdges();
+    box.contentSizes = out;
+    return out;
+  }
+  if (box.inside == Box::Inside::Flex) {
+    out = flexContentSizes(*this, box);
+  } else if (box.inside == Box::Inside::Table) {
+    out = tableContentSizes(*this, box);
+  } else if (hasInlineContent(box)) {
     out = inlineContentSizes(*this, box);
   } else {
     float floating = 0;  // floats may end up side by side
@@ -154,19 +251,34 @@ ContentSizes BlockLayout::contentSizes(Box& box) {
       out.max = std::max(out.max, floating);
     }
   }
-  out.min += edges;
-  out.max += edges;
-  if (!box.anonymous) {
-    const float extra = s.boxSizing == BoxSizing::BorderBox ? 0 : edges;
-    if (!s.maxWidth.isAuto && s.maxWidth.percent == 0) {
-      out.min = std::min(out.min, s.maxWidth.px + extra);
-      out.max = std::min(out.max, s.maxWidth.px + extra);
-    }
-    if (s.minWidth.percent == 0) {
-      out.min = std::max(out.min, s.minWidth.px + extra);
-      out.max = std::max(out.max, s.minWidth.px + extra);
-    }
+  out.min += box.horizontalEdges();
+  out.max = std::max(out.min, out.max + box.horizontalEdges());
+  box.contentSizes = out;
+  return out;
+}
+
+ContentSizes BlockLayout::contentSizes(Box& box) {
+  const ContentSizes inner = innerContentSizes(box);
+  if (box.anonymous || box.kind == Box::Kind::Replaced) return inner;
+  const ComputedStyle& s = *box.style;
+  const bool isBorderBox = s.boxSizing == BoxSizing::BorderBox;
+  const float extra = isBorderBox ? 0 : box.horizontalEdges();
+  const auto known = [&](const Length& l) -> std::optional<float> {
+    if (l.intrinsic == Intrinsic::MinContent) return inner.min;
+    if (l.intrinsic == Intrinsic::MaxContent) return inner.max;
+    if (l.isAuto || l.percent != 0) return std::nullopt;
+    return std::max(l.px + extra, box.horizontalEdges());
+  };
+  ContentSizes out = inner;
+  if (const auto w = known(s.width)) {
+    out = {*w, *w};
+  } else if (s.aspectRatio > 0 && s.width.isAuto && !s.height.isAuto && s.height.percent == 0) {
+    const float fromHeight = s.height.px * s.aspectRatio + extra;
+    out = {fromHeight, fromHeight};
   }
+  if (const auto most = known(s.maxWidth)) out = {std::min(out.min, *most), std::min(out.max, *most)};
+  if (const auto least = known(s.minWidth)) out = {std::max(out.min, *least), std::max(out.max, *least)};
+  if (box.inside == Box::Inside::Table) out.min = std::max(out.min, inner.min);
   out.max = std::max(out.max, out.min);
   return out;
 }
@@ -177,40 +289,55 @@ float BlockLayout::shrinkToFit(Box& box, float available, float containerWidth) 
   return std::min(std::max(sizes.min, available), sizes.max);
 }
 
-void BlockLayout::sizeReplaced(Box& box, float containerWidth, float containerHeight) {
+void BlockLayout::sizeReplaced(Box& box, float containerWidth, float containerHeight, std::optional<float> givenWidth,
+                               std::optional<float> givenHeight, Limits limits) {
   const ComputedStyle& s = *box.style;
   const dom::Element& e = *dom::asElement(box.node);
-  float naturalWidth = kDefaultWidth, naturalHeight = kDefaultHeight;
+  float naturalWidth = kDefaultWidth, naturalHeight = kDefaultHeight, ratio = 0;
   if (isImage(e)) {
     const ImageInfo info = images_.imageFor(e);
     naturalWidth = info.width;
     naturalHeight = info.height;
+    ratio = naturalHeight > 0 ? naturalWidth / naturalHeight : 0;
+  } else if (e.isHtml("canvas")) {
+    naturalWidth = numberAttribute(e, "width", kDefaultWidth);
+    naturalHeight = numberAttribute(e, "height", kDefaultHeight);
+    ratio = naturalHeight > 0 ? naturalWidth / naturalHeight : 0;
+  } else if (e.isHtml("video")) {
+    ratio = kDefaultWidth / kDefaultHeight;
   }
-  const float ratio = naturalHeight > 0 ? naturalWidth / naturalHeight : 0;
+  if (s.aspectRatio > 0 && (ratio <= 0 || !s.aspectRatioAuto)) ratio = s.aspectRatio;
   const float extraW = s.boxSizing == BoxSizing::BorderBox ? box.horizontalEdges() : 0;
   const float extraH = s.boxSizing == BoxSizing::BorderBox ? box.verticalEdges() : 0;
-  const auto usable = [&](const Length& l) {
-    return !l.isAuto && (l.percent == 0 || containerHeight >= 0);
-  };
+  const auto isKnown = [&](const Length& l) { return !l.isAuto && (l.percent == 0 || containerWidth >= 0); };
   const auto clampW = [&](float w) {
-    if (!s.maxWidth.isAuto) w = std::min(w, s.maxWidth.resolve(containerWidth) - extraW);
-    return std::max({w, s.minWidth.resolve(containerWidth) - extraW, 0.f});
+    if (!limits.width) return std::max(w, 0.f);
+    if (isKnown(s.maxWidth)) w = std::min(w, s.maxWidth.resolve(containerWidth) - extraW);
+    if (isKnown(s.minWidth)) w = std::max(w, s.minWidth.resolve(containerWidth) - extraW);
+    return std::max(w, 0.f);
   };
   const auto clampH = [&](float h) {
-    if (usable(s.maxHeight)) h = std::min(h, s.maxHeight.resolve(containerHeight) - extraH);
-    if (usable(s.minHeight)) h = std::max(h, s.minHeight.resolve(containerHeight) - extraH);
+    if (!limits.height) return std::max(h, 0.f);
+    if (isUsable(s.maxHeight, containerHeight)) h = std::min(h, s.maxHeight.resolve(containerHeight) - extraH);
+    if (isUsable(s.minHeight, containerHeight)) h = std::max(h, s.minHeight.resolve(containerHeight) - extraH);
     return std::max(h, 0.f);
   };
   std::optional<float> w, h;
-  if (!s.width.isAuto) w = std::max(0.f, s.width.resolve(containerWidth) - extraW);
-  if (usable(s.height)) h = std::max(0.f, s.height.resolve(containerHeight) - extraH);
-  if (w) {
-    w = clampW(*w);
-    h = clampH(h ? *h : ratio > 0 ? *w / ratio : naturalHeight);
-  } else if (h) {
-    h = clampH(*h);
+  if (givenWidth) {
+    w = std::max(0.f, *givenWidth - box.horizontalEdges());
+  } else if (isKnown(s.width)) {
+    w = clampW(std::max(0.f, s.width.resolve(containerWidth) - extraW));
+  }
+  if (givenHeight) {
+    h = std::max(0.f, *givenHeight - box.verticalEdges());
+  } else if (isUsable(s.height, containerHeight)) {
+    h = clampH(std::max(0.f, s.height.resolve(containerHeight) - extraH));
+  }
+  if (w && !h) {
+    h = clampH(ratio > 0 ? *w / ratio : naturalHeight);
+  } else if (h && !w) {
     w = clampW(ratio > 0 ? *h * ratio : naturalWidth);
-  } else {
+  } else if (!w) {
     // Neither is given: keep the proportions while obeying the limits.
     w = clampW(naturalWidth);
     h = ratio > 0 ? *w / ratio : naturalHeight;
@@ -231,7 +358,7 @@ bool BlockLayout::collapsesWithFirstChild(const Box& b) {
 
 bool BlockLayout::collapsesWithLastChild(const Box& b) {
   return !b.isFormattingRoot() && b.borderWidth.bottom == 0 && b.padding.bottom == 0 &&
-         (b.anonymous || (b.style->height.isAuto && b.style->minHeight == Length()));
+         (b.anonymous || (b.style->height.isAuto && hasNoLeast(*b.style)));
 }
 
 // Whether the margins above and below meet because there is nothing between.
@@ -240,7 +367,7 @@ bool BlockLayout::isCollapsedThrough(const Box& b) const {
   if (!b.anonymous) {
     const ComputedStyle& s = *b.style;
     const bool noHeight = s.height.isAuto || (s.height.px == 0 && s.height.percent == 0);
-    if (!noHeight || s.minHeight != Length() || s.border.top.width != 0 ||
+    if (!noHeight || !hasNoLeast(s) || s.aspectRatio > 0 || s.border.top.width != 0 ||
         s.border.bottom.width != 0 || s.padding.top != Length() || s.padding.bottom != Length()) {
       return false;
     }
@@ -293,9 +420,8 @@ void BlockLayout::layoutRoot(Box& root) {
   resolveEdges(root, width);
   root.x = root.margin.left;
   root.y = root.margin.top;
-  root.width = root.style->width.isAuto
-                   ? std::max(0.f, width - root.margin.left - root.margin.right)
-                   : root.style->width.resolve(width) + root.horizontalEdges();
+  root.width = ownWidth(root, root.style->width, width)
+                   .value_or(std::max(0.f, width - root.margin.left - root.margin.right));
   root.width = constrainWidth(root, root.width, width);
   layoutAsRoot(root, viewport_.height);
   // What is left is positioned relative to the page.
@@ -303,8 +429,44 @@ void BlockLayout::layoutRoot(Box& root) {
 }
 
 void BlockLayout::layoutAsRoot(Box& box, float containerHeight) {
+  if (box.kind == Box::Kind::Replaced) return;
+  if (box.laidOut && isSame(box, *box.laidOut, containerHeight)) {
+    usesHeight_ |= box.laidOut->usesHeight;
+    setHeight(box, containerHeight);
+    return;
+  }
+  const bool before = std::exchange(usesHeight_, false);
+  const size_t pending = pending_.size();
   Floats floats;
   layoutContents(box, containerHeight, floats, 0, 0);
+  const Box::LaidOut result{box.width, containerHeight, box.givenHeight, box.padding,
+                            box.freeAbove, box.contentOffset, usesHeight_ || !box.positioned.empty(), box.naturalHeight, firstBaseline(box)};
+  if (box.isItem) box.measured.push_back(result);
+  // What is still to be positioned has to be put on the list every time.
+  box.laidOut = pending_.size() == pending ? std::optional(result) : std::nullopt;
+  usesHeight_ |= before;
+}
+
+bool BlockLayout::isSame(const Box& box, const Box::LaidOut& l, float containerHeight) {
+  return l.width == box.width && l.padding == box.padding && l.freeAbove == box.freeAbove &&
+         l.contentOffset == box.contentOffset &&
+         (!l.usesHeight || (l.containerHeight == containerHeight && l.givenHeight == box.givenHeight));
+}
+
+std::optional<float> BlockLayout::measure(Box& box, float containerHeight) {
+  for (const Box::LaidOut& l : box.measured) {
+    if (!isSame(box, l, containerHeight)) continue;
+    usesHeight_ |= l.usesHeight;
+    box.naturalHeight = l.naturalHeight;
+    setHeight(box, containerHeight);
+    // The contents may still be as another attempt left them.
+    if (box.laidOut && !isSame(box, *box.laidOut, containerHeight)) box.laidOut.reset();
+    return l.baseline;
+  }
+  const size_t pending = pending_.size();
+  layoutAsRoot(box, containerHeight);
+  pending_.resize(pending, OutOfFlow{});
+  return firstBaseline(box);
 }
 
 BlockLayout::Margins BlockLayout::layoutContents(Box& box, float containerHeight, Floats& floats,
@@ -313,17 +475,25 @@ BlockLayout::Margins BlockLayout::layoutContents(Box& box, float containerHeight
   const size_t firstPending = pending_.size();
   const auto definite = definiteHeight(box, containerHeight);
   // Anonymous boxes are transparent for percentages.
-  const float innerHeight = box.anonymous ? containerHeight
-                            : definite    ? std::max(0.f, *definite - box.verticalEdges())
-                                          : kIndefinite;
+  const float innerHeight = definite        ? std::max(0.f, *definite - box.verticalEdges())
+                            : box.anonymous && !box.isItem ? containerHeight
+                                                           : kIndefinite;
   box.lines.clear();
   box.blocks.clear();
   box.floats.clear();
   box.positioned.clear();
 
+  if (box.inside == Box::Inside::Table) {
+    layoutTable(*this, box, containerHeight);
+    if (box.isPositioned()) layoutPositioned(box, firstPending);
+    return {};
+  }
+
   float bottom = box.contentY();
   Margins below;
-  if (hasInlineContent(box)) {
+  if (box.inside == Box::Inside::Flex) {
+    bottom = layoutFlex(*this, box, containerHeight, innerHeight);
+  } else if (hasInlineContent(box)) {
     bottom = layoutLines(*this, box, innerHeight, floats, originX, originY);
   } else {
     below = layoutBlockChildren(box, innerHeight, floats, originX, originY, bottom);
@@ -335,13 +505,27 @@ BlockLayout::Margins BlockLayout::layoutContents(Box& box, float containerHeight
   if (box.isFormattingRoot() && !floats.empty()) {
     bottom = std::max(bottom, floats.bottom() - originY);
   }
-  float height = bottom + box.padding.bottom + box.borderWidth.bottom;
-  if (definite) height = *definite;
-  box.height = constrainHeight(box, height, containerHeight);
-  if (const dom::Element* e = dom::asElement(box.node); e && !box.anonymous && centersContents(*e)) {
+  box.naturalHeight = bottom + box.padding.bottom + box.borderWidth.bottom;
+  setHeight(box, containerHeight);
+  if (const dom::Element* e = dom::asElement(box.node);
+      e && !box.anonymous && box.inside == Box::Inside::Flow && centersContents(*e)) {
+    usesHeight_ = true;
     const float free = box.height - box.padding.bottom - box.borderWidth.bottom - bottom;
     // Fields show the middle of a line that is too high, but the start of other things.
     if (free > 0 || e->isHtml("input")) shiftContents(box, 0, free / 2);
+  }
+
+  if (box.freeAbove != 0 || box.contentOffset != 0) {
+    shiftContents(box, 0, box.contentOffset + box.freeAbove * std::max(0.f, box.height - box.naturalHeight));
+    usesHeight_ = true;
+  }
+  if (hasAlignedContent(box)) {
+    const float free = box.height - box.naturalHeight;
+    const Alignment a = box.style->alignContent;
+    const bool isEnd = a.kind == Alignment::Kind::End || a.kind == Alignment::Kind::FlexEnd;
+    const float share = isEnd ? 1 : a.kind == Alignment::Kind::Center ? 0.5f : 0;
+    if (free > 0 || a.safety == Alignment::Safety::Unsafe) shiftContents(box, 0, free * share);
+    usesHeight_ = true;
   }
 
   if (box.isPositioned()) layoutPositioned(box, firstPending);
@@ -384,9 +568,12 @@ BlockLayout::Margins BlockLayout::layoutBlockChildren(Box& box, float innerHeigh
     // Width and horizontal position.
     const ComputedStyle& s = *child.style;
     float slotLeft = left, slotRight = left + width;
+    const dom::Element* e = child.anonymous ? nullptr : dom::asElement(child.node);
     if (child.kind == Box::Kind::Replaced) {
       sizeReplaced(child, width, innerHeight);
-    } else if (child.anonymous || s.width.isAuto) {
+    } else if (const auto w = widthFromHeight(child, innerHeight)) {
+      child.width = constrainWidth(child, *w, width);
+    } else if (child.anonymous || child.inside == Box::Inside::Table || (s.width.isAuto && s.width.intrinsic == Intrinsic::None)) {
       // Boxes whose floats are their own do not overlap floats from outside.
       if (!child.anonymous && child.isFormattingRoot() && !floats.empty()) {
         const ContentSizes sizes = contentSizes(child);
@@ -402,14 +589,16 @@ BlockLayout::Margins BlockLayout::layoutBlockChildren(Box& box, float innerHeigh
         }
       }
       child.width = std::max(0.f, slotRight - slotLeft - child.margin.left - child.margin.right);
-      const bool isTable = !child.anonymous && s.display == Display::Table;
-      if (isTable) child.width = shrinkToFit(child, child.width, width);
-      if (!child.anonymous) child.width = constrainWidth(child, child.width, width);
+      const bool isTable = child.inside == Box::Inside::Table;
+      const auto own = child.anonymous ? std::nullopt : ownWidth(child, s.width, width);
+      if (own) {
+        child.width = *own;
+      } else if (isTable || (e && centersContents(*e))) {
+        child.width = shrinkToFit(child, child.width, width);
+      }
+      if (!child.anonymous || isTable) child.width = constrainWidth(child, child.width, width);
     } else {
-      child.width = constrainWidth(
-          child,
-          s.width.resolve(width) + (s.boxSizing == BoxSizing::BorderBox ? 0 : child.horizontalEdges()),
-          width);
+      child.width = constrainWidth(child, *ownWidth(child, s.width, width), width);
     }
     child.x = slotLeft + child.margin.left;
     if (!child.anonymous) {
@@ -454,12 +643,13 @@ void BlockLayout::layoutAtomic(Box& box, float containerWidth, float containerHe
   resolveEdges(box, containerWidth);
   if (box.kind == Box::Kind::Replaced) return sizeReplaced(box, containerWidth, containerHeight);
   const ComputedStyle& s = *box.style;
-  if (s.width.isAuto) {
+  if (const auto w = ownWidth(box, s.width, containerWidth)) {
+    box.width = *w;
+  } else if (const auto other = widthFromHeight(box, containerHeight)) {
+    box.width = *other;
+  } else {
     const float available = containerWidth - box.margin.left - box.margin.right;
     box.width = shrinkToFit(box, available, containerWidth);
-  } else {
-    box.width = s.width.resolve(containerWidth) +
-                (s.boxSizing == BoxSizing::BorderBox ? 0 : box.horizontalEdges());
   }
   box.width = constrainWidth(box, box.width, containerWidth);
   layoutAsRoot(box, containerHeight);
@@ -484,7 +674,7 @@ void BlockLayout::placeFloat(Box& box, Box& container, Floats& floats, float ori
 // ---- Positioning ----
 
 void BlockLayout::addOutOfFlow(Box& box, Box& container, float staticX, float staticY) {
-  pending_.push_back({&box, &container, staticX, staticY});
+  pending_.push_back({&box, &container, staticX, staticY, 0, 0});
 }
 
 // Lays out the waiting boxes for which this one is the containing block.
@@ -533,11 +723,17 @@ void BlockLayout::layoutPositioned(Box& container, size_t firstPending) {
       sizeReplaced(box, area.w, area.h);
     } else {
       const float available = area.w - marginsX -
-                              (left ? *left : right ? 0 : std::max(0.f, staticX - area.x)) -
+                              (left ? *left : right || item.alignX > 0 ? 0 : std::max(0.f, staticX - area.x)) -
                               right.value_or(0);
-      if (!s.width.isAuto) {
-        box.width = s.width.resolve(area.w) +
-                    (s.boxSizing == BoxSizing::BorderBox ? 0 : box.horizontalEdges());
+      box.givenHeight = -1;
+      if (s.height.isAuto && s.height.intrinsic == Intrinsic::None && top && bottom &&
+          (s.aspectRatio <= 0 || (s.width.isAuto && !(left && right)))) {
+        box.givenHeight = constrainHeight(box, area.h - *top - *bottom - marginsY, area.h);
+      }
+      if (const auto w = ownWidth(box, s.width, area.w)) {
+        box.width = *w;
+      } else if (const auto other = left && right ? std::nullopt : widthFromHeight(box, area.h)) {
+        box.width = *other;
       } else if (left && right) {
         box.width = std::max(0.f, available);
       } else {
@@ -545,9 +741,6 @@ void BlockLayout::layoutPositioned(Box& container, size_t firstPending) {
       }
       box.width = constrainWidth(box, box.width, area.w);
       layoutAsRoot(box, area.h);
-      if (s.height.isAuto && top && bottom) {
-        box.height = constrainHeight(box, area.h - *top - *bottom - marginsY, area.h);
-      }
     }
 
     const float freeX = area.w - box.width - marginsX;
@@ -561,9 +754,11 @@ void BlockLayout::layoutPositioned(Box& container, size_t firstPending) {
       return fallback;
     };
     box.x = area.x + box.margin.left +
-            position(left, right, freeX, s.margin.left.isAuto, s.margin.right.isAuto, staticX - area.x);
+            position(left, right, freeX, s.margin.left.isAuto, s.margin.right.isAuto,
+                     staticX - area.x - item.alignX * (box.width + marginsX));
     box.y = area.y + box.margin.top +
-            position(top, bottom, freeY, s.margin.top.isAuto, s.margin.bottom.isAuto, staticY - area.y);
+            position(top, bottom, freeY, s.margin.top.isAuto, s.margin.bottom.isAuto,
+                     staticY - area.y - item.alignY * (box.height + marginsY));
     container.positioned.push_back(&box);
   }
 }

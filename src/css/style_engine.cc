@@ -160,6 +160,7 @@ struct PairHash {
 void blockify(Display& d) {
   switch (d) {
     case Display::None:
+    case Display::Contents:
     case Display::Block:
     case Display::ListItem:
     case Display::FlowRoot:
@@ -712,7 +713,15 @@ struct StyleEngine::Impl {
     const bool outOfFlow =
         style.position == Position::Absolute || style.position == Position::Fixed;
     if (outOfFlow) style.floating = Float::None;
-    if (outOfFlow || style.floating != Float::None || !parent) blockify(style.display);
+    const bool isItem = parent && (isFlex(parent->display) || isGrid(parent->display) || parent->hasItems);
+    style.hasItems = isItem && style.display == Display::Contents;
+    if (outOfFlow || style.floating != Float::None || isItem || !parent) blockify(style.display);
+    if (!parent && style.display == Display::Contents) style.display = Display::Block;
+    // "auto" means something only for the items of such containers, and where it
+    // keeps content from being cut off by an aspect ratio.
+    for (Length* l : {&style.minWidth, &style.minHeight}) {
+      if (l->isAuto && l->intrinsic == Intrinsic::None && !isItem && style.aspectRatio <= 0) *l = {};
+    }
 
     // <center> and align="center" also move blocks that are not as wide as
     // their container.

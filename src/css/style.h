@@ -9,15 +9,20 @@
 
 namespace twb::css {
 
+// Sizes that depend on the content. Only where a box may have them.
+enum class Intrinsic : uint8_t { None, MinContent, MaxContent, FitContent, Stretch, Content };
+
 // A computed length in CSS pixels: auto (or none), or px + percent% of whatever
 // the property refers to. All other units have been resolved.
 struct Length {
   bool isAuto = false;
   float px = 0;
   float percent = 0;
+  Intrinsic intrinsic = Intrinsic::None;  // else isAuto is set, too
 
   static constexpr Length automatic() { return {true, 0, 0}; }
   static constexpr Length pixels(float v) { return {false, v, 0}; }
+  static constexpr Length ofContent(Intrinsic i) { return {true, 0, 0, i}; }
   float resolve(float base) const { return px + percent * base / 100; }
   bool operator==(const Length&) const = default;
 };
@@ -54,6 +59,26 @@ enum class ListStyleType : uint8_t {
 enum class ListStylePosition : uint8_t { Outside, Inside };
 enum class Direction : uint8_t { Ltr, Rtl };
 enum class Cursor : uint8_t { Auto, Default, Pointer, Text, Other };
+enum class FlexDirection : uint8_t { Row, RowReverse, Column, ColumnReverse };
+enum class FlexWrap : uint8_t { Nowrap, Wrap, WrapReverse };
+
+enum class BorderCollapse : uint8_t { Separate, Collapse };
+enum class CaptionSide : uint8_t { Top, Bottom };
+enum class EmptyCells : uint8_t { Show, Hide };
+enum class TableLayoutMode : uint8_t { Auto, Fixed };
+
+// A value of align-content, justify-items and the like.
+struct Alignment {
+  enum class Kind : uint8_t {
+    Auto, Normal, Stretch, Baseline, LastBaseline, Start, End, SelfStart, SelfEnd, FlexStart, FlexEnd, Left, Right,
+    Center, SpaceBetween, SpaceAround, SpaceEvenly
+  };
+  enum class Safety : uint8_t { Default, Safe, Unsafe };
+  Kind kind = Kind::Normal;
+  Safety safety = Safety::Default;
+  bool operator==(const Alignment&) const = default;
+};
+
 enum class BackgroundRepeat : uint8_t { Repeat, RepeatX, RepeatY, NoRepeat };
 
 struct BorderSide {
@@ -65,6 +90,7 @@ struct BorderSide {
 template <typename T>
 struct Edges {
   T top{}, right{}, bottom{}, left{};
+  bool operator==(const Edges&) const = default;
 };
 
 struct TextDecoration {
@@ -76,6 +102,9 @@ struct LineHeight {
   enum class Kind : uint8_t { Normal, Number, Pixels } kind = Kind::Normal;
   float value = 0;  // a multiple of the font size, or pixels
 };
+
+constexpr bool isFlex(Display d) { return d == Display::Flex || d == Display::InlineFlex; }
+constexpr bool isGrid(Display d) { return d == Display::Grid || d == Display::InlineGrid; }
 
 struct ComputedStyle {
   // ---- Inherited ----
@@ -101,19 +130,37 @@ struct ComputedStyle {
   ListStyleType listStyleType = ListStyleType::Disc;
   ListStylePosition listStylePosition = ListStylePosition::Outside;
   Cursor cursor = Cursor::Auto;
+  BorderCollapse borderCollapse = BorderCollapse::Separate;
+  float borderSpacingX = 0, borderSpacingY = 0;
+  CaptionSide captionSide = CaptionSide::Top;
+  EmptyCells emptyCells = EmptyCells::Show;
 
   // ---- Not inherited ----
   Display display = Display::Inline;
+  bool hasItems = false;  // Contents: the children belong to a flex or grid container
   Position position = Position::Static;
   Float floating = Float::None;
   Clear clear = Clear::None;
+  TableLayoutMode tableLayout = TableLayoutMode::Auto;
   BoxSizing boxSizing = BoxSizing::ContentBox;
   Appearance appearance = Appearance::Auto;  // None: form controls draw no marks
   Overflow overflowX = Overflow::Visible;
   Overflow overflowY = Overflow::Visible;
   Length width = Length::automatic(), height = Length::automatic();
-  Length minWidth, minHeight;                                          // auto becomes 0
+  // Auto only where it means something else than 0.
+  Length minWidth = Length::automatic(), minHeight = Length::automatic();
   Length maxWidth = Length::automatic(), maxHeight = Length::automatic();  // auto: none
+  float aspectRatio = 0;          // width / height; 0: none
+  float aspectTerms[2] = {0, 0};  // as they were written
+  bool aspectRatioAuto = true;    // that of an image itself comes first
+  FlexDirection flexDirection = FlexDirection::Row;
+  FlexWrap flexWrap = FlexWrap::Nowrap;
+  float flexGrow = 0, flexShrink = 1;
+  Length flexBasis = Length::automatic();
+  int order = 0;
+  Alignment alignContent, justifyContent, alignItems, justifyItems;
+  Alignment alignSelf{Alignment::Kind::Auto}, justifySelf{Alignment::Kind::Auto};
+  Length rowGap = Length::automatic(), columnGap = Length::automatic();  // auto: normal
   Edges<Length> margin, padding;
   Edges<Length> inset{Length::automatic(), Length::automatic(), Length::automatic(),
                       Length::automatic()};

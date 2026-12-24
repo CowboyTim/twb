@@ -153,9 +153,10 @@ class Floats {
   float lastTop_ = 0;  // a float never starts above an earlier one
 };
 
-struct ContentSizes {
-  float min = 0, max = 0;  // of the border box
-};
+constexpr float kIndefinite = -1;  // for heights, and for widths of containers
+
+// Of the first line in there, relative to the border box.
+std::optional<float> firstBaseline(const Box& box);
 
 class BlockLayout {
  public:
@@ -175,12 +176,17 @@ class BlockLayout {
   void placeFloat(Box& box, Box& container, Floats& floats, float originX, float originY,
                   float y);
   void addOutOfFlow(Box& box, Box& container, float staticX, float staticY);
+  // How wide the box may usefully be. Percentages refer to a width that is not
+  // known here, so they do not count. Leaves the edges as if they were zero.
   ContentSizes contentSizes(Box& box);
 
   const css::Viewport& viewport() const { return viewport_; }
   FontProvider& fonts() { return fonts_; }
 
  private:
+  friend class FlexLayout;
+  friend class TableLayout;
+
   // Adjoining margins: the largest positive and the most negative one count.
   struct Margins {
     float positive = 0, negative = 0;
@@ -198,14 +204,32 @@ class BlockLayout {
     Box* box;
     Box* container;  // the block it would have been in
     float x, y;      // where, relative to that block
+    // Which point of the box goes there: 0 is its start, 1 its end.
+    float alignX = 0, alignY = 0;
   };
 
   void resolveEdges(Box& box, float containerWidth);
-  float constrainWidth(const Box& box, float borderBoxWidth, float containerWidth) const;
-  std::optional<float> definiteHeight(const Box& box, float containerHeight) const;
-  float constrainHeight(const Box& box, float borderBoxHeight, float containerHeight) const;
+  // The width that a box has by itself: nothing for auto.
+  std::optional<float> ownWidth(Box& box, const css::Length& width, float containerWidth);
+  // What follows from the height, if that is known and there is an aspect ratio.
+  std::optional<float> widthFromHeight(Box& box, float containerHeight);
+  float intrinsicWidth(Box& box, css::Intrinsic kind, float containerWidth);
+  float constrainWidth(Box& box, float borderBoxWidth, float containerWidth);
+  std::optional<float> definiteHeight(const Box& box, float containerHeight);
+  float constrainHeight(const Box& box, float borderBoxHeight, float containerHeight);
+  void setHeight(Box& box, float containerHeight);
+  // Whether the length is known. Remembers when that depends on the container.
+  bool isUsable(const css::Length& l, float containerHeight);
+  // Without the limits of the box itself.
+  ContentSizes innerContentSizes(Box& box);
   float shrinkToFit(Box& box, float available, float containerWidth);
-  void sizeReplaced(Box& box, float containerWidth, float containerHeight);
+  // With what is given of the border box, the rest follows from the proportions.
+  // Its own limits do not count in a direction in which the container applies them.
+  struct Limits {
+    bool width = true, height = true;
+  };
+  void sizeReplaced(Box& box, float containerWidth, float containerHeight, std::optional<float> width = {},
+                    std::optional<float> height = {}, Limits limits = {true, true});
 
   // Lays out what is inside a box whose width and edges are set, and sets its
   // height. (originX, originY) is the box's border box within the context of
@@ -215,6 +239,10 @@ class BlockLayout {
   Margins layoutBlockChildren(Box& box, float innerHeight, Floats& floats, float originX,
                               float originY, float& contentBottom);
   void layoutAsRoot(Box& box, float containerHeight);
+  // Finds out how high the box gets, and where its baseline is then. What is
+  // inside still has to be laid out.
+  std::optional<float> measure(Box& box, float containerHeight);
+  static bool isSame(const Box& box, const Box::LaidOut& l, float containerHeight);
   void layoutPositioned(Box& container, size_t firstPending);
 
   Margins marginsAtTop(const Box& box, float containerWidth) const;
@@ -226,6 +254,7 @@ class BlockLayout {
   FontProvider& fonts_;
   ImageProvider& images_;
   std::vector<OutOfFlow> pending_;
+  bool usesHeight_ = false;  // whether what is laid out depends on the height around it
 };
 
 // Breaks the inline content of `block` into lines, starting at its content
@@ -234,5 +263,14 @@ float layoutLines(BlockLayout& layout, Box& block, float innerHeight, Floats& fl
                   float originY);
 ContentSizes inlineContentSizes(BlockLayout& layout, Box& block);
 bool hasInlineContent(const Box& block);  // anything that creates a line
+
+// The same for flex containers.
+float layoutFlex(BlockLayout& layout, Box& box, float containerHeight, float innerHeight);
+ContentSizes flexContentSizes(BlockLayout& layout, Box& box);  // without the edges
+
+// And for tables. Here the height includes the captions and everything else.
+void layoutTable(BlockLayout& layout, Box& box, float containerHeight);
+ContentSizes tableContentSizes(BlockLayout& layout, Box& box);
+void prepareTable(Box& box);  // finds the cells, and the borders that they share
 
 }  // namespace twb::layout

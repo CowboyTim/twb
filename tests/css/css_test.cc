@@ -531,7 +531,7 @@ TEST(lengths) {
   for (const std::string_view bad :
        {"5", "-1px", "5foo", "calc(1px+2px)", "calc(1 + 1px)", "calc(1px * 1px)", "calc(1 / 1px)",
         "calc()", "calc(5)", "calc(1px 2px)", "min()", "clamp(1px,2px)", "5px 5px", "calc(1deg)",
-        "auto auto", "calc(1px + )", "min(1px,2)", "fit-content"}) {
+        "auto auto", "calc(1px + )", "min(1px,2)", "fit-contents"}) {
     const auto s = styled("width:3px;width:" + std::string(bad));
     if (s.width.px != 3) twb::test::fail(__FILE__, __LINE__) << bad << " is " << s.width.px << '\n';
   }
@@ -867,10 +867,31 @@ TEST(supports) {
   }
   for (const std::string_view c :
        {"(foo:bar)", "(color:bogus)", "not (color:red)", "(color:red) and (foo:bar)", "",
-        "color:red", "(display:flex)", "(color:red) or (color:red) and (color:red)",
+        "color:red", "(display:grid)", "(color:red) or (color:red) and (color:red)",
         "selector(:bogus)", "(color)", "font-tech(color-COLRv1)"}) {
     if (is(c)) twb::test::fail(__FILE__, __LINE__) << c << '\n';
   }
+}
+
+// ---- Flexible boxes ----
+
+TEST(flex_properties) {
+  auto s = styled("flex:1");
+  EXPECT(s.flexGrow == 1 && s.flexShrink == 1 && s.flexBasis == (Length{false, 0, 0}));
+  s = styled("flex:2 3px");
+  EXPECT(s.flexGrow == 2 && s.flexShrink == 1 && s.flexBasis.px == 3);
+  s = styled("flex:none");
+  EXPECT(s.flexGrow == 0 && s.flexShrink == 0 && s.flexBasis.isAuto);
+  s = styled("flex-flow:wrap column-reverse;gap:1px 2%;order:-3");
+  EXPECT(s.flexWrap == FlexWrap::Wrap && s.flexDirection == FlexDirection::ColumnReverse && s.order == -3);
+  EXPECT(s.rowGap.px == 1 && s.columnGap.percent == 2);
+  s = styled("place-items:center end;justify-content:safe center;align-content:left;align-self:last baseline");
+  EXPECT(s.alignItems.kind == Alignment::Kind::Center && s.justifyItems.kind == Alignment::Kind::End);
+  EXPECT(s.justifyContent.safety == Alignment::Safety::Safe && s.alignContent.kind == Alignment::Kind::Normal);
+  EXPECT(s.alignSelf.kind == Alignment::Kind::LastBaseline);
+  s = styled("aspect-ratio:16/9;width:fit-content;min-width:auto;max-height:max-content");
+  EXPECT(std::abs(s.aspectRatio - 16.f / 9) < 1e-5f && !s.aspectRatioAuto);
+  EXPECT(s.width.intrinsic == Intrinsic::FitContent && s.maxHeight.intrinsic == Intrinsic::MaxContent);
 }
 
 // ---- Built-in styles ----

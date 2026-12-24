@@ -343,6 +343,118 @@ TEST(survives_deep_nesting_and_odd_sizes) {
   huge.paint();
 }
 
+// ---- Flexible boxes ----
+
+TEST(flex_items_grow_and_shrink) {
+  const Page p("#f{display:flex;width:400px}#a{flex:1}#b{flex:3}#c{width:80px}"
+               "#g{display:flex;width:100px}#d{width:150px;min-width:0}#e{flex:0 0 40px}"
+               "#h{display:flex;width:300px;gap:10px 30px}#h>*{flex:1 1 0;padding:0 5px}",
+               "<div id=f><div id=a>x</div><div id=b></div><div id=c></div></div>"
+               "<div id=g><div id=d>x</div><div id=e></div></div><div id=h><i id=i></i><i id=j></i></div>");
+  EXPECT_RECT(p.at("a"), 0, 0, 80, 20);
+  EXPECT_RECT(p.at("b"), 80, 0, 240, 20);  // as high as the line
+  EXPECT_RECT(p.at("c"), 320, 0, 80, 20);
+  EXPECT_RECT(p.at("d"), 0, 20, 60, 20);
+  EXPECT_RECT(p.at("e"), 60, 20, 40, 20);
+  EXPECT_RECT(p.at("i"), 0, 40, 135, 0);
+  EXPECT_RECT(p.at("j"), 165, 40, 135, 0);
+}
+
+TEST(flex_items_do_not_get_smaller_than_their_contents) {
+  const Page p("div{display:flex}#f{width:50px}#c{overflow:hidden}",
+               "<div id=f><p id=a>unbreakable</p></div><div style=width:50px><p id=c>unbreakable</p></div>");
+  EXPECT(std::abs(p.at("a").w - Page::textWidth("unbreakable")) < 0.1f);
+  EXPECT(p.at("c").w == 50);
+}
+
+TEST(flex_alignment) {
+  const Page p("#f{display:flex;width:300px;height:100px;align-items:center;justify-content:space-between}"
+               "#f>*{width:40px;height:20px}#b{align-self:flex-end}#g{display:flex;width:200px}#d{margin-left:auto}"
+               "#g>*{width:20px;height:10px}#h{display:flex;flex-direction:row-reverse;width:100px}#h>*{width:20px;height:5px}",
+               "<div id=f><p id=a></p><p id=b></p><p id=c></p></div><div id=g><p></p><p id=d></p></div>"
+               "<div id=h><p id=e></p><p id=i style=order:-1></p></div>");
+  EXPECT_RECT(p.at("a"), 0, 40, 40, 20);
+  EXPECT_RECT(p.at("b"), 130, 80, 40, 20);
+  EXPECT_RECT(p.at("c"), 260, 40, 40, 20);
+  EXPECT_RECT(p.at("d"), 180, 100, 20, 10);
+  EXPECT_RECT(p.at("i"), 80, 110, 20, 5);
+  EXPECT_RECT(p.at("e"), 60, 110, 20, 5);
+}
+
+TEST(flex_columns_fill_the_height) {
+  const Page p("body{display:flex;flex-direction:column;min-height:100vh}#m{flex:1}#n{height:50%}#w{width:30px;align-self:center}",
+               "<div id=a>x</div><div id=m><div id=n></div></div><div id=w>y</div>");
+  EXPECT_RECT(p.at("a"), 0, 0, 600, 20);
+  EXPECT_RECT(p.at("m"), 0, 20, 600, 360);
+  EXPECT_RECT(p.at("n"), 0, 20, 600, 180);
+  EXPECT_RECT(p.at("w"), 285, 380, 30, 20);
+}
+
+TEST(flex_lines_wrap) {
+  const Page p("#f{display:flex;flex-wrap:wrap;width:100px;height:100px;gap:10px 0}#f>*{width:40px;height:20px}"
+               "#s{height:auto!important}#r{display:flex;flex-wrap:wrap-reverse;width:50px;align-content:flex-start}#r>*{width:50px;height:10px}",
+               "<div id=f><p id=a></p><p id=b></p><p id=c></p><p id=s></p></div><div id=r><p id=d></p><p id=e></p></div>");
+  EXPECT_RECT(p.at("b"), 40, 0, 40, 20);
+  EXPECT_RECT(p.at("c"), 0, 55, 40, 20);
+  EXPECT_RECT(p.at("s"), 40, 55, 40, 45);
+  EXPECT_RECT(p.at("d"), 0, 110, 50, 10);
+  EXPECT_RECT(p.at("e"), 0, 100, 50, 10);
+}
+
+TEST(text_and_contents_become_flex_items) {
+  const Page p("#f{display:flex;gap:10px}#c{display:contents}span{float:right}",
+               "<div id=f>ab <span id=s>cd</span> <div id=c><b id=x style='width:9px'></b>\n<b id=y style='width:9px'></b></div></div>");
+  const float a = Page::textWidth("ab"), s = Page::textWidth("cd");
+  EXPECT_RECT(p.at("s"), a + 10, 0, s, 20);
+  EXPECT_RECT(p.at("x"), a + s + 20, 0, 9, 20);
+  EXPECT_RECT(p.at("y"), a + s + 39, 0, 9, 20);
+}
+
+TEST(positioned_children_of_flex_containers) {
+  const Page p("#f{display:flex;position:relative;width:200px;height:100px;justify-content:center;align-items:center}"
+               "#a{position:absolute;width:40px;height:20px}#b{position:absolute;right:0;width:10px;height:10px}",
+               "<div id=f><div id=a></div><div id=b></div></div>");
+  EXPECT_RECT(p.at("a"), 80, 40, 40, 20);
+  EXPECT_RECT(p.at("b"), 190, 45, 10, 10);
+}
+
+TEST(images_as_flex_items) {
+  const Page p("#f{display:flex;width:300px}#f img{align-self:flex-start;min-width:0}#g{display:flex;height:50px}img{max-width:100%}",
+               "<div id=f><img id=a src=400x200.png><p id=t style='flex:0 0 100px'></p></div><div id=g><img id=b src=20x10.png></div>");
+  EXPECT_RECT(p.at("a"), 0, 0, 200, 100);
+  EXPECT_RECT(p.at("b"), 0, 100, 100, 50);
+}
+
+TEST(flex_baselines_match) {
+  const Page p("#f{display:flex;align-items:baseline}#a{padding-top:13px}#i{display:inline-flex}",
+               "<div id=f><p id=a>x</p><p id=b>x</p></div>y<div id=i><p id=c>x</p><p>y<br>z</p></div>");
+  EXPECT(p.at("b").y == 13);
+  EXPECT_RECT(p.at("c"), Page::textWidth("y"), 33, Page::textWidth("x"), 40);
+}
+
+TEST(nested_flex_containers_are_fast) {
+  // Without keeping what was measured, every level would double the work.
+  std::string body;
+  for (int i = 0; i < 60; ++i) body += i % 2 ? "<div class=r>" : "<div class=c>";
+  const Page p(".r{display:flex}.c{display:flex;flex-direction:column}#x{width:10px;height:10px}", body + "<p id=x></p>");
+  EXPECT_RECT(p.at("x"), 0, 0, 10, 10);
+}
+
+TEST(sizes_from_contents_and_proportions) {
+  const Page p("#a{width:max-content}#b{width:min-content}#c{width:fit-content;max-width:100px}#d{aspect-ratio:2/1;width:100px}"
+               "#e{height:30px;aspect-ratio:3}#f{min-width:max-content;width:1px}#g{aspect-ratio:10/1;width:20px}"
+               "#h{align-content:center;height:60px}",
+               "<p id=a>ab cd</p><p id=b>ab cd</p><p id=c>ab</p><p id=d></p><p id=e></p><p id=f>ab cd</p><p id=g>x</p><p id=h><b id=i>x</b></p>");
+  EXPECT(std::abs(p.at("a").w - Page::textWidth("ab cd")) < 0.1f);
+  EXPECT(p.at("b").w < Page::textWidth("ab cd") && p.at("b").h == 40);
+  EXPECT(std::abs(p.at("c").w - Page::textWidth("ab")) < 0.1f);
+  EXPECT(p.at("d").h == 50);
+  EXPECT(p.at("e").w == 90);
+  EXPECT(std::abs(p.at("f").w - Page::textWidth("ab cd")) < 0.1f);
+  EXPECT(p.at("g").h == 20);  // rather than cut off the text
+  EXPECT(p.at("i").y > p.at("h").y + 19);
+}
+
 // ---- Form controls ----
 
 // The place of the cursor leads back to the same offset, for all of them.
@@ -414,4 +526,151 @@ TEST(appearance_none_removes_the_mark) {
   p.element("a").setAttribute(Atom("style"), "display:none");
   p.layOutAgain();
   EXPECT(p.paint().size() < both);
+}
+
+// ---- Tables ----
+
+TEST(cells_fill_a_table_of_a_given_width) {
+  Page p("table{border-collapse:collapse}td{padding:0}",
+         "<table id=t style='width:400px'><tr><td id=a>x</td><td id=b style='width:50px;min-width:150px'>y</td></table>");
+  EXPECT_EQ(p.at("t").w, 400.f);
+  EXPECT_EQ(p.at("a").w, 250.f);
+  EXPECT_EQ(p.at("b").w, 150.f);
+}
+
+constexpr const char* kPlainTables = "table{border-spacing:0}td,th{padding:0;vertical-align:top}";
+
+TEST(columns_share_what_is_left) {
+  Page p(kPlainTables,
+         "<table style='width:400px'><tr><td id=a style='width:25%'><td id=b style='width:50px'><td id=c>x<td id=d>x</table>");
+  EXPECT_EQ(p.at("a").w, 100.f);
+  EXPECT_EQ(p.at("b").w, 50.f);
+  EXPECT_EQ(p.at("c").w, 125.f);
+  EXPECT_EQ(p.at("d").x, 275.f);
+}
+
+TEST(tables_are_as_wide_as_their_contents) {
+  Page p(std::string(kPlainTables) + "table{border-spacing:10px}div{width:30px;height:10px}",
+         "<table id=t><tr><td><div></div><td id=b><div></div></table>"
+         "<div id=n style='width:20px'><table id=u><tr><td><div style='width:200px'></div></table></div>");
+  EXPECT_EQ(p.at("t").w, 90.f);
+  EXPECT_EQ(p.at("t").h, 30.f);
+  EXPECT_EQ(p.at("b").x, 50.f);
+  EXPECT_EQ(p.at("u").w, 220.f);  // never smaller than that
+}
+
+TEST(cells_span_rows_and_columns) {
+  Page p(kPlainTables,
+         "<table><tr><td id=a rowspan=2 style='width:20px;height:100px'><td id=b colspan=2 style='width:90px;height:20px'>"
+         "<tr><td id=c style='width:30px'><td id=d></table>");
+  EXPECT_EQ(p.at("a").h, 100.f);
+  EXPECT_EQ(p.at("b").w, 90.f);
+  EXPECT_EQ(p.at("b").h, 20.f);
+  EXPECT_EQ(p.at("c").w, 30.f);
+  EXPECT_EQ(p.at("d").x, 50.f);
+  EXPECT_EQ(p.at("d").w, 60.f);
+  EXPECT_EQ(p.at("d").h, 80.f);
+}
+
+TEST(huge_spans_take_no_room) {
+  Page p(std::string(kPlainTables) + "table{border-spacing:2px}",
+         "<table id=t><tr><td colspan=1000 rowspan=0 style='width:50px;height:50px'></table>");
+  EXPECT_EQ(p.at("t").w, 54.f);
+  EXPECT_EQ(p.at("t").h, 54.f);
+}
+
+TEST(fixed_tables_only_look_at_the_first_row) {
+  Page p(std::string(kPlainTables) + "table{table-layout:fixed;width:300px}",
+         "<table id=t><tr><td id=a style='width:60px'><td id=b><tr><td><div style='width:500px'></div><td></table>");
+  EXPECT_EQ(p.at("t").w, 300.f);
+  EXPECT_EQ(p.at("a").w, 60.f);
+  EXPECT_EQ(p.at("b").w, 240.f);
+}
+
+TEST(rows_share_the_height_of_the_table) {
+  Page p(kPlainTables,
+         "<table id=t style='height:200px'><tr id=a style='height:50px'><td><tr id=b><td>x<tr id=c><td>x</table>");
+  EXPECT_EQ(p.at("t").h, 200.f);
+  EXPECT_EQ(p.at("a").h, 50.f);
+  EXPECT_EQ(p.at("b").h, 75.f);
+  EXPECT_EQ(p.at("c").y, 125.f);
+}
+
+TEST(cells_align_their_contents) {
+  Page p(kPlainTables,
+         "<table><tr><td style='height:100px'><td style='vertical-align:middle'><p id=m>x</p>"
+         "<td style='vertical-align:bottom'><p id=b>x</p><td style='vertical-align:baseline;padding-top:7px'><p id=c>x</p>"
+         "<td style='vertical-align:baseline'><p id=d>x</p></table>");
+  EXPECT_EQ(p.at("m").y, 40.f);
+  EXPECT_EQ(p.at("b").y, 80.f);
+  EXPECT_EQ(p.at("c").y, 7.f);
+  EXPECT_EQ(p.at("d").y, 7.f);
+}
+
+TEST(percentages_fill_a_cell) {
+  Page p(kPlainTables, "<table><tr><td style='height:100px'><td><div id=a style='height:100%'>x</div></table>");
+  EXPECT_EQ(p.at("a").h, 100.f);
+}
+
+TEST(captions_are_around_the_table) {
+  Page p(std::string(kPlainTables) + "caption{height:30px}",
+         "<table id=t><caption id=a></caption><caption id=b style='caption-side:bottom'></caption>"
+         "<tr><td id=c style='width:80px;height:50px'></table><p id=p>x");
+  EXPECT_EQ(p.at("a").y, 0.f);
+  EXPECT_EQ(p.at("a").w, 80.f);
+  EXPECT_EQ(p.at("c").y, 30.f);
+  EXPECT_EQ(p.at("b").y, 80.f);
+  EXPECT_EQ(p.at("p").y, 110.f);
+}
+
+TEST(headers_and_footers_go_to_their_places) {
+  Page p(std::string(kPlainTables) + "td{height:20px}",
+         "<table><tfoot><tr id=f><td>x</tfoot><tbody><tr id=b><td>x</tbody><thead><tr id=h><td>x</thead></table>");
+  EXPECT_EQ(p.at("h").y, 0.f);
+  EXPECT_EQ(p.at("b").y, 20.f);
+  EXPECT_EQ(p.at("f").y, 40.f);
+}
+
+TEST(cells_share_their_borders) {
+  Page p(std::string(kPlainTables) + "table{border-collapse:collapse}td{border:4px solid red;width:50px;height:20px}",
+         "<table id=t><tr><td id=a><td id=b style='border-left:10px solid blue'><tr><td><td id=d></table>");
+  // Every cell has half of the borders around it, and the table the other half of the outer ones.
+  EXPECT_EQ(p.at("t").w, 50 * 2 + 4 + 10 + 4.f);
+  EXPECT_EQ(p.at("a").h, 24.f);
+  EXPECT_EQ(p.at("b").x, p.at("a").right());
+  EXPECT_EQ(p.at("d").y, 24.f + 2);
+}
+
+TEST(parts_of_tables_get_the_rest_of_one) {
+  Page p(".r{display:table-row}.c{display:table-cell;width:40px}",
+         "<div class=c id=a>x</div><div class=c id=b>x</div><p id=p>x</p>"
+         "<div style='display:table'><div class=r><div id=c>x</div></div> <div id=d class=c>x</div></div>");
+  EXPECT_EQ(p.at("b").x, 40.f);
+  EXPECT_EQ(p.at("b").y, 0.f);
+  EXPECT_EQ(p.at("p").y, 20.f);
+  EXPECT_EQ(p.at("c").y, 40.f);
+  EXPECT_EQ(p.at("d").y, 60.f);
+}
+
+TEST(tables_from_right_to_left) {
+  Page p(kPlainTables, "<table dir=rtl style='width:100px;margin:0'><tr><td id=a style='width:30px'><td id=b>x</table>");
+  EXPECT_EQ(p.at("a").w, 30.f);
+  EXPECT_EQ(p.at("a").x, p.at("b").right());
+}
+
+TEST(collapsed_rows_and_columns_leave_no_room) {
+  Page p(std::string(kPlainTables) + "td{width:50px;height:20px}",
+         "<table id=t><col><col style='visibility:collapse'><col><tr><td><td><td id=c><tr style='visibility:collapse'>"
+         "<td><td><td><tr><td id=d><td><td></table>");
+  EXPECT_EQ(p.at("t").w, 100.f);
+  EXPECT_EQ(p.at("t").h, 40.f);
+  EXPECT_EQ(p.at("c").x, 50.f);
+  EXPECT_EQ(p.at("d").y, 20.f);
+}
+
+TEST(nested_tables_do_not_explode) {
+  std::string html;
+  for (int i = 0; i < 40; ++i) html += "<table style='width:100%'><tr><td>";
+  Page p("", html + "<p id=a>x");
+  EXPECT(p.at("a").w > 0);
 }

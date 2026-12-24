@@ -42,7 +42,7 @@ Tag tagOf(const Atom& name) {
 }
 
 enum class Attr : uint8_t {
-  Align, Background, BgColor, Border, BorderColor, Clear, Color, Cols, Dir, Face, FrameBorder,
+  Align, Background, BgColor, CellSpacing, Rules, Border, BorderColor, Clear, Color, Cols, Dir, Face, FrameBorder,
   Height, Hidden, HSpace, LeftMargin, NoShade, NoWrap, Rows, Size, Text, TopMargin, Type, VAlign,
   VSpace, Width, Wrap,
 };
@@ -51,6 +51,7 @@ std::optional<Attr> attrOf(const Atom& name) {
       {Atom("align"), Attr::Align},           {Atom("background"), Attr::Background},
       {Atom("bgcolor"), Attr::BgColor},       {Atom("border"), Attr::Border},
       {Atom("bordercolor"), Attr::BorderColor}, {Atom("clear"), Attr::Clear},
+      {Atom("cellspacing"), Attr::CellSpacing}, {Atom("rules"), Attr::Rules},
       {Atom("color"), Attr::Color},           {Atom("cols"), Attr::Cols},
       {Atom("dir"), Attr::Dir},               {Atom("face"), Attr::Face},
       {Atom("frameborder"), Attr::FrameBorder}, {Atom("height"), Attr::Height},
@@ -108,6 +109,7 @@ class Hints {
     tag_ = tagOf(e_.name());
     // What applies without an attribute of the element's own.
     if (tag_ == Tag::Cell) fromTable();
+    if (tag_ == Tag::Image || tag_ == Tag::Video) proportions();
     if (tag_ == Tag::Input) inputSize();
     if (tag_ == Tag::Bdi && !e_.hasAttribute("dir")) {
       add(Prop::Direction, Value::ofKeyword(directionality(e_)));
@@ -168,6 +170,20 @@ class Hints {
       const auto parsed = color ? parseLegacyColor(*color) : std::nullopt;
       addToAll(Prop::BorderColor, Value::ofColor(parsed.value_or(gfx::Color::rgb(0x808080))));
     }
+  }
+
+  // So that an image already takes the right place before it is loaded.
+  void proportions() {
+    const std::string* width = e_.attribute("width");
+    const std::string* height = e_.attribute("height");
+    const auto w = width ? parseDimension(*width) : std::nullopt, h = height ? parseDimension(*height) : std::nullopt;
+    if (!w || !h || w->unit != Unit::Px || h->unit != Unit::Px) return;
+    auto data = std::make_shared<ValueData>();
+    data->numbers = {w->number, h->number};
+    Value v = Value::ofKeyword(uint8_t{1});  // auto, too
+    v.kind = Value::Kind::Data;
+    v.data = std::move(data);
+    add(Prop::AspectRatio, std::move(v));
   }
 
   void inputSize() {
@@ -315,6 +331,14 @@ class Hints {
           addToAll(Prop::BorderWidth, Value::numeric(*width, Unit::Px));
           addToAll(Prop::BorderStyle, Value::ofKeyword(BorderStyle::Solid));
         }
+        return;
+      case Attr::CellSpacing:
+        if (const auto d = parseDimension(value); d && tag_ == Tag::Table && d->unit == Unit::Px) {
+          addToAll(Prop::BorderSpacing, *d);
+        }
+        return;
+      case Attr::Rules:
+        if (tag_ == Tag::Table && !value.empty()) add(Prop::BorderCollapse, Value::ofKeyword(BorderCollapse::Collapse));
         return;
       case Attr::BorderColor:
         if (tag_ == Tag::Table) {

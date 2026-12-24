@@ -177,6 +177,7 @@ class PagePainter {
       paintDecorations(child);
       clipped(child.clip(), [&] { paintBlocks(child); });
     });
+    if (box.box->table && !box.box->table->edges.empty()) paintEdges(box);
   }
 
   void paintFloats(const Placed& box) {
@@ -374,8 +375,55 @@ class PagePainter {
   void paintDecorations(const Placed& box) {
     const Box& b = *box.box;
     if (b.anonymous || b.style->visibility != Visibility::Visible || !isVisible(box.rect())) return;
-    if (&b != canvasBox_) paintBackground(b, box.rect());
-    paintBorders(b, box.rect(), true, true);
+    if (b.inside == Box::Inside::TableRow || b.inside == Box::Inside::TableGroup || b.inside == Box::Inside::TableColumns) {
+      return paintBehindCells(box);
+    }
+    Rect r = box.rect();
+    r.y += b.captionAbove;
+    r.h -= b.captionAbove + b.captionBelow;
+    if (b.style->emptyCells == EmptyCells::Hide && b.style->display == Display::TableCell && !b.sharedBorder &&
+        b.lines.empty() && b.blocks.empty() && b.floats.empty()) {
+      return;
+    }
+    if (&b != canvasBox_) paintBackground(b, r);
+    if (!b.sharedBorder) paintBorders(b, r, true, true);
+  }
+
+  // Rows and their groups only show where there are cells.
+  void paintBehindCells(const Placed& box) {
+    const Box& b = *box.box;
+    if (b.style->backgroundColor.a == 0 && b.style->backgroundImage.empty()) return;
+    if (!b.hasGaps) return paintBackground(b, box.rect());
+    for (const Box* inner : b.blocks) {
+      const Placed child = box.child(*inner);
+      if (inner->inside == Box::Inside::TableRow) {
+        for (const Box* cell : inner->blocks) {
+          clipped(child.child(*cell).rect(), [&] { paintBackground(b, box.rect()); });
+        }
+      } else {
+        // Cells may reach below their row.
+        const Rect r = child.rect();
+        Rect all = box.rect();
+        all.h = std::max(all.h, r.bottom() - all.y);
+        clipped(r, [&] { paintBackground(b, all); });
+      }
+    }
+  }
+
+  // The borders between the cells of a table.
+  void paintEdges(const Placed& box) {
+    if (box.box->style->visibility != Visibility::Visible) return;
+    for (const TableGrid::Edge& e : box.box->table->edges) {
+      Rect r = e.rect.translated(box.x, box.y);
+      if (!isVisible(r)) continue;
+      Rect d = device(r);
+      (e.isHorizontal ? d.h : d.w) = deviceThickness(e.side.width);
+      BorderSide side = e.side;
+      // These look the same from both sides.
+      if (side.style == BorderStyle::Inset) side.style = BorderStyle::Ridge;
+      if (side.style == BorderStyle::Outset) side.style = BorderStyle::Groove;
+      paintSide(side, d, e.isHorizontal, true);
+    }
   }
 
   void paintBackground(const Box& box, const Rect& r) {

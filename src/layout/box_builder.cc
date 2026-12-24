@@ -12,7 +12,8 @@ using namespace css;
 
 bool Box::isInlineLevel() const {
   if (kind != Kind::Block && kind != Kind::Replaced) return true;
-  if (anonymous || isOutOfFlow()) return false;
+  if (isItem || isOutOfFlow()) return false;
+  if (anonymous) return style->display == Display::InlineTable;
   switch (style->display) {
     case Display::Inline:
     case Display::InlineBlock:
@@ -28,10 +29,11 @@ bool Box::isInlineLevel() const {
 bool isImage(const dom::Element& e) { return e.isHtml("img") || dom::isInput(e, dom::InputType::Image); }
 
 bool Box::isFormattingRoot() const {
-  if (!parent) return true;
+  if (!parent || isItem || inside != Inside::Flow) return true;
   if (anonymous) return false;
   if (isFloating() || isOutOfFlow() || isInlineLevel()) return true;
   if (style->overflowX != Overflow::Visible && style->overflowX != Overflow::Clip) return true;
+  if (style->alignContent.kind != Alignment::Kind::Normal) return true;
   switch (style->display) {
     case Display::FlowRoot:
     case Display::Flex:
@@ -113,12 +115,15 @@ class Builder {
     auto box = std::make_unique<Box>();
     box->node = &element;
     box->style = style;
+    box->inside = insideOf(*style);
     fill(*box, element, 0);
-    wrapInlines(*box);
+    arrange(*box);
     return box;
   }
 
  private:
+  using Style = std::shared_ptr<const ComputedStyle>;
+
   static std::unique_ptr<Box> make(Box::Kind kind, const dom::Node* node,
                                    std::shared_ptr<const ComputedStyle> style) {
     auto b = std::make_unique<Box>();
@@ -130,6 +135,7 @@ class Builder {
 
   static Box& add(Box& parent, std::unique_ptr<Box> child) {
     child->parent = &parent;
+    child->isItem = parent.inside != Box::Inside::Flow && !child->isOutOfFlow();
     // Decorations reach everything inside except boxes that stand on their own.
     if (!child->isFloating() && !child->isOutOfFlow() &&
         !(child->kind == Box::Kind::Block && child->isInlineLevel())) {
@@ -145,46 +151,84 @@ class Builder {
     if (d.underline || d.overline || d.lineThrough) box.decorations.push_back(d);
   }
 
-  static void addText(Box& parent, const dom::Node& node, std::string text) {
+  static void addText(Box& parent, const dom::Node& node, std::string text, const Style& style) {
     if (text.empty()) return;
-    auto box = make(Box::Kind::Text, &node, parent.style);
+    auto box = make(Box::Kind::Text, &node, style);
     box->text = std::move(text);
     add(parent, std::move(box));
   }
 
-  void addPseudo(Box& parent, const dom::Element& e, PseudoElement which) {
-    auto style = styles_.styleForPseudo(e, which, *parent.style);
+  static void addText(Box& parent, const dom::Node& node, std::string text) {
+    addText(parent, node, std::move(text), parent.style);
+  }
+
+  // Whether an element with this style becomes part of a line rather than a box
+  // of its own. Items of containers never do.
+  static bool isInlineBox(const Box& parent, const ComputedStyle& style) {
+    const bool outOfFlow = style.position == Position::Absolute || style.position == Position::Fixed;
+    return style.display == Display::Inline && !outOfFlow &&
+           (style.floating == Float::None && parent.inside == Box::Inside::Flow);
+  }
+
+  static Box::Inside insideOf(const ComputedStyle& style) {
+    switch (style.display) {
+      case Display::Flex:
+      case Display::InlineFlex: return Box::Inside::Flex;
+      case Display::Table:
+      case Display::InlineTable: return Box::Inside::Table;
+      case Display::TableRowGroup:
+      case Display::TableHeaderGroup:
+      case Display::TableFooterGroup: return Box::Inside::TableGroup;
+      case Display::TableRow: return Box::Inside::TableRow;
+      case Display::TableColumnGroup:
+      case Display::TableColumn: return Box::Inside::TableColumns;
+      default: return Box::Inside::Flow;
+    }
+  }
+
+  // `around` is the style that is inherited.
+  void addPseudo(Box& parent, const dom::Element& e, PseudoElement which, const Style& around) {
+    auto style = styles_.styleForPseudo(e, which, *around);
     if (!style || style->display == Display::None) return;
     std::string content = style->content;
-    const bool isInline = style->display == Display::Inline &&
-                          style->floating == Float::None &&
-                          style->position != Position::Absolute && style->position != Position::Fixed;
+    if (style->display == Display::Contents) {
+      addText(parent, e, std::move(content), std::make_shared<ComputedStyle>(std::move(*style)));
+      return;
+    }
+    const bool isInline = isInlineBox(parent, *style);
     auto box = make(isInline ? Box::Kind::Inline : Box::Kind::Block, &e,
                     std::make_shared<ComputedStyle>(std::move(*style)));
     addOwnDecoration(*box);
-    addText(add(parent, std::move(box)), e, std::move(content));
+    box->inside = insideOf(*box->style);
+    Box& added = add(parent, std::move(box));
+    addText(added, e, std::move(content));
+    if (!isInline) arrange(added);
   }
 
   void fill(Box& box, const dom::Element& e, int depth) {
     addOwnDecoration(box);
-    addPseudo(box, e, PseudoElement::Before);
-    addChildren(box, e, depth);
-    addPseudo(box, e, PseudoElement::After);
+    addContents(box, e, box.style, depth);
   }
 
-  void addChildren(Box& box, const dom::Node& node, int depth) {
+  void addContents(Box& box, const dom::Element& e, const Style& style, int depth) {
+    addPseudo(box, e, PseudoElement::Before, style);
+    addChildren(box, e, style, depth);
+    addPseudo(box, e, PseudoElement::After, style);
+  }
+
+  void addChildren(Box& box, const dom::Node& node, const Style& style, int depth) {
     if (depth >= kMaxDepth) return;
     for (const dom::Node* n = node.firstChild(); n; n = n->nextSibling()) {
       if (const dom::Text* t = dom::asText(n)) {
-        addText(box, *t, t->data);
+        addText(box, *t, t->data, style);
       } else if (const dom::Element* e = dom::asElement(n)) {
-        addElement(box, *e, depth + 1);
+        addElement(box, *e, style, depth + 1);
       }
     }
   }
 
-  void addElement(Box& parent, const dom::Element& e, int depth) {
-    auto style = std::make_shared<ComputedStyle>(styles_.styleFor(e, parent.style.get()));
+  void addElement(Box& parent, const dom::Element& e, const Style& around, int depth) {
+    auto style = std::make_shared<ComputedStyle>(styles_.styleFor(e, around.get()));
     if (style->display == Display::None) return;
     if (e.isHtml("br")) {
       add(parent, make(Box::Kind::Break, &e, style));
@@ -195,18 +239,32 @@ class Builder {
       return;
     }
     if (style->display == Display::Contents) {
-      // No box, but its style is inherited, so text needs an inline one.
-      style->display = Display::Inline;
+      // Its contents take its place, with what they inherit from it.
+      addContents(parent, e, style, depth);
+      return;
+    }
+    // What has no table parts inside cannot be one either.
+    if (isControl(e) || isReplaced(e)) {
+      switch (style->display) {
+        case Display::TableRowGroup:
+        case Display::TableHeaderGroup:
+        case Display::TableFooterGroup:
+        case Display::TableRow:
+        case Display::TableCell:
+        case Display::TableColumnGroup:
+        case Display::TableColumn:
+        case Display::TableCaption: style->display = Display::Inline; break;
+        default: break;
+      }
     }
     // Controls are never split over lines.
     if ((isControl(e) || e.isHtml("button")) && style->display == Display::Inline) style->display = Display::InlineBlock;
     if (addReplaced(parent, e, style)) return;
 
-    const bool isInline = style->display == Display::Inline && style->floating == Float::None &&
-                          style->position != Position::Absolute &&
-                          style->position != Position::Fixed;
+    const bool isInline = isInlineBox(parent, *style);
     const bool isListItem = style->display == Display::ListItem;
     Box& box = add(parent, make(isInline ? Box::Kind::Inline : Box::Kind::Block, &e, style));
+    if (!isControl(e) || (e.isHtml("select") && !dom::isDropDown(e))) box.inside = insideOf(*style);
     if (isListItem && style->listStyleType != ListStyleType::None) {
       box.hasMarker = true;
       box.marker = markerText(style->listStyleType, nextNumber(e));
@@ -219,7 +277,152 @@ class Builder {
       addText(box, e, (box.marker.empty() ? bullet : box.marker) + "\u00a0");
     }
     if (!addControl(box, e)) fill(box, e, depth);
-    if (!isInline) wrapInlines(box);
+    if (isInline) {
+      wrapTableParts(box);
+    } else {
+      arrange(box);
+    }
+  }
+
+  static void arrange(Box& box) {
+    switch (box.inside) {
+      case Box::Inside::Flow:
+        wrapTableParts(box);
+        return wrapInlines(box);
+      case Box::Inside::Flex: return wrapText(box);
+      case Box::Inside::Table: return completeTable(box);
+      case Box::Inside::TableGroup:
+        return wrapOthers(box, Display::TableRow, [](const Box& b) { return b.inside == Box::Inside::TableRow; });
+      case Box::Inside::TableRow: return wrapOthers(box, Display::TableCell, isCell);
+      case Box::Inside::TableColumns:
+        std::erase_if(box.children, [](const auto& b) { return b->inside != Box::Inside::TableColumns; });
+        return;
+    }
+  }
+
+  // ---- Tables ----
+
+  static bool isCell(const Box& b) {
+    return b.kind == Box::Kind::Block && !b.isOutOfFlow() && b.style->display == Display::TableCell;
+  }
+  static bool isCaption(const Box& b) {
+    return b.kind == Box::Kind::Block && !b.isOutOfFlow() && b.style->display == Display::TableCaption;
+  }
+  static bool isTablePart(const Box& b) {
+    return b.inside == Box::Inside::TableGroup || b.inside == Box::Inside::TableRow ||
+           b.inside == Box::Inside::TableColumns || isCell(b) || isCaption(b);
+  }
+
+  // Puts what does not belong into the parent as it is into anonymous boxes that do.
+  template <typename Fits>
+  static void wrapOthers(Box& box, Display display, Fits fits) {
+    std::vector<std::unique_ptr<Box>> parts = std::move(box.children);
+    box.children.clear();
+    std::vector<std::unique_ptr<Box>> run;
+    const auto flush = [&] {
+      const bool blank = std::all_of(run.begin(), run.end(), [](const auto& b) { return isBlank(*b); });
+      if (!blank) {
+        box.children.push_back(wrap(box, run, display));
+        arrange(*box.children.back());
+      }
+      run.clear();
+    };
+    for (auto& part : parts) {
+      if (fits(*part) || (part->isOutOfFlow() && run.empty())) {
+        flush();
+        box.children.push_back(std::move(part));
+      } else {
+        run.push_back(std::move(part));
+      }
+    }
+    flush();
+  }
+
+  static void completeTable(Box& box) {
+    wrapOthers(box, Display::TableRow, [](const Box& b) { return isTablePart(b) && !isCell(b); });
+  }
+
+  // Makes a table around rows and cells that are in something else.
+  static void wrapTableParts(Box& box) {
+    if (std::none_of(box.children.begin(), box.children.end(), [](const auto& b) { return isTablePart(*b); })) return;
+    std::vector<std::unique_ptr<Box>> parts = std::move(box.children);
+    box.children.clear();
+    std::vector<std::unique_ptr<Box>> run;
+    size_t used = 0;  // without the white space at the end
+    const auto flush = [&] {
+      std::vector<std::unique_ptr<Box>> rest(std::make_move_iterator(run.begin() + static_cast<std::ptrdiff_t>(used)),
+                                             std::make_move_iterator(run.end()));
+      run.resize(used);
+      if (used > 0) {
+        const bool isInline = box.kind == Box::Kind::Inline;
+        box.children.push_back(wrap(box, run, isInline ? Display::InlineTable : Display::Table));
+        arrange(*box.children.back());
+      }
+      for (auto& b : rest) box.children.push_back(std::move(b));
+      run.clear();
+      used = 0;
+    };
+    for (auto& part : parts) {
+      const bool isPart = isTablePart(*part);
+      if (!isPart && (used == 0 || !isBlank(*part))) {
+        flush();
+        box.children.push_back(std::move(part));
+        continue;
+      }
+      run.push_back(std::move(part));
+      if (isPart) used = run.size();
+    }
+    flush();
+  }
+
+  // Makes items of the text between the children of a flex container.
+  static void wrapText(Box& box) {
+    std::vector<std::unique_ptr<Box>> parts = std::move(box.children);
+    box.children.clear();
+    std::vector<std::unique_ptr<Box>> run;
+    const auto flush = [&] {
+      const bool isBlank = std::all_of(run.begin(), run.end(), [](const auto& b) {
+        return b->kind == Box::Kind::Text && std::all_of(b->text.begin(), b->text.end(), dom::isHtmlSpace);
+      });
+      if (!isBlank) box.children.push_back(wrap(box, run));
+      run.clear();
+    };
+    for (auto& part : parts) {
+      if (part->kind == Box::Kind::Block || part->kind == Box::Kind::Replaced) {
+        flush();
+        box.children.push_back(std::move(part));
+      } else {
+        run.push_back(std::move(part));
+      }
+    }
+    flush();
+  }
+
+  // An anonymous block with the boxes of `run`, which is left empty.
+  static std::unique_ptr<Box> wrap(Box& parent, std::vector<std::unique_ptr<Box>>& run,
+                                   Display display = Display::Block) {
+    auto wrapper = std::make_unique<Box>();
+    wrapper->anonymous = true;
+    wrapper->node = parent.node;
+    ComputedStyle style = ComputedStyle::inheritedFrom(*parent.style);
+    style.display = display;
+    style.minWidth = style.minHeight = Length::automatic();
+    wrapper->inside = insideOf(style);
+    wrapper->style = std::make_shared<ComputedStyle>(std::move(style));
+    wrapper->parent = &parent;
+    wrapper->isItem = parent.inside != Box::Inside::Flow;
+    for (auto& child : run) {
+      child->parent = wrapper.get();
+      child->isItem = wrapper->inside != Box::Inside::Flow && !child->isOutOfFlow();
+      wrapper->children.push_back(std::move(child));
+    }
+    run.clear();
+    return wrapper;
+  }
+
+  static bool isReplaced(const dom::Element& e) {
+    return isImage(e) || e.isHtml("iframe") || e.isHtml("video") || e.isHtml("canvas") || e.isHtml("embed") ||
+           e.isHtml("object") || (e.ns() == dom::Namespace::Svg && e.name() == "svg");
   }
 
   // Elements whose content is not made of boxes. Returns false for others.
@@ -228,15 +431,12 @@ class Builder {
       const std::string* alt = e.attribute("alt");
       if (images_.imageFor(e).failed && alt) {
         // The text takes the place of the image.
-        Box& box = add(parent, make(style->display == Display::Inline ? Box::Kind::Inline
-                                                                      : Box::Kind::Block, &e, style));
+        Box& box = add(parent, make(isInlineBox(parent, *style) ? Box::Kind::Inline : Box::Kind::Block, &e, style));
         addText(box, e, *alt);
-        if (box.kind == Box::Kind::Block) wrapInlines(box);
+        if (box.kind == Box::Kind::Block) arrange(box);
         return true;
       }
-    } else if (!(e.isHtml("iframe") || e.isHtml("video") || e.isHtml("canvas") ||
-                 e.isHtml("embed") || e.isHtml("object") ||
-                 (e.ns() == dom::Namespace::Svg && e.name() == "svg"))) {
+    } else if (!isReplaced(e)) {
       return false;
     } else if (e.isHtml("object") && e.firstChild()) {
       return false;  // show the fallback
@@ -395,22 +595,7 @@ class Builder {
       // White space between blocks makes no line, but floats and positioned
       // boxes among it still count.
       const bool blank = std::all_of(run.begin(), run.end(), [](const auto& c) { return isBlank(*c); });
-      if (!run.empty() && !blank) {
-        auto wrapper = std::make_unique<Box>();
-        wrapper->anonymous = true;
-        wrapper->node = box.node;
-        wrapper->style = std::make_shared<ComputedStyle>([&] {
-          ComputedStyle s = ComputedStyle::inheritedFrom(*box.style);
-          s.display = Display::Block;
-          return s;
-        }());
-        wrapper->parent = &box;
-        for (auto& child : run) {
-          child->parent = wrapper.get();
-          wrapper->children.push_back(std::move(child));
-        }
-        box.children.push_back(std::move(wrapper));
-      }
+      if (!run.empty() && !blank) box.children.push_back(wrap(box, run));
       run.clear();
     };
     for (auto& part : parts) {
