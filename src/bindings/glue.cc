@@ -105,7 +105,7 @@ void replaceProperty(Context& c, Args& args, const char* name) {
 
 std::string reflectUrl(Context& c, const dom::Element& e, std::string_view name) {
   const std::string* v = e.attribute(name);
-  if (!v || v->empty()) return "";
+  if (!v) return "";
   const auto u = c.resolve(*v);
   return u ? u->href() : *v;
 }

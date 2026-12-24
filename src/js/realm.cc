@@ -82,8 +82,10 @@ Value VM::runScript(std::u16string text, const std::string& name) {
 Value VM::runScriptUtf8(std::string_view text, const std::string& name) { return runScript(fromUtf8(text), name); }
 
 Value evaluate(VM& vm, Value text, bool isDirect, bool isStrictCaller, Environment* env, Value thisValue) {
-  if (!text.isString()) return text;
-  if (!vm.host().allowsEval(vm, vm.realm(), text.asString())) return vm.throwError(ErrorType::EvalError, "eval is not allowed here");
+  const String* const code_ = text.isString() ? text.asString() : vm.host().codeOf(vm, text);
+  if (!code_) return text;
+  std::u16string source = code_->toU16();
+  if (!vm.host().allowsCode(vm, {source, false, !text.isString()})) return {};
   EvalContext context;
   context.isDirect = isDirect;
   context.isStrict = isDirect && isStrictCaller;
@@ -102,28 +104,34 @@ Value evaluate(VM& vm, Value text, bool isDirect, bool isStrictCaller, Environme
       context.forbidArguments = info->functionKind == FunctionKind::FieldInit;
     }
   }
-  TRY(CodeBlock* code, compileText(vm, text.asString()->toU16(), "eval", ProgramKind::Eval, context));
+  TRY(CodeBlock* code, compileText(vm, std::move(source), "eval", ProgramKind::Eval, context));
   return vm.runCode(code, isDirect ? env : nullptr, thisValue);
 }
 
 Value functionFromText(VM& vm, Args& args, bool isAsync, bool isGenerator) {
   const uint32_t count = args.count > 0 ? args.count - 1 : 0;
   StringBuilder parameters;
+  bool isTrusted = args.count > 0;
+  const auto textOf = [&](Value v) -> String* {
+    if (String* code = vm.host().codeOf(vm, v)) return code;
+    isTrusted = false;
+    return toString(vm, v);
+  };
   for (uint32_t i = 0; i < count; ++i) {
-    TRY(const String* s, toString(vm, args[i]));
+    TRY(const String* s, textOf(args[i]));
     if (i > 0) parameters.add(u',');
     parameters.add(s);
   }
   String* body = vm.emptyString();
   if (args.count > 0) {
-    TRY(body, toString(vm, args[count]));
+    TRY(body, textOf(args[count]));
   }
-  if (!vm.host().allowsEval(vm, vm.realm(), body)) return vm.throwError(ErrorType::EvalError, "functions from text are not allowed here");
   TRY(const String* list, parameters.finish(vm));
   const std::u16string parameterText = list->toU16(), bodyText = u"\n" + body->toU16() + u"\n";
   std::u16string text = isAsync ? u"async function" : u"function";
   if (isGenerator) text += u'*';
   text += u" anonymous(" + parameterText + u"\n) {" + bodyText + u"}";
+  if (!vm.host().allowsCode(vm, {text, true, isTrusted})) return {};
   auto* source = vm.heap().make<Source>(std::move(text), "anonymous");
   ParseError error;
   const auto program = parseFunction(vm, source->text, parameterText, bodyText, isAsync, isGenerator, error);

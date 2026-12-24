@@ -45,6 +45,13 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
     check(p->allowsInline(csp::Inline::StyleAttribute, input, credentials, &violations));
     violations.clear();
     check(p->allowsEval(input, &violations));
+    violations.clear();
+    check(p->allowsUntrusted("Function", input, &violations));
+    TWB_CHECK(violations.empty() != p->requiresTrustedTypes());
+    violations.clear();
+    check(p->allowsTrustedTypePolicy(integrity, false, &violations));
+    // A second one of a name is never easier to make.
+    TWB_CHECK(p->allowsTrustedTypePolicy(integrity, false, nullptr) || !p->allowsTrustedTypePolicy(integrity, true, nullptr));
   }
   return 0;
 }

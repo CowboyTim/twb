@@ -49,6 +49,16 @@ bool isMadeUp(const dom::Element& e) {
 
 Scripts::~Scripts() = default;
 
+const std::string* Scripts::urlOf(const dom::Element& e) {
+  const bool isSvg = e.ns() == dom::Namespace::Svg;
+  const std::string* old = nullptr;  // from when SVG had it in XLink
+  for (const dom::Attribute& a : e.attributes()) {
+    if (a.ns().empty() && a.name == (isSvg ? "href" : "src")) return &a.value;
+    if (isSvg && a.ns() == dom::kXlinkUri && a.localName() == "href") old = &a.value;
+  }
+  return old;
+}
+
 void Scripts::keep(std::vector<dom::Node*>& out) const {
   if (current_) out.push_back(current_);
   for (dom::Element* e : inserted_) out.push_back(e);
@@ -100,11 +110,21 @@ Scripts::ScriptPtr Scripts::prepare(dom::Element& e) {
   if (e.isAlreadyStarted) return nullptr;
   const bool isFromParser = std::exchange(e.isParserInserted, false);
   if (isFromParser && !e.hasAttribute("async")) e.isForceAsync = true;
-  // An SVG script has its URL in another attribute.
-  const std::string* src = e.attribute("src");
-  if (!src && e.ns() == dom::Namespace::Svg) src = e.attribute("href");
+  if (!e.isConnected()) return nullptr;
   std::string source = sourceOf(e);
-  if ((!src && source.empty()) || !e.isConnected()) return nullptr;
+  if (c_.client().requiresTrustedTypes()) {
+    // What the page came with is its own business. What scripts have put together
+    // since is not, unless they have set it as a whole.
+    if (!isFromParser && source != e.trustedText()) {
+      source = checkUntrusted(c_, source, TrustedKind::Script, e.ns() == dom::Namespace::Svg ? "SVGScriptElement text" : "HTMLScriptElement text");
+      if (c_.vm().isTerminating()) return nullptr;
+      if (c_.vm().hasException()) return c_.vm().takeException(), nullptr;
+      if (!e.isConnected() || e.isAlreadyStarted) return nullptr;  // by now
+    }
+    e.setTrustedText(source);
+  }
+  const std::string* src = urlOf(e);
+  if (!src && source.empty()) return nullptr;
   const std::string* type = e.attribute("type");
   const std::string& language = e.attributeOrEmpty("language");
   const auto s = std::make_shared<Script>();
@@ -119,6 +139,7 @@ Scripts::ScriptPtr Scripts::prepare(dom::Element& e) {
     e.isForceAsync = false;
   }
   e.isAlreadyStarted = true;
+  e.setTrustedText("");  // it runs only once
   if (!s->isModule && e.hasAttribute("nomodule")) return nullptr;
   s->element = &e;
   s->terms = termsOf(e, s->isModule);

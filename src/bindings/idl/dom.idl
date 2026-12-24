@@ -129,6 +129,8 @@ interface Document : Node {
   readonly attribute boolean hidden;
   readonly attribute DOMString visibilityState;
   Element? elementFromPoint(double x, double y);
+  static Document parseHTML(DOMString html, optional any options);
+  static Document parseHTMLUnsafe([Trusted=HTML] DOMString html, optional any options);
   boolean execCommand(DOMString command, optional boolean showUi = false, optional DOMString value = "");
   attribute EventHandler onreadystatechange;
   attribute EventHandler onvisibilitychange;
@@ -172,8 +174,8 @@ interface Element : Node {
   any getAttributeNames();
   DOMString? getAttribute(DOMString name);
   DOMString? getAttributeNS(DOMString? uri, DOMString name);
-  undefined setAttribute(DOMString name, DOMString value);
-  undefined setAttributeNS(DOMString? uri, DOMString name, DOMString value);
+  undefined setAttribute(DOMString name, any value);
+  undefined setAttributeNS(DOMString? uri, DOMString name, any value);
   undefined removeAttribute(DOMString name);
   undefined removeAttributeNS(DOMString? uri, DOMString name);
   boolean toggleAttribute(DOMString name, optional boolean force);
@@ -192,9 +194,11 @@ interface Element : Node {
   HTMLCollection getElementsByClassName(DOMString names);
   Element? insertAdjacentElement(DOMString where, Element element);
   undefined insertAdjacentText(DOMString where, DOMString data);
-  undefined insertAdjacentHTML(DOMString where, DOMString html);
-  [NullToEmpty] attribute DOMString innerHTML;
-  [NullToEmpty] attribute DOMString outerHTML;
+  undefined insertAdjacentHTML(DOMString where, [Trusted=HTML] DOMString html);
+  [NullToEmpty, Trusted=HTML] attribute DOMString innerHTML;
+  [NullToEmpty, Trusted=HTML] attribute DOMString outerHTML;
+  undefined setHTML(DOMString html, optional any options);
+  undefined setHTMLUnsafe([Trusted=HTML] DOMString html, optional any options);
   any getClientRects();
   DOMRect getBoundingClientRect();
   undefined scrollIntoView(optional any options);
@@ -358,7 +362,7 @@ interface NodeFilter {
 
 [Cpp=Plain] interface DOMParser {
   constructor();
-  Document parseFromString(DOMString text, DOMString type);
+  Document parseFromString([Trusted=HTML] DOMString text, DOMString type);
 };
 [Cpp=Plain] interface XMLSerializer {
   constructor();

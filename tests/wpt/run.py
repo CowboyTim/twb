@@ -17,21 +17,18 @@ import subprocess
 import sys
 import threading
 import time
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 WPT = os.path.join(HERE, "../../.deps/wpt")
 EXPECTED = os.path.join(HERE, "expected.txt")
 DIRECTORIES = ["dom", "domparsing", "webstorage", "html/webappapis", "html/semantics/forms", "html/browsers/history",
-               "url", "fetch/api/headers", "FileAPI"]
-# Tests that need a special server, a remote control, other hosts, or a person;
-# and suggestions that are not in a standard.
-LEFT_OUT = re.compile(r"\.(py|sub|https|tentative|serviceworker|sharedworker|worker)\.|-manual\.|/(resources|support|tools|crashtests)/|"
-                      r"/tentative/|/(stream-html|all-stream-methods|idlharness|customizable-select|customizable-combobox|parts|moveBefore)|\.tentative/|trusted-types")
+               "url", "fetch/api/headers", "FileAPI", "trusted-types", "sanitizer-api"]
+# Tests that need workers, certificates, a remote control, or a person; and
+# suggestions that are not in a standard.
+LEFT_OUT = re.compile(r"\.(https|tentative|serviceworker|sharedworker|worker)\.|-manual\.|/(resources|support|tools|crashtests)/|"
+                      r"/tentative/|/(stream-html|all-stream-methods|idlharness|customizable-select|customizable-combobox|parts|moveBefore)|\.tentative/|"
+                      r"(Dedicated|Shared|Service)Worker")
 NEEDS = re.compile(r"testdriver\.js|importScripts|META: global=(?!.*window)")
-TYPES = {".html": "text/html", ".htm": "text/html", ".js": "text/javascript", ".css": "text/css", ".json": "application/json",
-         ".png": "image/png", ".txt": "text/plain", ".xml": "text/xml", ".xhtml": "application/xhtml+xml",
-         ".svg": "image/svg+xml"}
 REPORT = """
 const here = location.pathname + location.search  // tests may change it
 setup({ output: false, explicit_timeout: true })
@@ -42,50 +39,6 @@ add_completion_callback((tests, harness) => {
   send('done', harness.status, String(harness.message).slice(0, 300))
 })
 """
-
-
-def wrapper(source, script):
-    """The page around a test that is only a script."""
-    meta = re.findall(r"^// META: (\w+)=(.*)$", source, re.M)
-    head = "".join(f"<title>{v}</title>" for k, v in meta if k == "title")
-    scripts = "".join(f'<script src="{v}"></script>' for k, v in meta if k == "script")
-    self = "<script>self.GLOBAL = { isWindow: () => true, isWorker: () => false, isShadowRealm: () => false }</script>"
-    return (f'<!doctype html><meta charset=utf-8>{head}{self}<script src=/resources/testharness.js></script>'
-            f'<script src=/resources/testharnessreport.js></script>{scripts}<div id=log></div>'
-            f'<script src="{script}"></script>')
-
-
-class Handler(BaseHTTPRequestHandler):
-    protocol_version = "HTTP/1.1"
-
-    def do_GET(self):
-        path = self.path.split("?")[0]
-        kind, body = TYPES.get(os.path.splitext(path)[1], "text/plain"), None
-        file = os.path.join(WPT, path.lstrip("/"))
-        if path == "/resources/testharnessreport.js":
-            body = REPORT.replace("LIMIT", str(self.server.limit * 1000)).encode()
-        elif match := re.fullmatch(r"(.*\.(any|window))\.html", file):
-            if os.path.exists(match[1] + ".js"):
-                with open(match[1] + ".js", encoding="utf-8") as f:
-                    body = wrapper(f.read(), os.path.basename(match[1]) + ".js").encode()
-        if body is None and ".." not in path and os.path.isfile(file):
-            with open(file, "rb") as f:
-                body = f.read()
-        self.send_response(200 if body is not None else 404)
-        self.send_header("Content-Type", kind)
-        self.send_header("Content-Length", str(len(body or b"")))
-        self.end_headers()
-        self.wfile.write(body or b"")
-
-    def log_message(self, *_):
-        pass
-
-
-class Server(ThreadingHTTPServer):
-    daemon_threads = True
-
-    def handle_error(self, *_):
-        pass  # browsers may go away at any time
 
 
 def find_tests():
@@ -194,10 +147,8 @@ def main():
     if not args.update and not args.paths:
         tests = [t for t in tests if expected.get(t, ()) is not None]
 
-    server = Server(("127.0.0.1", 0), Handler)
-    server.limit = args.limit
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    base = f"http://127.0.0.1:{server.server_port}"
+    from server import Servers  # needs the tests
+    servers = Servers(REPORT.replace("LIMIT", str(args.limit * 1000)))
     local = threading.local()
     browsers = []
 
@@ -205,7 +156,7 @@ def main():
         if not hasattr(local, "browser"):
             local.browser = Browser(args.twb, args.limit)
             browsers.append(local.browser)
-        result = local.browser.run(base, test)
+        result = local.browser.run(servers.base, test)
         return *result, list(local.browser.errors) if result[1] in ("crash", "hang") else []
 
     passed, bad, again, new = 0, 0, [], {t: e for t, e in expected.items() if t not in tests}
@@ -249,6 +200,7 @@ def main():
         judge(test, *run(test))
     for b in browsers:
         b.stop()
+    servers.stop()
     if args.update:
         with open(EXPECTED, "w", encoding="utf-8") as f:
             f.write("# What fails in the Web Platform Tests, written by run.py --update. An empty name\n"

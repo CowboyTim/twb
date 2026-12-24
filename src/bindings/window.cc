@@ -103,8 +103,9 @@ int32_t startTimer(Context& c, Value handler, Value timeout, std::span<const Val
   VM& vm = c.vm();
   Context::Timer t;
   if (!isCallable(handler)) {
-    TRY(handler, js::toString(vm, handler));
-    if (!c.client().allowsEval(handler.asString()->toUtf8())) return 0;
+    TRY(const std::string code, trusted(c, handler, TrustedKind::Script, isRepeated ? "Window setInterval" : "Window setTimeout"));
+    if (!c.client().allowsEval(code)) return 0;
+    handler = vm.string(code);
   }
   TRY(const int32_t delay, toLong(vm, timeout));
   t.callback = handler;
@@ -278,8 +279,10 @@ std::string Location_origin(Context& c, Location&) { return c.origin(); }
   void Location_set_##name(Context& c, Location&, const std::string& value) {                        \
     url::Url u = c.url();                                                                            \
     setUrlPart(u, UrlPart::part, value);                                                             \
-    if (UrlPart::part == UrlPart::Hash && u.fragment().value_or("") == c.url().fragment().value_or("")) return; \
-    c.client().navigate(u.href(), false);                                                            \
+    if (UrlPart::part != UrlPart::Hash) return c.client().navigate(u.href(), false);                 \
+    if (u.fragment().value_or("") == c.url().fragment().value_or("")) return;                        \
+    /* An empty one stays there, as without any this would load the page again. */                   \
+    c.client().navigate(u.href(false) + "#" + u.fragment().value_or(""), false);                     \
   }
 TWB_LOCATION_PART(protocol, Protocol)
 TWB_LOCATION_PART(host, Host)

@@ -1,0 +1,71 @@
+"""The server that the Web Platform Tests expect: their own, with hosts that need
+no setting up, as all names below localhost are this computer."""
+
+import logging
+import os
+import re
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+WPT = os.path.realpath(os.path.join(HERE, "../../.deps/wpt"))
+for package in ("tools", "tools/wptserve", "tools/third_party/h2/src", "tools/third_party/hpack/src", "tools/third_party/hyperframe/src",
+                "tools/third_party/pywebsocket3", "tools/third_party/six"):
+    sys.path.insert(0, os.path.join(WPT, package))
+
+from wptserve import config, handlers, server, stash  # noqa: E402
+
+HOST, OTHER_HOST = "wpt.localhost", "not-wpt.localhost"
+
+
+def wrapper(source, script):
+    """The page around a test that is only a script."""
+    meta = re.findall(r"^// META: (\w+)=(.*)$", source, re.M)
+    head = "".join(f"<title>{v}</title>" for k, v in meta if k == "title")
+    scripts = "".join(f'<script src="{v}"></script>' for k, v in meta if k == "script")
+    self = "<script>self.GLOBAL = { isWindow: () => true, isWorker: () => false, isShadowRealm: () => false }</script>"
+    return (f'<!doctype html><meta charset=utf-8>{head}{self}<script src=/resources/testharness.js></script>'
+            f'<script src=/resources/testharnessreport.js></script>{scripts}<div id=log></div>'
+            f'<script src="{script}"></script>')
+
+
+class Servers:
+    def __init__(self, report):
+        """`report` is what testharnessreport.js has to be."""
+        logging.getLogger("wptserve").setLevel(logging.CRITICAL)  # tests ask for much that is missing
+        self.stash = stash.StashServer(None, authkey=os.urandom(16).hex())
+        self.stash.__enter__()
+
+        def send_report(request, response):
+            return [("Content-Type", "text/javascript")], report
+
+        def send_wrapper(request, response):
+            file = os.path.join(WPT, request.url_parts.path.lstrip("/"))[:-len("html")] + "js"
+            if not os.path.isfile(file):
+                return 404, [], "there is no such test"
+            with open(file, encoding="utf-8") as f:
+                return [("Content-Type", "text/html")], wrapper(f.read(), os.path.basename(file))
+
+        routes = [("GET", "/resources/testharnessreport.js", handlers.handler(send_report)),
+                  ("GET", "*.any.html", handlers.handler(send_wrapper)),
+                  ("GET", "*.window.html", handlers.handler(send_wrapper)),
+                  ("*", "/tools/*", handlers.ErrorHandler(404)),
+                  ("*", "*.py", handlers.python_script_handler),
+                  ("GET", "*.asis", handlers.as_is_handler),
+                  ("GET", "*", handlers.file_handler)]
+        ports = {"http": [config.get_port(""), config.get_port("")], "ws": [config.get_port("")]}
+        self.config = config.ConfigBuilder(logging.getLogger("wptserve"), subdomains={"www", "www1", "www2"}, not_subdomains={"nonexistent"},
+                                           browser_host=HOST, alternate_hosts={"alt": OTHER_HOST}, doc_root=WPT, ports=ports,
+                                           server_host="127.0.0.1", ssl={"type": "none", "none": {}, "encrypt_after_connect": False}).__enter__()
+        # Nothing answers there, but scripts want to know the numbers.
+        for scheme in ("https", "https-public", "http-public", "wss", "h2"):
+            self.config["ports"][scheme] = [config.get_port(""), config.get_port("")]
+        self.servers = [server.WebTestHttpd(host="127.0.0.1", port=port, doc_root=WPT, routes=routes, config=self.config, bind_address=False)
+                        for port in ports["http"]]
+        for s in self.servers:
+            s.start()
+        self.base = f"http://{HOST}:{ports['http'][0]}"
+
+    def stop(self):
+        for s in self.servers:
+            s.stop()
+        self.stash.__exit__(None, None, None)

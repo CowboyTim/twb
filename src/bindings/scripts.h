@@ -18,6 +18,10 @@ class Scripts {
   explicit Scripts(Context& c) : c_(c) {}
   ~Scripts();
 
+  // The attribute that says where a script is, if there is one. An SVG script has
+  // it elsewhere, and one in some other namespace is something else.
+  static const std::string* urlOf(const dom::Element& script);
+
   // A script that the parser has read to its end. Returns whether parsing can go
   // on at once; otherwise Client::resumeParser() is called later.
   bool parsed(dom::Element& script);

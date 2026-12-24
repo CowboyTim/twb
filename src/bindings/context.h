@@ -18,6 +18,7 @@
 #include "css/style_engine.h"
 #include "dom/dom.h"
 #include "gfx/geometry.h"
+#include "html/parser.h"
 #include "url/url.h"
 
 namespace twb::bindings {
@@ -131,6 +132,10 @@ class Client {
   virtual bool allowsStyle(dom::Element& e) = 0;  // its attribute
   virtual bool allowsConnection(const std::string& url) = 0;
   virtual bool hidesNonces() = 0;
+  // Trusted Types; see csp::Policies.
+  virtual bool requiresTrustedTypes() = 0;
+  virtual bool allowsUntrusted(const std::string& sink, const std::string& source) = 0;
+  virtual bool allowsTrustedTypePolicy(const std::string& name, bool isKnown) = 0;
 
   virtual void setFocus(dom::Element* e) = 0;  // null: none
   virtual dom::Element* focused() = 0;
@@ -218,6 +223,10 @@ class Context final : public js::Host, private dom::Observer {
 
   // Documents that scripts have made; they last while anything refers to them.
   dom::Document& createDocument();
+  // What document.open(), write() and close() do to those. Scripts do not run there.
+  void openDocument(dom::Document&);
+  void writeDocument(dom::Document&, const std::string& html);
+  void closeDocument(dom::Document&);
 
   // ---- Running ----
 
@@ -241,6 +250,9 @@ class Context final : public js::Host, private dom::Observer {
   bool isRunning() const { return depth_ > 0; }
   void reportException();  // the one that the VM has, if any
   void report(js::Value error, bool isRejection = false);
+  // Whether an attribute with this name is code, such as "onclick".
+  bool isHandlerName(const std::string& name) const { return handlerNames_.contains(name); }
+  const std::unordered_set<std::string>& handlerNames() const { return handlerNames_; }
   // Which script is running, and where in it.
   std::tuple<std::string, int, int> position() const;
   // Runs it soon, as a task of its own.
@@ -344,7 +356,8 @@ class Context final : public js::Host, private dom::Observer {
   void onRejection(js::PromiseObject* p, bool isHandled) override;
   void loadModule(js::VM& vm, js::Module* referrer, js::String* specifier, const std::string& type,
                   uint32_t token) override;
-  bool allowsEval(js::VM& vm, js::Realm* realm, js::String* text) override;
+  js::String* codeOf(js::VM& vm, js::Value v) override;
+  bool allowsCode(js::VM& vm, const TextCode& code) override;
   void fillImportMeta(js::VM& vm, js::Module* m, js::Object* meta) override;
 
   // dom::Observer
@@ -363,6 +376,7 @@ class Context final : public js::Host, private dom::Observer {
   Client& client_;
   dom::Document& document_;
   url::Url url_;
+  std::vector<std::unique_ptr<dom::Document>> documents_;  // before the VM, whose wrappers point to them
   js::VM vm_;
   std::vector<js::Object*> prototypes_;
   std::unordered_map<std::string_view, js::Object*> singles_;
@@ -371,7 +385,12 @@ class Context final : public js::Host, private dom::Observer {
   std::unique_ptr<js::Handle<Roots>> roots_;
   std::unique_ptr<Observers> observers_;
   std::unique_ptr<Scripts> scripts_;
-  std::vector<std::unique_ptr<dom::Document>> documents_;
+  struct Written {
+    explicit Written(dom::Document& d) : document(&d), parser(d) {}
+    dom::Document* document;
+    html::Parser parser;
+  };
+  std::unique_ptr<Written> written_;  // the last one that was written to, while open
   // The trees whose wrappers the current collection has seen already.
   std::unordered_set<const dom::Node*> tracedRoots_;
   size_t tracedBy_ = SIZE_MAX;

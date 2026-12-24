@@ -13,6 +13,8 @@ Extended attributes beyond those of WebIDL:
   [ReflectUrl]         likewise, resolved as a URL
   [Default=5]          for numbers that are reflected
   [Values="a|b", Missing="a", Invalid="b"]   for texts that are one of a few
+  [Trusted=HTML]       texts for which the policy of the page may want a TrustedHTML; also
+                       Script and ScriptURL
   [Fields]             on interfaces: attributes of the type `any` are what field() returns
 """
 
@@ -285,6 +287,13 @@ class Generator:
             out.append(f'if (!js::isCallable({value}){extra}) '
                        f'return vm.throwTypeError("argument {index + 1} is not a function");')
             return value
+        if "Trusted" in a.ext:
+            kind = {"HTML": "Html", "Script": "Script", "ScriptURL": "ScriptUrl"}[a.ext["Trusted"]]
+            if "NullToEmpty" in a.ext:
+                test = "isNullish" if t.nullable else "isNull"
+                value = f"{value}.{test}() ? Value(vm.emptyString()) : {value}"
+            out.append(f"TRY(const std::string {name}, trusted(c, {value}, TrustedKind::{kind}, {quoted(self.sink)}));")
+            return name
         if t.name in PLAIN:
             plain = PLAIN[t.name]
             call = f"{CONVERT[t.name]}(vm, {value})"
@@ -298,7 +307,8 @@ class Generator:
                 elif plain == "std::string":
                     default = f"std::string({default})"
                 result = f"std::optional<{plain}>" if t.nullable else plain
-                out.append(f"TRY(const {result} {name}, {value}.isUndefined() ? {result}({default}) : {result}({call}));")
+                null = f"{value}.isNull() ? {result}() : " if t.nullable else ""
+                out.append(f"TRY(const {result} {name}, {value}.isUndefined() ? {result}({default}) : {null}{result}({call}));")
             elif t.nullable or a.optional:
                 out.append(f"TRY(const std::optional<{plain}> {name}, {value}.{empty}() ? std::optional<{plain}>() "
                            f": std::optional<{plain}>({call}));")
@@ -344,6 +354,7 @@ class Generator:
             required += 1
         if required:
             lines.append(f'  if (args.count < {required}) return tooFew(vm, {quoted(m.name)}, {required});')
+        self.sink = f"{m.owner} {m.name}"
         values, parameters, conversions = [], [], []
         for index, a in enumerate(m.args):
             if a.variadic:
@@ -451,7 +462,10 @@ class Generator:
                            f'if (!a0{" && !args[0].isNullish()" if t.nullable else ""}) return vm.throwTypeError("the value is not of type {t.name}");']
             value = "a0"
         else:
-            value = self.convert(Argument(t, "value", ext=m.ext), 0, conversions)
+            self.sink = f"{m.owner} {m.name}"
+            if "Trusted" in m.ext:
+                t = Type(t.name)  # null was taken care of
+            value = self.convert(Argument(m.type, "value", ext=m.ext), 0, conversions)
         lines += ["  " + line for line in conversions]
         if content:
             q = quoted(content)

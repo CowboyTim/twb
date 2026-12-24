@@ -170,6 +170,14 @@ class Fake final : public Client {
   bool allowsStyle(dom::Element&) override { return true; }
   bool allowsConnection(const std::string&) override { return true; }
   bool hidesNonces() override { return false; }
+  bool requiresTrustedTypes() override { return isTrustRequired; }
+  bool allowsUntrusted(const std::string& sink, const std::string& source) override {
+    untrusted.push_back(sink + "|" + source);
+    return false;
+  }
+  bool allowsTrustedTypePolicy(const std::string& name, bool isKnown) override { return name != "forbidden" && !isKnown; }
+  bool isTrustRequired = false;
+  std::vector<std::string> untrusted;
   void setFocus(dom::Element* e) override { focus = e; }
   dom::Element* focused() override { return focus; }
   void reportInvalid(dom::Element& e) override { focus = &e; }
@@ -209,6 +217,13 @@ class Fake final : public Client {
 std::string result(const std::string& script, const std::string& body = "") {
   Fake page("<!DOCTYPE html><body>" + body);
   return page.eval(script);
+}
+
+// `text` as a literal in a script.
+std::string inspectable(const std::string& text) {
+  std::string out = "'";
+  for (const char c : text) out += c == '\t' ? "\\t" : c == '\'' ? "\\'" : std::string(1, c);
+  return out + "'";
 }
 
 }  // namespace
@@ -335,6 +350,12 @@ TEST(window) {
   EXPECT_EQ(result("performance.mark('a'); performance.measure('b', 'a').duration >= 0 && performance.getEntries().length"), "2");
 }
 
+TEST(location_hash) {
+  EXPECT_EQ(result("location.hash = ''; undefined"), "navigate: https://example.com/dir/page?q=1#");
+  EXPECT_EQ(result("location.hash = '#x'; undefined"), "navigate: https://example.com/dir/page?q=1#x");
+  EXPECT_EQ(result("location.hash = 'part'; undefined"), "");
+}
+
 TEST(storage) {
   EXPECT_EQ(result("localStorage.a = 1; localStorage.setItem('b', '\\ud800'); localStorage.length + localStorage.a + (localStorage.getItem('b') === '\\ud800') + Object.keys(localStorage) + localStorage.getItem('no')"),
             "21truea,bnull");
@@ -402,4 +423,82 @@ TEST(garbage) {
   page.context->sweep(page.parser->nodes(), [](dom::Node&) {});
   EXPECT(page.document.nodeCount() < 100);
   EXPECT_EQ(page.eval("kept.firstChild.mark"), "7");
+}
+
+TEST(svg_scripts) {
+  Fake page("<body><svg><script>console.log(document.currentScript instanceof SVGScriptElement)</script></svg>");
+  EXPECT_EQ(page.out, "true");
+  EXPECT_EQ(result("d.innerHTML = '<svg><script>console.log(1)<\\/script></svg>'; d.innerHTML.length > 0", "<div id=d></div>"), "true");
+  EXPECT_EQ(result("const s = document.createElementNS('http://www.w3.org/2000/svg', 'script'); s.textContent = 'console.log(1)'; document.body.append(s)"), "1");
+}
+
+TEST(written_documents) {
+  EXPECT_EQ(result("const d = document.implementation.createHTMLDocument('x'); d.write('<p>1<script>console.log(1)<\\/script>'); d.write('<b>2'); const h = d.body.innerHTML;"
+                   "d.close(); d.write('3'); h + '|' + d.title + d.body.innerHTML"),
+            "<p>1<script>console.log(1)</script><b>2</b></p>|3");
+  // The parser of a document must not outlive it, nor lose what it still needs.
+  Fake page("");
+  page.eval("var d = document.implementation.createHTMLDocument(''); d.write('<table><tr>'); d.querySelector('table').remove(); undefined");
+  page.context->vm().heap().collect();
+  page.context->sweep(page.parser->nodes(), [](dom::Node&) {});
+  EXPECT_EQ(page.eval("d.write('<td>x</table>y'); d.body.textContent"), "y");
+  page.eval("d.write('<p>'); d = null");
+  page.context->vm().heap().collect();
+  page.context->sweep(page.parser->nodes(), [](dom::Node&) {});
+  page.context->sweep(page.parser->nodes(), [](dom::Node&) {});
+  EXPECT_EQ(page.eval("1"), "1");
+}
+
+TEST(trusted_types) {
+  const std::string body = "<div id=d></div><a id=a></a>";
+  // Without the policy, anything goes and the types are only wrappers.
+  EXPECT_EQ(result("const p = trustedTypes.createPolicy('p', {createHTML: s => s.toUpperCase()}); const h = p.createHTML('<b>x</b>'); d.innerHTML = h;"
+                   "d.innerHTML + (h instanceof TrustedHTML) + trustedTypes.isHTML(h) + trustedTypes.isHTML({}) + p.name", body), "<b>X</b>truetruefalsep");
+  EXPECT_EQ(result("try { trustedTypes.createPolicy('forbidden', {}) } catch (e) { e.name }"), "TypeError");
+  EXPECT_EQ(result("try { new TrustedHTML } catch (e) { e.name }"), "TypeError");
+
+  Fake page("<body>" + body);
+  page.isTrustRequired = true;
+  const auto refused = [&](const std::string& script) {
+    page.untrusted.clear();
+    const std::string error = page.eval("try { " + script + "; 'done' } catch (e) { e.name }");
+    return error + (page.untrusted.empty() ? "" : " " + page.untrusted.front());
+  };
+  EXPECT_EQ(refused("d.innerHTML = '<b>'"), "TypeError Element innerHTML|<b>");
+  EXPECT_EQ(refused("d.outerHTML = 'x'"), "TypeError Element outerHTML|x");
+  EXPECT_EQ(refused("d.insertAdjacentHTML('beforeend', 'x')"), "TypeError Element insertAdjacentHTML|x");
+  EXPECT_EQ(refused("document.write('x', 'y')"), "TypeError Document write|xy");
+  EXPECT_EQ(refused("new DOMParser().parseFromString('x', 'text/html')"), "TypeError DOMParser parseFromString|x");
+  EXPECT_EQ(refused("document.createElement('script').src = 'x'"), "TypeError HTMLScriptElement src|x");
+  EXPECT_EQ(refused("document.createElement('script').text = 'x'"), "TypeError HTMLScriptElement text|x");
+  EXPECT_EQ(refused("document.createElement('script').setAttribute('SRC', 'x')"), "TypeError HTMLScriptElement src|x");
+  EXPECT_EQ(refused("d.setAttribute('onclick', 'x')"), "TypeError Element onclick|x");
+  EXPECT_EQ(refused("setTimeout('x')"), "TypeError Window setTimeout|x");
+  EXPECT_EQ(refused("d.textContent = '<b>'; d.setAttribute('title', 'x'); d.setHTML('<i>'); setTimeout(() => 1)"), "done");
+  // The attribute counts only where it is one of the element itself.
+  EXPECT_EQ(refused("const s = document.createElement('script'); s.setAttributeNS('urn:x', 'src', 'y.js'); document.body.append(s)"), "done");
+  EXPECT(page.requests.empty());
+  // Text that comes to a script in some other way is found when it would run.
+  EXPECT_EQ(refused("const s = document.createElement('script'); s.append('console.log(1)'); document.body.append(s)"), "done HTMLScriptElement text|console.log(1)");
+  EXPECT_EQ(page.untrusted.size(), 1u);
+  // The default policy has the last word.
+  EXPECT_EQ(page.eval("trustedTypes.createPolicy('default', {createHTML: (s, type, sink) => s == 'no' ? null : type + sink}); d.innerHTML = 'x'; d.innerHTML"),
+            "TrustedHTMLElement innerHTML");
+  EXPECT_EQ(refused("d.innerHTML = 'no'"), "TypeError Element innerHTML|no");
+}
+
+TEST(sanitizer) {
+  const auto clean = [](const std::string& html, const std::string& options = "") {
+    return result("d.setHTML(" + inspectable(html) + (options.empty() ? "" : ", " + options) + "); d.innerHTML", "<div id=d></div>");
+  };
+  EXPECT_EQ(clean("a<script>x</script>b<p onclick=x title=t>c</p>"), "ab<p title=\"t\">c</p>");
+  EXPECT_EQ(clean("<a href=' java\tscript:x'>a</a><a href=/b>b</a>"), "<a>a</a><a href=\"/b\">b</a>");
+  EXPECT_EQ(clean("<svg><script>x</script></svg><iframe src=x></iframe><object></object>c"), "<svg></svg>c");
+  // No configuration makes this unsafe.
+  EXPECT_EQ(clean("<script>x</script><p onclick=x id=i>", "{sanitizer: {elements: ['script', 'p'], attributes: ['onclick', 'id']}}"), "<p id=\"i\"></p>");
+  EXPECT_EQ(clean("<img src=x onerror=y><template><script>x</script><b onfocus=x>b</b></template>", "{sanitizer: {}}"), "<img src=\"x\"><template><b>b</b></template>");
+  EXPECT_EQ(clean("<b>1<i>2</i></b><!--c-->3", "{sanitizer: {replaceWithChildrenElements: ['b']}}"), "1<i>2</i>3");
+  EXPECT_EQ(result("d.setHTML('a<i>x</i><!--c-->b', {sanitizer: {removeElements: ['i']}}); d.childNodes.length", "<div id=d></div>"), "1");
+  EXPECT_EQ(result("d.setHTMLUnsafe('<p onclick=x>'); d.innerHTML", "<div id=d></div>"), "<p onclick=\"x\"></p>");
+  EXPECT_EQ(result("Document.parseHTML('<title>t</title><script>x<\\/script>y').documentElement.outerHTML"), "<html><head><title>t</title></head><body>y</body></html>");
 }

@@ -190,6 +190,28 @@ TEST(waits_for_scripts) {
   EXPECT(d.body());
 }
 
+TEST(scripts_in_svg) {
+  dom::Document d;
+  html::Parser p(d, {.scripting = true});
+  p.write("<svg><script>a()</script><script href=x /><g><script><b></b></script>1");
+  p.finish();
+  dom::Element* script = p.takeScript();
+  EXPECT(script && script->ns() == dom::Namespace::Svg && script->textContent() == "a()" && script->isParserInserted);
+  EXPECT_EQ(d.textContent(), "a()");
+  p.resume();
+  script = p.takeScript();
+  EXPECT(script && script->attributeOrEmpty("href") == "x" && !script->firstChild());
+  p.resume();
+  // The <b> is no SVG, and takes the parser out of it.
+  EXPECT(!p.takeScript());
+  EXPECT(!p.isPaused());
+  EXPECT(d.textContent().ends_with("1"));
+
+  dom::DocumentFragment& f = html::parseFragment(*d.body(), "<svg><script>a()</script>", {.scripting = true});
+  script = dom::asElement(f.firstChild()->firstChild());
+  EXPECT(script && script->isScript() && script->isAlreadyStarted);
+}
+
 TEST(writes_html_again) {
   dom::Document d;
   html::Parser p(d);

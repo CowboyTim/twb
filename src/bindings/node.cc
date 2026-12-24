@@ -589,24 +589,29 @@ Collection* Document_getElementsByName(Context& c, dom::Document& self, const st
 }
 Element* Document_currentScript(Context& c, dom::Document& self) { return &self == &c.document() ? c.scripts().current() : nullptr; }
 dom::Document* Document_open(Context& c, dom::Document& self, Value, Value) {
-  if (&self == &c.document()) c.client().openDocument();
+  &self == &c.document() ? c.client().openDocument() : c.openDocument(self);
   return &self;
 }
 void Document_close(Context& c, dom::Document& self) {
-  if (&self == &c.document()) c.client().closeDocument();
+  &self == &c.document() ? c.client().closeDocument() : c.closeDocument(self);
 }
-void Document_write(Context& c, dom::Document& self, std::span<const Value> parts) {
+namespace {
+void write(Context& c, dom::Document& self, std::span<const Value> parts, const char* sink, const char* end) {
   std::string all;
+  bool isTrusted = true;
   for (const Value v : parts) {
-    all += toText(c.vm(), v);
+    const auto* t = objectOf<TrustedText>(c, v, Id::TrustedHTML);
+    isTrusted &= t != nullptr;
+    all += t ? t->text : toText(c.vm(), v);
     if (c.vm().hasException()) return;
   }
-  if (&self == &c.document()) c.client().writeDocument(all);
+  if (!isTrusted) all = checkUntrusted(c, all, TrustedKind::Html, sink);
+  if (c.vm().hasException()) return;
+  &self == &c.document() ? c.client().writeDocument(all + end) : c.writeDocument(self, all + end);
 }
-void Document_writeln(Context& c, dom::Document& self, std::span<const Value> parts) {
-  Document_write(c, self, parts);
-  if (!c.vm().hasException() && &self == &c.document()) c.client().writeDocument("\n");
-}
+}  // namespace
+void Document_write(Context& c, dom::Document& self, std::span<const Value> parts) { write(c, self, parts, "Document write", ""); }
+void Document_writeln(Context& c, dom::Document& self, std::span<const Value> parts) { write(c, self, parts, "Document writeln", "\n"); }
 Value Document_defaultView(Context& c, dom::Document& self) { return &self == &c.document() ? Value(c.global()) : Value::null(); }
 bool Document_hasFocus(Context&, dom::Document&) { return true; }
 Element* Document_activeElement(Context& c, dom::Document& self) {

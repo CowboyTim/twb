@@ -287,7 +287,8 @@ introduced leaks of their own.
   `frame-ancestors`, reporting. The renderer checks what it loads and runs, and
   the network process where redirects lead. Reports go to `report-uri`, but not
   to `report-to` yet
-- **Trusted Types**, and a built-in HTML sanitizer behind `setHTML()`
+- **Trusted Types**, and a built-in HTML sanitizer behind `setHTML()`. That one
+  parses in a document where nothing loads or runs, and moves over what is left
 - `HttpOnly` cookies that never enter a renderer
 - `<script>` inserted through `innerHTML` does not run; `javascript:` URLs are
   subject to CSP and blocked when pasted into the address bar
@@ -355,7 +356,8 @@ in CI, and a fuzz target required with every parser and IPC interface.
   `tests/js/test262_expected.txt` lists every test that does not. Builds with
   sanitizers run only a sample.
 - `tests/wpt/run.py` runs the Web Platform Tests for the DOM, forms, storage,
-  history, URLs and some more in the whole browser. `tests/wpt/expected.txt` lists
+  history, URLs, Trusted Types and some more in the whole browser, with the server
+  that these tests bring along. `tests/wpt/expected.txt` lists
   what fails; tests that pass although they are in there fail the build, too, so the
   list stays true. Pages that wait for something that never comes, mostly for
   frames, are not run.

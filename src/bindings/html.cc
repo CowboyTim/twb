@@ -14,7 +14,7 @@ using dom::Element;
 using dom::Node;
 
 Id interfaceOf(const Element& e) {
-  if (e.ns() == dom::Namespace::Svg) return Id::SVGElement;
+  if (e.ns() == dom::Namespace::Svg) return e.isScript() ? Id::SVGScriptElement : Id::SVGElement;
   if (e.ns() == dom::Namespace::MathMl) return Id::MathMLElement;
   if (e.ns() != dom::Namespace::Html) return Id::Element;
   static const std::unordered_map<std::string_view, Id> kTags = {
@@ -325,7 +325,18 @@ void HTMLScriptElement_set_async(Context&, Element& self, bool value) {
   }
 }
 std::string HTMLScriptElement_text(Context&, Element& self) { return childText(self); }
-void HTMLScriptElement_set_text(Context&, Element& self, const std::string& value) { setText(self, value); }
+// Before the text, as a script in the document runs after it.
+void HTMLScriptElement_set_text(Context&, Element& self, const std::string& value) {
+  self.setTrustedText(value);
+  setText(self, value);
+}
+std::string HTMLScriptElement_innerText(Context& c, Element& self) { return HTMLElement_innerText(c, self); }
+void HTMLScriptElement_set_innerText(Context& c, Element& self, const std::string& value) {
+  self.setTrustedText(value);
+  HTMLElement_set_innerText(c, self, value);
+}
+std::optional<std::string> HTMLScriptElement_textContent(Context&, Element& self) { return self.textContent(); }
+void HTMLScriptElement_set_textContent(Context& c, Element& self, const std::string& value) { HTMLScriptElement_set_text(c, self, value); }
 bool HTMLScriptElement_supports(Context&, const std::string& type) { return type == "classic" || type == "module"; }
 
 namespace {

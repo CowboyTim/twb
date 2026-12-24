@@ -53,7 +53,7 @@ struct SourceList {
   std::vector<std::string> urls;  // schemes, hosts, and "*", in lower case except for paths
   std::vector<std::string> nonces;
   std::vector<Hash> hashes;
-  bool hasSelf = false, isInlineAllowed = false, isEvalAllowed = false, isStrictDynamic = false, hasUnsafeHashes = false,
+  bool hasSelf = false, isInlineAllowed = false, isEvalAllowed = false, isTrustedEvalAllowed = false, isStrictDynamic = false, hasUnsafeHashes = false,
        isSampleWanted = false;
 
   static SourceList parse(std::string_view text);
@@ -118,6 +118,14 @@ class Policies {
   bool allowsInline(Inline what, std::string_view source, const Credentials& credentials,
                     std::vector<Violation>* violations) const;
   bool allowsEval(std::string_view source, std::vector<Violation>* violations) const;
+  // Trusted Types: text that becomes HTML or code has to come from a policy that
+  // the page has made in JavaScript, so that few places need a review.
+  bool requiresTrustedTypes() const;  // perhaps only to report about it
+  // For text that no such policy has seen. `sink` is where it goes, such as
+  // "Element innerHTML".
+  bool allowsUntrusted(std::string_view sink, std::string_view source, std::vector<Violation>* violations) const;
+  // Whether a policy with this name may be made. `isKnown`: there already is one.
+  bool allowsTrustedTypePolicy(std::string_view name, bool isKnown, std::vector<Violation>* violations) const;
   // For `base-uri` and `form-action`.
   bool allowsTarget(std::string_view directive, const url::Url& target, const url::Url& self,
                     std::vector<Violation>* violations, bool isRedirected = false) const;

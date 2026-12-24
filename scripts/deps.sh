@@ -90,7 +90,8 @@ if [ "$(git -C .deps/wpt rev-parse HEAD 2>/dev/null)" != $wpt_html ] || [ ! -d .
       /html/webappapis/atob/ /html/semantics/forms/ /html/browsers/history/the-history-interface/ \
       /html/browsers/history/the-location-interface/ /url/ /fetch/ /FileAPI/ \
       /content-security-policy/ /trusted-types/ /sanitizer-api/ /subresource-integrity/ /cors/ /referrer-policy/ \
-      /x-frame-options/ /html/semantics/embedded-content/the-iframe-element/ /common/ /tools/ /config.json '/resources/*'
+      /x-frame-options/ /html/semantics/embedded-content/the-iframe-element/ /common/ /tools/ /config.json '/resources/*' \
+      /mathml/support/ /reporting/resources/
     git fetch --quiet --depth 1 --filter=blob:none origin $wpt_html
     git -c advice.detachedHead=false checkout --quiet FETCH_HEAD)
 fi

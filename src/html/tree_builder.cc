@@ -447,7 +447,7 @@ Element& TreeBuilder::create(Namespace ns, const Atom& name, const Attributes& a
 Element& TreeBuilder::insertElement(Namespace ns, const Atom& name, const Attributes& attributes) {
   if (stack_.size() >= kMaxOpenElements && !kStructural.has(current().tag)) pop();
   Element& e = create(ns, name, attributes);
-  if (e.isHtml("script")) {
+  if (e.isScript()) {
     e.isParserInserted = !isFragment_;
     e.isForceAsync = false;
     e.isAlreadyStarted = isFragment_;
@@ -1290,15 +1290,19 @@ void TreeBuilder::anyOtherEndTag() {
   }
 }
 
+// The parser waits until the current element, a script, has run.
+void TreeBuilder::endScript() {
+  if (!options_.scripting || isFragment_) return;
+  script_ = current().element;
+  tokenizer_.pause();
+}
+
 void TreeBuilder::textMode() {
   if (type_ == Token::Type::Text) return insertText(text_);
   if (current().tag == Tag::Script) {
     // One that the file ends in never runs.
     if (type_ == Token::Type::Eof) current().element->isAlreadyStarted = true;
-    if (options_.scripting && !isFragment_ && type_ == Token::Type::EndTag) {
-      script_ = current().element;
-      tokenizer_.pause();
-    }
+    if (type_ == Token::Type::EndTag) endScript();
   }
   pop();
   mode_ = originalMode_;
@@ -1608,6 +1612,10 @@ void TreeBuilder::foreignContent() {
     return processByMode(mode_);
   }
   if (type_ == Token::Type::StartTag) return foreignStartTag();
+  if (name_ == "script" && current().element->isScript()) {
+    endScript();
+    return pop();
+  }
 
   for (size_t i = stack_.size(); i-- > 1;) {
     if (equalsIgnoreAsciiCase(stack_[i].element->name().str(), name_.str())) {
@@ -1623,7 +1631,9 @@ void TreeBuilder::foreignStartTag() {
   if (ns == Namespace::Svg) adjustSvgTagName(name_);
   adjustForeignAttributes(ns);
   insertElement(ns, name_, attributes_);
-  if (token_->selfClosing) pop();
+  if (!token_->selfClosing) return;
+  if (current().element->isScript()) endScript();
+  pop();
 }
 
 }  // namespace twb::html

@@ -430,8 +430,28 @@ void Context::sweep(std::span<dom::Node* const> kept, const std::function<void(d
   scripts_->keep(all);
   document_.sweep(all, onFree);
   // All wrappers of nodes keep that of their document.
+  if (written_ && !written_->document->wrapper) written_.reset();
   std::erase_if(documents_, [](const auto& d) { return !d->wrapper; });
-  for (const auto& d : documents_) d->sweep({}, [](dom::Node&) {});
+  for (const auto& d : documents_) {
+    const bool isOpen = written_ && written_->document == d.get();
+    d->sweep(isOpen ? written_->parser.nodes() : std::vector<dom::Node*>(), [](dom::Node&) {});
+  }
+}
+
+void Context::openDocument(dom::Document& d) {
+  closeDocument(d);
+  d.replaceChildren(nullptr);
+  d.quirksMode = dom::QuirksMode::None;
+  written_ = std::make_unique<Written>(d);
+}
+void Context::closeDocument(dom::Document& d) {
+  if (!written_ || written_->document != &d) return;
+  written_->parser.finish();
+  written_.reset();
+}
+void Context::writeDocument(dom::Document& d, const std::string& html) {
+  if (!written_ || written_->document != &d) openDocument(d);
+  written_->parser.write(html);
 }
 
 // ---- Running ----
@@ -546,9 +566,24 @@ std::tuple<std::string, int, int> Context::position() const {
   return {line.substr(0, first), number(line.substr(first + 1)), number(line.substr(second + 1))};
 }
 
-bool Context::allowsEval(VM&, js::Realm*, String* text) {
+String* Context::codeOf(VM& vm, Value v) {
+  const auto* t = objectOf<TrustedText>(*this, v, Id::TrustedScript);
+  return t ? vm.string(t->text) : nullptr;
+}
+
+bool Context::allowsCode(VM& vm, const TextCode& code) {
   // Handlers in attributes have a rule of their own.
-  return isCompilingHandler_ || client_.allowsEval(text->toUtf8());
+  if (isCompilingHandler_) return true;
+  const std::string text = Chars(std::u16string_view(code.text)).toUtf8();
+  if (!code.isTrusted) {
+    const std::string checked = checkUntrusted(*this, text, TrustedKind::Script, code.isFunction ? "Function" : "eval");
+    if (vm.isTerminating()) return false;
+    if (vm.hasException()) vm.takeException();
+    // What was checked is not what would run, if the policy has changed it.
+    if (checked != text) return vm.throwError(ErrorType::EvalError, "this text is not trusted to be code"), false;
+  }
+  if (client_.allowsEval(text)) return true;
+  return vm.throwError(ErrorType::EvalError, "code from text is not allowed here"), false;
 }
 
 void Context::checkpoint() {
@@ -685,7 +720,11 @@ Value Context::dateFrom(double time) { return construct(vm_, findSingle("Date"),
 void Context::runUrl(const std::string& url) {
   const auto u = url::Url::parse(url);
   if (!u || u->scheme() != "javascript") return;
-  const std::string source = u->href().substr(11);
+  const Entry entry(*this);
+  std::string source = u->href().substr(11);
+  source = checkUntrusted(*this, source, TrustedKind::Script, "Location href");
+  if (vm_.isTerminating()) return;
+  if (vm_.hasException()) return static_cast<void>(vm_.takeException());
   std::string out;
   const auto digit = [](char ch) { return isAsciiDigit(ch) ? ch - '0' : asciiLower(ch) >= 'a' && asciiLower(ch) <= 'f' ? asciiLower(ch) - 'a' + 10 : -1; };
   for (size_t i = 0; i < source.size(); ++i) {
@@ -696,8 +735,7 @@ void Context::runUrl(const std::string& url) {
       out += source[i];
     }
   }
-  if (!client_.allowsInline(csp::Inline::Navigation, u->href(), {}, nullptr)) return;
-  const Entry entry(*this);
+  if (!client_.allowsInline(csp::Inline::Navigation, "javascript:" + source, {}, nullptr)) return;
   vm_.runScriptUtf8(out, url_.href());
   reportException();
 }
@@ -712,7 +750,7 @@ void Context::childrenChanged(const Children& change) {
     for (dom::Node* a : change.added) {
       for (dom::Node* n = a; n; n = n->next(a)) {
         dom::Element* e = dom::asElement(n);
-        if (e && (e->isHtml("script") || (e->name() == "script" && e->ns() == dom::Namespace::Svg)) && !e->isParserInserted && !e->isAlreadyStarted) {
+        if (e && e->isScript() && !e->isParserInserted && !e->isAlreadyStarted) {
           scripts_->inserted(*e);
           needsWork_ = true;
         }
@@ -721,7 +759,7 @@ void Context::childrenChanged(const Children& change) {
       }
     }
     dom::Element* parent = dom::asElement(&change.parent);
-    if (parent && parent->isHtml("script") && !change.added.empty() && !parent->isParserInserted && !parent->isAlreadyStarted) {
+    if (parent && parent->isScript() && !change.added.empty() && !parent->isParserInserted && !parent->isAlreadyStarted) {
       scripts_->inserted(*parent);
       needsWork_ = true;
     }
@@ -740,7 +778,7 @@ void Context::attributeChanged(dom::Element& element, const dom::Attribute& attr
     EventTarget* t = static_cast<NodeWrapper*>(element.wrapper);
     if (element.isHtml("body") && isForwardedToWindow(type)) t = window_;
     if (t) t->setHandler(Atom(type), value ? Value() : Value::null(), value ? *value : "");
-  } else if (name == "src" && element.isHtml("script") && element.isConnected() && !element.isParserInserted && !element.isAlreadyStarted) {
+  } else if (element.isScript() && Scripts::urlOf(element) == &attribute.value && element.isConnected() && !element.isParserInserted && !element.isAlreadyStarted) {
     scripts_->inserted(element);
     needsWork_ = true;
   } else if ((name == "src" || name == "srcset") && element.isHtml("img")) {

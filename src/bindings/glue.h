@@ -6,6 +6,8 @@
 
 #include "bindings/context.h"
 #include "bindings/objects.h"
+#include "bindings/sanitizer.h"
+#include "bindings/trusted.h"
 
 // What the generated functions use, and those written by hand for the same
 // purpose: conversions between JavaScript and C++.
@@ -51,6 +53,8 @@ inline Value toJs(Context& c, const std::string& s) { return c.vm().string(s); }
 inline Value toJs(Context&, const js::Object* o) { return o ? Value(o) : Value::null(); }
 Value toJs(Context& c, const dom::Node* n);
 Value toJs(Context& c, const Wrapper* w);
+// A class that is not defined here would become a boolean.
+Value toJs(Context&, const void*) = delete;
 template <typename T>
 Value toJs(Context& c, const std::optional<T>& o) { return o ? toJs(c, *o) : Value::null(); }
 

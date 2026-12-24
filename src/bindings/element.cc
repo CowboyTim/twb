@@ -173,10 +173,13 @@ void removeKnown(Context& c, Element& e, const dom::Attribute* a) {
   e.removeAttribute(name);
 }
 Attr* setAttr(Context& c, Element& e, Attr* attr) {
+  const std::string value = trustedAttribute(c, e, attr->attribute.ns(), attr->attribute.localName().str(), attr->value());
+  if (c.vm().hasException()) return nullptr;
   if (attr->owner && attr->element() != &e) return c.throwDom("InUseAttributeError", "the attribute belongs to another element");
   const dom::Attribute* old = findNs(e, std::string(attr->attribute.ns()), attr->attribute.localName().str());
   Attr* before = attrFor(c, e, old);
   if (before == attr) return attr;
+  attr->attribute.value = value;
   if (before) detach(c, e, before, old->value);
   dom::Attribute a = attr->attribute;
   e.setAttribute(a);
@@ -218,15 +221,31 @@ std::optional<std::string> Element_getAttributeNS(Context&, Element& self, const
   const dom::Attribute* a = findNs(self, uri, name);
   return a ? std::optional(a->value) : std::nullopt;
 }
-void Element_setAttribute(Context& c, Element& self, const std::string& name, const std::string& value) {
-  if (!isValidName(name)) return domError(c, "InvalidCharacterError", "'" + name + "' is no valid name");
-  self.setAttribute(Atom(attributeName(self, name)), value);
+namespace {
+// What is no TrustedHTML or the like becomes text at once, before anything is checked.
+bool isAttributeValue(Context& c, Value& v) {
+  if (objectOf<TrustedText>(c, v, Id::TrustedHTML) || objectOf<TrustedText>(c, v, Id::TrustedScript) || objectOf<TrustedText>(c, v, Id::TrustedScriptURL)) {
+    return true;
+  }
+  v = js::toString(c.vm(), v);
+  return !c.vm().hasException();
 }
-void Element_setAttributeNS(Context& c, Element& self, const std::optional<std::string>& uri, const std::string& name, const std::string& value) {
+}  // namespace
+void Element_setAttribute(Context& c, Element& self, const std::string& name, Value value) {
+  if (!isAttributeValue(c, value)) return;
+  if (!isValidName(name)) return domError(c, "InvalidCharacterError", "'" + name + "' is no valid name");
+  const std::string own = attributeName(self, name);
+  const std::string checked = trustedAttribute(c, self, "", own, value);
+  if (!c.vm().hasException()) self.setAttribute(Atom(own), checked);
+}
+void Element_setAttributeNS(Context& c, Element& self, const std::optional<std::string>& uri, const std::string& name, Value value) {
+  if (!isAttributeValue(c, value)) return;
   QualifiedName q;
   if (!splitName(c, uri, name, q)) return;
+  const std::string checked = trustedAttribute(c, self, q.uri, q.local, value);
+  if (c.vm().hasException()) return;
   const dom::Attribute* old = findNs(self, uri, q.local);
-  self.setAttribute(dom::Attribute{old ? old->name : Atom(name), value, old ? old->prefix : Atom(q.prefix), Atom(q.uri)});
+  self.setAttribute(dom::Attribute{old ? old->name : Atom(name), checked, old ? old->prefix : Atom(q.prefix), Atom(q.uri)});
 }
 void Element_removeAttribute(Context& c, Element& self, const std::string& name) { removeKnown(c, self, find(self, attributeName(self, name))); }
 void Element_removeAttributeNS(Context& c, Element& self, const std::optional<std::string>& uri, const std::string& name) {
@@ -277,7 +296,13 @@ std::string Attr_name(Context&, Attr& self) { return self.attribute.name.str(); 
 std::string Attr_nodeName(Context&, Attr& self) { return self.attribute.name.str(); }
 uint32_t Attr_nodeType(Context&, Attr&) { return 2; }
 std::string Attr_value(Context&, Attr& self) { return self.value(); }
-void Attr_set_value(Context&, Attr& self, const std::string& value) {
+void Attr_set_value(Context& c, Attr& self, const std::string& text) {
+  std::string value = text;
+  if (self.owner) {
+    value = trustedAttribute(c, *self.element(), self.attribute.ns(), self.attribute.localName().str(), text);
+    if (c.vm().hasException()) return;
+  }
+  // The policy of the page may have taken it off the element.
   if (!self.owner) {
     self.attribute.value = value;
     return;

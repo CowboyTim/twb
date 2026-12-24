@@ -182,3 +182,29 @@ TEST(integrity) {
   // The stronger one counts, though it is wrong.
   EXPECT(!Integrity(right + " sha384-AAAA").matches(text));
 }
+
+TEST(trusted_types) {
+  EXPECT(!Site("script-src 'none'; trusted-types a").policies.requiresTrustedTypes());
+  EXPECT(Site("script-src 'none'").policies.allowsUntrusted("eval", "1", nullptr));
+  Site s("require-trusted-types-for 'script'; trusted-types one two");
+  EXPECT(s.policies.requiresTrustedTypes());
+  std::vector<Violation> seen;
+  EXPECT(!s.policies.allowsUntrusted("Element innerHTML", std::string(50, 'x'), &seen));
+  EXPECT_EQ(seen[0].directive, "require-trusted-types-for");
+  EXPECT_EQ(seen[0].blocked, "trusted-types-sink");
+  EXPECT_EQ(seen[0].sample, "Element innerHTML|" + std::string(40, 'x'));
+  seen.clear();
+  EXPECT(!s.policies.allowsUntrusted("Function", "async function* anonymous(a\n) {", &seen));
+  EXPECT(seen[0].sample.starts_with("Function|(a"));
+  seen.clear();
+  EXPECT(s.policies.allowsTrustedTypePolicy("one", false, &seen) && seen.empty());
+  EXPECT(!s.policies.allowsTrustedTypePolicy("One", false, &seen));
+  EXPECT(seen[0].directive == "trusted-types" && seen[0].blocked == "trusted-types-policy" && seen[0].sample == "One");
+  EXPECT(!s.policies.allowsTrustedTypePolicy("one", true, nullptr));
+  EXPECT(Site("trusted-types * 'allow-duplicates'").policies.allowsTrustedTypePolicy("x", true, nullptr));
+  EXPECT(!Site("trusted-types *x").policies.allowsTrustedTypePolicy("*x", false, nullptr));
+  for (const char* none : {"trusted-types", "trusted-types 'none'"}) EXPECT(!Site(none).policies.allowsTrustedTypePolicy("'none'", false, nullptr));
+  EXPECT(Site("trusted-types 'none' x").policies.allowsTrustedTypePolicy("x", false, nullptr));
+  EXPECT(Site("script-src 'trusted-types-eval'; require-trusted-types-for 'script'").policies.allowsEval("1", nullptr));
+  EXPECT(!Site("script-src 'trusted-types-eval'").policies.allowsEval("1", nullptr));
+}

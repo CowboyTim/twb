@@ -61,7 +61,7 @@ runs without a window and takes commands on standard input; see `--help`. TWB ca
 only open its profile, its cache and the fonts, and with `--headless` also the current and the
 temporary directory, for screenshots.
 
-With `--javascript`, the scripts of web pages run. Until Trusted Types and frames are there
+With `--javascript`, the scripts of web pages run. Until frames are there
 (milestone M6), use it only for pages that you trust. There are no frames, streams, custom
 elements or `Range` yet, among others.
 

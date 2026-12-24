@@ -47,6 +47,7 @@
   readonly attribute Storage sessionStorage;
   readonly attribute Performance performance;
   readonly attribute Crypto crypto;
+  readonly attribute TrustedTypePolicyFactory trustedTypes;
   [Replaceable] readonly attribute USVString origin;
   readonly attribute boolean isSecureContext;
   readonly attribute boolean crossOriginIsolated;

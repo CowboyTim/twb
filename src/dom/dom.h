@@ -2,6 +2,7 @@
 
 #include <functional>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -146,6 +147,7 @@ class Element final : public Node {
   const Atom& prefix() const { return prefix_; }
   const Atom& name() const { return name_; }  // local name, lower case for HTML
   bool isHtml(std::string_view name) const { return ns_ == Namespace::Html && name_ == name; }
+  bool isScript() const { return (ns_ == Namespace::Html || ns_ == Namespace::Svg) && name_ == "script"; }
 
   const std::vector<Attribute>& attributes() const { return attributes_; }
   // Null if absent.
@@ -177,8 +179,8 @@ class Element final : public Node {
 
   // The nonce of a script or stylesheet. Where stylesheets could find it out,
   // the attribute is made empty.
-  const std::string& nonce() const { return hiddenNonce_ ? *hiddenNonce_ : attributeOrEmpty("nonce"); }
-  void setNonce(std::string nonce) { hiddenNonce_ = std::make_unique<std::string>(std::move(nonce)); }
+  const std::string& nonce() const { return rare_ && rare_->nonce ? *rare_->nonce : attributeOrEmpty("nonce"); }
+  void setNonce(std::string nonce) { rare().nonce = std::move(nonce); }
   void hideNonce();
 
   // Whether the policy of the page lets the `style` attribute count. What a
@@ -190,6 +192,11 @@ class Element final : public Node {
   bool isParserInserted = false;
   bool isAlreadyStarted = false;
   bool isForceAsync = true;
+  // The code that was set as a whole; see Trusted Types.
+  std::string_view trustedText() const { return rare_ ? std::string_view(rare_->scriptText) : std::string_view(); }
+  void setTrustedText(std::string text) {
+    if (rare_ || !text.empty()) rare().scriptText = std::move(text);
+  }
 
  private:
   friend class Node;
@@ -207,7 +214,15 @@ class Element final : public Node {
   std::vector<Atom> classes_;
   DocumentFragment* templateContents_ = nullptr;
   std::unique_ptr<ControlState> control_;
-  std::unique_ptr<std::string> hiddenNonce_;
+  struct Rare {
+    std::optional<std::string> nonce;
+    std::string scriptText;
+  };
+  Rare& rare() {
+    if (!rare_) rare_ = std::make_unique<Rare>();
+    return *rare_;
+  }
+  std::unique_ptr<Rare> rare_;
 };
 
 class Text final : public Node {

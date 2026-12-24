@@ -369,7 +369,7 @@ void Element::removeAttribute(std::string_view name) {
 void Element::hideNonce() {
   for (Attribute& a : attributes_) {
     if (a.name != "nonce" || a.value.empty()) continue;
-    hiddenNonce_ = std::make_unique<std::string>(std::exchange(a.value, ""));
+    setNonce(std::exchange(a.value, ""));
     document().touch();
   }
 }
@@ -379,7 +379,7 @@ void Element::attributeChanged(const Atom& name) {
   if (name == "style") {
     styleCheck = document().isStyleFromScript ? StyleCheck::Allowed : StyleCheck::Pending;
   } else if (name == "nonce") {
-    hiddenNonce_ = nullptr;
+    if (rare_) rare_->nonce.reset();
   } else if (name == "id") {
     const std::string* value = attribute("id");
     document().hasIds_ = false;

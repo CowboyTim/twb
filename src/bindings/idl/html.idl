@@ -41,6 +41,9 @@ interface SVGElement : Element {};
 SVGElement includes GlobalEventHandlers;
 SVGElement includes HTMLOrSVGElement;
 SVGElement includes ElementCSSInlineStyle;
+interface SVGScriptElement : SVGElement {
+  [Reflect] attribute DOMString type;
+};
 interface MathMLElement : Element {};
 MathMLElement includes GlobalEventHandlers;
 MathMLElement includes HTMLOrSVGElement;
@@ -174,7 +177,7 @@ interface HTMLAreaElement : HTMLElement {
 HTMLAreaElement includes HTMLHyperlinkElementUtils;
 interface HTMLIFrameElement : HTMLElement {
   [ReflectUrl] attribute USVString src;
-  [Reflect] attribute DOMString srcdoc;
+  [Reflect, Trusted=HTML] attribute DOMString srcdoc;
   [Reflect] attribute DOMString name;
   [Reflect] attribute DOMString allow;
   [Reflect] attribute DOMString width;
@@ -254,13 +257,15 @@ interface HTMLDialogElement : HTMLElement {
   undefined close(optional DOMString value);
 };
 interface HTMLScriptElement : HTMLElement {
-  [ReflectUrl] attribute USVString src;
+  [ReflectUrl, Trusted=ScriptURL] attribute USVString src;
   [Reflect] attribute DOMString type;
   [Reflect] attribute boolean noModule;
   attribute boolean async;
   [Reflect] attribute boolean defer;
   [Reflect, Values="anonymous|use-credentials", Invalid="anonymous"] attribute DOMString? crossOrigin;
-  attribute DOMString text;
+  [Trusted=Script] attribute DOMString text;
+  [Trusted=Script, NullToEmpty] attribute DOMString innerText;
+  [Trusted=Script, NullToEmpty] attribute DOMString? textContent;
   [Reflect] attribute DOMString integrity;
   [Reflect] attribute DOMString referrerPolicy;
   [Reflect] attribute DOMString charset;

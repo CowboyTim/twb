@@ -115,6 +115,20 @@ bool Page::allowsEval(const std::string& source) {
   return isAllowed;
 }
 
+bool Page::allowsUntrusted(const std::string& sink, const std::string& source) {
+  std::vector<csp::Violation> violations;
+  const bool isAllowed = policies_.allowsUntrusted(sink, source, &violations);
+  report(violations, nullptr);
+  return isAllowed;
+}
+
+bool Page::allowsTrustedTypePolicy(const std::string& name, bool isKnown) {
+  std::vector<csp::Violation> violations;
+  const bool isAllowed = policies_.allowsTrustedTypePolicy(name, isKnown, &violations);
+  report(violations, nullptr);
+  return isAllowed;
+}
+
 bool Page::allowsConnection(const std::string& address) { return mayLoad({.kind = ipc::FetchKind::Fetch, .url = address}); }
 
 bool Page::allowsStyle(dom::Element& e) {

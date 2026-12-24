@@ -136,6 +136,9 @@ class Page final : private bindings::Client {
   bool allowsStyle(dom::Element& e) override;
   bool allowsConnection(const std::string& address) override;
   bool hidesNonces() override { return policies_.hasHeader(); }
+  bool requiresTrustedTypes() override { return policies_.requiresTrustedTypes(); }
+  bool allowsUntrusted(const std::string& sink, const std::string& source) override;
+  bool allowsTrustedTypePolicy(const std::string& name, bool isKnown) override;
 
   // ---- Stylesheets ----
   void updateSheets();

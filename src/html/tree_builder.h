@@ -123,6 +123,7 @@ class TreeBuilder final : private TokenSink {
   void afterFrameset();
   void afterAfterBody();
   void afterAfterFrameset();
+  void endScript();
   void foreignContent();
   void foreignStartTag();
 

@@ -143,8 +143,15 @@ class Host {
   // vm.finishImport() with the token, now or later.
   virtual void loadModule(VM& vm, Module* referrer, String* specifier, const std::string& type, uint32_t token);
   virtual void fillImportMeta(VM&, Module*, Object* /*meta*/) {}
-  // Text that a script may not turn into code, as decided by a policy.
-  virtual bool allowsEval(VM&, Realm*, String* /*text*/) { return true; }
+  // The code that an object stands for. Null: it is only an object.
+  virtual String* codeOf(VM&, Value) { return nullptr; }
+  // Whether eval() or a constructor of functions may run this. Returns false after
+  // an exception. `isTrusted`: all of it comes from objects such as above.
+  struct TextCode {
+    const std::u16string& text;
+    bool isFunction = false, isTrusted = false;
+  };
+  virtual bool allowsCode(VM&, const TextCode&) { return true; }
 };
 
 struct Frame;

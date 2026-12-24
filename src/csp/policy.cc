@@ -213,6 +213,18 @@ void report(std::vector<Violation>* out, const std::vector<Policy>& all, const P
   out->push_back(std::move(v));
 }
 
+bool requiresTrustedTypesIn(const Policy& p) {
+  const Directive* d = p.find("require-trusted-types-for");
+  bool isRequired = false;
+  if (d) eachWord(d->value, [&](std::string_view word) { isRequired |= equalsIgnoreAsciiCase(word, "'script'"); });
+  return isRequired;
+}
+
+// The name of a policy as the directive lists it.
+bool isTypePolicyName(std::string_view s) {
+  return !s.empty() && std::all_of(s.begin(), s.end(), [](char c) { return isAsciiAlnum(c) || std::string_view("-#=_/@.%").find(c) != std::string_view::npos; });
+}
+
 // A URL as a report may show it.
 std::string shown(const url::Url& u, bool isRedirected) {
   if (!u.isHttp()) return u.scheme();
@@ -297,6 +309,8 @@ SourceList SourceList::parse(std::string_view text) {
         list.isInlineAllowed = true;
       } else if (name == "unsafe-eval") {
         list.isEvalAllowed = true;
+      } else if (name == "trusted-types-eval") {
+        list.isTrustedEvalAllowed = true;
       } else if (name == "strict-dynamic") {
         list.isStrictDynamic = true;
       } else if (name == "unsafe-hashes") {
@@ -412,11 +426,51 @@ bool Policies::allowsInline(Inline what, std::string_view source, const Credenti
 
 bool Policies::allowsEval(std::string_view source, std::vector<Violation>* violations) const {
   bool isAllowed = true;
+  const bool isTrusted = std::any_of(policies_.begin(), policies_.end(), [](const Policy& p) { return !p.isReportOnly() && requiresTrustedTypesIn(p); });
   for (const Policy& p : policies_) {
     const Directive* d = p.sourcesFor("script-src");
-    if (!d || d->sources.isEvalAllowed) continue;
+    if (!d || d->sources.isEvalAllowed || (d->sources.isTrustedEvalAllowed && isTrusted)) continue;
     isAllowed &= p.isReportOnly();
     report(violations, policies_, p, "script-src", &d->sources, "eval", source);
+  }
+  return isAllowed;
+}
+
+bool Policies::requiresTrustedTypes() const { return std::any_of(policies_.begin(), policies_.end(), requiresTrustedTypesIn); }
+
+bool Policies::allowsUntrusted(std::string_view sink, std::string_view source, std::vector<Violation>* violations) const {
+  // Those from new Function() all start in the same way.
+  if (sink == "Function") {
+    for (const std::string_view start : {"function anonymous", "async function anonymous", "function* anonymous", "async function* anonymous"}) {
+      if (!source.starts_with(start)) continue;
+      source.remove_prefix(start.size());
+      break;
+    }
+  }
+  bool isAllowed = true;
+  for (const Policy& p : policies_) {
+    if (!requiresTrustedTypesIn(p)) continue;
+    isAllowed &= p.isReportOnly();
+    report(violations, policies_, p, "require-trusted-types-for", nullptr, "trusted-types-sink", "");
+    if (violations) violations->back().sample = std::string(sink) + "|" + cleanText(source, kSampleSize);
+  }
+  return isAllowed;
+}
+
+bool Policies::allowsTrustedTypePolicy(std::string_view name, bool isKnown, std::vector<Violation>* violations) const {
+  bool isAllowed = true;
+  for (const Policy& p : policies_) {
+    const Directive* d = p.find("trusted-types");
+    if (!d) continue;
+    bool isListed = false, canRepeat = false;
+    eachWord(d->value, [&](std::string_view word) {
+      isListed |= word == "*" || (word == name && isTypePolicyName(word));
+      canRepeat |= equalsIgnoreAsciiCase(word, "'allow-duplicates'");
+    });
+    if (isListed && (!isKnown || canRepeat)) continue;
+    isAllowed &= p.isReportOnly();
+    report(violations, policies_, p, "trusted-types", nullptr, "trusted-types-policy", "");
+    if (violations) violations->back().sample = cleanText(name, kSampleSize);
   }
   return isAllowed;
 }
