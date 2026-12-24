@@ -116,10 +116,14 @@ void HTMLFormElement_requestSubmit(Context& c, Element& self, Element* submitter
 }
 void requestSubmit(Context& c, Element& form, Element* submitter) {
   if (!form.isConnected()) return;
+  // Handlers that ask for the same again get what is under way.
+  if (std::find(c.submitting.begin(), c.submitting.end(), &form) != c.submitting.end()) return;
+  c.submitting.push_back(&form);
   const bool isUnchecked = form.hasAttribute("novalidate") || (submitter && submitter->hasAttribute("formnovalidate"));
-  if (!isUnchecked && !HTMLFormElement_reportValidity(c, form)) return;
-  Event* e = c.event(Id::SubmitEvent, "submit", true, true, {{"submitter", toJs(c, submitter)}});
-  if (c.dispatch(*e, form)) c.client().submit(form, submitter);
+  bool isWanted = isUnchecked || HTMLFormElement_reportValidity(c, form);
+  if (isWanted) isWanted = c.dispatch(*c.event(Id::SubmitEvent, "submit", true, true, {{"submitter", toJs(c, submitter)}}), form);
+  c.submitting.pop_back();
+  if (isWanted) c.client().submit(form, submitter);
 }
 void HTMLFormElement_reset(Context& c, Element& self) {
   if (!c.fire(self, "reset", true, true)) return;

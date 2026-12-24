@@ -327,6 +327,7 @@ TEST(forms) {
   EXPECT_EQ(result("n.addEventListener('invalid', () => console.log('invalid')); f.onsubmit = () => console.log('no'); b.click()", kForm), "invalid");
   EXPECT_EQ(result("n.value = 'x'; f.onsubmit = e => console.log(e.submitter.id, new URLSearchParams(new FormData(f)) + ''); b.click()", kForm), "b n=x&c=yes&s=two\nsubmit: f");
   EXPECT_EQ(result("n.value = 'x'; f.onsubmit = e => e.preventDefault(); b.click()", kForm), "");
+  EXPECT_EQ(result("n.value = 'x'; f.onsubmit = () => { console.log('once'); f.requestSubmit() }; f.requestSubmit()", kForm), "once\nsubmit: f");
   EXPECT_EQ(result("n.value = 'x'; f.reset(); n.value + '|' + n.validity.valueMissing + n.checkValidity()", kForm), "|truefalse");
   EXPECT_EQ(result("n.pattern = '[a-c]+'; n.value = 'abx'; const x = n.validity.patternMismatch; n.value = 'abc'; x + ',' + n.validity.valid", kForm), "true,true");
   EXPECT_EQ(result("i.stepUp(2); i.value + ' ' + i.valueAsNumber", "<input id=i type=number value=3 step=0.5>"), "4 4");

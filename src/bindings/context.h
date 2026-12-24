@@ -368,6 +368,7 @@ class Context final : private dom::Observer {
   };
   std::vector<Mark> marks;
   std::string historyState;  // what clone.cc has made of it; empty for null
+  std::vector<const dom::Element*> submitting;  // forms of which the handlers for this are running
   void setState(std::string state) {
     historyState = std::move(state);
     singles_.erase("historyState");
