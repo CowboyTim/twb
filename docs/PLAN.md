@@ -4,6 +4,17 @@
 those that are really applications: WebGL and WebGPU, WebAssembly, Web Serial and so
 on. What is missing on the way there is a matter of order, not of scope.
 
+What it does differently, and has to keep:
+
+- **Quiet on the disk.** Nothing is written while nothing happens, and a visited page
+  costs a few small appends, not a database transaction. Tests measure this.
+- **Only a browser.** No accounts, cloud, sync, AI, recommended content or telemetry. It
+  contacts only what the user opens, or what a page or extension asks for.
+- **The clipboard belongs to the user.** Selecting the address, which a click does,
+  copies nothing, also not to the X11 selection for the middle mouse button.
+- **Fast on small computers.** The Raspberry Pi 5 is the reference: what is fast there
+  is fast everywhere.
+
 What TWB is to become, and how. [Milestones](#8-milestones) says how far it is.
 
 ## 1. Scope
@@ -20,12 +31,12 @@ What TWB is to become, and how. [Milestones](#8-milestones) says how far it is.
 | Window, input, clipboard, IME, audio out | | SDL3 |
 | Storage | file formats, quotas, partitioning | |
 
-First target: Linux x86-64. Platform code stays behind an interface
-so that other systems remain possible.
+First target: Linux x86-64, then Linux on ARM (M6c). Platform code stays behind an
+interface so that other systems remain possible.
 
-Later, but part of the goal (M11 to M14): a JavaScript JIT, WebAssembly, WebGL, WebGPU,
-WebRTC, Web Serial and other devices, extensions, devtools and printing. Open: sync, and
-DRM for video, which needs a licence and closed code from others.
+Later, but part of the goal (M11 to M15): a JavaScript JIT, WebAssembly, WebGL, WebGPU,
+WebRTC, Web Serial and other devices, Firefox extensions, devtools, printing, and DRM for
+sites such as Spotify. Left out: a password store, for which there are extensions, and sync.
 
 ## 2. Process architecture
 
@@ -331,6 +342,7 @@ M0 to M5 are done. Each one ends with something that runs.
 | **M5** | DOM bindings, events, timers, `fetch`, localStorage, forms | A login form and a small JS app work, including `storage` events between tabs |
 | **M6** | CSP, CORS, Trusted Types, SRI, sandboxed frames, ORB | The matching WPT directories pass, and an XSS test corpus is blocked as each policy demands |
 | **M6b** (investigate) | A window process that alone has the display connection; the GPU process draws off-screen | The GPU process has no connection to X11 or Wayland, and scrolling is as smooth as before |
+| **M6c** | Linux on ARM: seccomp filters, dependencies and CI for aarch64; budgets for start, memory, scrolling and disk writes, measured on a Raspberry Pi 5 | All tests pass on a Pi 5, and the numbers are in the repository |
 | **M7** | Flexbox, grid, tables, transforms, animations, `<canvas>` 2D, SVG, GIF, WebP, AVIF | A chosen list of real sites renders acceptably |
 | **M7b** | What most sites expect of the DOM: shadow DOM, custom elements, `Range` and editing, observers, streams; workers and service workers, `MessageChannel`, WebSocket, IndexedDB; downloads and uploads | The web apps on the list of sites work, if slowly |
 | **M8** | `<video>` and `<audio>` | MP4 and WebM play in sync, with seeking |
@@ -340,7 +352,8 @@ M0 to M5 are done. Each one ends with something that runs.
 | **M11** | WebAssembly, first interpreted, and a JIT for it and JavaScript | Large web apps react as fast as people expect; pages can be denied the JIT |
 | **M12** | WebGL 2, then WebGPU, in a GPU process apart from the one that has the window | The conformance suites pass to an agreed share, and a page that crashes the driver harms only itself |
 | **M13** | WebRTC, Web Serial, WebUSB, gamepads and the like, with permissions | A video call works, and a page can talk to a serial port the user has chosen |
-| **M14** | Everyday use: session restore, passwords, find, zoom, printing, PDF, devtools, extensions, import of Firefox bookmarks | TWB is the only browser its author uses for a month |
+| **M14** | Extensions as Firefox has them (WebExtensions), each in a process of its own; native messaging; security modules (PKCS#11) for client certificates | An ad blocker, a password manager and a login with a Belgian eID work |
+| **M15** | Everyday use: session restore, find, zoom, printing, PDF, devtools, import of Firefox bookmarks; DRM with a Widevine module that the user installs (investigate) | TWB is the only browser its author uses for a month |
 
 JavaScript is not enabled for web pages in released builds before M6.
 
@@ -359,6 +372,12 @@ JavaScript is not enabled for web pages in released builds before M6.
   own translators or a library such as ANGLE.
 - **Devices.** The browser process opens the one that the user has chosen and passes
   on only that descriptor, so that renderers still open nothing.
+- **DRM.** Widevine is closed code from Google. TWB may not ship it, sites may refuse a
+  browser they do not know, and there may be no version for every system. It would run
+  in a sandboxed process of its own.
+- **Smart cards.** The module for an eID talks to the card service through a Unix
+  socket, which the network process may not use. It needs a process of its own that
+  only signs.
 - **Bot checks.** Some sites may reject an unfamiliar browser.
 - **Licensing.** TWB is MIT, but FFmpeg is LGPL (GPL with some options), so it
   is linked dynamically and built without GPL parts. H.264, H.265 and AAC may
