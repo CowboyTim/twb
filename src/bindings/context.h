@@ -13,6 +13,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "bindings/frames.h"
 #include "bindings/wrapper.h"
 #include "csp/policy.h"
 #include "css/style_engine.h"
@@ -121,6 +122,11 @@ class Client {
   virtual ImageState imageState(const dom::Element& img) = 0;
   // An <img>, perhaps not in the document, has another source now.
   virtual void imageChanged(dom::Element& img) = 0;
+  // An <iframe> has come into the document or gone from it, or one of its
+  // attributes is different.
+  virtual void frameChanged(dom::Element& /*iframe*/, const std::string& /*attribute*/) {}
+  // The frame of such an element. Null if it is not in the document.
+  virtual Frame* frameOf(const dom::Element& /*iframe*/) { return nullptr; }
   // A <meta> has come into the document, or has another attribute.
   virtual void metaChanged(dom::Element& meta, bool isNew) = 0;
 
@@ -130,6 +136,7 @@ class Client {
                             bool isQuiet = false) = 0;
   virtual bool allowsEval(const std::string& source) = 0;
   virtual bool allowsStyle(dom::Element& e) = 0;  // its attribute
+  virtual bool allowsBase(const url::Url& base) = 0;
   virtual bool allowsConnection(const std::string& url) = 0;
   virtual bool hidesNonces() = 0;
   // Trusted Types; see csp::Policies.
@@ -151,7 +158,9 @@ class Client {
   virtual void reload() = 0;
   virtual void go(int offset) = 0;
   virtual uint32_t historyLength() = 0;
-  virtual void openWindow(const std::string& url) = 0;
+  // In the frame with this name, or a tab of its own. Returns that frame. The URL
+  // may be empty, for one that is to be left as it is.
+  virtual Frame* openWindow(const std::string& url, const std::string& name) = 0;
   // The page changes its own address, without loading anything.
   virtual void setUrl(const std::string& url, bool replace) = 0;
 
@@ -161,26 +170,52 @@ class Client {
   virtual StorageArea* storage(bool isSession) = 0;
 };
 
+// One that has nothing and does nothing, for documents that are gone.
+Client& nullClient();
+
 // Whole milliseconds since 1970.
 double wallTime();
 
 // The scripts of one page and the objects they see.
-class Context final : public js::Host, private dom::Observer {
+class Context final : private dom::Observer {
  public:
-  Context(Client& client, dom::Document& document, const url::Url& url);
+  struct Settings {
+    std::shared_ptr<World> world = nullptr;  // null: a new one
+    std::shared_ptr<Frame> frame = nullptr;  // likewise
+    std::string origin = {};                 // empty: that of the URL; "null" is only like itself
+    std::optional<url::Url> base = {};       // for relative URLs, if not the URL
+    uint32_t sandbox = 0;                    // see csp::Sandbox
+  };
+  Context(Client& client, dom::Document& document, const url::Url& url) : Context(client, document, url, Settings()) {}
+  Context(Client& client, dom::Document& document, const url::Url& url, Settings settings);
   ~Context() override;
-  static Context& of(js::VM& vm) { return static_cast<Context&>(vm.host()); }
+  // When the client goes. Scripts of other documents may still use this one.
+  static void retire(std::unique_ptr<Context> c, std::unique_ptr<dom::Document> document);
+
+  // That of the function which is running.
+  static Context& of(js::VM& vm) { return *static_cast<Context*>(vm.realm()->host); }
+  // That of the document that the node is in.
+  static Context& of(const dom::Node& node) { return *static_cast<Context*>(node.document().observer); }
 
   js::VM& vm() { return vm_; }
-  Client& client() { return client_; }
+  World& world() const { return world_; }
+  Frame& frame() const { return *frame_; }
+  // Another frame's window, or this one.
+  js::Value windowOf(Frame& other);
+  uint32_t sandbox() const { return sandbox_; }
+  // Whether its own scripts run. Those of others may still use its objects.
+  bool runsScripts() const { return runsScripts_; }
+  Client& client() { return *client_; }
   dom::Document& document() { return document_; }
   Scripts& scripts() { return *scripts_; }
-  EventTarget& window() { return *window_; }
+  WindowTarget& window() { return *window_; }
   js::Object* global() { return realm_->global; }
-  js::Realm* realm() { return realm_; }
+  js::Realm* realm() const { return realm_; }
 
   const url::Url& url() const { return url_; }
-  std::string origin() const { return url_.origin(); }
+  std::string origin() const { return origin_.empty() ? url_.origin() : origin_; }
+  // Those that are like no other are only like themselves.
+  bool isSameOrigin(const Context& other) const { return &other.world() == &world_; }
   url::Url baseUrl() const;
   // Relative to the document; nullopt if invalid.
   std::optional<url::Url> resolve(std::string_view url) const;
@@ -239,15 +274,20 @@ class Context final : public js::Host, private dom::Observer {
   // Around everything that runs scripts, so that jobs run after the outermost.
   class Entry {
    public:
-    explicit Entry(Context& c) : c_(c) { ++c_.depth_; }
+    explicit Entry(Context& c) : world_(c.world_), before_(world_.vm_.realm()) {
+      ++world_.depth_;
+      world_.vm_.enterRealm(c.realm_);
+    }
     ~Entry() {
-      if (--c_.depth_ == 0) c_.checkpoint();
+      if (--world_.depth_ == 0) world_.checkpoint();
+      world_.vm_.enterRealm(before_);
     }
 
    private:
-    Context& c_;
+    World& world_;
+    js::Realm* const before_;
   };
-  bool isRunning() const { return depth_ > 0; }
+  bool isRunning() const { return world_.depth_ > 0; }
   void reportException();  // the one that the VM has, if any
   void report(js::Value error, bool isRejection = false);
   // Whether an attribute with this name is code, such as "onclick".
@@ -304,8 +344,10 @@ class Context final : public js::Host, private dom::Observer {
     url_ = url;
     document_.url = url.href();
   }
-  // Runs what a javascript: URL has. Only for those from the page itself.
-  void runUrl(const std::string& url);
+  // Runs what a javascript: URL has, in this frame or another of the same origin.
+  // Whether it may run is up to the policy of this document, which has the URL.
+  void runUrl(const std::string& url, Frame& target);
+  void runUrl(const std::string& url) { runUrl(url, *frame_); }
   // Another tab has changed the storage. A missing key: all of it is gone.
   void storageChanged(const std::optional<std::u16string>& key, const std::optional<std::u16string>& oldValue,
                       const std::optional<std::u16string>& newValue, const std::string& url);
@@ -317,9 +359,8 @@ class Context final : public js::Host, private dom::Observer {
 
   // ---- For the other parts ----
 
-  struct Observers;  // see mutation.cc
-  Observers& observers() { return *observers_; }
-  void domChanged() { client_.documentChanged(); }
+  Observers& observers() { return *world_.observers_; }
+  void domChanged() { client_->documentChanged(); }
   struct Mark {
     std::string name;
     double start = 0, duration = 0;
@@ -331,9 +372,11 @@ class Context final : public js::Host, private dom::Observer {
     historyState = std::move(state);
     singles_.erase("historyState");
   }
-  std::string windowName, readyState = "loading", referrer;
+  std::string readyState = "loading", referrer;
   double timeOrigin = 0;
   std::unordered_map<std::string, js::Value> objectUrls;
+  // Type and content of what a blob: URL of this document is for.
+  std::optional<std::pair<std::string, std::shared_ptr<const std::string>>> blobAt(const std::string& url);
   // For the console.
   std::map<std::string, uint32_t> counts;
   std::map<std::string, double> stopwatches;
@@ -350,15 +393,12 @@ class Context final : public js::Host, private dom::Observer {
 
  private:
   friend class NodeWrapper;
+  friend class World;
   class Roots;
 
-  // js::Host
-  void onRejection(js::PromiseObject* p, bool isHandled) override;
-  void loadModule(js::VM& vm, js::Module* referrer, js::String* specifier, const std::string& type,
-                  uint32_t token) override;
-  js::String* codeOf(js::VM& vm, js::Value v) override;
-  bool allowsCode(js::VM& vm, const TextCode& code) override;
-  void fillImportMeta(js::VM& vm, js::Module* m, js::Object* meta) override;
+  // What js::Host asks for.
+  js::String* codeOf(js::Value v);
+  bool allowsCode(const js::Host::TextCode& code);
 
   // dom::Observer
   void childrenChanged(const Children& change) override;
@@ -366,24 +406,33 @@ class Context final : public js::Host, private dom::Observer {
   void characterDataChanged(dom::Node& node, const std::string& oldValue) override;
 
   void install();
-  void checkpoint();
+  void reportRejections();
+  void release();  // all that refers to the engine
   void work();
   void invoke(Event& event, EventTarget& target, bool isCapturing);
   js::Value compileHandler(EventTarget& target, Listener& l);
   void timerFired(int32_t id);
-  void traceTree(js::Tracer& t, dom::Node& root);
 
-  Client& client_;
+  Client* client_;
   dom::Document& document_;
   url::Url url_;
-  std::vector<std::unique_ptr<dom::Document>> documents_;  // before the VM, whose wrappers point to them
-  js::VM vm_;
+  const std::string origin_;
+  const std::optional<url::Url> base_;
+  const uint32_t sandbox_;
+  const bool runsScripts_;
+  const std::shared_ptr<Frame> frame_;
+  bool isRetired_ = false;
+  bool isCollected_ = false;  // nothing can reach it any more
+  std::unique_ptr<dom::Document> ownDocument_;  // once retired
+  std::vector<std::unique_ptr<dom::Document>> documents_;  // before the world, whose wrappers point to them
+  std::shared_ptr<World> keptWorld_;                       // until retired
+  World& world_;
+  js::VM& vm_;
   std::vector<js::Object*> prototypes_;
   std::unordered_map<std::string_view, js::Object*> singles_;
   js::Realm* realm_ = nullptr;
-  EventTarget* window_ = nullptr;
+  WindowTarget* window_ = nullptr;
   std::unique_ptr<js::Handle<Roots>> roots_;
-  std::unique_ptr<Observers> observers_;
   std::unique_ptr<Scripts> scripts_;
   struct Written {
     explicit Written(dom::Document& d) : document(&d), parser(d) {}
@@ -391,13 +440,8 @@ class Context final : public js::Host, private dom::Observer {
     html::Parser parser;
   };
   std::unique_ptr<Written> written_;  // the last one that was written to, while open
-  // The trees whose wrappers the current collection has seen already.
-  std::unordered_set<const dom::Node*> tracedRoots_;
-  size_t tracedBy_ = SIZE_MAX;
-
   std::unordered_set<std::string> handlerNames_;  // such as "onclick"
   bool isCompilingHandler_ = false;
-  int depth_ = 0;
   bool needsWork_ = false;
   std::vector<js::PromiseObject*> rejections_;   // that nobody has handled yet
   std::vector<js::PromiseObject*> reported_;

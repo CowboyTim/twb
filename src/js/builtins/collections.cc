@@ -20,6 +20,8 @@ uint64_t HashTable::hash(Value v) {
     // Integers that came about as doubles are the same.
     const double d = v.asNumber();
     h = std::bit_cast<uint64_t>(d == 0 ? 0.0 : d != d ? std::numeric_limits<double>::quiet_NaN() : d);
+  } else if (v.isObject() && v.asObject()->isWindow()) {
+    h = reinterpret_cast<uintptr_t>(v.asObject()->identity());
   }
   h ^= h >> 32;
   h *= 0x9E3779B97F4A7C15ull;

@@ -39,6 +39,8 @@ void Canvas::drawText(const Font& font, float size, float x, float baseline, Col
                       const ShapedText& t, float scale) {
   DrawGlyphs run;
   run.color = c;
+  x += dx_;
+  baseline += dy_;
   for (const ShapedGlyph& g : t.glyphs) {
     // Horizontal positions keep quarter pixels, for even spacing.
     const float gx = std::round((x + g.x * scale) * 4) / 4;

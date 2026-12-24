@@ -118,6 +118,8 @@ class Realm final : public Cell {
   Object* global = nullptr;
   std::unordered_map<uint64_t, GlobalBinding*> bindings;  // by the bits of the key
   uint32_t bindingsVersion = 0;
+  void* host = nullptr;      // whatever the host wants to find again
+  Cell* hostCell = nullptr;  // and what it keeps for as long as this exists
   std::unordered_set<String*> varNames;  // declared by scripts, not just set
   // Whether elements can be added to an array without looking further.
   bool arePrototypesPlain(const Array* a) const;

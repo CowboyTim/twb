@@ -91,7 +91,15 @@ space. The rule is therefore one process per *(tab, site)*:
 
 1. A cross-site navigation always starts a new renderer.
 2. Cross-site iframes get their own renderer (M9). Until that lands, they are
-   **not loaded**, rather than loaded into the parent's process.
+   **not loaded**, rather than loaded into the parent's process. The network
+   process refuses them, so that not even a compromised renderer gets one.
+
+Frames of the same site share the renderer, but not the JavaScript engine: each
+origin has one of its own, and so has every document that a sandbox or a `data:`
+URL gives an opaque origin. A script cannot hold an object of another origin, only
+a stand-in for its window. The network process knows every document of a tab, with
+its address, policy and origin, and answers each as what it is. The history does
+not know about frames yet; that comes with their processes.
 
 `window.opener` and `postMessage` between tabs go through the browser process.
 
@@ -356,11 +364,11 @@ in CI, and a fuzz target required with every parser and IPC interface.
   `tests/js/test262_expected.txt` lists every test that does not. Builds with
   sanitizers run only a sample.
 - `tests/wpt/run.py` runs the Web Platform Tests for the DOM, forms, storage,
-  history, URLs, Trusted Types and some more in the whole browser, with the server
+  history, URLs, frames, CORS, the policies and some more in the whole browser, with the server
   that these tests bring along. `tests/wpt/expected.txt` lists
   what fails; tests that pass although they are in there fail the build, too, so the
-  list stays true. Pages that wait for something that never comes, mostly for
-  frames, are not run.
+  list stays true. Pages that wait for something that never comes, such as a
+  worker or a second window, are not run.
 - Reference-image tests on Mesa's software Vulkan driver, needing no GPU.
 - A local server offering HTTP/1.1, 2 and 3 with broken and slow responses.
 - Sandbox tests that try forbidden operations from inside each process type.

@@ -25,7 +25,7 @@ class Client {
   Client(const Client&) = delete;
   Client& operator=(const Client&) = delete;
 
-  bool hasPage() const { return page_.has_value(); }
+  bool hasPage() const { return !documents_.empty(); }
   // Takes over a navigation that has a response, as fetch 0.
   void deliver(std::unique_ptr<Loader> navigation);
 
@@ -38,8 +38,24 @@ class Client {
   void on(ipc::GetCookies m);
   void on(ipc::SetCookie m);
   void on(ipc::AddPolicy m);
-  // The page's URL as the renderer gives it, if it can be true.
-  std::optional<url::Url> ownUrl(const std::string& url) const;
+  void on(ipc::AddDocument m);
+  void on(ipc::RemoveDocument m);
+
+  // The page, or what is in a frame of it. All are of the same site.
+  struct Document {
+    url::Url url;
+    ipc::DocumentId parent = 0;
+    bool isOpaque = false;
+    std::shared_ptr<const csp::Policies> policies = nullptr;  // null if there are none
+  };
+  Document* find(ipc::DocumentId id);
+  // From a response. An opaque document may also come from its policy.
+  static Document documentFrom(const url::Url& url, const std::vector<net::Header>& headers, ipc::DocumentId parent, bool isOpaque);
+  // The document's URL as the renderer gives it, if it can be true.
+  std::optional<url::Url> ownUrl(const std::string& url, ipc::DocumentId document);
+  // Whether this can be the number of a new document.
+  bool takeNumber(ipc::DocumentId id);
+  void prepareFrame(const ipc::StartFetch& m, LoadRequest& request);
 
   void startWaiting();
   void fetchEnded(ipc::FetchId id, const std::string& error, uint64_t forbiddenBy);
@@ -47,8 +63,8 @@ class Client {
 
   Session& session_;
   GoneHandler onGone_;
-  std::optional<url::Url> page_;
-  std::shared_ptr<const csp::Policies> policies_;  // of the page; null if there are none
+  std::unordered_map<ipc::DocumentId, Document> documents_;
+  ipc::DocumentId lastDocument_ = 0;
   ipc::CacheMode cacheMode_ = ipc::CacheMode::Normal;  // for what belongs to the page
   // Fetches that are running or have data that was not acknowledged yet.
   std::unordered_map<ipc::FetchId, std::unique_ptr<Fetch>> fetches_;

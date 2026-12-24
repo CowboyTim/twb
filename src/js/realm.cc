@@ -32,7 +32,7 @@ Realm* VM::createRealm() {
     sample->setDirect(*this, names.done, false);
     r->iterResultShape = sample->shape();
   }
-  r->global = heap_.make<Object>(r->objectShape);
+  r->global = heap_.make<GlobalObject>(r->objectShape, r);
   r->global->setDirect(*this, names.globalThis, r->global, kHidden);
 
   setupObject(*this);

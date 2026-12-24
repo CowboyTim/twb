@@ -3,6 +3,7 @@
 
 #include "base/strings.h"
 #include "bindings/glue.h"
+#include "csp/sandbox.h"
 #include "bindings/node_util.h"
 #include "bindings/scripts.h"
 #include "html/parser.h"
@@ -510,9 +511,17 @@ void Document_set_domain(Context& c, dom::Document&, const std::string&) {
   domError(c, "SecurityError", "a document keeps its origin");
 }
 std::string Document_referrer(Context& c, dom::Document&) { return c.referrer; }
-std::string Document_cookie(Context& c, dom::Document& self) { return &self == &c.document() && c.url().isHttp() ? c.client().cookies() : ""; }
+namespace {
+bool mayUseCookies(Context& c, const dom::Document& d) {
+  if (&d != &c.document()) return false;
+  if (c.origin() != "null") return c.origin().starts_with("http");
+  if (c.sandbox() & csp::kNoOrigin) c.throwDom("SecurityError", "a page without an origin has no cookies");
+  return false;
+}
+}  // namespace
+std::string Document_cookie(Context& c, dom::Document& self) { return mayUseCookies(c, self) ? c.client().cookies() : ""; }
 void Document_set_cookie(Context& c, dom::Document& self, const std::string& value) {
-  if (&self == &c.document() && c.url().isHttp()) c.client().setCookie(value);
+  if (mayUseCookies(c, self)) c.client().setCookie(value);
 }
 std::string Document_lastModified(Context&, dom::Document&) {
   const std::time_t now = std::time(nullptr);

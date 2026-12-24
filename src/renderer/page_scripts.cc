@@ -5,8 +5,11 @@
 #include <cmath>
 
 #include "base/log.h"
+#include "base/strings.h"
 #include "bindings/form_util.h"
 #include "bindings/glue.h"
+#include "csp/sandbox.h"
+#include "renderer/child_frame.h"
 #include "renderer/data_url.h"
 #include "renderer/page.h"
 
@@ -74,8 +77,22 @@ std::string newBoundary() {
 // ---- Running ----
 
 void Page::startScripts() {
+  if (!options_.javascript || !url_) return;
+  uint32_t limits = sandbox_;
+  if (isOutermost()) {
+    if (kind_ != Kind::Html || !url_->isHttp()) return;
+  } else if (kind_ != Kind::Html) {
+    limits |= csp::kNoScripts;  // a page of our own, which others may still look at
+  }
+  if ((limits & csp::kNoScripts) && isOpaque()) return;  // nobody could reach it
   bindings::Client& client = *this;
-  context_ = std::make_unique<bindings::Context>(client, document_, *url_);
+  const std::string own = origin();
+  context_ = std::make_unique<bindings::Context>(client, document_, *url_,
+                                                 bindings::Context::Settings{.world = world(),
+                                                                             .frame = frame_,
+                                                                             .origin = own == url_->origin() ? "" : own,
+                                                                             .base = &ownBase() == &url_ ? std::nullopt : ownBase(),
+                                                                             .sandbox = limits});
   context_->referrer = options_.referrer;
   context_->setState(options_.historyState);
 }
@@ -125,10 +142,11 @@ void Page::writeDocument(const std::string& html) {
 
 void Page::openDocument() {
   if (!documentDone_) return;
+  if (options_.holder) options_.holder->documentOpened();
   parser_ = nullptr;
   document_.replaceChildren(nullptr);
   document_.quirksMode = dom::QuirksMode::None;
-  parser_ = std::make_unique<html::Parser>(document_, html::ParserOptions{.scripting = true});
+  parser_ = std::make_unique<html::Parser>(document_, html::ParserOptions{.scripting = context_->runsScripts()});
   context_->scripts().restart();
   // Those of the old document would hear of the new one.
   context_->window().removeAllListeners();
@@ -149,18 +167,31 @@ bool Page::hasPendingSheets() {
 }
 
 void Page::afterTask() {
-  if (!context_) return;
-  for (const auto& wrapper : std::exchange(changedImages_, {})) watchImage(*dom::asElement(wrapper->get()->node));
-  settleImages();
+  if (context_) {
+    for (const auto& wrapper : std::exchange(changedImages_, {})) {
+      dom::Element& img = *dom::asElement(wrapper->get()->node);
+      if (!img.isInTemplate()) watchImage(img);
+    }
+    settleImages();
+  }
   fireLoad();
 }
 
 void Page::fireLoad() {
   if (isLoadFired_ || !documentDone_ || !wasLaidOutWhole_ || !sheetFetches_.empty() || images_.isWaiting() ||
-      imageEventsDue_ > 0 || context_->isRunning() || context_->scripts().isWaiting()) {
+      imageEventsDue_ > 0 || (context_ && (context_->isRunning() || context_->scripts().isWaiting()))) {
     return;
   }
+  for (const auto& [e, child] : frames_) {
+    if (child->isLoading()) return;
+  }
   isLoadFired_ = true;
+  if (context_) fireLoadEvents();
+  if (options_.holder) options_.holder->pageLoaded(*this);
+  scheduleFrame();  // whoever waits for the page to be complete looks again
+}
+
+void Page::fireLoadEvents() {
   const bindings::Context::Entry entry(*context_);
   context_->readyState = "complete";
   context_->fire(document_, "readystatechange");
@@ -168,7 +199,6 @@ void Page::fireLoad() {
   context_->dispatch(*context_->event(bindings::Id::PageTransitionEvent, "pageshow", false, false,
                                       {{"persisted", js::Value(false)}}),
                      context_->window());
-  scheduleFrame();  // whoever waits for the page to be complete looks again
 }
 
 void Page::sweep() {
@@ -223,7 +253,7 @@ uint32_t Page::fetch(FetchRequest request, bindings::FetchHandler handler) {
     scriptFetches_.emplace(id, own);
     return id;
   }
-  const uint32_t id = ++lastLocalFetch_;
+  const uint32_t id = ++tab_->lastLocalFetch;
   scriptFetches_.emplace(id, own);
   const bool isAllowed = mayLoad({.kind = kindOf(request.kind),
                                   .url = request.url,
@@ -231,6 +261,9 @@ uint32_t Page::fetch(FetchRequest request, bindings::FetchHandler handler) {
                                   .integrity = request.policy.integrity,
                                   .isParserInserted = request.policy.isParserInserted});
   auto data = url && isAllowed ? parseDataUrl(*url) : std::nullopt;
+  if (url && isAllowed && url->scheme() == "blob" && request.method == "GET") {
+    if (const auto blob = context_->blobAt(url->href(false))) data = DataUrl{blob->first, "", {blob->second->begin(), blob->second->end()}};
+  }
   runAfter(std::chrono::milliseconds(0), [this, id, own, data = std::move(data), address = request.url] {
     if (!scriptFetches_.contains(id)) return;
     if (data) {
@@ -239,7 +272,7 @@ uint32_t Page::fetch(FetchRequest request, bindings::FetchHandler handler) {
                     .statusText = "OK",
                     .mimeType = data->mimeType,
                     .charset = data->charset,
-                    .headers = {{"Content-Type", data->mimeType}}});
+                    .headers = {{"Content-Type", data->mimeType}, {"Content-Length", std::to_string(data->bytes.size())}}});
       if (scriptFetches_.contains(id) && !data->bytes.empty()) own->onData(data->bytes);
     }
     if (scriptFetches_.erase(id)) own->onEnd(data ? "" : "this address cannot be loaded");
@@ -265,7 +298,7 @@ void Page::watchImage(dom::Element& img) {
   if (source.empty()) source = img.attributeOrEmpty("srcset");
   const auto it = watchedImages_.find(&img);
   if (it != watchedImages_.end() && it->second.source == source) return;
-  if (source.empty()) return void(watchedImages_.erase(&img));
+  if (source.empty() && !img.hasAttribute("src")) return void(watchedImages_.erase(&img));
   WatchedImage& w = watchedImages_[&img];
   w.source = std::move(source);
   w.wrapper = std::make_shared<js::Handle<bindings::NodeWrapper>>(context_->vm(), context_->wrap(img));
@@ -289,6 +322,21 @@ void Page::settleImages() {
 }
 
 // ---- What is where ----
+
+css::Viewport Page::viewport() {
+  if (options_.holder) options_.holder->measure();
+  return cssViewport();
+}
+
+bool Page::matchesMedia(const std::string& query) {
+  if (options_.holder) options_.holder->measure();
+  return styles_.matchesMedia(query);
+}
+
+void Page::setFocus(dom::Element* e) {
+  focus(e, false);
+  if (e && options_.holder) options_.holder->focusFrame();
+}
 
 bindings::Metrics Page::metrics(const dom::Element& e) {
   ensureLayout();
@@ -315,6 +363,7 @@ bindings::Metrics Page::metrics(const dom::Element& e) {
 }
 
 std::optional<css::ComputedStyle> Page::style(const dom::Element& e, std::optional<css::PseudoElement> pseudo) {
+  if (options_.holder) options_.holder->measure();
   updateSheets();
   std::vector<const dom::Element*> chain;
   for (const dom::Element* p = &e; p; p = p->parentElement()) chain.push_back(p);
@@ -348,32 +397,79 @@ void Page::scrollIntoView(const dom::Element& e) {
 
 // ---- Going elsewhere ----
 
-ipc::LinkTarget Page::targetOf(const std::string& name) {
-  std::string n;
-  for (const char c : name) n += c >= 'A' && c <= 'Z' ? static_cast<char>(c + 32) : c;
-  return n.empty() || n == "_self" || n == "_parent" || n == "_top" ? ipc::LinkTarget::Current : ipc::LinkTarget::NewTab;
+std::optional<Page::Place> Page::newTab(ipc::LinkTarget how) {
+  // One that has to stay limited is not possible yet.
+  if (!(sandbox_ & (csp::kNoPopups | csp::kNoEscape))) return Place{nullptr, how};
+  host_.console("error", "The sandbox of this frame forbids to open a tab.");
+  return std::nullopt;
 }
 
-void Page::open(const url::Url& target, ipc::LinkTarget where, bool replace, url::ReferrerPolicy policy) {
-  if (target.scheme() == "javascript") {
-    if (!context_ || where != ipc::LinkTarget::Current) return;
-    return context_->post([this, href = target.href()] { context_->runUrl(href); });
+std::optional<Page::Place> Page::placeFor(const std::string& name, bool isByUser) {
+  const std::string n = toAsciiLower(name);
+  bindings::Frame* f = nullptr;
+  if (n.empty() || n == "_self") {
+    f = frame_.get();
+  } else if (n == "_parent") {
+    f = frame_->parent() ? frame_->parent() : frame_.get();
+  } else if (n == "_top") {
+    f = &frame_->top();
+  } else if (n != "_blank") {
+    const std::function<bindings::Frame*(bindings::Frame&)> find = [&](bindings::Frame& in) -> bindings::Frame* {
+      if (in.name == name) return &in;
+      for (bindings::Frame* child : in.children()) {
+        if (bindings::Frame* found = find(*child)) return found;
+      }
+      return nullptr;
+    };
+    f = find(*frame_);
+    if (!f) f = find(frame_->top());
   }
-  if (where == ipc::LinkTarget::Current && url_ && target.fragment() && target.href(false) == url_->href(false)) {
-    return moveToFragment(target, replace);
+  if (!f) return newTab(ipc::LinkTarget::NewTab);
+  const bool isForbidden = f->isWithin(*frame_) ? false
+                           : f->parent()        ? (sandbox_ & csp::kSandboxed) != 0
+                                                : (sandbox_ & (isByUser ? csp::kNoTopNavigationByUser : csp::kNoTopNavigation)) != 0;
+  if (!isForbidden) return Place{f};
+  host_.console("error", "The sandbox of this frame forbids to load something else around it.");
+  return std::nullopt;
+}
+
+void Page::open(const url::Url& target, const Place& place, bool replace, url::ReferrerPolicy policy) {
+  if (!isOutermost() && frame_->isClosed()) return;
+  if (place.frame) std::erase_if(tab_->plannedSubmits, [&](const Tab::Submit& one) { return one.frame == place.frame; });
+  if (target.scheme() == "javascript") {
+    if (!context_ || !place.frame) return;
+    return context_->post([this, frame = place.frame->shared_from_this(), href = target.href()] { context_->runUrl(href, *frame); });
+  }
+  Page* const other = place.frame == frame_.get() ? this : place.frame && !place.frame->parent() ? tab_->page : nullptr;
+  if (other && other->url_ && target.fragment() && target.href(false) == other->url_->href(false)) {
+    return other->moveToFragment(target, replace);
   }
   // Only the browser's own pages link to each other.
-  const bool isInternal = target.scheme() == "twb" && url_ && url_->scheme() == "twb";
-  if (!target.isHttp() && !isInternal) return;
-  host_.followLink({.url = target.href(), .target = where, .replace = replace, .referrerPolicy = effective(policy)});
+  const bool isInternal = target.scheme() == "twb" && url_ && url_->scheme() == "twb" && isOutermost();
+  const bool isInFrame = place.frame && place.frame->parent();
+  if (!target.isHttp() && !isInternal && !isInFrame) return;
+  leave({.url = target.href(), .target = place.tab, .replace = replace, .referrerPolicy = policy}, place);
+}
+
+void Page::leave(ipc::FollowLink link, const Place& place) {
+  if (place.frame && place.frame->parent()) {
+    return static_cast<ChildFrame*>(place.frame->owner)->navigate(std::move(link), *this);
+  }
+  link.target = place.frame ? ipc::LinkTarget::Current : place.tab;
+  link.referrerPolicy = effective(link.referrerPolicy);
+  // The browser would name the address of the whole page, which others do not know.
+  if (origin() != tab_->origin) link.referrerPolicy = url::ReferrerPolicy::NoReferrer;
+  host_.followLink(std::move(link));
 }
 
 void Page::moveToFragment(const url::Url& target, bool replace) {
   hasScrolled_ = true;
   if (target.href() != url_->href()) {
     const url::Url before = *std::exchange(url_, target);
-    if (!replace) ++options_.historyLength;  // until the browser says how many there are
-    host_.wentToPart({.url = target.href(), .replace = replace});
+    if (isOutermost()) {  // the history knows nothing about frames yet
+      if (!replace) ++tab_->historyLength;  // until the browser says how many there are
+      host_.wentToPart({.url = target.href(), .replace = replace});
+    }
     if (context_) {
       context_->setUrl(target);
       context_->setState("");
@@ -386,11 +482,27 @@ void Page::moveToFragment(const url::Url& target, bool replace) {
 
 void Page::navigate(const std::string& address, bool replace) {
   // While the page is still loading nobody would want to come back to it.
-  if (const auto target = url::Url::parse(address)) open(*target, ipc::LinkTarget::Current, replace || !isLoadFired_);
+  if (const auto target = url::Url::parse(address)) open(*target, {frame_.get()}, replace || !isLoadFired_);
 }
 
-void Page::openWindow(const std::string& address) {
-  if (const auto target = url::Url::parse(address)) open(*target, ipc::LinkTarget::NewTab, false);
+// There is no history of what frames have shown yet, and going back must not
+// take the whole page away.
+void Page::go(int offset) {
+  if (offset == 0) return reload();
+  if (isOutermost()) return host_.goInHistory(offset);
+  host_.console("warning", "TWB does not keep the history of frames yet.");
+}
+
+void Page::reload() {
+  if (options_.holder) return options_.holder->reload();
+  host_.goInHistory(0);
+}
+
+bindings::Frame* Page::openWindow(const std::string& address, const std::string& name) {
+  const auto place = placeFor(name.empty() ? "_blank" : name, false);
+  if (!place) return nullptr;
+  if (const auto target = url::Url::parse(address)) open(*target, *place, false);
+  return place->frame;
 }
 
 void Page::setUrl(const std::string& address, bool replace) {
@@ -399,11 +511,13 @@ void Page::setUrl(const std::string& address, bool replace) {
   url_ = target;
   context_->setUrl(*target);
   changed();  // what is relative to it leads elsewhere now
-  if (!replace) ++options_.historyLength;
+  if (!isOutermost()) return;
+  if (!replace) ++tab_->historyLength;
   host_.wentToPart({.url = target->href(), .replace = replace, .state = ipc::Bytes::of(context_->historyState)});
 }
 
 void Page::submit(dom::Element& form, dom::Element* submitter) {
+  if (sandbox_ & csp::kNoForms) return host_.console("error", "The sandbox of this frame forbids to send forms.");
   const dom::Submission s = dom::submissionOf(
       form, submitter,
       dom::entriesOf(form, submitter, static_cast<int>(imageX_), static_cast<int>(imageY_)), newBoundary());
@@ -413,12 +527,14 @@ void Page::submit(dom::Element& form, dom::Element* submitter) {
     }
     return;
   }
+  const auto place = placeFor(s.target, true);
+  if (!place) return;
   auto target = s.url.empty() ? url_ : url::Url::parse(s.url, baseUrl_ ? &*baseUrl_ : nullptr);
   if (!target) return;
   if (!allowsTarget("form-action", *target)) return;
-  if (target->scheme() == "javascript") return open(*target, targetOf(s.target), false);
+  if (target->scheme() == "javascript") return open(*target, *place, false);
   if (!target->isHttp()) return;
-  ipc::FollowLink link{.target = targetOf(s.target), .referrerPolicy = effective(url::ReferrerPolicy::Default)};
+  ipc::FollowLink link;
   if (s.isPost) {
     if (s.body.size() > ipc::kMaxRequestBody) return host_.console("error", "The form is too large to be sent.");
     link.url = target->href();
@@ -429,18 +545,35 @@ void Page::submit(dom::Element& form, dom::Element* submitter) {
     const std::string whole = target->href(false);
     link.url = whole.substr(0, whole.find('?')) + "?" + s.query + (target->fragment() ? "#" + *target->fragment() : "");
   }
-  host_.followLink(std::move(link));
+  if (!context_) return leave(std::move(link), *place);
+  // A button replaces what its handler has sent by submit(), and any other
+  // navigation of the same frame does so, too.
+  auto& all = tab_->plannedSubmits;
+  if (submitter) std::erase_if(all, [&](const Tab::Submit& one) { return one.form == &form; });
+  const uint64_t number = ++tab_->lastSubmit;
+  all.push_back({number, this, &form, place->frame});
+  context_->post([this, number, link = std::make_shared<ipc::FollowLink>(std::move(link)), place = *place,
+                  frame = place->frame ? place->frame->shared_from_this() : nullptr] {
+    const bool isWanted = std::erase_if(tab_->plannedSubmits, [&](const Tab::Submit& one) { return one.number == number; }) > 0;
+    if (isWanted && (!frame || !frame->isClosed())) leave(std::move(*link), place);
+  });
 }
 
 // ---- What is kept ----
 
-std::string Page::cookies() { return host_.cookies(url_->href(false)); }
-void Page::setCookie(const std::string& cookie) { host_.setCookie(url_->href(false), cookie); }
-bindings::StorageArea* Page::storage(bool isSession) { return host_.storage(isSession); }
+std::string Page::cookies() { return isOpaque() ? "" : host_.cookies(selfUrl().href(false), options_.document); }
+void Page::setCookie(const std::string& cookie) {
+  if (!isOpaque()) host_.setCookie(selfUrl().href(false), cookie, options_.document);
+}
+// There is only that of the page. What is opaque is not even like itself.
+bindings::StorageArea* Page::storage(bool isSession) { return isOpaque() || origin() != tab_->origin ? nullptr : host_.storage(isSession); }
 
 void Page::onStorageChanged(const std::optional<std::u16string>& key, const std::optional<std::u16string>& oldValue,
                             const std::optional<std::u16string>& newValue, const std::string& url) {
-  if (context_) context_->storageChanged(key, oldValue, newValue, url);
+  if (context_ && !isOpaque() && origin() == tab_->origin) context_->storageChanged(key, oldValue, newValue, url);
+  for (ChildFrame* c : children()) {
+    if (c->page()) c->page()->onStorageChanged(key, oldValue, newValue, url);
+  }
   afterTask();
 }
 

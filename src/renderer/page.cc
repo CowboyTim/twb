@@ -4,6 +4,8 @@
 #include <cmath>
 
 #include "base/strings.h"
+#include "csp/sandbox.h"
+#include "renderer/child_frame.h"
 #include "renderer/data_url.h"
 
 namespace twb::renderer {
@@ -30,22 +32,6 @@ constexpr std::string_view kUnsupportedPage =
 bool isTextType(const std::string& type) {
   return type.starts_with("text/") || type == "application/json" || type == "application/javascript" ||
          type == "application/xml" || type.ends_with("+json") || type.ends_with("+xml");
-}
-
-std::string escaped(std::string_view text) {
-  std::string out;
-  for (const char c : text) {
-    if (c == '<') {
-      out += "&lt;";
-    } else if (c == '&') {
-      out += "&amp;";
-    } else if (c == '"') {
-      out += "&quot;";
-    } else {
-      out += c;
-    }
-  }
-  return out;
 }
 
 std::string lower(std::string s) {
@@ -76,34 +62,79 @@ std::string percentDecoded(const std::string& s) {
 
 }  // namespace
 
+std::string escapedHtml(std::string_view text) {
+  std::string out;
+  for (const char c : text) {
+    if (c == '<') {
+      out += "&lt;";
+    } else if (c == '&') {
+      out += "&amp;";
+    } else if (c == '"') {
+      out += "&quot;";
+    } else {
+      out += c;
+    }
+  }
+  return out;
+}
+
 Page::Page(PageHost& host, const ipc::Viewport& viewport, PageOptions options)
     : host_(host),
       options_(std::move(options)),
+      tab_(options_.tab ? options_.tab : std::make_shared<Tab>(host)),
+      frame_(options_.frame ? options_.frame : std::make_shared<bindings::Frame>()),
+      sandbox_(options_.sandbox),
       viewport_(viewport),
-      fonts_(host),
-      images_(host, [this](ipc::StartFetch m) { return load(std::move(m)); }, [this](const ipc::StartFetch& m) { return mayLoad(m); }),
+      fonts_(tab_->fonts),
+      images_(*tab_, [this](ipc::StartFetch m) { return load(std::move(m)); }, [this](const ipc::StartFetch& m) { return mayLoad(m); },
+              [this](const std::string& url) {
+                const auto blob = context_ ? context_->blobAt(url) : std::nullopt;
+                return blob ? blob->second : nullptr;
+              },
+              [this](const dom::Element& e, gfx::Canvas& canvas, const gfx::Rect& place) {
+                ChildFrame* const child = childOf(&e);
+                if (!child || !child->page()) return;
+                canvas.move(place.x, place.y);
+                child->page()->draw(canvas);
+                canvas.move(-place.x, -place.y);
+              }),
       styles_(document_, [this](std::string_view u) {
         // For style attributes, whose URLs are relative to the document.
         const auto parsed = url::Url::parse(u, baseUrl_ ? &*baseUrl_ : nullptr);
         return parsed ? parsed->href() : std::string();
       }) {
+  if (isOutermost()) {
+    tab_->page = this;
+    tab_->historyLength = options_.historyLength;
+    frame_->owner = this;
+  }
   styles_.setViewport(cssViewport());
   styles_.setStyleFilter([this](const dom::Element& e) { return allowsStyle(const_cast<dom::Element&>(e)); });
 }
 
 Page::~Page() {
+  std::erase_if(tab_->plannedSubmits, [this](const Tab::Submit& one) { return one.page == this; });
+  frames_.clear();
+  if (isOutermost()) {
+    tab_->dig();
+    frame_->close();
+  } else {
+    host_.removeDocument(options_.document);
+  }
   // What scripts hold refers to the document.
   watchedImages_.clear();
   changedImages_.clear();
   scriptFetches_.clear();
-  context_ = nullptr;
+  parser_ = nullptr;
+  layout_ = nullptr;
+  if (context_) bindings::Context::retire(std::move(context_), std::move(ownDocument_));
 }
 
 // ---- Loading ----
 
-void Page::onResponseStart(const ipc::ResponseStart& m) {
+bool Page::onResponseStart(const ipc::ResponseStart& m) {
   if (m.fetch != 0) {
-    if (images_.onResponseStart(m)) return;
+    if (images_.onResponseStart(m)) return true;
     if (const auto it = scriptFetches_.find(m.fetch); it != scriptFetches_.end()) {
       const auto handler = it->second;
       bindings::ResponseHead head{.url = m.url,
@@ -116,7 +147,8 @@ void Page::onResponseStart(const ipc::ResponseStart& m) {
                                   .isCors = m.isCors};
       for (const ipc::HttpHeader& h : m.headers) head.headers.push_back({h.name, h.value});
       handler->onStart(head);
-      return afterTask();
+      afterTask();
+      return true;
     }
     if (const auto it = sheetFetches_.find(m.fetch); it != sheetFetches_.end()) {
       LinkedSheet& s = *it->second;
@@ -126,15 +158,20 @@ void Page::onResponseStart(const ipc::ResponseStart& m) {
       // Another site's page or data must not be read by treating it as CSS.
       s.isCss = m.status < 400 && (m.mimeType == "text/css" ||
                                    (document_.quirksMode == dom::QuirksMode::Full && url_ &&
-                                    url::Url::parse(m.url)->origin() == url_->origin()));
+                                    url::Url::parse(m.url)->origin() == origin()));
+      return true;
     }
-    return;
+    for (ChildFrame* c : children()) {
+      if (c->onResponseStart(m)) return true;
+    }
+    return false;
   }
-  if (kind_ != Kind::None) return;
+  if (kind_ != Kind::None) return true;
   url_ = url::Url::parse(m.url);
-  baseUrl_ = url_;
+  baseUrl_ = ownBase();
   document_.url = m.url;
-  if (url_) images_.setBaseUrl(*url_);
+  document_.contentType = m.mimeType;
+  if (baseUrl_) images_.setBaseUrl(*baseUrl_);
   status_ = m.status;
   if (m.mimeType == "text/html" || m.mimeType == "application/xhtml+xml") {
     kind_ = Kind::Html;
@@ -147,46 +184,59 @@ void Page::onResponseStart(const ipc::ResponseStart& m) {
   }
   // The rest is shown in a page of our own, which has nothing to be forbidden.
   if (kind_ == Kind::Html) takePolicies(m.headers);
-  if (options_.javascript && kind_ == Kind::Html && url_ && url_->isHttp()) startScripts();
-  parser_ = std::make_unique<html::Parser>(document_, html::ParserOptions{.scripting = context_ != nullptr});
+  if (isOutermost() && url_) {
+    tab_->origin = origin();
+    tab_->site = url_->site();
+  }
+  startScripts();
+  parser_ = std::make_unique<html::Parser>(document_, html::ParserOptions{.scripting = context_ && context_->runsScripts()});
   if (kind_ == Kind::Html || kind_ == Kind::Text) {
     decoder_ = std::make_unique<html::DocumentDecoder>(m.charset);
   }
   if (kind_ == Kind::Text) parser_->write(kTextPage);
-  if (kind_ == Kind::Unsupported) parser_->write(std::string(kUnsupportedPage) + escaped(m.mimeType));
+  if (kind_ == Kind::Unsupported) parser_->write(std::string(kUnsupportedPage) + escapedHtml(m.mimeType));
   changed();
+  return true;
 }
 
-void Page::onResponseData(const ipc::ResponseData& m) {
+bool Page::onResponseData(const ipc::ResponseData& m) {
   if (m.fetch != 0) {
-    if (images_.onResponseData(m.fetch, m.bytes)) return;
+    if (images_.onResponseData(m.fetch, m.bytes)) return true;
     if (const auto it = scriptFetches_.find(m.fetch); it != scriptFetches_.end()) {
       const auto handler = it->second;
       handler->onData(m.bytes);
-      return afterTask();
+      afterTask();
+      return true;
     }
     if (const auto it = sheetFetches_.find(m.fetch); it != sheetFetches_.end()) {
       std::string& bytes = it->second->bytes;
       if (bytes.size() + m.bytes.size() <= kMaxSheetBytes) bytes.append(m.bytes.begin(), m.bytes.end());
+      return true;
     }
-    return;
+    for (ChildFrame* c : children()) {
+      if (c->onResponseData(m)) return true;
+    }
+    return false;
   }
-  if (inputEnded_) return;
+  if (inputEnded_) return true;
   if (kind_ == Kind::Image) imageFile_.insert(imageFile_.end(), m.bytes.begin(), m.bytes.end());
   if (decoder_) parse(decoder_->write(m.bytes));
   afterTask();
+  return true;
 }
 
-void Page::onResponseEnd(const ipc::ResponseEnd& m) {
+bool Page::onResponseEnd(const ipc::ResponseEnd& m) {
   checkEnd(m);
   if (m.fetch != 0) {
     if (images_.onResponseEnd(m)) {
       changed();
-      return afterTask();
+      afterTask();
+      return true;
     }
     if (const auto handler = scriptFetches_.extract(m.fetch)) {
       handler.mapped()->onEnd(m.error);
-      return afterTask();
+      afterTask();
+      return true;
     }
     if (const auto it = sheetFetches_.find(m.fetch); it != sheetFetches_.end()) {
       LinkedSheet& s = *it->second;
@@ -196,17 +246,21 @@ void Page::onResponseEnd(const ipc::ResponseEnd& m) {
       changed();
       if (context_) context_->scripts().sheetsLoaded();
       afterTask();
+      return true;
     }
-    return;
+    for (ChildFrame* c : children()) {
+      if (c->onResponseEnd(m)) return true;
+    }
+    return false;
   }
-  if (inputEnded_) return;
+  if (inputEnded_) return true;
   if (kind_ == Kind::None) {  // it ended before it began
     onResponseStart({0, "", 0, "text/html", "UTF-8"});
   }
   if (decoder_) parse(decoder_->finish());
   if (kind_ == Kind::Image) {
     images_.provide(url_ ? url_->href(false) : "", imageFile_);
-    const std::string address = escaped(document_.url);
+    const std::string address = escapedHtml(document_.url);
     parser_->write("<!DOCTYPE html><title>" + address.substr(address.rfind('/') + 1) +
                    "</title><style>body{margin:0;background:#222}img{display:block;margin:auto;"
                    "max-width:100%}</style><img src=\"" + address + "\">");
@@ -214,12 +268,13 @@ void Page::onResponseEnd(const ipc::ResponseEnd& m) {
   }
   finishDocument();
   afterTask();
+  return true;
 }
 
 void Page::parse(std::string_view text) {
   if (text.empty()) return;
   if (kind_ == Kind::Text) {
-    parser_->write(escaped(text));
+    parser_->write(escapedHtml(text));
   } else {
     parser_->write(text);
   }
@@ -241,25 +296,44 @@ void Page::changed() {
 }
 
 bool Page::isComplete() const {
+  for (const auto& [e, child] : frames_) {
+    if (child->isLoading() || (child->page() && !child->page()->isComplete())) return false;
+  }
   return isDocumentDone() && (!context_ || isLoadFired_) && sheetFetches_.empty() && !images_.isWaiting() && !fonts_.isWaiting() &&
          !needsLayout_ && !needsPaint_ && layout_;
 }
 
-void Page::onImageDecoded(ipc::ImageDecoded m) {
-  images_.onDecoded(std::move(m));
-  changed();
-  afterTask();
+bool Page::takeImage(ipc::ImageDecoded& m) {
+  if (images_.onDecoded(m)) {
+    changed();
+    afterTask();
+    return true;
+  }
+  for (ChildFrame* c : children()) {
+    if (c->page() && c->page()->takeImage(m)) return true;
+  }
+  return false;
 }
 
 void Page::onDecoderGone() {
   images_.onDecoderGone();
   changed();
+  for (ChildFrame* c : children()) {
+    if (c->page()) c->page()->onDecoderGone();
+  }
   afterTask();
 }
 
 void Page::onFont(uint32_t request, const UniqueFd& file, const gfx::FontOptions& options) {
   fonts_.onFont(request, file, options);
-  if (!fonts_.isWaiting()) changed();
+  if (!fonts_.isWaiting()) fontsCame();
+}
+
+void Page::fontsCame() {
+  changed();
+  for (ChildFrame* c : children()) {
+    if (c->page()) c->page()->fontsCame();
+  }
 }
 
 // ---- Stylesheets ----
@@ -361,12 +435,8 @@ void Page::updateSheets() {
     if (e->isHtml("base") && !hasBase) {
       const std::string* href = e->attribute("href");
       auto base = href ? url::Url::parse(*href, url_ ? &*url_ : nullptr) : std::nullopt;
-      if (base && base->isHttp() && refusedBase_ != base->href()) {
-        if (!allowsTarget("base-uri", *base)) {
-          refusedBase_ = base->href();
-          continue;
-        }
-        hasBase = true;
+      hasBase = href != nullptr;  // only the first one counts, even if it is refused
+      if (base && base->isHttp() && allowsBase(*base)) {
         baseUrl_ = base;
         images_.setBaseUrl(*base);
       }
@@ -403,11 +473,12 @@ void Page::updateSheets() {
       addSheet(address->href(false), media, terms, 0, sheets);
     }
   }
-  if (!hasBase && url_) {
+  if (!hasBase && ownBase()) {
     // It may have gone, or a script may have changed the address.
-    baseUrl_ = url_;
-    images_.setBaseUrl(*url_);
+    baseUrl_ = ownBase();
+    images_.setBaseUrl(*baseUrl_);
   }
+  if (!context_) updateFrames();
   styles_.setAuthorSheets(std::move(sheets));
 }
 
@@ -419,12 +490,20 @@ css::Viewport Page::cssViewport() const {
 }
 
 void Page::resize(const ipc::Viewport& viewport) {
+  setViewport(viewport);
+  if (context_) context_->viewportChanged();
+  afterTask();
+}
+
+void Page::setViewport(const ipc::Viewport& viewport) {
   viewport_ = viewport;
   styles_.setViewport(cssViewport());
   nextLayout_ = {};
   changed();
-  if (context_) context_->viewportChanged();
-  afterTask();
+  // Those in frames are told only if they have seen another size.
+  if (context_ && !isOutermost() && layout_) {
+    context_->post([this] { context_->viewportChanged(); });
+  }
 }
 
 // Whether now is the time for a layout. If not, there will be a frame later.
@@ -489,12 +568,50 @@ void Page::layOut(bool isForced) {
 }
 
 void Page::ensureLayout() {
+  if (options_.holder) options_.holder->measure();
   if (layout_ && layoutChanges_ == changes_) return;
   updateSheets();
   layOut(true);
 }
 
 std::optional<gfx::Frame> Page::paint() {
+  if (!prepare() || !takeNeedsPaint()) return std::nullopt;
+  if (auto next = textInputPlace(); true) {
+    const gfx::Rect &a = next.second, &b = textInput_.second;
+    if (next.first != textInput_.first || a.x != b.x || a.y != b.y || a.w != b.w || a.h != b.h) {
+      textInput_ = next;
+      host_.setTextInput(next.first, next.second);
+    }
+  }
+  gfx::Frame frame = gfx::recordFrame(tab_->glyphs, [&](gfx::Canvas& canvas) { draw(canvas); });
+  frame.removedImages = std::exchange(tab_->goneImages, {});
+  addNewImages(frame);
+  return frame;
+}
+
+bool Page::takeNeedsPaint() {
+  bool isNeeded = std::exchange(needsPaint_, false);
+  for (const auto& [e, child] : frames_) {
+    if (child->page()) isNeeded |= child->page()->takeNeedsPaint();
+  }
+  return isNeeded;
+}
+
+void Page::draw(gfx::Canvas& canvas) {
+  if (!layout_ || !isShown_) return;
+  images_.setPainting(true);
+  layout_->paint(canvas, scrollX_, scrollY_, images_, {hasFocus() ? focused() : nullptr, showsRing_}, isOutermost());
+  images_.setPainting(false);
+}
+
+void Page::addNewImages(gfx::Frame& frame) {
+  images_.addNewImages(frame);
+  for (const auto& [e, child] : frames_) {
+    if (child->page()) child->page()->addNewImages(frame);
+  }
+}
+
+bool Page::prepare() {
   if (context_) context_->runFrameCallbacks();
   if (std::exchange(hoverIsOld_, false)) updateHover();
   // Hovering may lead to a second layout.
@@ -513,18 +630,106 @@ std::optional<gfx::Frame> Page::paint() {
   }
   sweep();
   std::string title = document_.title();
-  if (title != title_) host_.setTitle(title_ = std::move(title));
+  if (title != title_ && isOutermost()) host_.setTitle(title);
+  title_ = std::move(title);
+  for (ChildFrame* c : children()) {
+    c->updateSize();
+    if (c->page()) c->page()->prepare();
+  }
   afterTask();
-  if (!layout_ || !isShown_ || isDraft_ || !needsPaint_) return std::nullopt;
-  updateTextInput();
-  needsPaint_ = false;
-  images_.setPainting(true);
-  gfx::Frame frame = gfx::recordFrame(glyphs_, [&](gfx::Canvas& canvas) {
-    layout_->paint(canvas, scrollX_, scrollY_, images_, {focused(), showsRing_});
-  });
-  images_.setPainting(false);
-  images_.addNewImages(frame);
-  return frame;
+  return layout_ && isShown_ && !isDraft_;
+}
+
+// ---- Frames ----
+
+Page* Page::of(bindings::Context& c) { return &c.client() == &bindings::nullClient() ? nullptr : static_cast<Page*>(&c.client()); }
+
+std::string Page::origin() const {
+  if (sandbox_ & csp::kNoOrigin) return "null";
+  return options_.inherited ? options_.inherited->origin : url_ ? url_->origin() : "null";
+}
+
+const std::optional<url::Url>& Page::ownBase() const {
+  return options_.inherited && options_.inherited->base && url_ && url_->scheme() == "about" ? options_.inherited->base : url_;
+}
+
+std::shared_ptr<bindings::World> Page::world() {
+  if (!(sandbox_ & csp::kNoOrigin) && options_.inherited && options_.inherited->world) return options_.inherited->world;
+  if (isOpaque()) return std::make_shared<bindings::World>();
+  std::weak_ptr<bindings::World>& known = tab_->worlds[origin()];
+  auto w = known.lock();
+  if (!w) known = w = std::make_shared<bindings::World>();
+  return w;
+}
+
+ChildFrame* Page::childOf(const dom::Element* e) const {
+  const auto it = e ? frames_.find(e) : frames_.end();
+  return it == frames_.end() ? nullptr : it->second.get();
+}
+
+std::vector<ChildFrame*> Page::children() const {
+  std::vector<ChildFrame*> out;
+  for (const auto& [e, child] : frames_) out.push_back(child.get());
+  return out;
+}
+
+void Page::updateFrames() {
+  std::vector<const dom::Element*> gone;
+  for (const auto& [e, child] : frames_) {
+    if (!e->isConnected()) gone.push_back(e);
+  }
+  for (const dom::Element* e : gone) removeFrame(*e);
+  for (dom::Node* n = document_.firstChild(); n; n = n->next(&document_)) {
+    dom::Element* e = dom::asElement(n);
+    if (e && e->isHtml("iframe") && !childOf(e)) addFrame(*e);
+  }
+}
+
+void Page::addFrame(dom::Element& iframe) {
+  int depth = 0;
+  for (const bindings::Frame* f = frame_.get(); f; f = f->parent()) ++depth;
+  if (tab_->frames >= Tab::kMaxFrames || depth > Tab::kMaxFrameDepth || (options_.holder && frame_->isClosed())) return;
+  auto& child = frames_[&iframe] = std::make_unique<ChildFrame>(*this, iframe);
+  child->begin();
+}
+
+void Page::removeFrame(const dom::Element& iframe) {
+  auto child = frames_.extract(&iframe);
+  if (!child) return;
+  if (framePressed_ == &iframe) framePressed_ = nullptr;
+  if (frameHovered_ == &iframe) frameHovered_ = nullptr;
+  child.mapped()->close();
+  tab_->bury(std::shared_ptr<ChildFrame>(std::move(child.mapped())));
+  // The page may have waited for it.
+  runAfter(0ms, [] {});
+}
+
+void Page::frameChanged(dom::Element& iframe, const std::string& attribute) {
+  ChildFrame* const child = childOf(&iframe);
+  if (!attribute.empty()) {
+    if (child) child->attributeChanged(attribute);
+  } else if (!iframe.isConnected()) {
+    removeFrame(iframe);
+  } else if (!child) {
+    addFrame(iframe);
+  }
+}
+
+bindings::Frame* Page::frameOf(const dom::Element& iframe) {
+  ChildFrame* const child = childOf(&iframe);
+  return child ? &child->frame() : nullptr;
+}
+
+ipc::FetchId Page::startFrame(ipc::StartFetch request) {
+  const std::string address = request.url;
+  const ipc::FetchId id = host_.fetch(std::move(request));
+  if (!policies_.isEmpty()) policyFetches_[id] = {csp::Load::Frame, address};
+  return id;
+}
+
+void Page::navigateFrame(const std::string& address, bool replace, bindings::Context& initiator) {
+  const auto target = url::Url::parse(address);
+  if (Page* from = of(initiator); from && target) from->open(*target, {frame_.get()}, replace);
 }
 
 // ---- Scrolling ----
@@ -591,8 +796,14 @@ void Page::returnTo(const std::string& url, float x, float y, const std::string&
 }
 
 void Page::surfaceLost() {
-  glyphs_ = {};
+  if (isOutermost()) {
+    tab_->glyphs = {};
+    tab_->goneImages.clear();
+  }
   images_.surfaceLost();
+  for (ChildFrame* c : children()) {
+    if (c->page()) c->page()->surfaceLost();
+  }
   needsPaint_ = true;
 }
 

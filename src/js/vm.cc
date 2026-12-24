@@ -25,8 +25,14 @@ uintptr_t stackPointer() { return reinterpret_cast<uintptr_t>(__builtin_frame_ad
 
 }  // namespace
 
+void GlobalObject::trace(Tracer& t) {
+  Object::trace(t);
+  t.visit(realm);
+}
+
 void Realm::trace(Tracer& t) {
   t.visit(global);
+  t.visit(hostCell);
   for (const auto& [key, b] : bindings) {
     t.visit(b);
     if (!(key & 1)) t.visit(reinterpret_cast<const Cell*>(key));

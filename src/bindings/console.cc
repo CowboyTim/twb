@@ -34,7 +34,8 @@ class Inspector {
   }
 
   std::string object(Object* o, size_t depth) {
-    if (o->objectClass() == ObjectClass::Host || o == c_.global()) return host(o);
+    if (o->isWindow()) return "Window";
+    if (o->objectClass() == ObjectClass::Host) return host(o);
     if (o->objectClass() == ObjectClass::Proxy) return "Proxy";
     if (o->isCallable()) {
       const std::string name = stringOf(o, vm_.names.name);

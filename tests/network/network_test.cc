@@ -1223,3 +1223,133 @@ TEST(what_is_posted_leaves_the_cache) {
   f.finish(*r, r->start(request(url, "POST", {}, "x")));
   EXPECT(f.finish(*r, r->start(request(url))).body != first);
 }
+
+// ---- Documents in frames ----
+
+namespace {
+
+struct Frames : Fixture {
+  DocumentId last = 0;
+  // The end of the fetch, and the number that the document would have.
+  Renderer::Result frame(Renderer& r, const std::string& url, DocumentId parent = 0, bool isOpaque = false, DocumentId from = 0) {
+    StartFetch m{.kind = FetchKind::Document, .url = url, .document = from};
+    m.parent = parent;
+    m.frame = ++last;
+    m.isOpaque = isOpaque;
+    return finish(r, r.start(std::move(m)));
+  }
+};
+
+}  // namespace
+
+TEST(frames_are_of_the_same_site) {
+  Frames f;
+  const auto r = f.open(https("/hello"));
+  EXPECT(contains(f.frame(*r, https("/echo")).body, "iframe"));
+  const auto other = f.frame(*r, elsewhere(https("/hello")));
+  EXPECT(!other.start && !other.error->empty());
+  const auto redirected = f.frame(*r, https("/redirect-to?url=" + escape(elsewhere(https("/hello")))));
+  EXPECT(!redirected.start && !redirected.error->empty());
+  EXPECT(f.misbehaved.empty());
+}
+
+TEST(pages_that_do_not_want_to_be_in_frames) {
+  Frames f;
+  const auto r = f.open(https("/hello"));
+  const auto isShown = [&](const std::string& headers) { return f.frame(*r, https(withHeaders(headers))).start.has_value(); };
+  EXPECT(!isShown("x-frame-options: DENY"));
+  EXPECT(isShown("x-frame-options: SAMEORIGIN"));
+  EXPECT(!isShown("content-security-policy: frame-ancestors 'none'"));
+  EXPECT(isShown("content-security-policy: frame-ancestors 'self'"));
+  // The policy counts, and the older header does not.
+  EXPECT(isShown("content-security-policy: frame-ancestors 'self'|x-frame-options: DENY"));
+  // All that are around it have to be right, and one without an origin never is.
+  r->channel.send(AddDocument{++f.last, 0, 0, true});
+  EXPECT(!f.frame(*r, https(withHeaders("x-frame-options: SAMEORIGIN")), f.last).start);
+}
+
+TEST(frames_and_the_policy_around_them) {
+  Frames f;
+  const auto r = f.open(https(withHeaders("content-security-policy: frame-src " + elsewhere(https("/hello")))));
+  EXPECT_EQ(*f.frame(*r, https("/hello")).error, "");
+  const DocumentId inner = f.last;
+  const auto refused = f.frame(*r, https("/redirect-to?url=" + escape(https("/hello"))));
+  EXPECT(!refused.start);
+  EXPECT_EQ(refused.forbiddenBy, uint64_t{1});
+  // It has a policy of its own: none.
+  EXPECT_EQ(*f.frame(*r, https("/redirect-to?url=" + escape(https("/hello"))), inner).error, "");
+}
+
+TEST(documents_without_an_origin) {
+  Frames f;
+  const auto r = f.open(https(withHeaders("set-cookie: a=1")));
+  EXPECT_EQ(*f.frame(*r, https("/hello"), 0, true).error, "");
+  StartFetch m = request(https("/hello"));
+  m.document = f.last;
+  EXPECT(!f.finish(*r, r->start(std::move(m))).error->empty());  // of another origin now
+  m = request(https("/cors?origin=null"));
+  m.document = f.last;
+  EXPECT_EQ(*f.finish(*r, r->start(std::move(m))).error, "");
+  // A policy can take the origin away, too.
+  EXPECT_EQ(*f.frame(*r, https(withHeaders("content-security-policy: sandbox allow-scripts"))).error, "");
+  m = request(https("/hello"));
+  m.document = f.last;
+  EXPECT(!f.finish(*r, r->start(std::move(m))).error->empty());
+  r->channel.send(GetCookies{https("/hello"), f.last});
+  EXPECT(f.wait([&] { return f.misbehaved.size() == 1; }));
+}
+
+TEST(documents_that_are_not_there) {
+  const auto misbehaves = [](const std::function<void(Renderer&)>& act) {
+    Frames f;
+    const auto r = f.open(https("/hello"));
+    f.finish(*r, 0);
+    act(*r);
+    r->channel.send(GetCookies{https("/hello")});
+    f.wait([&] { return !f.misbehaved.empty() || !r->cookies.empty(); });
+    return !f.misbehaved.empty();
+  };
+  EXPECT(!misbehaves([](Renderer& r) {
+    r.channel.send(AddDocument{1, 0, 0});
+    r.channel.send(AddDocument{2, 1, 1});
+    r.channel.send(RemoveDocument{2});
+    r.channel.send(RemoveDocument{2});
+    r.channel.send(RemoveDocument{1});
+  }));
+  EXPECT(misbehaves([](Renderer& r) { r.channel.send(RemoveDocument{0}); }));
+  EXPECT(misbehaves([](Renderer& r) { r.channel.send(RemoveDocument{1}); }));
+  EXPECT(misbehaves([](Renderer& r) { r.channel.send(AddDocument{1, 5, 0}); }));
+  EXPECT(misbehaves([](Renderer& r) { r.channel.send(AddDocument{0, 0, 0}); }));
+  EXPECT(misbehaves([](Renderer& r) { r.channel.send(GetCookies{https("/"), 3}); }));
+  EXPECT(misbehaves([](Renderer& r) { r.channel.send(AddPolicy{"img-src *", 3}); }));
+  EXPECT(misbehaves([](Renderer& r) {
+    r.channel.send(AddDocument{1, 0, 0});
+    r.channel.send(AddDocument{2, 1, 1});
+    r.channel.send(RemoveDocument{1});
+  }));
+  EXPECT(misbehaves([](Renderer& r) {
+    for (DocumentId i = 1; i < 2002; ++i) r.channel.send(AddDocument{i, 0, 0});
+  }));
+  EXPECT(misbehaves([](Renderer& r) {
+    StartFetch m{.kind = FetchKind::Image, .url = https("/hello")};
+    m.document = 4;
+    r.start(std::move(m));
+  }));
+}
+
+TEST(documents_that_go_while_others_load) {
+  Frames f;
+  const auto r = f.open(https("/hello"));
+  r->channel.send(AddDocument{++f.last, 0, 0});
+  const DocumentId first = f.last;
+  // Where a link in it leads is still loaded when it is gone.
+  StartFetch m{.kind = FetchKind::Document, .url = https("/hello"), .document = first};
+  m.frame = ++f.last;
+  const FetchId next = r->start(std::move(m));
+  StartFetch image{.kind = FetchKind::Image, .url = https("/hello"), .document = first};
+  const FetchId dropped = r->start(std::move(image));
+  r->channel.send(RemoveDocument{first});
+  EXPECT_EQ(*f.finish(*r, next).error, "");
+  EXPECT(!r->results[dropped].error);
+  EXPECT(f.misbehaved.empty());
+}

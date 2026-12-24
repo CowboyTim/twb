@@ -61,9 +61,9 @@ runs without a window and takes commands on standard input; see `--help`. TWB ca
 only open its profile, its cache and the fonts, and with `--headless` also the current and the
 temporary directory, for screenshots.
 
-With `--javascript`, the scripts of web pages run. Until frames are there
-(milestone M6), use it only for pages that you trust. There are no frames, streams, custom
-elements or `Range` yet, among others.
+With `--javascript`, the scripts of web pages run. Frames work if they are
+of the same site as the page; others need processes of their own (milestone M9). There are
+no streams, workers, custom elements or `Range` yet, among others.
 
 The profile is in `~/.local/share/twb` and the cache in `~/.cache/twb`, or where the
 XDG variables say. `--profile DIR` keeps both in another directory, and `--incognito`

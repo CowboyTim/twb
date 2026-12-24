@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <deque>
+#include <thread>
 
 #include "dom/forms.h"
 #include "renderer/data_url.h"
@@ -26,7 +27,11 @@ class Host : public renderer::PageHost {
     return fetches.back().fetch;
   }
   void cancelFetch(FetchId) override {}
-  void addPolicy(const std::string& text) override { policies.push_back(text); }
+  void addPolicy(const std::string& text, DocumentId) override { policies.push_back(text); }
+  void addDocument(const AddDocument& m) override { documents.push_back(m); }
+  void removeDocument(DocumentId d) override { removed.push_back(d); }
+  std::vector<AddDocument> documents;
+  std::vector<DocumentId> removed;
   std::vector<std::string> policies;
   void decodeImage(uint32_t request, std::span<const uint8_t> file) override {
     decodes.emplace_back(request, std::string(file.begin(), file.end()));
@@ -48,8 +53,9 @@ class Host : public renderer::PageHost {
   void setTextInput(bool isOn, const gfx::Rect&) override { takesText = isOn; }
   void setClipboard(const std::string& text) override { clipboard = text; }
   void console(const std::string& level, const std::string& text) override { log(level == "log" ? text : level + ": " + text); }
-  std::string cookies(const std::string&) override { return cookie; }
-  void setCookie(const std::string&, const std::string& c) override { cookie = c; }
+  std::string cookies(const std::string&, DocumentId d) override { return cookieDocument = d, cookie; }
+  void setCookie(const std::string&, const std::string& c, DocumentId) override { cookie = c; }
+  DocumentId cookieDocument = 0;
   bindings::StorageArea* storage(bool) override { return nullptr; }
   void log(const std::string& line) { console_ += (console_.empty() ? "" : "|") + line; }
   // What the scripts have written since the last call.
@@ -87,7 +93,7 @@ class Host : public renderer::PageHost {
         page.onFont(r.request, r.codepoint ? UniqueFd() : gfx::openSystemFont(), {});
       }
       for (const auto& task : std::exchange(timers, {})) {
-        if (page.context()) task();
+        task();
       }
       if (!std::exchange(wantsFrame, false) && fonts.empty() && timers.empty()) return;
       if (auto f = page.paint()) {
@@ -1046,4 +1052,333 @@ TEST(integrity_of_scripts_and_sheets) {
   const std::string said = h.said();
   for (const char* line : {"right|loaded", "refused", "module", "fetch", "|e"}) EXPECT(said.find(line) != std::string::npos);
   EXPECT_EQ(said.find("right"), said.rfind("right"));  // once
+}
+
+// ---- Frames ----
+
+namespace {
+
+// A document that the page has asked for, in a frame.
+FetchId frameFetch(const Host& h, const std::string& url) {
+  for (const StartFetch& f : h.fetches) {
+    if (f.kind == FetchKind::Document && f.url == url) return f.fetch;
+  }
+  return 0;
+}
+
+struct WithScripts : Host {
+  WithScripts() : Host({400, 300, 1}, true) {}
+};
+
+}  // namespace
+
+TEST(frames_without_scripts) {
+  Host h;
+  h.load("<!DOCTYPE html><style>body{margin:0}iframe{border:0;display:block}</style>"
+         "<iframe src=in width=100 height=80></iframe><iframe srcdoc='<body style=\"background:#123456\">' width=100 height=50></iframe>");
+  EXPECT(!h.page.isComplete());
+  const FetchId id = frameFetch(h, "https://example.com/dir/in");
+  EXPECT(id != 0);
+  EXPECT(h.shows(0x123456));
+  h.respond(id, "text/html", "<!DOCTYPE html><style>body{margin:0}div{height:300px;background:#00ff00}#e{background:#ff0000}</style>"
+                             "<div></div><div id=e></div><a href=/next>x</a>");
+  h.settle();
+  EXPECT(h.shows(0x00ff00));
+  EXPECT(!h.shows(0xff0000));
+  EXPECT(h.page.isComplete());
+  // Scrolls by itself, and then what is around it.
+  h.page.onPointer({PointerAction::Move, PointerButton::Left, 10, 10});
+  h.page.onWheel({10, 10, 0, 400});
+  h.settle();
+  EXPECT(h.shows(0xff0000));
+  EXPECT(!h.shows(0x00ff00));
+  EXPECT_EQ(h.page.scrollY(), 0.f);
+}
+
+TEST(links_and_forms_in_frames) {
+  Host h;
+  h.load("<!DOCTYPE html><style>body{margin:0}iframe{border:0;display:block;width:200px;height:100px}</style>"
+         "<div style='height:50px'></div><iframe src=in></iframe><iframe name=other src=two></iframe>");
+  const std::string link = "<!DOCTYPE html><style>body{margin:0}a,input{display:block;height:20px;width:100px;margin:0;border:0;padding:0}</style>";
+  h.respond(frameFetch(h, "https://example.com/dir/in"), "text/html",
+            link + "<a href=self>a</a><a href=there target=other>b</a><a href=top target=_top>c</a><a href=tab target=_blank>d</a><input id=t>");
+  h.settle();
+  h.click(10, 55);
+  EXPECT(frameFetch(h, "https://example.com/dir/self") != 0);
+  EXPECT(h.links.empty());
+  h.click(10, 75);
+  EXPECT(frameFetch(h, "https://example.com/dir/there") != 0);
+  h.click(10, 95);
+  EXPECT_EQ(h.links.size(), 1u);
+  EXPECT_EQ(h.links.back(), "https://example.com/dir/top");
+  EXPECT(h.lastTarget == LinkTarget::Current);
+  h.click(10, 115);
+  EXPECT_EQ(h.links.back(), "https://example.com/dir/tab");
+  EXPECT(h.lastTarget == LinkTarget::NewTab);
+  // The keyboard goes to where the click was.
+  h.click(10, 135);
+  EXPECT(h.takesText);
+  const size_t before = h.glyphs();
+  h.type("hello");
+  EXPECT_EQ(h.glyphs(), before + 5);
+  h.click(10, 10);
+  EXPECT(!h.takesText);
+}
+
+TEST(tab_key_through_frames) {
+  WithScripts h;
+  h.load("<!DOCTYPE html><input id=a><iframe srcdoc='<input id=x><input id=y>'></iframe><input id=b><script>"
+         "const at = () => { const e = document.activeElement; return e.contentDocument ? e.contentDocument.activeElement.id : e.id }</script>");
+  std::string seen;
+  for (int i = 0; i < 5; ++i) {
+    h.key(Key::Tab);
+    h.page.context()->runUrl("javascript:console.log(at())");
+    seen += h.said();
+  }
+  EXPECT_EQ(seen, "axyba");
+  for (int i = 0; i < 3; ++i) {
+    h.key(Key::Tab, true);
+    h.page.context()->runUrl("javascript:console.log(at())");
+    seen += h.said();
+  }
+  EXPECT_EQ(seen, "axybabyx");
+}
+
+TEST(frames_and_scripts) {
+  WithScripts h;
+  h.load("<!DOCTYPE html><iframe id=f src=in onload=\"console.log('frame', this.contentDocument.body.firstChild.textContent)\"></iframe>"
+         "<script>onload = () => console.log('page'); console.log(f.contentDocument.URL, frames.length)</script>");
+  EXPECT_EQ(h.said(), "about:blank 1");
+  h.respond(frameFetch(h, "https://example.com/dir/in"), "text/html",
+            "<p>in</p><script>console.log(parent.document.URL, document.referrer, location.href)</script>");
+  h.settle();
+  EXPECT_EQ(h.said(), "https://example.com/dir/page https://example.com/dir/page https://example.com/dir/in|frame in|page");
+  h.page.context()->runUrl("javascript:f.contentWindow.location = 'more'; void 0");
+  h.settle();
+  h.respond(frameFetch(h, "https://example.com/dir/more"), "text/plain", "some <text>");
+  h.settle();
+  EXPECT_EQ(h.said(), "frame some <text>");
+  h.page.context()->runUrl("javascript:const w = f.contentWindow, d = f.contentDocument; f.remove(); console.log(w.closed, w.parent, d.body.textContent, length)");
+  h.settle();
+  EXPECT_EQ(h.said(), "true null some <text> 0");
+  EXPECT(!h.removed.empty());
+}
+
+TEST(frames_made_by_scripts) {
+  WithScripts h;
+  h.load("<!DOCTYPE html><body><script>const e = document.createElement('iframe'); e.onload = () => console.log('loaded', e.contentDocument.URL);"
+         "document.body.append(e); console.log(e.contentDocument.body.innerHTML === '', e.contentWindow.innerWidth);"
+         "e.contentDocument.body.innerHTML = '<b>x</b>'</script>");
+  EXPECT_EQ(h.said(), "true 300|loaded about:blank");
+  h.page.context()->runUrl("javascript:e.contentDocument.open(); e.contentDocument.write('<script>parent.console.log(1 + 1)<\\/script>'); e.contentDocument.close()");
+  h.settle();
+  EXPECT_EQ(h.said(), "2|loaded about:blank");
+  h.page.context()->runUrl("javascript:e.srcdoc = '<p id=q>'; e.srcdoc = '<p id=r>'; void 0");
+  h.settle();
+  EXPECT_EQ(h.said(), "loaded about:srcdoc");
+  h.page.context()->runUrl("javascript:e.removeAttribute('srcdoc'); e.src = URL.createObjectURL(new Blob(['<i>blob</i>'], {type: 'text/html'})); e.onload = () => console.log(e.contentDocument.body.innerHTML); void 0");
+  h.settle();
+  EXPECT_EQ(h.said(), "<i>blob</i>");
+  h.page.context()->runUrl("javascript:e.src = 'javascript:parent.console.log(document.URL.slice(0, 5), 7)'; void 0");
+  h.settle();
+  EXPECT(h.said().starts_with("blob: 7"));
+}
+
+TEST(sandboxed_frames) {
+  WithScripts h;
+  h.load("<!DOCTYPE html><script>onmessage = e => console.log(e.origin, e.data)</script>"
+         "<iframe id=none sandbox srcdoc='<script>parent.postMessage(1, \"*\")</script>'></iframe>"
+         "<iframe id=run sandbox=allow-scripts srcdoc='<script>let r = [origin]; for (const f of [() => parent.document, () => localStorage, () => document.cookie])"
+         " try { f(); r.push(1) } catch (e) { r.push(e.name) } parent.postMessage(r.join(), \"*\")</script>'></iframe>"
+         "<iframe id=same sandbox=allow-same-origin srcdoc='<p>seen</p><script>parent.postMessage(2, \"*\")</script>'></iframe>"
+         "<iframe id=data src=\"data:text/html,<script>parent.postMessage(origin, '*')</script>\"></iframe>");
+  EXPECT_EQ(h.said(), "null null,SecurityError,SecurityError,SecurityError|null null");
+  h.page.context()->runUrl("javascript:console.log(run.contentDocument, none.contentDocument, data.contentDocument, same.contentDocument.body.textContent.slice(0, 4))");
+  EXPECT_EQ(h.said(), "null null null seen");
+  bool isOpaque = false;
+  for (const AddDocument& d : h.documents) isOpaque |= d.isOpaque;
+  EXPECT(isOpaque);
+}
+
+TEST(what_sandboxed_frames_must_not_do) {
+  for (const bool isAllowed : {false, true}) {
+    Host h;
+    h.load(std::string("<!DOCTYPE html><style>body{margin:0}iframe{border:0;display:block;width:200px;height:200px}</style><iframe sandbox='") +
+           (isAllowed ? "allow-forms allow-popups allow-popups-to-escape-sandbox allow-top-navigation" : "") + "' src=in></iframe>");
+    EXPECT(h.fetches.back().isOpaque);
+    h.respond(frameFetch(h, "https://example.com/dir/in"), "text/html",
+              "<!DOCTYPE html><style>body{margin:0}a,button{display:block;height:20px;width:100px;margin:0}</style>"
+              "<a href=top target=_top>c</a><a href=tab target=_blank>d</a><form action=send><button>x</button></form>");
+    h.settle();
+    h.click(10, 10);
+    h.click(10, 30);
+    EXPECT_EQ(h.links.size(), isAllowed ? 2u : 0u);
+    EXPECT_EQ(h.lastPolicy == url::ReferrerPolicy::NoReferrer, isAllowed);
+    h.click(10, 50);
+    EXPECT_EQ(frameFetch(h, "https://example.com/dir/send?") != 0, isAllowed);
+  }
+}
+
+TEST(pages_with_a_sandbox_in_their_policy) {
+  WithScripts h;
+  h.page.onResponseStart({0, "https://example.com/", 200, "text/html", "utf-8", "", {{"Content-Security-Policy", "sandbox allow-scripts"}}});
+  h.send("<script>try { localStorage } catch (e) { console.log(origin, e.name) }</script>");
+  h.end();
+  h.settle();
+  EXPECT_EQ(h.said(), "null SecurityError");
+}
+
+TEST(frames_and_policies) {
+  WithScripts h;
+  h.page.onResponseStart({0, "https://example.com/", 200, "text/html", "utf-8", "",
+                          {{"Content-Security-Policy", "frame-src 'self'; script-src 'nonce-a'"}}});
+  h.send("<!DOCTYPE html><script nonce=a>document.addEventListener('securitypolicyviolation', e => console.log(e.violatedDirective, e.blockedURI))</script>"
+         "<iframe src='data:text/html,x'></iframe><iframe src=ok></iframe>"
+         "<iframe srcdoc='<script>parent.console.log(1)</script><script nonce=a>parent.console.log(2)</script>'></iframe>");
+  h.end();
+  h.settle();
+  EXPECT(frameFetch(h, "https://example.com/ok") != 0);
+  const std::string said = h.said();
+  EXPECT(said.find("frame-src data") != std::string::npos);
+  // What is written into the page is as limited as the page.
+  EXPECT(said.find("|2") != std::string::npos);
+  EXPECT(said.find("|1") == std::string::npos);
+}
+
+TEST(frames_of_other_sites_are_not_loaded) {
+  WithScripts h;
+  h.load("<!DOCTYPE html><iframe id=f src='https://other.test/x' onload='console.log(f.contentDocument)'></iframe>");
+  EXPECT(h.fetches.empty());
+  EXPECT_EQ(h.said(), "null");
+  EXPECT(h.glyphs() > 20);
+  EXPECT(h.page.isComplete());
+}
+
+TEST(frames_within_themselves) {
+  Host h;
+  h.load("<iframe src=page></iframe>");
+  for (size_t i = 0; i < h.fetches.size() && i < 50; ++i) {
+    h.respond(static_cast<FetchId>(i + 1), "text/html", "<iframe src=page></iframe><iframe src=page></iframe>");
+    h.settle();
+  }
+  EXPECT(h.fetches.size() < 5);
+  EXPECT(h.page.isComplete());
+}
+
+TEST(frames_that_vanish_while_they_run) {
+  WithScripts h;
+  h.load("<!DOCTYPE html><body><script>function gone() { f.remove(); console.log('gone') }</script>"
+         "<iframe id=f srcdoc='<iframe srcdoc=\"<script>parent.parent.gone(); console.log(String(parent), 5)</script>\"></iframe>'></iframe>");
+  EXPECT(h.said().starts_with("gone"));
+  h.page.context()->runUrl("javascript:for (let i = 0; i < 600; ++i) document.body.append(document.createElement('iframe')); console.log(length)");
+  EXPECT_EQ(h.said(), "500");
+  h.page.context()->runUrl("javascript:document.body.textContent = ''; console.log(length)");
+  h.settle();
+  EXPECT_EQ(h.said(), "0");
+}
+
+TEST(images_in_frames) {
+  Host h;
+  h.load("<!DOCTYPE html><iframe src=in></iframe>");
+  h.respond(frameFetch(h, "https://example.com/dir/in"), "text/html", "<img src=a.png>");
+  h.settle();
+  EXPECT_EQ(h.fetches.back().url, "https://example.com/dir/a.png");
+  EXPECT(h.fetches.back().document != 0);
+  h.respond(h.fetches.back().fetch, "image/png", "png");
+  h.settle();
+  h.finishImage(h.decodes.back().first, 4, 4);
+  std::this_thread::sleep_for(std::chrono::milliseconds(60));  // while loading, layouts are apart
+  h.settle();
+  EXPECT_EQ(h.uploads.size(), 1u);
+}
+
+TEST(text_from_javascript_urls) {
+  WithScripts h;
+  h.load("<!DOCTYPE html><iframe id=f src=\"javascript:'<b>' + 1 + '</b>'\"></iframe><iframe id=g src='javascript:void 0'></iframe>");
+  h.page.context()->runUrl("javascript:console.log(f.contentDocument.body.innerHTML, g.contentDocument.body.innerHTML === '')");
+  h.settle();
+  EXPECT_EQ(h.said(), "<b>1</b> true");
+  // Going back is for the whole page, which a frame must not take away.
+  h.page.context()->runUrl("javascript:f.contentWindow.history.back(); void 0");
+  h.settle();
+  EXPECT(!h.said().starts_with("go"));
+  h.page.context()->runUrl("javascript:f.contentWindow.location.reload(); void 0");
+  h.settle();
+  EXPECT(h.page.isComplete());
+}
+
+TEST(document_open_while_a_frame_loads) {
+  // The event of a frame must not follow from its own handler for ever.
+  WithScripts h;
+  h.load("<!DOCTYPE html><script>let n = 0; function fill(f) { const d = f.contentDocument; d.open(); d.write('<p>' + ++n); d.close() }</script>"
+         "<iframe id=f src=about:blank onload=fill(this)></iframe>");
+  h.settle();
+  h.page.context()->runUrl("javascript:console.log(n, f.contentDocument.body.innerHTML)");
+  EXPECT_EQ(h.said(), "1 <p>1</p>");
+  EXPECT(h.page.isComplete());
+}
+
+TEST(nothing_loads_within_templates) {
+  WithScripts h;
+  h.load("<!DOCTYPE html><template id=t><img src=a.png onerror=console.log(1)></template>"
+         "<script>t.content.append(Object.assign(document.createElement('div'), {innerHTML: '<img src=b.png>'}))</script>");
+  h.settle();
+  EXPECT(h.fetches.empty());
+  EXPECT_EQ(h.said(), "");
+  h.page.context()->runUrl("javascript:document.body.append(t.content)");
+  h.settle();
+  EXPECT_EQ(h.fetches.size(), 2u);
+}
+
+TEST(blob_urls) {
+  const std::string body =
+      "document.addEventListener('securitypolicyviolation', e => console.log(e.violatedDirective, e.blockedURI, e.sourceFile));"
+      "const add = (tag, text) => { const e = document.createElement(tag); e.src = URL.createObjectURL(new Blob([text])); document.head.append(e) };"
+      "add('script', 'console.log(\"ran\")'); add('img', 'picture')</script>";
+  WithScripts open;
+  open.load("<!DOCTYPE html><script>" + body);
+  open.settle();
+  EXPECT_EQ(open.said(), "ran");
+  EXPECT_EQ(open.decodes.size(), 1u);
+
+  WithScripts closed;
+  closed.page.onResponseStart({0, "https://example.com/", 200, "text/html", "utf-8", "",
+                               {{"Content-Security-Policy", "script-src 'self' 'nonce-a'; img-src 'self'"}}});
+  closed.send("<!DOCTYPE html><script nonce=a>" + body);
+  closed.end();
+  closed.settle();
+  const std::string said = closed.said();
+  EXPECT(said.find("script-src-elem blob") != std::string::npos);
+  EXPECT(said.find("img-src blob") != std::string::npos);
+  EXPECT(said.find("ran") == std::string::npos);
+  EXPECT(closed.decodes.empty());
+}
+
+TEST(a_forbidden_base) {
+  WithScripts h;
+  h.page.onResponseStart({0, "https://example.com/dir/", 200, "text/html", "utf-8", "", {{"Content-Security-Policy", "base-uri 'self'"}}});
+  h.send("<!DOCTYPE html><base href=https://evil.test/><base href=/other/><script>console.log(document.baseURI)</script><script src=a.js></script>");
+  h.end();
+  h.settle();
+  EXPECT(h.said().find("https://example.com/dir/") != std::string::npos);
+  EXPECT_EQ(h.fetches.back().url, "https://example.com/dir/a.js");
+}
+
+TEST(scripts_that_swallowed_markup) {
+  // Someone left a tag open, so that the nonce of the next script became theirs.
+  Guarded g("script-src 'nonce-n'");
+  g.body("<!DOCTYPE html><script x='<script' nonce=n>console.log(1)</script><script <link nonce=n>console.log(2)</script>"
+         "<script a=1 nonce=n a=2>console.log(3)</script><p a a></p><script a=1 nonce=n>console.log(4)</script>");
+  const std::string said = g.h.said();
+  for (const char* no : {"1", "2", "3"}) EXPECT(("|" + said + "|").find("|" + std::string(no) + "|") == std::string::npos);
+  EXPECT(("|" + said + "|").find("|4|") != std::string::npos);
+}
+
+TEST(sending_a_form_twice) {
+  WithScripts h;
+  h.load("<!DOCTYPE html><iframe name=a></iframe><iframe name=b></iframe><form id=f target=a action=x><input name=n value=1><input id=s type=submit></form>");
+  h.page.context()->runUrl("javascript:f.onclick = () => { f.submit(); f.target = 'b' }; s.click(); void 0");
+  h.settle();
+  EXPECT_EQ(h.fetches.size(), 1u);
+  EXPECT_EQ(h.fetches.back().url, "https://example.com/dir/x?n=1");
 }

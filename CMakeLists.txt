@@ -144,7 +144,7 @@ if(TWB_ALL_MODULES)
   add_executable(twb src/browser/browser.cc src/browser/main.cc src/browser/network.cc src/browser/tab.cc
     src/browser/window.cc)
   target_link_libraries(twb PRIVATE twb_browser twb_sandbox)
-  add_library(twb_page STATIC src/renderer/data_url.cc src/renderer/font_set.cc
+  add_library(twb_page STATIC src/renderer/child_frame.cc src/renderer/data_url.cc src/renderer/font_set.cc
     src/renderer/image_store.cc src/renderer/page.cc src/renderer/page_input.cc src/renderer/page_policy.cc src/renderer/page_scripts.cc
     src/renderer/storage_copy.cc src/renderer/text_edit.cc)
   target_link_libraries(twb_page PUBLIC twb_bindings twb_css twb_html twb_layout twb_url)

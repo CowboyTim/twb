@@ -174,6 +174,11 @@ std::string URL_createObjectURL(Context& c, Value object) {
   c.objectUrls[url] = object;
   return url;
 }
+std::optional<std::pair<std::string, std::shared_ptr<const std::string>>> Context::blobAt(const std::string& url) {
+  const auto it = objectUrls.find(url);
+  const auto* blob = it == objectUrls.end() ? nullptr : objectOf<Blob>(*this, it->second, Id::Blob);
+  return blob ? std::optional(std::pair(blob->type, blob->bytes)) : std::nullopt;
+}
 void URL_revokeObjectURL(Context& c, const std::string& url) { c.objectUrls.erase(url); }
 std::string URL_href(Context&, UrlObject& self) { return self.url.href(); }
 void URL_set_href(Context& c, UrlObject& self, const std::string& value) {

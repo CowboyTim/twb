@@ -219,6 +219,7 @@ class TreeBuilder final : private TokenSink {
   Atom name_;
   Tag tag_ = Tag::Other;
   Attributes attributes_;
+  bool hasDuplicate_ = false;  // in the current token
   std::string_view text_;
   TextKind textKind_ = TextKind::Mixed;
   bool reprocess_ = false;

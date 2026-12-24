@@ -18,27 +18,35 @@ using dom::Element;
 Value Window_window(Context& c, EventTarget&) { return c.global(); }
 Value Window_self(Context& c, EventTarget&) { return c.global(); }
 Value Window_frames(Context& c, EventTarget&) { return c.global(); }
-Value Window_top(Context& c, EventTarget&) { return c.global(); }
-Value Window_parent(Context& c, EventTarget&) { return c.global(); }
+Value Window_top(Context& c, EventTarget&) { return c.frame().isClosed() ? Value::null() : c.windowOf(c.frame().top()); }
+Value Window_parent(Context& c, EventTarget&) {
+  if (c.frame().isClosed()) return Value::null();
+  return c.windowOf(c.frame().parent() ? *c.frame().parent() : c.frame());
+}
 dom::Document* Window_document(Context& c, EventTarget&) { return &c.document(); }
-std::string Window_name(Context& c, EventTarget&) { return c.windowName; }
-void Window_set_name(Context& c, EventTarget&, const std::string& value) { c.windowName = value; }
+std::string Window_name(Context& c, EventTarget&) { return c.frame().name; }
+void Window_set_name(Context& c, EventTarget&, const std::string& value) { c.frame().name = value; }
 Location* Window_location(Context& c, EventTarget&) {
   return c.single("location", [&] { return c.make<Location>(Id::Location); });
 }
 Plain* Window_history(Context& c, EventTarget&) {
   return c.single("history", [&] { return c.make<Plain>(Id::History); });
 }
-uint32_t Window_length(Context&, EventTarget&) { return 0; }
+uint32_t Window_length(Context& c, EventTarget&) { return static_cast<uint32_t>(c.frame().children().size()); }
 Value Window_opener(Context&, EventTarget&) { return Value::null(); }
-Value Window_frameElement(Context&, EventTarget&) { return Value::null(); }
+Value Window_frameElement(Context& c, EventTarget&) {
+  Context* const outer = c.frame().parent() ? c.frame().parent()->context() : nullptr;
+  return outer && c.isSameOrigin(*outer) ? toJs(*outer, static_cast<dom::Node*>(c.frame().element())) : Value::null();
+}
 std::string Window_status(Context&, EventTarget&) { return ""; }
 void Window_set_status(Context&, EventTarget&, const std::string&) {}
-bool Window_closed(Context&, EventTarget&) { return false; }
+bool Window_closed(Context& c, EventTarget&) { return c.frame().isClosed(); }
 // Only windows that scripts have opened could be closed, and those are on their own.
 void Window_close(Context&, EventTarget&) {}
 void Window_stop(Context&, EventTarget&) {}
-void Window_focus(Context&, EventTarget&) {}
+void Window_focus(Context& c, EventTarget&) {
+  if (Frame::Owner* o = c.frame().owner) o->focusFrame();
+}
 void Window_blur(Context&, EventTarget&) {}
 Value Window_open(Context& c, EventTarget&, const std::string& url, const std::string& target, const std::string&) {
   const auto u = c.resolve(url);
@@ -46,12 +54,8 @@ Value Window_open(Context& c, EventTarget&, const std::string& url, const std::s
     domError(c, "SyntaxError", "'" + url + "' is no valid URL");
     return {};
   }
-  if (target == "_self" || target == "_top" || target == "_parent") {
-    if (!url.empty()) c.client().navigate(u->href(), false);
-    return c.global();
-  }
-  c.client().openWindow(url.empty() ? "about:blank" : u->href());
-  return Value::null();
+  Frame* const f = c.client().openWindow(url.empty() ? "" : u->href(), target);
+  return f ? c.windowOf(*f) : Value::null();
 }
 Plain* Window_navigator(Context& c, EventTarget&) {
   return c.single("navigator", [&] { return c.make<Plain>(Id::Navigator); });
@@ -74,25 +78,8 @@ std::optional<std::string> Window_prompt(Context& c, EventTarget&, const std::st
 void Window_print(Context&, EventTarget&) {}
 
 void Window_postMessage(Context& c, EventTarget&, Value message, Value options, Value) {
-  VM& vm = c.vm();
-  Value target = options.isObject() ? member(vm, options, "targetOrigin") : options;
-  if (vm.hasException()) return;
-  std::string origin = "/";
-  if (!target.isUndefined()) origin = toText(vm, target);
-  if (vm.hasException()) return;
-  if (origin != "*" && origin != "/") {
-    const auto u = url::Url::parse(origin);
-    if (!u) return domError(c, "SyntaxError", "'" + origin + "' is no valid origin");
-    if (u->origin() != c.origin()) return;
-  }
-  std::string copy = serializeClone(c, message);
-  if (vm.hasException()) return;
-  c.post([&c, copy = std::move(copy)] {
-    const Value data = parseClone(c, copy);
-    if (c.vm().hasException()) return c.reportException();
-    c.dispatch(*c.event(Id::MessageEvent, "message", false, false, {{"data", data}, {"origin", c.vm().string(c.origin())}, {"source", c.global()}}),
-               c.window());
-  });
+  const Value target = options.isObject() ? member(c.vm(), options, "targetOrigin") : options;
+  if (!c.vm().hasException()) postMessage(callerOf(c.vm()), c.frame(), message, target);
 }
 Value Window_event(Context& c, EventTarget&) { return c.currentEvent; }
 
@@ -103,6 +90,7 @@ int32_t startTimer(Context& c, Value handler, Value timeout, std::span<const Val
   VM& vm = c.vm();
   Context::Timer t;
   if (!isCallable(handler)) {
+    if (!c.runsScripts()) return 0;
     TRY(const std::string code, trusted(c, handler, TrustedKind::Script, isRepeated ? "Window setInterval" : "Window setTimeout"));
     if (!c.client().allowsEval(code)) return 0;
     handler = vm.string(code);
@@ -265,18 +253,24 @@ void Window_scrollBy(Context& c, EventTarget&, Value x, Value y) { scroll(c, x, 
 // ---- Location ----
 
 namespace {
+// The page of the script that asks may be another than the one that goes.
+bool mayGo(Context& c) {
+  if (mayNavigate(callerOf(c.vm()), c.frame())) return true;
+  return domError(c, "SecurityError", "this page may not send the window elsewhere"), false;
+}
 void go(Context& c, const std::string& url, bool replace) {
-  const auto u = c.resolve(url);
+  const auto u = callerOf(c.vm()).resolve(url);
   if (!u) return domError(c, "SyntaxError", "'" + url + "' is no valid URL");
-  c.client().navigate(u->href(), replace);
+  if (mayGo(c)) c.client().navigate(u->href(), replace);
 }
 }  // namespace
 std::string Location_href(Context& c, Location&) { return c.url().href(); }
 void Location_set_href(Context& c, Location&, const std::string& value) { go(c, value, false); }
-std::string Location_origin(Context& c, Location&) { return c.origin(); }
+std::string Location_origin(Context& c, Location&) { return c.url().origin(); }
 #define TWB_LOCATION_PART(name, part)                                                                \
   std::string Location_##name(Context& c, Location&) { return urlPart(c.url(), UrlPart::part); }     \
   void Location_set_##name(Context& c, Location&, const std::string& value) {                        \
+    if (!mayGo(c)) return;                                                                           \
     url::Url u = c.url();                                                                            \
     setUrlPart(u, UrlPart::part, value);                                                             \
     if (UrlPart::part != UrlPart::Hash) return c.client().navigate(u.href(), false);                 \
@@ -294,7 +288,9 @@ TWB_LOCATION_PART(hash, Hash)
 #undef TWB_LOCATION_PART
 void Location_assign(Context& c, Location&, const std::string& url) { go(c, url, false); }
 void Location_replace(Context& c, Location&, const std::string& url) { go(c, url, true); }
-void Location_reload(Context& c, Location&) { c.client().reload(); }
+void Location_reload(Context& c, Location&) {
+  if (mayGo(c)) c.client().reload();
+}
 
 // ---- History ----
 
@@ -321,7 +317,7 @@ void changeState(Context& c, Value data, const std::optional<std::string>& url, 
   constexpr size_t kMax = 1u << 20;  // as much as the browser process keeps
   if (state.size() > kMax) return domError(c, "DataCloneError", "the state is too large");
   const auto u = url ? c.resolve(*url) : std::optional(c.url());
-  if (!u || u->origin() != c.origin() || u->scheme() != c.url().scheme() || u->username() != c.url().username() ||
+  if (!u || u->origin() != c.url().origin() || u->scheme() != c.url().scheme() || u->username() != c.url().username() ||
       u->password() != c.url().password() || (!u->isHttp() && u->href(false) != c.url().href(false))) {
     return domError(c, "SecurityError", "the page cannot have the address '" + url.value_or("") + "'");
   }

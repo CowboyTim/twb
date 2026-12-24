@@ -127,7 +127,7 @@ class Writer {
         return true;
       }
       case ObjectClass::Host: {
-        const auto* b = static_cast<Blob*>(native(c_, o, Id::Blob));
+        const auto* b = static_cast<Blob*>(o->isWindow() ? nullptr : native(c_, o, Id::Blob));
         if (!b) return fail(o);
         add('F');
         raw(static_cast<uint8_t>(b->isA(Id::File)));
@@ -143,7 +143,7 @@ class Writer {
         return properties(o);
       case ObjectClass::Ordinary:
       case ObjectClass::Arguments:
-        if (o == c_.global()) return fail(o);
+        if (o->isWindow()) return fail(o);
         add('O');
         return properties(o);
       default: return fail(o);

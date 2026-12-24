@@ -129,6 +129,10 @@ class Policies {
   // For `base-uri` and `form-action`.
   bool allowsTarget(std::string_view directive, const url::Url& target, const url::Url& self,
                     std::vector<Violation>* violations, bool isRedirected = false) const;
+  // What `sandbox` takes away; see csp::Sandbox.
+  uint32_t sandbox() const;
+  // Whether one that is enforced has this directive.
+  bool has(std::string_view directive) const;
   // What a policy says about a request that was forbidden elsewhere.
   Violation violationOf(size_t index, Load what, const url::Url& target) const;
   // Whether insecure URLs are to be made secure.

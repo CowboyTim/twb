@@ -9,7 +9,7 @@ namespace twb::bindings {
 using namespace js;
 
 template <typename Wants, typename Make>
-void Context::Observers::notify(Context& c, dom::Node& target, Wants wants, Make make) {
+void Observers::notify(Context& c, dom::Node& target, Wants wants, Make make) {
   if (registrations.empty()) return;
   // Each gets one record, with the old value if any of its registrations asks.
   std::vector<std::pair<MutationObserver*, bool>> interested;
@@ -34,7 +34,7 @@ void Context::Observers::notify(Context& c, dom::Node& target, Wants wants, Make
   if (!interested.empty()) schedule(c);
 }
 
-void Context::Observers::schedule(Context& c) {
+void Observers::schedule(Context& c) {
   if (std::exchange(isScheduled, true)) return;
   c.vm().enqueue({VM::JobKind::Native, c.realm(), {}, {}, {}, {}, [](VM& vm, Args&) -> Value {
     Context& context = Context::of(vm);
@@ -54,7 +54,7 @@ void Context::Observers::schedule(Context& c) {
   }});
 }
 
-void Context::Observers::childrenChanged(Context& c, const dom::Observer::Children& change) {
+void Observers::childrenChanged(Context& c, const dom::Observer::Children& change) {
   notify(c, change.parent, [](const Registration& r, bool&) { return r.childList; }, [&](bool) {
     auto* r = c.make<MutationRecord>(Id::MutationRecord, "childList");
     r->fields = {{"target", toJs(c, &change.parent)},
@@ -82,7 +82,7 @@ void Context::Observers::childrenChanged(Context& c, const dom::Observer::Childr
   schedule(c);
 }
 
-void Context::Observers::attributeChanged(Context& c, dom::Element& e, const dom::Attribute& a, const std::string* oldValue) {
+void Observers::attributeChanged(Context& c, dom::Element& e, const dom::Attribute& a, const std::string* oldValue) {
   const std::string name = a.localName().str();
   notify(c, e, [&](const Registration& r, bool& wantsOld) {
     if (!r.attributes || (r.hasFilter && (std::find(r.filter.begin(), r.filter.end(), name) == r.filter.end() || !a.ns().empty()))) return false;
@@ -97,7 +97,7 @@ void Context::Observers::attributeChanged(Context& c, dom::Element& e, const dom
   });
 }
 
-void Context::Observers::characterDataChanged(Context& c, dom::Node& n, const std::string& oldValue) {
+void Observers::characterDataChanged(Context& c, dom::Node& n, const std::string& oldValue) {
   notify(c, n, [](const Registration& r, bool& wantsOld) {
     wantsOld = r.characterDataOldValue;
     return r.characterData;
@@ -124,7 +124,7 @@ MutationObserver* MutationObserver_new(Context& c, Value callback) { return c.ma
 
 void MutationObserver_observe(Context& c, MutationObserver& self, dom::Node* target, Value options) {
   VM& vm = c.vm();
-  Context::Observers::Registration r{.observer = &self, .node = c.wrap(*target)};
+  Observers::Registration r{.observer = &self, .node = c.wrap(*target)};
   bool hasAttributes = false, hasCharacterData = false;
   const auto flag = [&](const char* name, bool* isGiven = nullptr) {
     const Value v = member(vm, options, name);

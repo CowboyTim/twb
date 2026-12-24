@@ -182,6 +182,9 @@ interface HTMLIFrameElement : HTMLElement {
   [Reflect] attribute DOMString allow;
   [Reflect] attribute DOMString width;
   [Reflect] attribute DOMString height;
+  [PutForwards=value] readonly attribute DOMTokenList sandbox;
+  [Reflect] attribute DOMString referrerPolicy;
+  [Reflect, Values="eager|lazy", Missing="eager"] attribute DOMString loading;
   readonly attribute any contentDocument;
   readonly attribute any contentWindow;
 };

@@ -177,6 +177,10 @@ class Object : public Cell {
   bool isCallable() const { return flags_ & kCallable; }
   bool isConstructor() const { return flags_ & kConstructor; }
   bool isHtmlDda() const { return flags_ & kHtmlDda; }
+  // Stands for a window: a global object, or what other windows see of it.
+  // Several objects are one to scripts if they have the same identity.
+  bool isWindow() const { return flags_ & kWindow; }
+  virtual const void* identity() const { return this; }
   // Does some properties in its own way, so that nothing can be remembered.
   bool isExotic() const { return flags_ & kExoticIndex; }
   void setHtmlDda() { flags_ |= kHtmlDda; }
@@ -233,7 +237,7 @@ class Object : public Cell {
  protected:
   static constexpr uint8_t kCallable = 1, kConstructor = 2, kNotExtensible = 4, kIsPrototype = 8, kHtmlDda = 16,
                            kExoticIndex = 32,  // the subclass handles some properties itself
-                           kFixedPrototype = 64;
+                           kFixedPrototype = 64, kWindow = 128;
 
   void addProperty(VM& vm, PropertyKey key, Value value, uint8_t attributes);
   void changeProperty(VM& vm, uint32_t slot, Value value, uint8_t attributes);
@@ -264,6 +268,15 @@ bool is(Value v) { return v.isObject() && is<T>(v.asObject()); }
 // Null if it is something else.
 template <typename T>
 T* as(Value v) { return is<T>(v) ? static_cast<T*>(v.asObject()) : nullptr; }
+
+class GlobalObject final : public Object {
+ public:
+  GlobalObject(Shape* shape, Realm* r) : Object(shape), realm(r) { flags_ |= kWindow; }
+  const void* identity() const override { return window ? window : this; }
+  void trace(Tracer& t) override;
+  Realm* const realm;
+  const void* window = nullptr;  // set by the host
+};
 
 class Array final : public Object {
  public:

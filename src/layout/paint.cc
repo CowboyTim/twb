@@ -53,7 +53,6 @@ class PagePainter {
         focus_(focus) {}
 
   void run(const Box& root) {
-    canvas_.fillRect(device(visible_), {255, 255, 255, 255});
     if (canvasBox_) {
       const ComputedStyle& s = *canvasBox_->style;
       fill(visible_, 0, s.backgroundColor);
@@ -363,6 +362,8 @@ class PagePainter {
       const float inset = std::max(b.contentX(), b.contentY());
       const float radius = std::max(0.f, cornerRadius(b, box.rect()) - inset);
       canvas_.drawImage({d, info.id, faded({}).a, radius * scale_, {}});
+    } else if (e.isHtml("iframe")) {
+      if (isVisible(content)) clipped(content, [&] { images_.paintFrame(e, canvas_, device(content)); });
     } else if (e.ns() == dom::Namespace::Html) {
       fill(content, 0, {128, 128, 128, 40});  // not supported yet
     }
@@ -496,14 +497,12 @@ class PagePainter {
 }  // namespace
 
 void Layout::paint(gfx::Canvas& canvas, float scrollX, float scrollY, ImageProvider& images,
-                   const Focus& focus) const {
-  PagePainter painter(canvas, viewport_, scrollX, scrollY, canvasBox_, images, focus);
-  if (root_) {
-    painter.run(*root_);
-  } else {
-    canvas.fillRect({0, 0, viewport_.width * viewport_.scale, viewport_.height * viewport_.scale},
-                    {255, 255, 255, 255});
+                   const Focus& focus, bool hasPaper) const {
+  if (hasPaper) {
+    canvas.fillRect({0, 0, viewport_.width * viewport_.scale, viewport_.height * viewport_.scale}, {255, 255, 255, 255});
   }
+  PagePainter painter(canvas, viewport_, scrollX, scrollY, canvasBox_, images, focus);
+  if (root_) painter.run(*root_);
   if (focus.element && focus.showsRing) {
     if (const Found* f = find(*focus.element)) {
       Rect r = f->rect;

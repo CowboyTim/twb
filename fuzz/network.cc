@@ -110,6 +110,8 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
   };
   settle();
   Input in(data, size);
+  ipc::FetchId lastFetch = 0;
+  ipc::DocumentId lastDocument = 0;
   while (!in.empty()) {
     const unsigned what = in.byte();
     const auto argument = in.bytes();
@@ -126,6 +128,16 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
         if (!argument.empty()) renderer.send({argument.begin(), argument.end()}, {});
         break;
       case 1:
+        if (text.starts_with("/")) {  // something in a frame, with small numbers that may be wrong
+          ipc::StartFetch m{.fetch = ++lastFetch, .kind = ipc::FetchKind::Document, .url = "https://www.example.com" + text};
+          m.document = what >> 3 & 3;
+          m.parent = what >> 5 & 3;
+          m.frame = ++lastDocument;
+          m.isOpaque = what & 128;
+          renderer.send(ipc::encode(ipc::RendererToNetwork(std::move(m))), {});
+          break;
+        }
+        lastFetch = std::max<ipc::FetchId>(lastFetch, what >> 4);
         renderer.send(ipc::encode(ipc::RendererToNetwork(ipc::StartFetch{
                           what >> 4, what & 8 ? ipc::FetchKind::Image : ipc::FetchKind::Stylesheet,
                           text})),
@@ -137,7 +149,13 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
                       {});
         break;
       case 3:
-        renderer.send(ipc::encode(ipc::RendererToNetwork(ipc::CancelFetch{what >> 3})), {});
+        if (argument.size() == 1) {
+          renderer.send(ipc::encode(ipc::RendererToNetwork(ipc::AddDocument{++lastDocument, what >> 3 & 3, what >> 5 & 3, (what & 128) != 0})), {});
+        } else if (argument.size() == 2) {
+          renderer.send(ipc::encode(ipc::RendererToNetwork(ipc::RemoveDocument{what >> 3})), {});
+        } else {
+          renderer.send(ipc::encode(ipc::RendererToNetwork(ipc::CancelFetch{what >> 3})), {});
+        }
         break;
       case 4:
       case 5: {

@@ -257,6 +257,7 @@ class ValidityState final : public Wrapper {
 class Location final : public Wrapper {
  public:
   using Wrapper::Wrapper;
+  bool setPrototype(js::VM& vm, js::Object* prototype) override { return getPrototype(vm) == prototype; }
 };
 class Storage final : public Exotic {
  public:

@@ -132,14 +132,22 @@ class EventTarget : public Wrapper {
   int dispatching = 0;  // so that positions stay the same
 };
 
+// What events for a window are sent to. Scripts have the global object, or a
+// WindowProxy, for it.
+class WindowTarget final : public EventTarget {
+ public:
+  WindowTarget(js::Shape* shape, Id i, Context& c) : EventTarget(shape, i), context(c) {}
+  void trace(js::Tracer& t) override;
+  Context& context;
+};
+
 // Stands for a node. There is one at most for each.
 class NodeWrapper final : public EventTarget {
  public:
-  NodeWrapper(js::Shape* shape, Id i, Context& c, dom::Node& n);
+  NodeWrapper(js::Shape* shape, Id i, dom::Node& n);
   ~NodeWrapper() override;
   void trace(js::Tracer& t) override;
 
-  Context& context;
   dom::Node* const node;
   // Objects that always are the same, such as `style`; by name.
   std::vector<std::pair<const char*, js::Object*>> parts;

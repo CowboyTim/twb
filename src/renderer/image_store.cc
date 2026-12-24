@@ -24,7 +24,16 @@ std::string firstCandidate(const std::string& srcset) {
 
 }  // namespace
 
+ImageStore::~ImageStore() {
+  for (const auto& [url, image] : images_) {
+    if (image.isSent) tab_.goneImages.push_back(image.id);
+  }
+  tab_.images -= images_.size();
+  tab_.imageBytes -= bytes_;
+}
+
 void ImageStore::provide(const std::string& url, std::span<const uint8_t> file) {
+  if (images_.try_emplace(url).second) ++tab_.images;
   decode(images_[url], file);
 }
 
@@ -47,7 +56,7 @@ layout::ImageInfo ImageStore::imageFor(const dom::Element& img) {
 }
 
 bindings::ImageState ImageStore::stateOf(const dom::Element& img) {
-  if (img.attributeOrEmpty("src").empty() && img.attributeOrEmpty("srcset").empty()) return {};
+  if (img.attributeOrEmpty("src").empty() && img.attributeOrEmpty("srcset").empty()) return {.hasFailed = img.hasAttribute("src")};
   const layout::ImageInfo info = imageFor(img);
   return {info.id != 0 || info.failed, info.failed, static_cast<uint32_t>(info.width), static_cast<uint32_t>(info.height)};
 }
@@ -62,14 +71,17 @@ layout::ImageInfo ImageStore::load(ipc::StartFetch request) {
                                                                                : request.url + " -";
   auto it = images_.find(key);
   if (it == images_.end()) {
-    if (images_.size() >= kMaxImages) return {0, 0, 0, true};
+    if (tab_.images >= kMaxImages) return {0, 0, 0, true};
     it = images_.try_emplace(key).first;
+    ++tab_.images;
     Image& added = it->second;
     const auto parsed = url::Url::parse(request.url);
     if (parsed && parsed->isHttp()) {
       fetching_[fetch_(std::move(request))].image = &added;
-    } else if (const auto data = parsed && mayLoad_(request) ? parseDataUrl(*parsed) : std::nullopt) {
+    } else if (const auto data = parsed && parsed->scheme() == "data" && mayLoad_(request) ? parseDataUrl(*parsed) : std::nullopt) {
       decode(added, data->bytes);
+    } else if (const auto blob = parsed && parsed->scheme() == "blob" && mayLoad_(request) ? blobs_(parsed->href(false)) : nullptr) {
+      decode(added, {reinterpret_cast<const uint8_t*>(blob->data()), blob->size()});
     } else {
       added.state = Image::State::Failed;
     }
@@ -124,26 +136,28 @@ void ImageStore::decode(Image& image, std::span<const uint8_t> file) {
     image.state = Image::State::Failed;
     return;
   }
-  const ipc::ImageRequestId request = nextId_++;
+  const ipc::ImageRequestId request = ++tab_.lastImage;
   decoding_[request] = &image;
-  host_.decodeImage(request, file);
+  tab_.host.decodeImage(request, file);
 }
 
-void ImageStore::onDecoded(ipc::ImageDecoded m) {
+bool ImageStore::onDecoded(ipc::ImageDecoded& m) {
   const auto it = decoding_.find(m.request);
-  if (it == decoding_.end()) return;
+  if (it == decoding_.end()) return false;
   Image& image = *it->second;
   decoding_.erase(it);
   const uint64_t size = uint64_t{m.width} * m.height * 4;
   const bool ok = m.width > 0 && m.height > 0 && size == m.rgba.size &&
-                  totalBytes_ + size <= kMaxTotalBytes && m.rgba.map(size);
+                  tab_.imageBytes + size <= kMaxTotalBytes && m.rgba.map(size);
   image.state = ok ? Image::State::Ready : Image::State::Failed;
-  if (!ok) return;
-  totalBytes_ += size;
+  if (!ok) return true;
+  bytes_ += size;
+  tab_.imageBytes += size;
   image.id = m.request;
   image.width = m.width;
   image.height = m.height;
   image.rgba = std::move(m.rgba);
+  return true;
 }
 
 void ImageStore::onDecoderGone() {

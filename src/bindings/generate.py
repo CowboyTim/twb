@@ -322,11 +322,16 @@ class Generator:
         return name
 
     def begin(self, m, i, symbol):
-        lines = [f"Value {symbol}(VM& vm, Args& args) {{", "  Context& c = Context::of(vm);",
-                 "  static_cast<void>(args);"]
-        if not m.static and m.kind != "constructor":
-            lines.append(f"  auto* const self = static_cast<{self.cpp(i.name)}*>(nativeThis(c, args, Id::{i.name}));")
-            lines.append(f"  if (!self) return illegal(vm, {quoted(i.name)}, {quoted(m.name)});")
+        lines = [f"Value {symbol}(VM& vm, Args& args) {{"]
+        # Nodes and windows may be of another document than the function.
+        own = "Context::of(*self)" if self.is_node(i.name) else "static_cast<WindowTarget*>(self)->context" if i.name == "Window" else None
+        if m.static or m.kind == "constructor":
+            return lines + ["  Context& c = Context::of(vm);", "  static_cast<void>(args);"]
+        lines.append(f"  Context& {'realm' if own else 'c'} = Context::of(vm);")
+        lines.append(f"  auto* const self = static_cast<{self.cpp(i.name)}*>(nativeThis({'realm' if own else 'c'}, args, Id::{i.name}));")
+        lines.append(f"  if (!self) return illegal(vm, {quoted(i.name)}, {quoted(m.name)});")
+        if own:
+            lines.append(f"  Context& c = {own};")
         return lines
 
     def finish(self, lines, call, result, is_promise=False):

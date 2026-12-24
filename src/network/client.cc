@@ -6,6 +6,8 @@
 #include <vector>
 
 #include "base/log.h"
+#include "base/strings.h"
+#include "csp/sandbox.h"
 
 namespace twb::network {
 namespace {
@@ -23,12 +25,17 @@ constexpr size_t kMaxRunning = 32;
 constexpr size_t kMaxWaiting = 10000;
 
 constexpr size_t kMaxCookieText = 48 * 1024;
+constexpr size_t kMaxDocuments = 2000;
 
 }  // namespace
 
 class Client::Fetch final : public Loader::Delegate {
  public:
-  Fetch(Client& client, ipc::FetchId id) : client_(client), id_(id) {}
+  Fetch(Client& client, const ipc::StartFetch& m) : client_(client), id_(m.fetch), document_(m.document) {
+    if (m.kind == ipc::FetchKind::Document) frame_ = {m.frame, m.parent, m.isOpaque};
+  }
+  // A document outlives the one with the link that led to it.
+  bool belongsTo(ipc::DocumentId d) const { return frame_ ? frame_->id == d || frame_->parent == d : document_ == d; }
 
   void start(LoadRequest request) {
     loader_ = std::make_unique<Loader>(client_.session_, std::move(request), this);
@@ -66,6 +73,7 @@ class Client::Fetch final : public Loader::Delegate {
 
  private:
   void onResponse(const Response& r) override {
+    if (frame_) client_.documents_[frame_->id] = documentFrom(loader_->url(), r.headers, frame_->parent, frame_->isOpaque);
     ipc::ResponseStart m{.fetch = id_,
                          .url = r.url,
                          .status = r.status,
@@ -114,6 +122,12 @@ class Client::Fetch final : public Loader::Delegate {
 
   Client& client_;
   const ipc::FetchId id_;
+  const ipc::DocumentId document_;
+  struct Frame {
+    ipc::DocumentId id, parent;
+    bool isOpaque;
+  };
+  std::optional<Frame> frame_;  // for a document
   std::unique_ptr<Loader> loader_;  // null once it has ended
   size_t outstanding_ = 0;
   std::deque<size_t> messages_;  // the unacknowledged part of each
@@ -140,30 +154,42 @@ Client::Client(Session& session, UniqueFd channel, GoneHandler onGone)
 
 Client::~Client() = default;
 
-void Client::deliver(std::unique_ptr<Loader> navigation) {
-  TWB_CHECK(!page_);
-  page_ = navigation->url();
+Client::Document* Client::find(ipc::DocumentId id) {
+  const auto it = documents_.find(id);
+  return it == documents_.end() ? nullptr : &it->second;
+}
+
+Client::Document Client::documentFrom(const url::Url& url, const std::vector<net::Header>& headers, ipc::DocumentId parent, bool isOpaque) {
   csp::Policies policies;
   // In this order the renderer has them, too, and it counts for `forbiddenBy`.
-  for (const net::Header& h : navigation->response().headers) {
+  for (const net::Header& h : headers) {
     if (h.name.starts_with("Content-Security-Policy")) policies.addHeader(h.value, h.name.ends_with("Report-Only"));
   }
-  if (!policies.isEmpty()) policies_ = std::make_shared<const csp::Policies>(std::move(policies));
+  Document d{.url = url, .parent = parent, .isOpaque = isOpaque || (policies.sandbox() & csp::kNoOrigin)};
+  if (!policies.isEmpty()) d.policies = std::make_shared<const csp::Policies>(std::move(policies));
+  return d;
+}
+
+void Client::deliver(std::unique_ptr<Loader> navigation) {
+  TWB_CHECK(documents_.empty());
+  documents_.emplace(0, documentFrom(navigation->url(), navigation->response().headers, 0, false));
   // Asking again about a page says nothing about its images, which rarely change.
   if (navigation->cacheMode() != ipc::CacheMode::Validate) cacheMode_ = navigation->cacheMode();
-  Fetch& fetch = *fetches_.emplace(0, std::make_unique<Fetch>(*this, 0)).first->second;
+  Fetch& fetch = *fetches_.emplace(0, std::make_unique<Fetch>(*this, ipc::StartFetch())).first->second;
   ++running_;
   fetch.adopt(std::move(navigation));
 }
 
 void Client::on(ipc::StartFetch m) {
-  if (!page_) return misbehave("a fetch before it has a page");
+  if (documents_.empty()) return misbehave("a fetch before it has a page");
+  if (!find(m.document) || !find(m.parent)) return misbehave("a fetch for a document that is not there");
   if (m.fetch <= lastId_) return misbehave("a fetch id out of order");
   lastId_ = m.fetch;
   if (waiting_.size() >= kMaxWaiting) {
     return channel_.send(ipc::ResponseEnd{m.fetch, "too many requests"});
   }
   if (m.body.size() > 1) return misbehave("a request with several bodies");
+  if (m.kind == ipc::FetchKind::Document && !takeNumber(m.frame)) return misbehave("a document id out of order");
   // Nothing can be shown before the stylesheets are there, and scripts hold up
   // the page.
   if (m.kind != ipc::FetchKind::Image) {
@@ -183,19 +209,37 @@ void Client::startWaiting() {
       channel_.send(ipc::ResponseEnd{m.fetch, "invalid URL"});
       continue;
     }
+    const Document& document = *find(m.document);
     LoadRequest request{.url = std::move(*url),
-                        .page = page_,
+                        .page = document.url,
+                        .isOpaque = document.isOpaque,
                         .mode = m.kind == ipc::FetchKind::Module && m.mode == ipc::RequestMode::NoCors ? ipc::RequestMode::Cors : m.mode,
                         .credentials = m.credentials,
                         .referrerPolicy = m.referrerPolicy,
                         .cacheMode = cacheMode_,
-                        .policies = policies_,
+                        .policies = document.policies,
                         .policyCredentials = {std::move(m.nonce), std::move(m.integrity), m.isParserInserted}};
     switch (m.kind) {
       case ipc::FetchKind::Image: request.kind = LoadKind::Image; break;
       case ipc::FetchKind::Stylesheet: request.kind = LoadKind::Stylesheet; break;
       case ipc::FetchKind::Script: request.kind = LoadKind::Script; break;
       case ipc::FetchKind::Module: request.kind = LoadKind::Module; break;
+      case ipc::FetchKind::Document:
+        prepareFrame(m, request);
+        if (!m.body.empty()) {
+          const auto body = m.body[0].map(ipc::kMaxRequestBody);
+          if (!body) {
+            channel_.send(ipc::ResponseEnd{m.fetch, "the request is too large"});
+            continue;
+          }
+          request.method = "POST";
+          request.body.assign(body->bytes().begin(), body->bytes().end());
+          for (ipc::HttpHeader& h : m.headers) {
+            if (equalsIgnoreAsciiCase(h.name, "Content-Type")) request.headers.push_back({std::move(h.name), std::move(h.value)});
+          }
+        }
+        if (m.cacheMode != ipc::CacheMode::Normal) request.cacheMode = m.cacheMode;
+        break;
       case ipc::FetchKind::Report:
         // Not more than what any page can send to anyone.
         request.mode = ipc::RequestMode::NoCors;
@@ -219,7 +263,7 @@ void Client::startWaiting() {
         break;
       }
     }
-    Fetch& fetch = *fetches_.emplace(m.fetch, std::make_unique<Fetch>(*this, m.fetch)).first->second;
+    Fetch& fetch = *fetches_.emplace(m.fetch, std::make_unique<Fetch>(*this, m)).first->second;
     ++running_;
     fetch.start(std::move(request));
   }
@@ -230,15 +274,72 @@ void Client::fetchEnded(ipc::FetchId id, const std::string& error, uint64_t forb
   on(ipc::CancelFetch{id});  // what remains to be done is the same
 }
 
+void Client::prepareFrame(const ipc::StartFetch& m, LoadRequest& request) {
+  FrameTerms terms{.site = find(0)->url.site(), .parent = find(m.parent)->url, .ancestors = {}};
+  for (ipc::DocumentId id = m.parent;; id = find(id)->parent) {
+    const Document& d = *find(id);
+    // One without an origin is like none that a policy could name.
+    terms.ancestors.push_back(d.isOpaque ? *url::Url::parse("about:blank") : d.url);
+    if (id == 0) break;
+  }
+  request.kind = LoadKind::Frame;
+  request.mode = ipc::RequestMode::NoCors;
+  request.credentials = ipc::Credentials::Include;
+  request.policies = find(m.parent)->policies;
+  request.frame = std::make_shared<const FrameTerms>(std::move(terms));
+}
+
+bool Client::takeNumber(ipc::DocumentId id) {
+  if (id <= lastDocument_ || documents_.size() >= kMaxDocuments) return false;
+  lastDocument_ = id;
+  return true;
+}
+
+void Client::on(ipc::AddDocument m) {
+  const Document* creator = find(m.creator);
+  if (!creator || !find(m.parent)) return misbehave("a document made by none");
+  if (!takeNumber(m.document)) return misbehave("a document id out of order");
+  Document d = *creator;
+  d.parent = m.parent;
+  d.isOpaque |= m.isOpaque;
+  documents_.emplace(m.document, std::move(d));
+}
+
+void Client::on(ipc::RemoveDocument m) {
+  // It may never have come.
+  if (m.document == 0 || m.document > lastDocument_) return misbehave("the end of a document that never was");
+  if (!documents_.contains(m.document)) return;
+  for (const auto& [id, d] : documents_) {
+    if (d.parent == m.document && id != 0) return misbehave("the end of a document that still has frames");
+  }
+  std::vector<ipc::FetchId> ended;
+  for (const ipc::StartFetch& w : waiting_) {
+    if (w.document != m.document && w.parent != m.document && !(w.kind == ipc::FetchKind::Document && w.frame == m.document)) continue;
+    ended.push_back(w.fetch);
+    // Nobody would tell the frame otherwise.
+    if (w.kind == ipc::FetchKind::Document && w.parent != m.document && w.frame != m.document) {
+      channel_.send(ipc::ResponseEnd{w.fetch, "the page that wanted it is gone"});
+    }
+  }
+  for (const auto& [id, f] : fetches_) {
+    if (f->isRunning() && f->belongsTo(m.document)) ended.push_back(id);
+  }
+  // First, as others that were waiting may start then.
+  documents_.erase(m.document);
+  std::erase_if(waiting_, [&](const ipc::StartFetch& w) { return std::find(ended.begin(), ended.end(), w.fetch) != ended.end(); });
+  for (const ipc::FetchId id : ended) on(ipc::CancelFetch{id});
+}
+
 void Client::on(ipc::AddPolicy m) {
-  if (!page_) return misbehave("a policy before it has a page");
-  auto policies = policies_ ? std::make_shared<csp::Policies>(*policies_) : std::make_shared<csp::Policies>();
+  Document* const d = find(m.document);
+  if (!d) return misbehave("a policy for a document that is not there");
+  auto policies = d->policies ? std::make_shared<csp::Policies>(*d->policies) : std::make_shared<csp::Policies>();
   policies->addMeta(m.text);
-  policies_ = std::move(policies);
+  d->policies = std::move(policies);
 }
 
 void Client::on(ipc::CancelFetch m) {
-  if (!page_ || m.fetch > lastId_) return misbehave("a cancelled fetch that never was");
+  if (documents_.empty() || m.fetch > lastId_) return misbehave("a cancelled fetch that never was");
   std::erase_if(waiting_, [&](const ipc::StartFetch& w) { return w.fetch == m.fetch; });
   const auto it = fetches_.find(m.fetch);
   if (it == fetches_.end() || !it->second->isRunning()) return;
@@ -251,32 +352,33 @@ void Client::on(ipc::CancelFetch m) {
 void Client::on(ipc::DataUsed m) {
   const auto it = fetches_.find(m.fetch);
   if (it == fetches_.end()) {
-    if (m.bytes > 0 || !page_ || m.fetch > lastId_) misbehave("use of data it does not have");
+    if (m.bytes > 0 || documents_.empty() || m.fetch > lastId_) misbehave("use of data it does not have");
     return;
   }
   if (!it->second->dataUsed(m.bytes)) return misbehave("use of data it does not have");
   if (it->second->isSettled()) fetches_.erase(it);
 }
 
-std::optional<url::Url> Client::ownUrl(const std::string& text) const {
-  auto url = page_ && text.size() <= kMaxUrlLength ? url::Url::parse(text) : std::nullopt;
-  if (!url || url->origin() != page_->origin()) return std::nullopt;
+std::optional<url::Url> Client::ownUrl(const std::string& text, ipc::DocumentId document) {
+  const Document* d = find(document);
+  auto url = d && !d->isOpaque && text.size() <= kMaxUrlLength ? url::Url::parse(text) : std::nullopt;
+  if (!url || url->origin() != d->url.origin()) return std::nullopt;
   return url;
 }
 
 void Client::on(ipc::GetCookies m) {
-  const auto url = ownUrl(m.url);
+  const auto url = ownUrl(m.url, m.document);
   if (!url) return misbehave("a question about the cookies of others");
-  std::string text = session_.cookies.header(*url, {.topSite = page_->site(), .isScript = true});
+  std::string text = session_.cookies.header(*url, {.topSite = find(0)->url.site(), .isScript = true});
   // More than any server takes, and it has to fit into the message.
   if (text.size() > kMaxCookieText) text.resize(text.rfind("; ", kMaxCookieText));
   channel_.send(ipc::Cookies{std::move(text)});
 }
 
 void Client::on(ipc::SetCookie m) {
-  const auto url = ownUrl(m.url);
+  const auto url = ownUrl(m.url, m.document);
   if (!url) return misbehave("a cookie for others");
-  session_.cookies.set(*url, m.cookie, {.topSite = page_->site(), .isScript = true});
+  session_.cookies.set(*url, m.cookie, {.topSite = find(0)->url.site(), .isScript = true});
 }
 
 void Client::misbehave(std::string_view what) {

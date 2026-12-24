@@ -279,6 +279,7 @@ void TreeBuilder::token(Token& token) {
     return;
   }
   skipNewline_ = false;
+  hasDuplicate_ = token.hasDuplicate;
   attributes_.clear();
   if (type_ == Token::Type::StartTag || type_ == Token::Type::EndTag) {
     name_ = Atom(token.name);
@@ -451,6 +452,7 @@ Element& TreeBuilder::insertElement(Namespace ns, const Atom& name, const Attrib
     e.isParserInserted = !isFragment_;
     e.isForceAsync = false;
     e.isAlreadyStarted = isFragment_;
+    e.hadDuplicateAttribute = hasDuplicate_;
   }
   insertAt(place(), e);
   push(e);

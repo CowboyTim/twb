@@ -1,0 +1,347 @@
+#include "bindings/frames.h"
+
+#include <algorithm>
+
+#include "base/log.h"
+#include "bindings/glue.h"
+#include "bindings/mutation.h"
+#include "bindings/scripts.h"
+#include "csp/sandbox.h"
+#include "js/interpreter.h"
+
+namespace twb::bindings {
+
+using namespace js;
+
+// ---- The tree of frames ----
+
+void Frame::close() {
+  if (std::exchange(isClosed_, true)) return;
+  while (!children_.empty()) children_.back()->close();
+  if (parent_) std::erase(parent_->children_, this);
+  parent_ = nullptr;
+  element_ = nullptr;
+  owner = nullptr;
+}
+
+Frame& Frame::top() {
+  Frame* f = this;
+  while (f->parent_) f = f->parent_;
+  return *f;
+}
+
+Frame* Frame::child(std::string_view wanted) const {
+  const auto it = std::find_if(children_.begin(), children_.end(), [&](const Frame* f) { return f->name == wanted; });
+  return it == children_.end() || wanted.empty() ? nullptr : *it;
+}
+
+bool Frame::isWithin(const Frame& ancestor) const {
+  for (const Frame* f = this; f; f = f->parent_) {
+    if (f == &ancestor) return true;
+  }
+  return false;
+}
+
+Context* Frame::context() {
+  if (!context_ && owner) owner->needDocument();
+  return context_;
+}
+
+// ---- World ----
+
+World::World() : vm_(this), observers_(std::make_unique<Observers>()) { vm_.heap().setLimit(Heap::defaultLimit()); }
+
+World::~World() {
+  TWB_CHECK(live_.empty());
+  for (const auto& c : gone_) c->release();
+}
+
+WindowProxy* World::proxy(Frame& frame) {
+  const auto it = proxies_.find(&frame);
+  if (it != proxies_.end()) return it->second;
+  auto* p = vm_.heap().make<WindowProxy>(vm_.rootShape(nullptr), *this, frame.shared_from_this());
+  // Whoever still has one of a frame that is gone keeps it, but nobody else.
+  if (!frame.isClosed()) proxies_[&frame] = p;
+  return p;
+}
+
+void World::trace(Tracer& t) {
+  std::erase_if(proxies_, [](const auto& p) { return p.first->isClosed(); });
+  for (const auto& [frame, p] : proxies_) t.visit(p);
+  observers_->trace(t);
+}
+
+void World::traceTree(Tracer& t, dom::Node& start) {
+  if (tracedBy_ != vm_.heap().collections()) {
+    tracedBy_ = vm_.heap().collections();
+    tracedRoots_.clear();
+  }
+  if (!tracedRoots_.insert(&start).second) return;
+  std::vector<dom::Node*> roots{&start};
+  const auto add = [&](dom::Node& root) {
+    if (tracedRoots_.insert(&root).second) roots.push_back(&root);
+  };
+  while (!roots.empty()) {
+    dom::Node* const root = roots.back();
+    roots.pop_back();
+    if (root->type() == dom::NodeType::DocumentFragment) {
+      if (dom::Element* host = static_cast<dom::DocumentFragment*>(root)->host()) add(host->root());
+    }
+    for (dom::Node* n = root; n; n = n->next(root)) {
+      t.visit(static_cast<NodeWrapper*>(n->wrapper));
+      const dom::Element* e = dom::asElement(n);
+      if (e && e->templateContents()) add(*e->templateContents());
+    }
+  }
+}
+
+// By index, as scripts may add frames, and with them contexts.
+void World::checkpoint() {
+  ++depth_;
+  do {
+    vm_.runJobs();
+    if (vm_.hasException()) Context::of(vm_).reportException();
+    for (size_t i = 0; i < live_.size(); ++i) {
+      if (!live_[i]->needsWork_) continue;
+      const RealmScope scope(vm_, live_[i]->realm_);
+      live_[i]->work();
+    }
+  } while (vm_.hasJobs());
+  --depth_;
+  for (size_t i = 0; i < live_.size(); ++i) live_[i]->reportRejections();
+  if (depth_ == 0) purge();
+}
+
+void World::purge() {
+  for (auto& c : gone_) {
+    if (c->isCollected_) c->release();
+  }
+  std::erase_if(gone_, [](const auto& c) { return c->isCollected_; });
+}
+
+void World::onRejection(PromiseObject* p, bool isHandled) {
+  if (!isHandled) return Context::of(vm_).rejections_.push_back(p);
+  for (Context* c : live_) std::erase(c->rejections_, p);
+}
+void World::loadModule(VM& vm, Module* from, String* specifier, const std::string& type, uint32_t token) {
+  Context::of(vm).scripts().importModule(from, specifier->toUtf8(), type, token);
+}
+String* World::codeOf(VM& vm, Value v) { return Context::of(vm).codeOf(v); }
+bool World::allowsCode(VM& vm, const TextCode& code) { return Context::of(vm).allowsCode(code); }
+void World::fillImportMeta(VM& vm, Module* m, Object* meta) { meta->setDirect(vm, vm.key("url"), vm.string(m->name)); }
+
+// ---- Between windows ----
+
+Context* contextOf(const Object& window) {
+  TWB_CHECK(window.isWindow());
+  if (window.objectClass() == WindowProxy::kClass) return static_cast<const WindowProxy&>(window).context();
+  return static_cast<Context*>(static_cast<const GlobalObject&>(window).realm->host);
+}
+
+Context& callerOf(VM& vm) {
+  const js::Frame* f = vm.topFrame();
+  if (!f) return Context::of(vm);
+  // A script that is no function has not changed the realm.
+  const Realm* r = f->function ? f->function->realm : f->previousRealm;
+  return r && r->host ? *static_cast<Context*>(r->host) : Context::of(vm);
+}
+
+bool mayNavigate(Context& c, Frame& target) {
+  Frame& own = c.frame();
+  if (target.isWithin(own)) return true;
+  if (!target.parent()) return !(c.sandbox() & csp::kNoTopNavigation);
+  return !(c.sandbox() & csp::kSandboxed);
+}
+
+void postMessage(Context& from, Frame& to, Value message, Value target) {
+  VM& vm = from.vm();
+  std::string wanted = "/";
+  if (!target.isUndefined()) wanted = toText(vm, target);
+  if (vm.hasException()) return;
+  if (wanted != "*" && wanted != "/") {
+    const auto u = url::Url::parse(wanted);
+    if (!u) return domError(from, "SyntaxError", "'" + wanted + "' is no valid origin");
+    wanted = u->origin();
+  }
+  std::string copy = serializeClone(from, message);
+  if (vm.hasException()) return;
+  Context* const receiver = to.context();
+  if (!receiver) return;
+  if (wanted == "/" ? !from.isSameOrigin(*receiver) : wanted != "*" && (wanted == "null" || wanted != receiver->origin())) {
+    return from.client().console("warning", "A message was for a window of " + (wanted == "/" ? from.origin() : wanted) + ", but this one is of " +
+                                                receiver->origin());
+  }
+  receiver->post([receiver, copy = std::move(copy), origin = from.origin(), source = from.frame().shared_from_this()] {
+    Context& c = *receiver;
+    const Value data = parseClone(c, copy);
+    if (c.vm().hasException()) return c.reportException();
+    c.dispatch(*c.event(Id::MessageEvent, "message", false, false,
+                        {{"data", data}, {"origin", c.vm().string(origin)}, {"source", c.windowOf(*source)}}),
+               c.window());
+  });
+}
+
+// ---- WindowProxy ----
+
+WindowProxy::WindowProxy(Shape* shape, World& world, std::shared_ptr<Frame> f) : Object(shape, kClass), world_(world), frame_(std::move(f)) {
+  flags_ |= kWindow | kExoticIndex;
+}
+
+Context* WindowProxy::context() const {
+  Context* c = frame_->context();
+  return c && &c->world() == &world_ ? c : nullptr;
+}
+
+void WindowProxy::trace(Tracer& t) {
+  Object::trace(t);
+  for (const auto& [name, f] : functions_) t.visit(f);
+  if (Context* c = frame_->knownContext(); c && &c->world() == &world_) t.visit(c->realm());
+}
+
+Thrown WindowProxy::refuse(VM& vm) { return Context::of(vm).throwDom("SecurityError", "this window is of another origin"); }
+
+namespace {
+
+WindowProxy& proxyOf(const Args& args) { return *static_cast<WindowProxy*>(captured(args, 0).asObject()); }
+
+void navigateOther(VM& vm, WindowProxy& w, Value url, bool replace) {
+  Context& from = callerOf(vm);
+  const std::string text = toText(vm, url);
+  if (vm.hasException()) return;
+  const auto u = from.resolve(text);
+  if (!u) return domError(from, "SyntaxError", "'" + text + "' is no valid URL");
+  if (!mayNavigate(from, w.frame())) return domError(from, "SecurityError", "this page may not send the window elsewhere");
+  // Its code would run in a page of another origin.
+  if (u->scheme() == "javascript") return from.client().console("error", "a javascript: URL is only for windows of the same origin");
+  if (w.frame().owner) w.frame().owner->navigateFrame(u->href(), replace, from);
+}
+
+Value sendMessage(VM& vm, Args& args) {
+  if (args.count < 1) return tooFew(vm, "postMessage", 1);
+  TRY(const Value target, args[1].isObject() ? member(vm, args[1], "targetOrigin") : args[1]);
+  postMessage(callerOf(vm), proxyOf(args).frame(), args[0], target);
+  return {};
+}
+
+}  // namespace
+
+Object* WindowProxy::function(VM& vm, const char* name) {
+  const auto it = functions_.find(name);
+  if (it != functions_.end()) return it->second;
+  const std::string_view n = name;
+  Object* made = nullptr;
+  if (n == "postMessage") {
+    made = makeClosure(vm, sendMessage, 1, {Value(this)});
+  } else if (n == "location") {
+    made = vm.object();
+    made->setPrototype(vm, nullptr);
+    Object* const set = makeClosure(vm, [](VM& v, Args& args) -> Value {
+      navigateOther(v, proxyOf(args), args[0], false);
+      return {};
+    }, 1, {Value(this)});
+    Object* const get = makeClosure(vm, [](VM& v, Args&) -> Value {
+      return Context::of(v).throwDom("SecurityError", "the address of this window is of another origin");
+    }, 0, {});
+    made->setDirect(vm, vm.key("href"), Value::cell(vm.heap().make<Accessor>(Value(get), Value(set))), kEnumerable | kAccessor);
+    made->setDirect(vm, vm.key("replace"), makeClosure(vm, [](VM& v, Args& args) -> Value {
+      navigateOther(v, proxyOf(args), args[0], true);
+      return {};
+    }, 1, {Value(this)}), kHidden);
+  } else if (n == "focus") {
+    made = makeClosure(vm, [](VM&, Args& args) -> Value {
+      if (Frame::Owner* o = proxyOf(args).frame().owner) o->focusFrame();
+      return {};
+    }, 0, {Value(this)});
+  } else {
+    made = makeClosure(vm, [](VM&, Args&) -> Value { return {}; }, 0, {Value(this)});
+  }
+  if (made->isCallable()) setFunctionName(vm, made, vm.key(name));
+  return functions_[name] = made;
+}
+
+Value WindowProxy::visible(VM& vm, PropertyKey key, bool& isAccessible) {
+  isAccessible = true;
+  if (key.isIndex()) {
+    const auto& children = frame_->children();
+    if (key.index() < children.size()) return world_.proxy(*children[key.index()]);
+  } else if (key.isSymbol()) {
+    if (key.symbol() == vm.symbols.toStringTag || key.symbol() == vm.symbols.hasInstance || key.symbol() == vm.symbols.isConcatSpreadable) return {};
+  } else {
+    const std::string name = key.string()->toUtf8();
+    if (name == "window" || name == "self" || name == "frames") return this;
+    if ((name == "top" || name == "parent") && frame_->isClosed()) return Value::null();
+    if (name == "top") return world_.proxy(frame_->top());
+    if (name == "parent") return world_.proxy(frame_->parent() ? *frame_->parent() : *frame_);
+    if (name == "closed") return frame_->isClosed();
+    if (name == "length") return Value::number(static_cast<double>(frame_->children().size()));
+    if (name == "opener") return Value::null();
+    for (const char* f : {"postMessage", "location", "focus", "blur", "close"}) {
+      if (name == f) return function(vm, f);
+    }
+    if (Frame* child = frame_->child(name)) return world_.proxy(*child);
+    if (name == "then") return {};
+  }
+  isAccessible = false;
+  return {};
+}
+
+bool WindowProxy::getOwnProperty(VM& vm, PropertyKey key, PropertyDescriptor& out) {
+  if (const Context* c = context()) return c->realm()->global->getOwnProperty(vm, key, out);
+  bool isAccessible = false;
+  const Value v = visible(vm, key, isAccessible);
+  if (!isAccessible) return refuse(vm);
+  out = PropertyDescriptor::data(v, kConfigurable);
+  return true;
+}
+bool WindowProxy::defineOwnProperty(VM& vm, PropertyKey key, const PropertyDescriptor& d) {
+  if (const Context* c = context()) return c->realm()->global->defineOwnProperty(vm, key, d);
+  return refuse(vm);
+}
+bool WindowProxy::hasProperty(VM& vm, PropertyKey key) {
+  if (const Context* c = context()) return c->realm()->global->hasProperty(vm, key);
+  bool isAccessible = false;
+  visible(vm, key, isAccessible);
+  if (!isAccessible) return refuse(vm);
+  return true;
+}
+Value WindowProxy::get(VM& vm, PropertyKey key, Value receiver) {
+  if (const Context* c = context()) {
+    Object* g = c->realm()->global;
+    return g->get(vm, key, receiver == Value(this) ? Value(g) : receiver);
+  }
+  bool isAccessible = false;
+  const Value v = visible(vm, key, isAccessible);
+  if (!isAccessible) return refuse(vm);
+  return v;
+}
+bool WindowProxy::set(VM& vm, PropertyKey key, Value value, Value receiver) {
+  if (const Context* c = context()) {
+    Object* g = c->realm()->global;
+    return g->set(vm, key, value, receiver == Value(this) ? Value(g) : receiver);
+  }
+  if (key != vm.key("location")) return refuse(vm);
+  navigateOther(vm, *this, value, false);
+  return !vm.hasException();
+}
+bool WindowProxy::deleteProperty(VM& vm, PropertyKey key) {
+  if (const Context* c = context()) return c->realm()->global->deleteProperty(vm, key);
+  return refuse(vm);
+}
+void WindowProxy::ownKeys(VM& vm, ValueList& out) {
+  if (const Context* c = context()) return c->realm()->global->ownKeys(vm, out);
+  for (uint32_t i = 0; i < frame_->children().size(); ++i) out.push(PropertyKey(i).toValue(vm));
+  for (const char* name : {"window", "self", "location", "close", "closed", "focus", "blur", "frames", "length", "top", "opener", "parent", "postMessage", "then"}) {
+    out.push(vm.key(name).string());
+  }
+  for (Symbol* s : {vm.symbols.toStringTag, vm.symbols.hasInstance, vm.symbols.isConcatSpreadable}) out.push(s);
+}
+Object* WindowProxy::getPrototype(VM& vm) {
+  const Context* c = context();
+  return c ? c->realm()->global->getPrototype(vm) : nullptr;
+}
+bool WindowProxy::setPrototype(VM& vm, Object* prototype) {
+  const Context* c = context();
+  return c ? c->realm()->global->getPrototype(vm) == prototype : prototype == nullptr;
+}
+
+}  // namespace twb::bindings

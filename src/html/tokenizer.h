@@ -18,6 +18,7 @@ struct Token {
   std::string name;  // of a tag (lower case) or DOCTYPE, or a processing instruction's target
   std::string data;  // of a comment or processing instruction
   std::vector<Attribute> attributes;  // names are unique
+  bool hasDuplicate = false;  // attribute, which was dropped
   bool selfClosing = false;
   std::optional<std::string> publicId, systemId;
   bool forceQuirks = false;

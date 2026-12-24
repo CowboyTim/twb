@@ -40,6 +40,7 @@ void Token::reset(Type newType) {
   name.clear();
   data.clear();
   attributes.clear();
+  hasDuplicate = false;
   selfClosing = false;
   publicId.reset();
   systemId.reset();
@@ -170,6 +171,7 @@ void Tokenizer::endAttributeName() {
   skipAttribute_ = token_.type == Token::Type::EndTag || all.size() >= kMaxAttributes ||
                    std::any_of(all.begin(), all.end(),
                                [&](const auto& a) { return a.name == attributeName_; });
+  token_.hasDuplicate |= skipAttribute_;
   if (!skipAttribute_) all.push_back({attributeName_, {}});
 }
 

@@ -1,4 +1,5 @@
 #include "csp/policy.h"
+#include "csp/sandbox.h"
 
 #include <algorithm>
 
@@ -105,6 +106,7 @@ std::optional<HostSource> hostSource(std::string_view s) {
     h.port = s.substr(colon + 1);
     s = s.substr(0, colon);
     if (h.port != "*" && (h.port.empty() || !std::all_of(h.port.begin(), h.port.end(), isAsciiDigit))) return std::nullopt;
+    while (h.port.size() > 1 && h.port[0] == '0') h.port.remove_prefix(1);
   }
   if (s.empty()) return std::nullopt;
   h.host = s;
@@ -338,7 +340,8 @@ bool SourceList::hasNonce(std::string_view nonce) const {
 }
 
 bool SourceList::matches(const url::Url& target, const url::Url& self, bool isRedirected) const {
-  if (hasSelf) {
+  // A blob: URL has the origin of the page, but could be made from anything.
+  if (hasSelf && target.scheme() != "blob") {
     if (target.origin() != "null" && target.origin() == self.origin()) return true;
     const bool isStandardPort = target.effectivePort() == defaultPort(target.scheme()) && self.effectivePort() == defaultPort(self.scheme());
     if (self.hasHost() && target.host() == self.host() && (target.effectivePort() == self.effectivePort() || isStandardPort) &&
@@ -400,6 +403,19 @@ void Policies::addMeta(std::string_view content) {
   if (!p->isEmpty() && policies_.size() < kMaxPolicies) policies_.push_back(std::move(*p));
 }
 
+uint32_t Policies::sandbox() const {
+  uint32_t flags = 0;
+  for (const Policy& p : policies_) {
+    const Directive* d = p.isReportOnly() ? nullptr : p.find("sandbox");
+    if (d) flags |= parseSandbox(d->value);
+  }
+  return flags;
+}
+
+bool Policies::has(std::string_view directive) const {
+  return std::any_of(policies_.begin(), policies_.end(), [&](const Policy& p) { return !p.isReportOnly() && p.find(directive); });
+}
+
 bool Policies::allowsLoad(Load what, const url::Url& target, const url::Url& self, const Credentials& credentials,
                           std::vector<Violation>* violations, bool isRedirected) const {
   bool isAllowed = true;
@@ -407,7 +423,7 @@ bool Policies::allowsLoad(Load what, const url::Url& target, const url::Url& sel
     const Directive* d = p.sourcesFor(directiveOf(what));
     if (!d || allowsLoadIn(d->sources, what, target, self, credentials, isRedirected)) continue;
     isAllowed &= p.isReportOnly();
-    report(violations, policies_, p, directiveOf(what), nullptr, shown(target, isRedirected), "");
+    report(violations, policies_, p, directiveOf(what), nullptr, shown(target, isRedirected || (what == Load::Frame && target.origin() != self.origin())), "");
   }
   return isAllowed;
 }

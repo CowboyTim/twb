@@ -53,6 +53,8 @@ class Node {
   const Node& root() const;
   Node& root() { return const_cast<Node&>(static_cast<const Node*>(this)->root()); }
   bool isConnected() const;  // to the document
+  // Among the contents of a <template>, where nothing loads or runs.
+  bool isInTemplate() const;
 
   // Inserts before `before`, or at the end if that is null. Removes the child
   // from its present parent first. The child must not contain this node. A
@@ -192,6 +194,7 @@ class Element final : public Node {
   bool isParserInserted = false;
   bool isAlreadyStarted = false;
   bool isForceAsync = true;
+  bool hadDuplicateAttribute = false;  // in the text it was parsed from
   // The code that was set as a whole; see Trusted Types.
   std::string_view trustedText() const { return rare_ ? std::string_view(rare_->scriptText) : std::string_view(); }
   void setTrustedText(std::string text) {

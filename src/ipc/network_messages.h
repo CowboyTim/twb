@@ -19,6 +19,7 @@ namespace twb::ipc {
 using ClientId = uint32_t;      // a renderer, as numbered by the browser
 using NavigationId = uint32_t;  // numbered by the browser
 using FetchId = uint32_t;       // numbered upwards by the renderer; 0 is the page itself
+using DocumentId = uint32_t;    // likewise; the others are in frames of the page
 
 struct HttpHeader {
   std::string name, value;
@@ -129,8 +130,9 @@ enum class FetchKind : uint8_t {
   Script,
   Module,
   Fetch,
-  Report,  // of a violation of the policy; the body is JSON, and nobody hears of the answer
-  kLast = Report
+  Report,    // of a violation of the policy; the body is JSON, and nobody hears of the answer
+  Document,  // for a frame
+  kLast = Document
 };
 enum class RedirectMode : uint8_t { Follow, Error, Manual, kLast = Manual };
 enum class RequestMode : uint8_t {
@@ -145,10 +147,11 @@ struct StartFetch {
   FetchId fetch = 0;
   FetchKind kind = FetchKind::Image;
   std::string url;
+  DocumentId document = 0;  // that wants it
   RequestMode mode = RequestMode::NoCors;  // never for FetchKind::Module
   Credentials credentials = Credentials::Include;
   url::ReferrerPolicy referrerPolicy = url::ReferrerPolicy::Default;
-  // The rest is for FetchKind::Fetch only.
+  // The rest is for FetchKind::Fetch only, and some of it for documents.
   std::string method = "GET";
   std::vector<HttpHeader> headers = {};
   std::vector<SharedBlob> body = {};  // at most one
@@ -157,9 +160,28 @@ struct StartFetch {
   // What the Content Security Policy goes by, for scripts and stylesheets.
   std::string nonce = {}, integrity = {};
   bool isParserInserted = true;
+  // For FetchKind::Document: the document which has the frame, and the number that
+  // the new one has from ResponseStart on. That must be from the site of the page.
+  // An opaque one is of an origin that nothing else has.
+  DocumentId parent = 0, frame = 0;
+  bool isOpaque = false;
   template <typename V> void visit(V& v) {
-    v(fetch, kind, url, mode, credentials, referrerPolicy, method, headers, body, redirect, cacheMode, nonce, integrity, isParserInserted);
+    v(fetch, kind, url, document, mode, credentials, referrerPolicy, method, headers, body, redirect, cacheMode, nonce, integrity,
+      isParserInserted, parent, frame, isOpaque);
   }
+};
+
+// A document that was not loaded, such as about:blank. It has the address, the
+// policies and, unless it is opaque, the origin of the one that has made it.
+struct AddDocument {
+  DocumentId document = 0, creator = 0, parent = 0;
+  bool isOpaque = false;
+  template <typename V> void visit(V& v) { v(document, creator, parent, isOpaque); }
+};
+// It is not shown any more. Ends its fetches as CancelFetch does.
+struct RemoveDocument {
+  DocumentId document = 0;
+  template <typename V> void visit(V& v) { v(document); }
 };
 
 // Nothing more is sent for this fetch, not even ResponseEnd. Messages already on
@@ -179,25 +201,29 @@ struct DataUsed {
   template <typename V> void visit(V& v) { v(fetch, bytes); }
 };
 
-// For document.cookie. The URL is that of the page, which may have changed its
+// For document.cookie. The URL is that of the document, which may have changed its
 // path. Leads to one Cookies.
 struct GetCookies {
   std::string url;
-  template <typename V> void visit(V& v) { v(url); }
+  DocumentId document = 0;
+  template <typename V> void visit(V& v) { v(url, document); }
 };
 struct SetCookie {
   std::string url, cookie;
-  template <typename V> void visit(V& v) { v(url, cookie); }
+  DocumentId document = 0;
+  template <typename V> void visit(V& v) { v(url, cookie, document); }
 };
 
 // A Content Security Policy from a <meta>, besides those that came with the
 // page. The network process applies them to where redirects lead.
 struct AddPolicy {
   std::string text;
-  template <typename V> void visit(V& v) { v(text); }
+  DocumentId document = 0;
+  template <typename V> void visit(V& v) { v(text, document); }
 };
 
-using RendererToNetwork = std::variant<StartFetch, CancelFetch, DataUsed, GetCookies, SetCookie, AddPolicy>;
+using RendererToNetwork =
+    std::variant<StartFetch, CancelFetch, DataUsed, GetCookies, SetCookie, AddPolicy, AddDocument, RemoveDocument>;
 
 // ---- Network to renderer ----
 

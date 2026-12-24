@@ -43,7 +43,7 @@ class Servers:
             if not os.path.isfile(file):
                 return 404, [], "there is no such test"
             with open(file, encoding="utf-8") as f:
-                return [("Content-Type", "text/html")], wrapper(f.read(), os.path.basename(file))
+                return [("Content-Type", "text/html"), *handlers.load_headers(request, file)], wrapper(f.read(), os.path.basename(file))
 
         routes = [("GET", "/resources/testharnessreport.js", handlers.handler(send_report)),
                   ("GET", "*.any.html", handlers.handler(send_wrapper)),

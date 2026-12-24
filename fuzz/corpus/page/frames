@@ -1,0 +1,4 @@
+<!DOCTYPE html><iframe id=f src=in></iframe><iframe srcdoc="<iframe src='data:text/html,<p>x'></iframe><a href=y target=_top>z</a>" sandbox=allow-scripts></iframe><script>
+const w = f.contentWindow; w.document.body.append(document.createElement('iframe')); w.postMessage([1], '*'); f.name = 'n'; frames.n.location = 'javascript:"<i>"'
+setTimeout(() => { f.contentDocument.write('<script>parent.f.remove()</scr' + 'ipt>'); open('q', 'n') })
+</script>

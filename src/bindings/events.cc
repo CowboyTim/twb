@@ -12,7 +12,7 @@ namespace {
 struct FieldSpec {
   Id id;
   const char* name;
-  enum Kind : uint8_t { Null, Any, Number, Integer, False, Text, Array } kind;
+  enum Kind : uint8_t { Null, Any, Number, Integer, False, Text, Enforce, Array } kind;
 };
 // What a constructor takes from its dictionary, and what is there otherwise.
 constexpr FieldSpec kFields[] = {
@@ -83,7 +83,7 @@ constexpr FieldSpec kFields[] = {
     {Id::SecurityPolicyViolationEvent, "originalPolicy", FieldSpec::Text},
     {Id::SecurityPolicyViolationEvent, "sourceFile", FieldSpec::Text},
     {Id::SecurityPolicyViolationEvent, "sample", FieldSpec::Text},
-    {Id::SecurityPolicyViolationEvent, "disposition", FieldSpec::Text},
+    {Id::SecurityPolicyViolationEvent, "disposition", FieldSpec::Enforce},
     {Id::SecurityPolicyViolationEvent, "statusCode", FieldSpec::Integer},
     {Id::SecurityPolicyViolationEvent, "lineNumber", FieldSpec::Integer},
     {Id::SecurityPolicyViolationEvent, "columnNumber", FieldSpec::Integer},
@@ -106,6 +106,7 @@ Value defaultOf(Context& c, FieldSpec::Kind kind) {
     case FieldSpec::False: return false;
     case FieldSpec::Text: return c.vm().emptyString();
     case FieldSpec::Array: return c.vm().array();
+    case FieldSpec::Enforce: return c.vm().string(std::string_view("enforce"));
     default: return 0;
   }
 }
@@ -350,8 +351,9 @@ Value Context::compileHandler(EventTarget& target, Listener& l) {
   std::string parameters = isError ? "event, source, lineno, colno, error" : "event";
   const std::string name = "on" + type.str();
   l.callback = Value::null();
+  if (!runsScripts_) return Value::null();
   dom::Element* const element = target.isA(Id::Node) ? dom::asElement(static_cast<NodeWrapper&>(target).node) : nullptr;
-  if (!client_.allowsInline(csp::Inline::ScriptAttribute, l.source, {}, element, true)) return Value::null();
+  if (!client_->allowsInline(csp::Inline::ScriptAttribute, l.source, {}, element, true)) return Value::null();
   const auto compile = [this](Args& from) {
     isCompilingHandler_ = true;
     const Value made = functionFromText(vm_, from, false, false);
@@ -448,6 +450,9 @@ void Context::invoke(Event& event, EventTarget& target, bool isCapturing) {
 bool Context::dispatch(Event& event, dom::Node& target) { return dispatch(event, *wrap(target)); }
 
 bool Context::dispatch(Event& event, EventTarget& target) {
+  if (target.isA(Id::Node)) {
+    if (Context& owner = of(*static_cast<NodeWrapper&>(target).node); &owner != this) return owner.dispatch(event, target);
+  }
   const Entry entry(*this);
   event.isDispatching = true;
   event.target = &target;
@@ -460,7 +465,7 @@ bool Context::dispatch(Event& event, EventTarget& target) {
   // Clicks do something, unless a listener objects.
   dom::Element* activated = nullptr;
   if (event.targetNode && event.type == "click" && event.isA(Id::MouseEvent) && &event.targetNode->document() == &document_) {
-    activated = client_.beforeClick(*event.targetNode);
+    activated = client_->beforeClick(*event.targetNode);
   }
   // Wrappers that nobody else holds stay for as long as this takes.
   ValueList kept(vm_);
@@ -489,7 +494,7 @@ bool Context::dispatch(Event& event, EventTarget& target) {
   event.path.clear();
   event.isDispatching = event.isStopped = event.isStoppedNow = false;
   if (activated) {
-    client_.afterClick(*activated, event.isCancelled, event.isTrusted, static_cast<float>(numberOf(*this, event, "clientX")),
+    client_->afterClick(*activated, event.isCancelled, event.isTrusted, static_cast<float>(numberOf(*this, event, "clientX")),
                        static_cast<float>(numberOf(*this, event, "clientY")));
   }
   return !event.isCancelled;

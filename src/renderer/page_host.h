@@ -23,8 +23,11 @@ class PageHost {
   // not matter.
   virtual ipc::FetchId fetch(ipc::StartFetch request) = 0;
   virtual void cancelFetch(ipc::FetchId id) = 0;
-  // Holds for everything that is fetched later; see ipc::AddPolicy.
-  virtual void addPolicy(const std::string& text) = 0;
+  // Holds for everything that this document fetches later; see ipc::AddPolicy.
+  virtual void addPolicy(const std::string& text, ipc::DocumentId document) = 0;
+  // Documents in frames. The page itself is always there.
+  virtual void addDocument(const ipc::AddDocument& m) = 0;
+  virtual void removeDocument(ipc::DocumentId document) = 0;
   virtual void decodeImage(uint32_t request, std::span<const uint8_t> file) = 0;
   virtual void requestFont(ipc::RequestFont request) = 0;
 
@@ -40,9 +43,9 @@ class PageHost {
   virtual void setClipboard(const std::string& text) = 0;
   virtual void console(const std::string& level, const std::string& text) = 0;
 
-  // Of the page with this URL.
-  virtual std::string cookies(const std::string& url) = 0;
-  virtual void setCookie(const std::string& url, const std::string& cookie) = 0;
+  // Of the document, which has this URL.
+  virtual std::string cookies(const std::string& url, ipc::DocumentId document) = 0;
+  virtual void setCookie(const std::string& url, const std::string& cookie, ipc::DocumentId document) = 0;
   // Null if there is none.
   virtual bindings::StorageArea* storage(bool isSession) = 0;
 

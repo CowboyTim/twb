@@ -48,7 +48,10 @@ std::string toByteText(VM& vm, Value v) {
 void* native(Context& c, Value v, Id id) {
   if (!v.isObject()) return nullptr;
   Object* o = v.asObject();
-  if (o == c.global()) return info(id).id <= info(Id::Window).id && info(id).last >= info(Id::Window).id ? &c.window() : nullptr;
+  if (o->isWindow()) {
+    Context* const w = info(id).id <= info(Id::Window).id && info(id).last >= info(Id::Window).id ? contextOf(*o) : nullptr;
+    return w && c.isSameOrigin(*w) ? &w->window() : nullptr;
+  }
   if (o->objectClass() != ObjectClass::Host) return nullptr;
   auto* w = static_cast<Wrapper*>(o);
   if (!w->isA(id)) return nullptr;
@@ -65,7 +68,7 @@ Value toJs(Context& c, const dom::Node* n) { return n ? Value(c.wrap(const_cast<
 
 Value toJs(Context& c, const Wrapper* w) {
   if (!w) return Value::null();
-  return w == &c.window() ? Value(c.global()) : Value(w);
+  return w->id == Id::Window ? c.windowOf(static_cast<const WindowTarget*>(w)->context.frame()) : Value(w);
 }
 
 // ---- Around a call ----

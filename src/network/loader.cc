@@ -1,6 +1,7 @@
 #include "network/loader.h"
 
 #include <algorithm>
+#include <set>
 #include <utility>
 
 #include "base/log.h"
@@ -70,6 +71,8 @@ Loader::Loader(Session& session, LoadRequest request, Delegate* delegate)
       kind_(request.kind),
       url_(std::move(request.url)),
       page_(std::move(request.page)),
+      isOpaque_(request.isOpaque),
+      frame_(std::move(request.frame)),
       cacheMode_(request.cacheMode),
       method_(std::move(request.method)),
       extraHeaders_(std::move(request.headers)),
@@ -81,7 +84,7 @@ Loader::Loader(Session& session, LoadRequest request, Delegate* delegate)
       policies_(std::move(request.policies)),
       policyCredentials_(std::move(request.policyCredentials)),
       delegate_(delegate) {
-  TWB_CHECK(url_.isHttp() && (kind_ == LoadKind::Navigation || page_));
+  TWB_CHECK(url_.isHttp() && (kind_ == LoadKind::Navigation || page_) && (kind_ == LoadKind::Frame) == (frame_ != nullptr));
   std::erase_if(extraHeaders_, [](const net::Header& h) { return isForbiddenHeader(h.name); });
   send();
 }
@@ -101,7 +104,9 @@ void Loader::send() {
   // Images and stylesheets of secure pages are never fetched insecurely.
   const bool isMixed = kind_ != LoadKind::Navigation && page_->scheme() == "https";
   if (url_.scheme() == "http" && (isMixed || session_.hsts.mustUpgrade(url_))) url_ = upgradeToHttps(url_);
-  if (page_ && url_.origin() != page_->origin()) {
+  // Pages of other sites need a process of their own.
+  if (frame_ && url_.site() != frame_->site) return failLater("a frame of another site");
+  if (page_ && (isOpaque_ || url_.origin() != page_->origin())) {
     if (mode_ == ipc::RequestMode::SameOrigin) return failLater("another origin");
     distance_ = std::max(distance_, url_.site() == page_->site() ? Relation::SameSite : Relation::CrossSite);
   }
@@ -193,6 +198,7 @@ std::vector<net::Header> Loader::requestHeaders() const {
   std::vector<net::Header> headers;
   switch (kind_) {
     case LoadKind::Navigation:
+    case LoadKind::Frame:
       headers = {{"Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"},
                  {"Upgrade-Insecure-Requests", "1"}};
       break;
@@ -231,8 +237,8 @@ std::vector<net::Header> Loader::requestHeaders() const {
 }
 
 void Loader::addContext(std::vector<net::Header>& headers) const {
-  const bool isNavigation = kind_ == LoadKind::Navigation;
-  if (page_) {
+  const bool isNavigation = isDocument();
+  if (page_ && !isOpaque_) {
     if (std::string value = url::referrerFor(*page_, url_, referrerPolicy_); !value.empty()) {
       headers.push_back({"Referer", std::move(value)});
     }
@@ -250,6 +256,7 @@ void Loader::addContext(std::vector<net::Header>& headers) const {
     const char* destination = "empty";
     switch (kind_) {
       case LoadKind::Navigation: destination = "document"; break;
+      case LoadKind::Frame: destination = "iframe"; break;
       case LoadKind::Image: destination = "image"; break;
       case LoadKind::Stylesheet: destination = "style"; break;
       case LoadKind::Script:
@@ -308,6 +315,7 @@ bool Loader::isAllowedByPolicies() {
   switch (kind_) {
     case LoadKind::Navigation:
     case LoadKind::Report: return true;
+    case LoadKind::Frame: what = csp::Load::Frame; break;
     case LoadKind::Image: what = csp::Load::Image; break;
     case LoadKind::Stylesheet: what = csp::Load::Style; break;
     case LoadKind::Script:
@@ -316,7 +324,7 @@ bool Loader::isAllowedByPolicies() {
   }
   if (policies_->upgradesRequests() && url_.scheme() == "http") url_ = upgradeToHttps(url_);
   std::vector<csp::Violation> violations;
-  if (policies_->allowsLoad(what, url_, *page_, policyCredentials_, &violations, true)) return true;
+  if (policies_->allowsLoad(what, url_, frame_ ? frame_->parent : *page_, policyCredentials_, &violations, true)) return true;
   for (const csp::Violation& v : violations) {
     if (!v.isReportOnly) forbiddenBy_ |= uint64_t{1} << v.index;
   }
@@ -328,7 +336,7 @@ void Loader::onHead(const net::ResponseHead& head) {
   takeCookies(head);
   if (isCors()) {
     if (const auto problem = corsProblem(head, origin(), withCredentials())) return fail("blocked", *problem);
-  } else if (kind_ != LoadKind::Navigation && !isForOthers(head, distance_)) {
+  } else if (!isDocument() && !isForOthers(head, distance_)) {
     return fail("blocked", "the server allows it only for its own pages");
   }
   if (const auto policy = joinedHeader(head, "Referrer-Policy"); policy && isRedirect(head.status)) {
@@ -366,12 +374,14 @@ void Loader::onHead(const net::ResponseHead& head) {
       response_.headers.push_back(h);
     }
   }
-  if (kind_ == LoadKind::Navigation && !takePolicies(head)) return fail("bad response", "the headers are too long");
+  if (isDocument() && !takePolicies(head)) return fail("bad response", "the headers are too long");
+  if (frame_ && !mayBeFramed(head)) return fail("refused", "the page does not allow to be shown in this frame");
   const std::string* options = head.find("X-Content-Type-Options");
   noSniff_ = options && equalsIgnoreAsciiCase(trimHttpSpace(*options), "nosniff");
 
   switch (kind_) {
     case LoadKind::Navigation:
+    case LoadKind::Frame:
       if (!response_.mimeType.empty()) return respond();
       phase_ = Phase::Sniffing;
       sniffTimer_ = session_.loop.addTimer(kSniffTime, [this] { sniff(); });
@@ -406,6 +416,28 @@ bool Loader::takePolicies(const net::ResponseHead& head) {
   return size <= kMaxHeaderBytes;
 }
 
+bool Loader::mayBeFramed(const net::ResponseHead& head) const {
+  csp::Policies policies;
+  if (const auto value = joinedHeader(head, "Content-Security-Policy")) policies.addHeader(*value, false);
+  if (policies.has("frame-ancestors")) {
+    return std::all_of(frame_->ancestors.begin(), frame_->ancestors.end(),
+                       [&](const url::Url& a) { return policies.allowsTarget("frame-ancestors", a, url_, nullptr); });
+  }
+  const auto options = joinedHeader(head, "X-Frame-Options");
+  if (!options) return true;
+  std::set<std::string> words;
+  for (std::string_view rest = *options;;) {
+    const size_t end = std::min(rest.find(','), rest.size());
+    words.insert(toAsciiLower(trimHttpSpace(rest.substr(0, end))));
+    if (end == rest.size()) break;
+    rest.remove_prefix(end + 1);
+  }
+  // Contradictions count as a no.
+  if (words.contains("deny") || (words.size() > 1 && (words.contains("sameorigin") || words.contains("allowall")))) return false;
+  return !words.contains("sameorigin") ||
+         std::all_of(frame_->ancestors.begin(), frame_->ancestors.end(), [&](const url::Url& a) { return a.origin() == url_.origin(); });
+}
+
 void Loader::onData(std::span<const uint8_t> data) {
   if (phase_ == Phase::Body) return delegate_->onBody(data);
   buffer_.insert(buffer_.end(), data.begin(), data.end());
@@ -438,7 +470,7 @@ void Loader::sniff() {
 
 // Returns false if the page may not have this response.
 bool Loader::decideType() {
-  if (kind_ == LoadKind::Navigation) {
+  if (isDocument()) {
     response_.mimeType = sniffUnknown(buffer_);
     // Taking something for HTML that the server says not to guess about could
     // run scripts that someone uploaded there.

@@ -10,6 +10,7 @@
 #include "ipc/decoder_messages.h"
 #include "layout/layout.h"
 #include "renderer/page_host.h"
+#include "renderer/tab.h"
 #include "url/url.h"
 
 namespace twb::renderer {
@@ -19,9 +20,16 @@ namespace twb::renderer {
 class ImageStore final : public layout::ImageProvider {
  public:
   using Fetcher = std::function<ipc::FetchId(ipc::StartFetch)>;
-  // For data: URLs, whether the page may use them.
+  // For data: and blob: URLs, whether the page may use them.
   using Filter = std::function<bool(const ipc::StartFetch&)>;
-  ImageStore(PageHost& host, Fetcher fetch, Filter mayLoad) : host_(host), fetch_(std::move(fetch)), mayLoad_(std::move(mayLoad)) {}
+  using FramePainter = std::function<void(const dom::Element&, gfx::Canvas&, const gfx::Rect&)>;
+  // What is behind a blob: URL. Null if there is nothing.
+  using Blobs = std::function<std::shared_ptr<const std::string>(const std::string&)>;
+  ImageStore(Tab& tab, Fetcher fetch, Filter mayLoad, Blobs blobs, FramePainter paintFrame)
+      : tab_(tab), fetch_(std::move(fetch)), mayLoad_(std::move(mayLoad)), blobs_(std::move(blobs)), paintFrame_(std::move(paintFrame)) {}
+  ~ImageStore() override;
+  ImageStore(const ImageStore&) = delete;
+  ImageStore& operator=(const ImageStore&) = delete;
 
   void setBaseUrl(url::Url base) { base_ = std::move(base); }
   // Uses this image for the URL instead of loading it.
@@ -29,6 +37,7 @@ class ImageStore final : public layout::ImageProvider {
 
   layout::ImageInfo imageFor(const dom::Element& img) override;
   layout::ImageInfo backgroundFor(const std::string& url) override;
+  void paintFrame(const dom::Element& iframe, gfx::Canvas& canvas, const gfx::Rect& place) override { paintFrame_(iframe, canvas, place); }
   // What a script gets to know. Starts loading it, as layout does.
   bindings::ImageState stateOf(const dom::Element& img);
 
@@ -41,7 +50,7 @@ class ImageStore final : public layout::ImageProvider {
   bool onResponseStart(const ipc::ResponseStart& m);
   bool onResponseData(ipc::FetchId fetch, std::span<const uint8_t> bytes);
   bool onResponseEnd(const ipc::ResponseEnd& m);
-  void onDecoded(ipc::ImageDecoded m);
+  bool onDecoded(ipc::ImageDecoded& m);
   void onDecoderGone();
 
   // The GPU process has lost all images.
@@ -66,17 +75,18 @@ class ImageStore final : public layout::ImageProvider {
   layout::ImageInfo load(ipc::StartFetch request);
   void decode(Image& image, std::span<const uint8_t> file);
 
-  PageHost& host_;
+  Tab& tab_;
   Fetcher fetch_;
   Filter mayLoad_;
+  Blobs blobs_;
+  FramePainter paintFrame_;
   std::optional<url::Url> base_;
   std::map<std::string, Image> images_;  // by absolute URL, and whether it was asked for with CORS
   std::unordered_map<ipc::FetchId, Fetch> fetching_;
   std::unordered_map<ipc::ImageRequestId, Image*> decoding_;
   bool hasDecoder_ = true;
   bool painting_ = false;
-  uint64_t totalBytes_ = 0;
-  uint32_t nextId_ = 1;
+  uint64_t bytes_ = 0;
 };
 
 }  // namespace twb::renderer

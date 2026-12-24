@@ -136,6 +136,20 @@ for (const k of ['a', 'b']) try { localStorage[k] = big; console.log(k) } catch 
 }
 
 
+FRAMED = """<!DOCTYPE html><title>Frames</title><style>body { margin: 0 } iframe { border: 0; display: block; width: 200px; height: 100px }</style>
+<iframe src=/inner></iframe><iframe sandbox=allow-scripts src=/inner></iframe><iframe src='%s'></iframe>
+<iframe srcdoc='<body style="background:#0000ff">'></iframe>
+<script>
+onmessage = e => console.log('message', e.origin === origin, e.data)
+onload = () => console.log('frames', Array.from(frames, f => { try { return f.document.title } catch (e) { return e.name } }).join())
+</script>"""
+INNER = """<!DOCTYPE html><title>Inner</title><style>body { margin: 0; background: #00ff00 }</style>
+<a href=/second target=_top style="display: block; height: 50px">x</a><script>
+let cookie; try { cookie = document.cookie } catch (e) { cookie = e.name }
+parent.postMessage(`${origin === 'null'} ${cookie}`, '*')
+</script>"""
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     seen = {}
@@ -198,6 +212,11 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             return self.wfile.write(body)
+        if self.path == "/framed":  # and what else, on the other site
+            other = f"http://localhost:{self.server.server_port}/inner"
+            return self.answer(200, {"Content-Type": "text/html"}, (FRAMED % other).encode())
+        if self.path == "/inner":
+            return self.answer(200, {"Content-Type": "text/html", "Set-Cookie": "a=1"}, INNER.encode())
         if self.path == "/redirect":
             self.send_response(302)
             self.send_header("Location", "/second")
@@ -470,6 +489,18 @@ class BrowserTest(unittest.TestCase):
                          "opaque opaque 0 null ", "own basic 200 1 GET None None", f"xhr 200 null GET {self.url} None"):
                 b.expect(re.escape("console log " + line))
             b.expect_all("console log plain loaded", "console log cors failed")
+
+    def test_frames(self):
+        with Browser("--headless", "--javascript", self.url + "/framed") as b:
+            b.expect_all("console log message true false a=1", "console log message false true SecurityError",
+                         "console log frames Inner,SecurityError,SecurityError,", "loaded .*")
+            pixel = b.page()
+            self.assertEqual([pixel(150, y) for y in (80, 180, 380)], [(0, 255, 0), (0, 255, 0), (0, 0, 255)])
+            self.assertNotEqual(pixel(150, 280), (0, 255, 0))  # of another site
+            b.click(10, 110)  # the sandbox keeps it from leading elsewhere
+            b.expect("console error The sandbox .*")
+            b.click(10, 10)
+            b.expect("loaded .*/second")
 
     def test_policies_are_enforced(self):
         with Browser("--headless", "--javascript", self.url + "/policy") as b:

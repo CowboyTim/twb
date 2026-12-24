@@ -179,6 +179,10 @@ double toRelativeIndex(VM& vm, Value v, double length, double ifUndefined) {
 bool strictEquals(Value a, Value b) {
   if (a.isNumber() && b.isNumber()) return a.asNumber() == b.asNumber();
   if (a == b) return true;
+  if (a.isObject() && b.isObject()) {
+    const Object *o = a.asObject(), *p = b.asObject();
+    return o->isWindow() && p->isWindow() && o->identity() == p->identity();
+  }
   if (a.isString() && b.isString()) {
     const String *s = a.asString(), *t = b.asString();
     if (s->length() != t->length() || (s->isInterned() && t->isInterned())) return false;

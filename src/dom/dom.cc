@@ -26,6 +26,10 @@ const Node& Node::root() const {
   while (n->parent_) n = n->parent_;
   return *n;
 }
+bool Node::isInTemplate() const {
+  const Node& r = root();
+  return r.type() == NodeType::DocumentFragment && static_cast<const DocumentFragment&>(r).host();
+}
 
 bool Node::isConnected() const { return root().type_ == NodeType::Document; }
 

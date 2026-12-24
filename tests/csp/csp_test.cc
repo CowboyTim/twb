@@ -1,4 +1,5 @@
 #include "csp/policy.h"
+#include "csp/sandbox.h"
 
 #include "test.h"
 
@@ -68,6 +69,10 @@ TEST(own_origin_and_schemes) {
   EXPECT(star.image("http://x.example/"));
   EXPECT(!star.image("data:image/png,x"));
   EXPECT(!star.image("blob:https://example.com/1"));
+  Site self("script-src 'self'; img-src 'self' blob:");
+  EXPECT(!self.loads(Load::Script, "blob:https://example.com/1"));  // it could be made from anything
+  EXPECT(self.image("blob:https://example.com/1"));
+  EXPECT(Site("img-src https://example.com:0443").image("https://example.com/1"));
 }
 
 TEST(lists_stand_in_for_others) {
@@ -181,6 +186,15 @@ TEST(integrity) {
   EXPECT(Integrity("sha256-AAAA " + right + "?option").matches(text));
   // The stronger one counts, though it is wrong.
   EXPECT(!Integrity(right + " sha384-AAAA").matches(text));
+}
+
+TEST(sandbox) {
+  EXPECT_EQ(parseSandbox(""), uint32_t{kEverything});
+  EXPECT_EQ(parseSandbox(" allow-scripts\tALLOW-FORMS allow-nothing "), uint32_t{kEverything} & ~(kNoScripts | kNoForms));
+  EXPECT_EQ(parseSandbox("allow-top-navigation-by-user-activation") & (kNoTopNavigation | kNoTopNavigationByUser), uint32_t{kNoTopNavigation});
+  EXPECT_EQ(Site("sandbox allow-scripts, sandbox allow-forms").policies.sandbox(), uint32_t{kEverything});
+  EXPECT_EQ(Site("script-src 'none'").policies.sandbox(), uint32_t{0});
+  EXPECT(Site("frame-ancestors 'none'").policies.has("frame-ancestors"));
 }
 
 TEST(trusted_types) {

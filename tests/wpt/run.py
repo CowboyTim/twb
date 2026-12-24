@@ -22,12 +22,15 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 WPT = os.path.join(HERE, "../../.deps/wpt")
 EXPECTED = os.path.join(HERE, "expected.txt")
 DIRECTORIES = ["dom", "domparsing", "webstorage", "html/webappapis", "html/semantics/forms", "html/browsers/history",
-               "url", "fetch/api/headers", "FileAPI", "trusted-types", "sanitizer-api"]
+               "url", "fetch/api", "FileAPI", "trusted-types", "sanitizer-api", "content-security-policy", "subresource-integrity", "cors",
+               "referrer-policy", "x-frame-options", "html/semantics/embedded-content/the-iframe-element"]
 # Tests that need workers, certificates, a remote control, or a person; and
 # suggestions that are not in a standard.
 LEFT_OUT = re.compile(r"\.(https|tentative|serviceworker|sharedworker|worker)\.|-manual\.|/(resources|support|tools|crashtests)/|"
                       r"/tentative/|/(stream-html|all-stream-methods|idlharness|customizable-select|customizable-combobox|parts|moveBefore)|\.tentative/|"
-                      r"(Dedicated|Shared|Service)Worker")
+                      r"(Dedicated|Shared|Service)Worker|/gen/.*worker|/README\.html")
+# Made by a program, by the thousand and all alike: one in so many is enough.
+GENERATED, ONE_IN = re.compile(r"/gen/"), 4
 NEEDS = re.compile(r"testdriver\.js|importScripts|META: global=(?!.*window)")
 REPORT = """
 const here = location.pathname + location.search  // tests may change it
@@ -56,7 +59,10 @@ def find_tests():
                     continue
                 variants = re.findall(r"""<meta name=["']?variant["']? content=["']([^"']*)["']""", source) or [""]
                 out += [(path[:-3] + ".html" if script else path) + v for v in variants]
-    return sorted(out)
+    out.sort()
+    generated = [t for t in out if GENERATED.search(t)]
+    left_out = set(generated) - set(generated[::ONE_IN])
+    return [t for t in out if t not in left_out]
 
 
 class Browser:
@@ -98,6 +104,7 @@ class Browser:
                     continue
                 if status == "done":
                     return results, "ok" if more[0] == 0 else "timeout" if more[0] == 2 else "error: " + more[1]
+                more[0] = re.sub(r"(?i)(localhost:)\d{4,5}", r"\1PORT", more[0])  # it is another one every time
                 if status != 0 or more[0] not in results:
                     results[more[0]] = more[1] if status else None
             left = end - time.monotonic()
@@ -159,7 +166,8 @@ def main():
         result = local.browser.run(servers.base, test)
         return *result, list(local.browser.errors) if result[1] in ("crash", "hang") else []
 
-    passed, bad, again, new = 0, 0, [], {t: e for t, e in expected.items() if t not in tests}
+    is_whole = not args.paths and shards == args.step == 1
+    passed, bad, again, new = 0, 0, [], {} if is_whole else {t: e for t, e in expected.items() if t not in tests}
 
     def judge(test, results, status, errors):
         nonlocal passed, bad

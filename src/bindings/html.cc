@@ -293,8 +293,16 @@ Value HTMLImageElement_decode(Context& c, Element& self) {
   return p;
 }
 
-Value HTMLIFrameElement_contentDocument(Context&, Element&) { return Value::null(); }
-Value HTMLIFrameElement_contentWindow(Context&, Element&) { return Value::null(); }
+Value HTMLIFrameElement_contentDocument(Context& c, Element& self) {
+  Frame* const f = c.client().frameOf(self);
+  Context* const inner = f ? f->context() : nullptr;
+  return inner && c.isSameOrigin(*inner) ? toJs(*inner, &inner->document()) : Value::null();
+}
+Value HTMLIFrameElement_contentWindow(Context& c, Element& self) {
+  Frame* const f = c.client().frameOf(self);
+  return f ? c.windowOf(*f) : Value::null();
+}
+DOMTokenList* HTMLIFrameElement_sandbox(Context& c, Element& self) { return tokenList(c, self, "sandbox"); }
 Value HTMLCanvasElement_getContext(Context&, Element&, const std::string&, Value) { return Value::null(); }
 dom::DocumentFragment* HTMLTemplateElement_content(Context&, Element& self) {
   return self.templateContents() ? self.templateContents() : &self.document().createFragment();

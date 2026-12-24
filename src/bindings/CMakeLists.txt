@@ -10,7 +10,7 @@ add_custom_command(OUTPUT "${generated}/bindings/interfaces.h" "${generated}/bin
   COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/generate.py" "${generated}/bindings" ${idl})
 
 add_library(twb_bindings STATIC clone.cc collection.cc console.cc context.cc element.cc events.cc fetch.cc
-  form_elements.cc glue.cc html.cc mutation.cc node.cc sanitizer.cc scripts.cc style.cc trusted.cc url.cc window.cc wrapper.cc
+  form_elements.cc frames.cc glue.cc html.cc mutation.cc node.cc null_client.cc sanitizer.cc scripts.cc style.cc trusted.cc url.cc window.cc wrapper.cc
   "${generated}/bindings/interfaces.h" "${generated}/bindings/interfaces.cc")
 target_include_directories(twb_bindings PUBLIC "${generated}")
 target_link_libraries(twb_bindings PUBLIC twb_csp twb_css twb_dom twb_gfx twb_html twb_js twb_url)

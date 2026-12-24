@@ -7,7 +7,7 @@
 namespace twb::bindings {
 
 // Who observes what, for MutationObserver.
-struct Context::Observers {
+struct Observers {
   struct Registration {
     MutationObserver* observer;
     NodeWrapper* node;

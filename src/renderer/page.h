@@ -17,19 +17,42 @@
 #include "renderer/font_set.h"
 #include "renderer/image_store.h"
 #include "renderer/page_host.h"
+#include "renderer/tab.h"
 
 namespace twb::renderer {
+
+class ChildFrame;
+
+// What a document without an address of its own has from the one that made it.
+struct Inherited {
+  url::Url url;  // of that one, which counts for policies and cookies
+  std::optional<url::Url> base = {};
+  std::string origin = {};
+  std::shared_ptr<bindings::World> world = nullptr;  // null: it has none, or cannot be reached
+  csp::Policies policies = {};
+  url::ReferrerPolicy referrerPolicy = url::ReferrerPolicy::Default;
+};
 
 struct PageOptions {
   bool javascript = false;
   uint32_t historyLength = 1;
-  std::string historyState, referrer;
+  std::string historyState = {}, referrer = {};
+  // The rest is for documents in frames.
+  std::shared_ptr<Tab> tab = nullptr;
+  std::shared_ptr<bindings::Frame> frame = nullptr;
+  ChildFrame* holder = nullptr;
+  ipc::DocumentId document = 0;
+  uint32_t sandbox = 0;  // see csp::Sandbox
+  std::optional<Inherited> inherited = {};
 };
+
+// So that it stands for itself in HTML.
+std::string escapedHtml(std::string_view text);
 
 // One document: loads it, lays it out, draws it, runs its scripts and reacts to
 // the user. Everything that the user can do with links and forms works without
 // scripts, too.
-class Page final : private bindings::Client {
+class Page final : private bindings::Client, private bindings::Frame::Owner {
  public:
   Page(PageHost& host, const ipc::Viewport& viewport, PageOptions options = {});
   ~Page() override;
@@ -41,17 +64,19 @@ class Page final : private bindings::Client {
 
   void resize(const ipc::Viewport& viewport);
 
-  // The response to fetch 0 is the document itself.
-  void onResponseStart(const ipc::ResponseStart& m);
-  void onResponseData(const ipc::ResponseData& m);
-  void onResponseEnd(const ipc::ResponseEnd& m);
-  void onImageDecoded(ipc::ImageDecoded m);
+  // The response to fetch 0 is the document itself. These return whether it was
+  // about this document, or one in a frame of it.
+  bool onResponseStart(const ipc::ResponseStart& m);
+  bool onResponseData(const ipc::ResponseData& m);
+  bool onResponseEnd(const ipc::ResponseEnd& m);
+  bool onImageDecoded(ipc::ImageDecoded m) { return takeImage(m); }
   void onDecoderGone();
   void onFont(uint32_t request, const UniqueFd& file, const gfx::FontOptions& options);
 
   void onPointer(const ipc::PointerEvent& m);
-  void onWheel(const ipc::WheelEvent& m);
-  void onKey(const ipc::KeyPressed& m);
+  // These return whether it had an effect. If not, it may have one further out.
+  bool onWheel(const ipc::WheelEvent& m);
+  bool onKey(const ipc::KeyPressed& m);
   void onText(const std::string& text);
   void onPaste(const std::string& text);
 
@@ -59,7 +84,7 @@ class Page final : private bindings::Client {
   void scrollLater(float x, float y);
   // Shows a part of the page that was shown before.
   void returnTo(const std::string& url, float x, float y, const std::string& state = "");
-  void onHistoryChanged(uint32_t length) { options_.historyLength = length; }
+  void onHistoryChanged(uint32_t length) { tab_->historyLength = length; }
   // Another page has changed localStorage.
   void onStorageChanged(const std::optional<std::u16string>& key, const std::optional<std::u16string>& oldValue,
                         const std::optional<std::u16string>& newValue, const std::string& url);
@@ -72,6 +97,7 @@ class Page final : private bindings::Client {
   float scrollY() const { return scrollY_; }
 
  private:
+  friend class ChildFrame;
   using Clock = std::chrono::steady_clock;
   enum class Kind { None, Html, Text, Image, Unsupported };
 
@@ -111,11 +137,45 @@ class Page final : private bindings::Client {
   // Everything that comes from outside ends with this.
   void afterTask();
   void fireLoad();
+  void fireLoadEvents();
   void sweep();
   void changed();  // the document, a stylesheet, an image or a font
   void watchImage(dom::Element& img);
   void settleImages();
   bool isDocumentDone() const { return kind_ != Kind::None && documentDone_; }
+
+  // ---- Frames ----
+  static Page* of(bindings::Context& c);  // null if its document is gone
+  bool isOutermost() const { return options_.holder == nullptr; }
+  // "null" if it is like no other.
+  std::string origin() const;
+  bool isOpaque() const { return origin() == "null"; }
+  // The address that policies and cookies go by.
+  const url::Url& selfUrl() const { return options_.inherited ? options_.inherited->url : *url_; }
+  // What relative URLs go by, without a <base>.
+  const std::optional<url::Url>& ownBase() const;
+  std::shared_ptr<bindings::World> world();
+  ChildFrame* childOf(const dom::Element* e) const;  // null if it is no frame, or has none
+  std::vector<ChildFrame*> children() const;         // as they are now; scripts may change that
+  void updateFrames();                               // without scripts, which would tell
+  void addFrame(dom::Element& iframe);
+  void removeFrame(const dom::Element& iframe);
+  ipc::FetchId startFrame(ipc::StartFetch request);
+  bool takeImage(ipc::ImageDecoded& m);
+  void fontsCame();
+  void setViewport(const ipc::Viewport& v);
+  bool prepare();         // until it can be drawn; returns whether it can
+  bool takeNeedsPaint();  // here or in a frame
+  void draw(gfx::Canvas& canvas);
+  void addNewImages(gfx::Frame& frame);
+  bool hasFocus() const;  // rather than another document
+  void focusChanged(bool isHere);
+  void pointerGone();
+  void passPointer(ChildFrame& to, ipc::PointerEvent m);
+  std::pair<bool, gfx::Rect> textInputPlace();
+  void frameChanged(dom::Element& iframe, const std::string& attribute) override;
+  bindings::Frame* frameOf(const dom::Element& iframe) override;
+  void navigateFrame(const std::string& url, bool replace, bindings::Context& initiator) override;
 
   // ---- Loading ----
   // Everything that the page loads goes through here.
@@ -129,6 +189,7 @@ class Page final : private bindings::Client {
   void addMetaPolicy(const std::string& text);
   void checkEnd(const ipc::ResponseEnd& m);
   bool allowsTarget(const char* directive, const url::Url& target);
+  bool allowsBase(const url::Url& base) override;
   void report(const std::vector<csp::Violation>& violations, dom::Element* element);
   bool allowsInline(csp::Inline what, const std::string& source, const csp::Credentials& credentials, dom::Element* element,
                     bool isQuiet) override;
@@ -171,11 +232,19 @@ class Page final : private bindings::Client {
   void setInteraction(const css::Interaction& next);
   static const dom::Element* linkAround(const dom::Node* node);
   void follow(const dom::Element& link, bool inNewTab);
+  // A frame, or a tab of its own.
+  struct Place {
+    bindings::Frame* frame = nullptr;
+    ipc::LinkTarget tab = ipc::LinkTarget::NewTab;
+  };
+  // By the name that a link has as its target. Nothing if a sandbox forbids it.
+  std::optional<Place> placeFor(const std::string& name, bool isByUser);
+  std::optional<Place> newTab(ipc::LinkTarget how);
   // Wherever a link, a form or a script leads.
-  void open(const url::Url& target, ipc::LinkTarget where, bool replace,
+  void open(const url::Url& target, const Place& place, bool replace,
             url::ReferrerPolicy policy = url::ReferrerPolicy::Default);
+  void leave(ipc::FollowLink link, const Place& place);
   void moveToFragment(const url::Url& target, bool replace);
-  static ipc::LinkTarget targetOf(const std::string& name);
 
   // These send an event, and return false if a listener objects. Without
   // scripts nobody does.
@@ -196,8 +265,8 @@ class Page final : private bindings::Client {
   // ---- Focus ----
   bool isFocusable(const dom::Element& e) const;
   void focus(dom::Element* e, bool byKeyboard);
-  void focusNext(bool isBackwards);
-  void updateTextInput();
+  // From one end back to the other, except in a frame: false if there is no more.
+  bool focusNext(bool isBackwards, bool isEntering = false);
   void commitText();  // sends `change` if the text is another since the control got the focus
 
   // ---- Controls ----
@@ -242,22 +311,22 @@ class Page final : private bindings::Client {
   void scrollTo(float x, float y) override;
   void scrollIntoView(const dom::Element& e) override;
   std::pair<float, float> scrollPosition() override { return {scrollX_, scrollY_}; }
-  css::Viewport viewport() override { return cssViewport(); }
-  bool matchesMedia(const std::string& query) override { return styles_.matchesMedia(query); }
+  css::Viewport viewport() override;
+  bool matchesMedia(const std::string& query) override;
   bindings::ImageState imageState(const dom::Element& img) override { return images_.stateOf(img); }
   void imageChanged(dom::Element& img) override;
   void metaChanged(dom::Element& meta, bool isNew) override;
-  void setFocus(dom::Element* e) override { focus(e, false); }
+  void setFocus(dom::Element* e) override;
   dom::Element* focused() override { return focus_ && focus_->isConnected() ? focus_ : nullptr; }
   void reportInvalid(dom::Element& control) override;
   dom::Element* beforeClick(dom::Node& target) override;
   void afterClick(dom::Element& activated, bool isCancelled, bool isTrusted, float x, float y) override;
   void submit(dom::Element& form, dom::Element* submitter) override;
   void navigate(const std::string& url, bool replace) override;
-  void reload() override { host_.goInHistory(0); }
-  void go(int offset) override { host_.goInHistory(offset); }
-  uint32_t historyLength() override { return options_.historyLength; }
-  void openWindow(const std::string& url) override;
+  void reload() override;
+  void go(int offset) override;
+  uint32_t historyLength() override { return tab_->historyLength; }
+  bindings::Frame* openWindow(const std::string& url, const std::string& name) override;
   void setUrl(const std::string& url, bool replace) override;
   std::string cookies() override;
   void setCookie(const std::string& cookie) override;
@@ -265,8 +334,12 @@ class Page final : private bindings::Client {
 
   PageHost& host_;
   PageOptions options_;
+  const std::shared_ptr<Tab> tab_;
+  const std::shared_ptr<bindings::Frame> frame_;
+  uint32_t sandbox_;  // also what its policy says
   ipc::Viewport viewport_;
-  dom::Document document_;
+  std::unique_ptr<dom::Document> ownDocument_ = std::make_unique<dom::Document>();
+  dom::Document& document_ = *ownDocument_;
   std::optional<url::Url> url_;
   std::optional<url::Url> baseUrl_;
   url::ReferrerPolicy referrerPolicy_ = url::ReferrerPolicy::Default;
@@ -289,7 +362,6 @@ class Page final : private bindings::Client {
   bool wasLaidOutWhole_ = false;  // so all images of the document are known
   size_t sweepAt_ = 2000;         // nodes
   std::unordered_map<ipc::FetchId, std::shared_ptr<bindings::FetchHandler>> scriptFetches_;
-  uint32_t lastLocalFetch_ = 0x80000000;  // of data: URLs, which no other process sees
   std::unordered_map<const dom::Element*, WatchedImage> watchedImages_;
   std::vector<std::shared_ptr<js::Handle<bindings::NodeWrapper>>> changedImages_;  // since the last task
   size_t imageEventsDue_ = 0;
@@ -297,7 +369,7 @@ class Page final : private bindings::Client {
   std::vector<uint8_t> imageFile_;
   std::string title_;
 
-  FontSet fonts_;
+  FontSet& fonts_;
   ImageStore images_;
   css::StyleEngine styles_;
   std::map<std::string, LinkedSheet> linkedSheets_;  // by URL
@@ -314,7 +386,7 @@ class Page final : private bindings::Client {
   std::optional<Clock::time_point> layoutTimer_;  // the earliest one that is running
   std::optional<Clock::time_point> sheetDeadline_;  // when to stop waiting for them
   Clock::time_point nextLayout_{};
-  gfx::GlyphCache glyphs_;
+  std::map<const dom::Element*, std::unique_ptr<ChildFrame>> frames_;
 
   float scrollX_ = 0, scrollY_ = 0;
   std::optional<std::pair<float, float>> scrollGoal_;
@@ -342,8 +414,9 @@ class Page final : private bindings::Client {
   dom::Element* showsCursorOf_ = nullptr;  // once it is laid out
   layout::Overlay overlay_;
   std::pair<bool, gfx::Rect> textInput_{};
+  dom::Element* framePressed_ = nullptr;  // whose document gets the pointer until it is released
+  dom::Element* frameHovered_ = nullptr;
   std::vector<Activation> activations_;
-  ipc::Cursor cursor_ = ipc::Cursor::Default;
   std::shared_ptr<int> alive_ = std::make_shared<int>(0);
 };
 

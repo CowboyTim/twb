@@ -160,7 +160,12 @@ void EventTarget::setHandler(const Atom& type, Value callback, std::string sourc
 
 // ---- Nodes ----
 
-NodeWrapper::NodeWrapper(Shape* shape, Id i, Context& c, dom::Node& n) : EventTarget(shape, i), context(c), node(&n) {
+void WindowTarget::trace(Tracer& t) {
+  EventTarget::trace(t);
+  t.visit(context.realm());
+}
+
+NodeWrapper::NodeWrapper(Shape* shape, Id i, dom::Node& n) : EventTarget(shape, i), node(&n) {
   n.wrapper = this;
 }
 
@@ -170,7 +175,9 @@ void NodeWrapper::trace(Tracer& t) {
   EventTarget::trace(t);
   for (const auto& [name, o] : parts) t.visit(o);
   // One can get from this node to all others in its tree, and the document.
-  context.traceTree(t, node->root());
+  Context& context = Context::of(*node);
+  context.world().traceTree(t, node->root());
+  t.visit(context.realm());
   t.visit(static_cast<NodeWrapper*>(node->document().wrapper));
 }
 

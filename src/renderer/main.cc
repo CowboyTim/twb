@@ -145,6 +145,7 @@ class RendererProcess final : public renderer::PageHost {
     size_t size = request.url.size() + request.method.size() + request.nonce.size() + request.integrity.size();
     for (const HttpHeader& h : request.headers) size += h.name.size() + h.value.size() + 8;
     openFetches_.insert(id);
+    if (request.kind == FetchKind::Document && size < kMaxMessageSize / 2) lastDocument_ = request.frame;
     if (size < kMaxMessageSize / 2) {
       network_->send(std::move(request));
     } else {
@@ -157,8 +158,15 @@ class RendererProcess final : public renderer::PageHost {
   void cancelFetch(FetchId id) override {
     if (openFetches_.erase(id)) network_->send(CancelFetch{id});
   }
-  void addPolicy(const std::string& text) override {
-    if (text.size() < kMaxMessageSize / 2) network_->send(AddPolicy{text});
+  void addPolicy(const std::string& text, DocumentId document) override {
+    if (text.size() < kMaxMessageSize / 2) network_->send(AddPolicy{text, document});
+  }
+  void addDocument(const AddDocument& m) override {
+    lastDocument_ = m.document;
+    network_->send(m);
+  }
+  void removeDocument(DocumentId document) override {
+    if (document <= lastDocument_) network_->send(RemoveDocument{document});  // else it was never sent
   }
   void decodeImage(uint32_t request, std::span<const uint8_t> file) override {
     decoder_->send(DecodeImage{request, SharedBlob::create(file)});
@@ -178,13 +186,13 @@ class RendererProcess final : public renderer::PageHost {
   }
 
   // A page without a network process has no cookies.
-  std::string cookies(const std::string& url) override {
-    network_->send(GetCookies{url});
+  std::string cookies(const std::string& url, DocumentId document) override {
+    network_->send(GetCookies{url, document});
     auto answer = network_->waitFor<Cookies>();
     return answer ? std::move(answer->text) : "";
   }
-  void setCookie(const std::string& url, const std::string& cookie) override {
-    if (url.size() + cookie.size() < kMaxMessageSize / 2) network_->send(SetCookie{url, cookie});
+  void setCookie(const std::string& url, const std::string& cookie, DocumentId document) override {
+    if (url.size() + cookie.size() < kMaxMessageSize / 2) network_->send(SetCookie{url, cookie, document});
   }
   bindings::StorageArea* storage(bool isSession) override { return isSession ? &sessionStorage_ : &localStorage_; }
   void setTitle(const std::string& title) override { browser_.send(TitleChanged{title.substr(0, 1000)}); }
@@ -265,6 +273,7 @@ class RendererProcess final : public renderer::PageHost {
   Viewport viewport_;
   Painted painted_;
   FetchId nextFetch_ = 1;
+  DocumentId lastDocument_ = 0;
   uint32_t storageChanges_ = 0;
   std::set<FetchId> openFetches_{0};  // 0 is the page itself
   bool frameScheduled_ = false;

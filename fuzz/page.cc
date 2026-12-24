@@ -41,7 +41,10 @@ class Host final : public renderer::PageHost {
     return lastFetch;
   }
   void cancelFetch(ipc::FetchId id) override { std::erase(fetches, id); }
-  void addPolicy(const std::string&) override {}
+  void addPolicy(const std::string&, ipc::DocumentId) override {}
+  void addDocument(const ipc::AddDocument& m) override { TWB_CHECK(m.document > lastDocument), lastDocument = m.document; }
+  void removeDocument(ipc::DocumentId) override {}
+  ipc::DocumentId lastDocument = 0;
   void decodeImage(uint32_t request, std::span<const uint8_t>) override { decodes.push_back(request); }
   void requestFont(ipc::RequestFont r) override { fonts.push_back(std::move(r)); }
   void followLink(ipc::FollowLink) override {}
@@ -50,8 +53,8 @@ class Host final : public renderer::PageHost {
   void setTextInput(bool, const gfx::Rect&) override {}
   void setClipboard(const std::string&) override {}
   void console(const std::string&, const std::string&) override {}
-  std::string cookies(const std::string&) override { return cookie; }
-  void setCookie(const std::string&, const std::string& c) override { cookie = c; }
+  std::string cookies(const std::string&, ipc::DocumentId) override { return cookie; }
+  void setCookie(const std::string&, const std::string& c, ipc::DocumentId) override { cookie = c; }
   bindings::StorageArea* storage(bool isSession) override { return isSession ? &session : &local; }
   void setTitle(const std::string&) override {}
   void setCursor(ipc::Cursor) override {}

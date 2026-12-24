@@ -17,7 +17,14 @@ namespace twb::network {
 // Longer URLs fail. They would not fit in a message.
 inline constexpr size_t kMaxUrlLength = 32 * 1024;
 
-enum class LoadKind { Navigation, Image, Stylesheet, Script, Module, Fetch, Report };
+enum class LoadKind { Navigation, Frame, Image, Stylesheet, Script, Module, Fetch, Report };
+
+// Where a document would be shown.
+struct FrameTerms {
+  std::string site;  // that of the tab
+  url::Url parent;   // whose policies count
+  std::vector<url::Url> ancestors;
+};
 
 struct LoadRequest {
   LoadKind kind = LoadKind::Navigation;
@@ -25,6 +32,7 @@ struct LoadRequest {
   // The document that wants this; for navigations the one with the link, and
   // none if the user chose the URL.
   std::optional<url::Url> page;
+  bool isOpaque = false;  // it is of no origin that others could be of, too
   ipc::RequestMode mode = ipc::RequestMode::NoCors;
   ipc::Credentials credentials = ipc::Credentials::Include;
   url::ReferrerPolicy referrerPolicy = url::ReferrerPolicy::Default;
@@ -37,6 +45,7 @@ struct LoadRequest {
   // for where redirects lead. Null if there are none.
   std::shared_ptr<const csp::Policies> policies = nullptr;
   csp::Credentials policyCredentials = {};
+  std::shared_ptr<const FrameTerms> frame = nullptr;  // for LoadKind::Frame, whose policies are those of the parent
 };
 
 struct Response {
@@ -114,9 +123,11 @@ class Loader final : private net::TransportClient {
     return credentials_ == ipc::Credentials::Include ||
            (credentials_ == ipc::Credentials::SameOrigin && distance_ == Relation::SameOrigin);
   }
-  std::string origin() const { return page_ && page_->isHttp() && !isTainted_ ? page_->origin() : "null"; }
+  std::string origin() const { return page_ && page_->isHttp() && !isTainted_ && !isOpaque_ ? page_->origin() : "null"; }
   bool isAllowedByPolicies();
   bool takePolicies(const net::ResponseHead& head);
+  bool mayBeFramed(const net::ResponseHead& head) const;
+  bool isDocument() const { return kind_ == LoadKind::Navigation || kind_ == LoadKind::Frame; }
   void sniff();
   bool decideType();
   void respond();
@@ -126,6 +137,8 @@ class Loader final : private net::TransportClient {
   const LoadKind kind_;
   url::Url url_;
   const std::optional<url::Url> page_;
+  const bool isOpaque_;
+  const std::shared_ptr<const FrameTerms> frame_;
   const ipc::CacheMode cacheMode_;
   std::string method_;
   std::vector<net::Header> extraHeaders_;

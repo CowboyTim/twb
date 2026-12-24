@@ -32,6 +32,9 @@ class ImageProvider {
   virtual ~ImageProvider() = default;
   virtual ImageInfo imageFor(const dom::Element& img) = 0;
   virtual ImageInfo backgroundFor(const std::string& url) = 0;
+  // Draws what is in an <iframe>. The place is in device pixels, and clipped
+  // already.
+  virtual void paintFrame(const dom::Element& /*iframe*/, gfx::Canvas& /*canvas*/, const gfx::Rect& /*place*/) {}
 };
 
 // What is shown on top of the document. At most one of them is.
@@ -65,8 +68,10 @@ class Layout {
   float width() const { return width_; }
   float height() const { return height_; }
 
-  // Draws the part that is visible at this scroll position.
-  void paint(gfx::Canvas& canvas, float scrollX, float scrollY, ImageProvider& images, const Focus& focus = {}) const;
+  // Draws the part that is visible at this scroll position, on white paper or on
+  // what is there already.
+  void paint(gfx::Canvas& canvas, float scrollX, float scrollY, ImageProvider& images, const Focus& focus = {},
+             bool hasPaper = true) const;
   struct Hit {
     const dom::Node* node = nullptr;
     css::Cursor cursor = css::Cursor::Auto;

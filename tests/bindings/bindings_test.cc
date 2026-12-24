@@ -3,6 +3,7 @@
 #include <set>
 
 #include "bindings/form_util.h"
+#include "csp/sandbox.h"
 #include "bindings/objects.h"
 #include "bindings/scripts.h"
 #include "html/parser.h"
@@ -34,9 +35,11 @@ class Fake final : public Client {
     std::vector<HttpHeader> headers = {};
   };
 
-  explicit Fake(const std::string& html, std::map<std::string, Answer> files = {}) : answers(std::move(files)) {
-    document.url = "https://example.com/dir/page?q=1#part";
-    context = std::make_unique<Context>(*this, document, *url::Url::parse(document.url));
+  explicit Fake(const std::string& html, std::map<std::string, Answer> files = {}, Context::Settings settings = {},
+                const std::string& address = "https://example.com/dir/page?q=1#part")
+      : answers(std::move(files)) {
+    document.url = address;
+    context = std::make_unique<Context>(*this, document, *url::Url::parse(document.url), std::move(settings));
     // To find objects that are collected too early.
     if (const char* n = std::getenv("TWB_GC_STRESS")) context->vm().heap().setStress(static_cast<uint32_t>(std::atoi(n)));
     parser = std::make_unique<html::Parser>(document, html::ParserOptions{.scripting = true});
@@ -168,6 +171,7 @@ class Fake final : public Client {
   bool allowsInline(csp::Inline, const std::string&, const csp::Credentials&, dom::Element*, bool) override { return true; }
   bool allowsEval(const std::string&) override { return true; }
   bool allowsStyle(dom::Element&) override { return true; }
+  bool allowsBase(const url::Url&) override { return true; }
   bool allowsConnection(const std::string&) override { return true; }
   bool hidesNonces() override { return false; }
   bool requiresTrustedTypes() override { return isTrustRequired; }
@@ -190,13 +194,26 @@ class Fake final : public Client {
   void reload() override { console("reload", ""); }
   void go(int offset) override { console("go", std::to_string(offset)); }
   uint32_t historyLength() override { return 3; }
-  void openWindow(const std::string& to) override { console("open", to); }
+  Frame* openWindow(const std::string& to, const std::string&) override { return console("open", to), nullptr; }
   void setUrl(const std::string& to, bool replace) override { console(replace ? "replaced" : "pushed", to); }
   std::string cookies() override { return cookie; }
   void setCookie(const std::string& c) override { cookie = c; }
   StorageArea* storage(bool isSession) override { return isSession ? &session : &local; }
 
-  dom::Document document;
+  Frame* frameOf(const dom::Element& e) override {
+    for (Frame* f : context->frame().children()) {
+      if (f->element() == &e) return f;
+    }
+    return nullptr;
+  }
+  // As a page does it that goes while others of its origin stay.
+  void retire() {
+    parser.reset();
+    Context::retire(std::move(context), std::move(ownDocument));
+  }
+
+  std::unique_ptr<dom::Document> ownDocument = std::make_unique<dom::Document>();
+  dom::Document& document = *ownDocument;
   std::unique_ptr<Context> context;
   std::unique_ptr<html::Parser> parser;
   std::map<std::string, Answer> answers;
@@ -501,4 +518,122 @@ TEST(sanitizer) {
   EXPECT_EQ(result("d.setHTML('a<i>x</i><!--c-->b', {sanitizer: {removeElements: ['i']}}); d.childNodes.length", "<div id=d></div>"), "1");
   EXPECT_EQ(result("d.setHTMLUnsafe('<p onclick=x>'); d.innerHTML", "<div id=d></div>"), "<p onclick=\"x\"></p>");
   EXPECT_EQ(result("Document.parseHTML('<title>t</title><script>x<\\/script>y').documentElement.outerHTML"), "<html><head><title>t</title></head><body>y</body></html>");
+}
+
+namespace {
+
+// A page with an <iframe>, and the page in there.
+struct Framed {
+  explicit Framed(const std::string& address, const std::string& origin = "", uint32_t sandbox = 0, const std::string& html = "<!DOCTYPE html><body><p id=inner>in</p>")
+      : outer("<!DOCTYPE html><body><iframe id=f></iframe>") {
+    frame = std::make_shared<Frame>(&outer.context->frame(), outer.document.elementById("f"));
+    frame->name = "kid";
+    const bool isSame = origin.empty() && url::Url::parse(address)->origin() == outer.context->origin();
+    Context::Settings s{.world = isSame ? outer.context->world().shared_from_this() : nullptr, .frame = frame, .origin = origin, .sandbox = sandbox};
+    inner = std::make_unique<Fake>(html, std::map<std::string, Fake::Answer>(), std::move(s), address);
+  }
+  ~Framed() {
+    if (inner) inner->retire();
+  }
+  std::string both(const std::string& script) {
+    const std::string first = outer.eval(script);
+    inner->out.clear();
+    inner->run();
+    return first + (first.empty() || inner->out.empty() ? "" : " ") + inner->out;
+  }
+  Fake outer;
+  std::shared_ptr<Frame> frame;
+  std::unique_ptr<Fake> inner;
+};
+
+}  // namespace
+
+TEST(frames_of_the_same_origin) {
+  Framed p("https://example.com/inner");
+  EXPECT_EQ(p.outer.eval("f.contentWindow === window[0] && f.contentWindow === kid && length === 1 && frames.kid === f.contentWindow.window"), "true");
+  EXPECT_EQ(p.outer.eval("f.contentDocument.getElementById('inner').textContent"), "in");
+  EXPECT_EQ(p.outer.eval("f.contentWindow.inner.textContent"), "in");
+  EXPECT_EQ(p.outer.eval("f.contentWindow.parent === window && f.contentWindow.top === self && parent === window && f.contentWindow !== window"), "true");
+  EXPECT_EQ(p.outer.eval("f.contentWindow.frameElement === f"), "true");
+  EXPECT_EQ(p.outer.eval("f.contentWindow.x = 7; kid.eval('x + 1')"), "8");
+  EXPECT_EQ(p.outer.eval("[kid.Array === Array, new kid.Array() instanceof Array, Array.isArray(new kid.Array()), kid.document.body instanceof kid.HTMLElement].join()"),
+            "false,false,true,true");
+  // A node goes to the other document and works as before.
+  EXPECT_EQ(p.outer.eval("const d = document.createElement('div'); d.textContent = 'moved'; const own = d; kid.document.body.append(d);"
+                         "kid.document.body.lastChild === own && d.ownerDocument === kid.document && kid.document.body.textContent"),
+            "inmoved");
+  EXPECT_EQ(p.outer.eval("let seen = []; kid.addEventListener('ping', e => seen.push(e.target === kid, e.view === undefined)); kid.dispatchEvent(new kid.Event('ping')); seen.join()"),
+            "true,true");
+  EXPECT_EQ(p.outer.eval("seen = ''; new MutationObserver(l => console.log('seen ' + l.length)).observe(kid.document.body, {childList: true}); kid.document.body.append('x'); ''"),
+            "seen 1");
+  EXPECT_EQ(p.outer.eval("new Set([window, kid, kid.window, kid.parent]).size"), "2");
+  EXPECT_EQ(p.inner->eval("parent.document.body.children[0].id + ' ' + (parent[0] === window) + ' ' + (window === self)"), "f true true");
+  EXPECT_EQ(p.inner->eval("parent.location.href = 'other'; ''"), "");
+}
+
+TEST(frames_of_another_origin) {
+  Framed p("https://other.example.com/inner");
+  for (const char* refused : {"kid.document", "kid.x", "kid.x = 1", "kid.eval", "'x' in kid", "delete kid.x", "kid.localStorage",
+                              "Object.defineProperty(kid, 'x', {value: 1})", "Object.getOwnPropertyDescriptor(kid, 'x')", "kid.location.href",
+                              "kid.parent.frames[0].document"}) {
+    const std::string answer = p.outer.eval(std::string("try { const v = ") + refused + "; v === undefined ? 'nothing' : 'got it' } catch (e) { e.name }");
+    EXPECT_EQ(answer, "SecurityError");
+  }
+  EXPECT_EQ(p.outer.eval("f.contentDocument"), "null");
+  EXPECT_EQ(p.outer.eval("[kid.parent === window, kid.top === window, kid.closed, kid.length, kid.window === kid, kid === f.contentWindow, Object.getPrototypeOf(kid), kid.then].join()"),
+            "true,true,false,0,true,true,,");
+  EXPECT_EQ(p.outer.eval("Object.prototype.toString.call(kid) + kid.postMessage.constructor.constructor('return typeof inner')()"), "[object Object]undefined");
+  EXPECT_EQ(p.inner->eval("try { parent.document } catch (e) { e.name + (e instanceof DOMException) }"), "SecurityErrortrue");
+  EXPECT_EQ(p.inner->eval("frameElement"), "null");
+}
+
+TEST(messages_between_frames) {
+  for (const char* address : {"https://example.com/inner", "https://other.example.com/inner"}) {
+    Framed p(address);
+    p.inner->eval("onmessage = e => { console.log(e.origin, JSON.stringify(e.data), e.source === parent); e.source.postMessage('back', e.origin) }");
+    p.outer.eval("onmessage = e => console.log(e.data, e.source === kid, e.origin)");
+    EXPECT_EQ(p.both("kid.postMessage({a: [1, 2]}, '*')"), "https://example.com {\"a\":[1,2]} true");
+    p.outer.out.clear();
+    p.outer.run();
+    EXPECT_EQ(p.outer.out, "back true " + url::Url::parse(address)->origin());
+    EXPECT_EQ(p.both(std::string("kid.postMessage('x', '") + address + "')"), "https://example.com \"x\" true");
+    EXPECT_EQ(p.both("kid.postMessage('x', 'https://wrong.example')").find("\"x\""), std::string::npos);
+    EXPECT_EQ(p.both("try { kid.postMessage('x', 'not a url') } catch (e) { e.name }"), "SyntaxError");
+  }
+}
+
+TEST(sandboxed_frames) {
+  {
+    Framed p("https://example.com/inner", "null", csp::kEverything & ~uint32_t{csp::kNoScripts});
+    EXPECT_EQ(p.inner->eval("origin + ' ' + location.origin"), "null https://example.com");
+    EXPECT_EQ(p.inner->eval("try { parent.document } catch (e) { e.name }"), "SecurityError");
+    EXPECT_EQ(p.inner->eval("try { document.cookie } catch (e) { e.name }"), "SecurityError");
+    EXPECT_EQ(p.inner->eval("try { top.location = 'https://evil.example/' } catch (e) { e.name }"), "SecurityError");
+    EXPECT_EQ(p.outer.eval("try { kid.document } catch (e) { e.name }"), "SecurityError");
+  }
+  {
+    // Of the same origin, but without scripts of its own.
+    Framed p("https://example.com/inner", "", csp::kEverything & ~uint32_t{csp::kNoOrigin},
+             "<!DOCTYPE html><body onclick='parent.hit = 1'><script>parent.hit = 1</script><p id=inner>in</p>");
+    EXPECT_EQ(p.outer.eval("kid.document.body.click(); kid.document.body.append(kid.document.createElement('script')); typeof hit"), "undefined");
+    EXPECT_EQ(p.outer.eval("try { kid.eval('1') } catch (e) { e.name }"), "EvalError");
+    EXPECT_EQ(p.outer.eval("kid.document.body.addEventListener('click', () => console.log('mine')); kid.document.body.click()"), "mine");
+  }
+}
+
+TEST(frames_that_are_gone) {
+  Framed p("https://example.com/inner");
+  p.outer.eval("var old = kid.document, node = old.getElementById('inner'), w = kid, f2 = kid.eval('(() => document.title + 1)'); kid.setTimeout(() => console.log('late'), 0); f.remove()");
+  p.frame->close();
+  p.inner->retire();
+  p.inner.reset();
+  p.outer.context->vm().heap().collect();
+  EXPECT_EQ(p.outer.eval("node.textContent + f2() + w.closed + length + (old.defaultView === null)"), "in1true0false");
+  EXPECT_EQ(p.outer.eval("document.body.append(node); node.parentNode === document.body && node.textContent"), "in");
+  p.outer.eval("old = node = w = f2 = null; document.body.lastChild.remove()");
+  for (int i = 0; i < 3; ++i) {
+    p.outer.context->vm().heap().collect();
+    p.outer.eval("''");
+  }
+  EXPECT_EQ(p.outer.eval("typeof kid"), "undefined");
 }

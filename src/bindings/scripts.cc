@@ -39,9 +39,9 @@ std::string_view trimmed(std::string_view s) {
 // Someone may have put an unfinished tag before a script, so that the script
 // became a part of it, together with its nonce.
 bool isMadeUp(const dom::Element& e) {
-  return std::any_of(e.attributes().begin(), e.attributes().end(), [](const dom::Attribute& a) {
+  return e.hadDuplicateAttribute || std::any_of(e.attributes().begin(), e.attributes().end(), [](const dom::Attribute& a) {
     const std::string all = toAsciiLower(a.name.str() + "=" + a.value);
-    return all.find("<script") != std::string::npos || all.find("<style") != std::string::npos;
+    return all.find("<script") != std::string::npos || all.find("<style") != std::string::npos || all.find("<link") != std::string::npos;
   });
 }
 
@@ -107,7 +107,7 @@ Scripts::Terms Scripts::termsOfModule(const Module* m) const {
 }
 
 Scripts::ScriptPtr Scripts::prepare(dom::Element& e) {
-  if (e.isAlreadyStarted) return nullptr;
+  if (e.isAlreadyStarted || !c_.runsScripts()) return nullptr;
   const bool isFromParser = std::exchange(e.isParserInserted, false);
   if (isFromParser && !e.hasAttribute("async")) e.isForceAsync = true;
   if (!e.isConnected()) return nullptr;
