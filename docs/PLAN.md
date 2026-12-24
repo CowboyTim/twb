@@ -171,7 +171,7 @@ There is no database. Two small pieces in `src/storage` cover everything:
   dropped. localStorage uses one log per key, opened on first use.
 
 HTTP cache bodies are separate files. History is capped by age and count, so
-it is kept and searched in memory. Each file has one writing process, and a
+address bar search can run in memory. Each file has one writing process, and a
 lock on the profile stops a second TWB instance from opening it. The network
 process may write only to `network/` in the profile and to the cache.
 
@@ -202,8 +202,9 @@ introduced leaks of their own.
   `sandbox`, Referrer-Policy, Subresource Integrity, mixed-content blocking
 - Cross-origin responses withheld from renderers (ORB), so that a compromised
   renderer cannot read them
-- The address bar takes addresses only: it suggests nothing, and sends nothing
-  that is typed to a search engine unless the user picks one in the settings
+- The address bar suggests pages from the history and bookmarks only, and sends
+  nothing that is typed to a search engine unless the user picks one in the
+  settings
 - Internal `twb:` pages (new tab, history, bookmarks, settings) are HTML from the
   browser process, shown by a renderer of their own that has no network. What
   they can do are links to `twb:do`, which the browser accepts from these pages

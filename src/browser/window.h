@@ -71,7 +71,7 @@ class Window {
   enum class Part {
     None, Tab, CloseTab, NewTab, Strip, Back, Forward, Reload, Address, Star, Menu, Toolbar,
     BarItem, BarMore,
-    MenuItem, FolderItem, PromptField, PromptAccept, PromptCancel, Overlay, NoticeButton
+    MenuItem, Suggestion, FolderItem, PromptField, PromptAccept, PromptCancel, Overlay, NoticeButton
   };
   // Something that reacts to the pointer. In CSS pixels.
   struct Spot {
@@ -84,6 +84,9 @@ class Window {
     std::string label;
     TextField field;
     std::function<void(const std::string&)> onAnswer;
+  };
+  struct Suggestion {
+    std::string title, url;
   };
   // In place of a bookmark's id, which is never one of these.
   static constexpr uint32_t kAllBookmarks = 0, kNotInBar = 0xFFFFFFFF;
@@ -139,6 +142,8 @@ class Window {
   void focusAddress();
   void leaveAddress();  // and forget what was typed
   void acceptAddress(bool inNewTab);
+  void setSuggestions();
+  void chooseSuggestion(int step);
   bool isEditing() const { return prompt_ || addressHasFocus_; }
   TextField& focusedField() { return prompt_ ? prompt_->field : address_; }
   size_t offsetIn(const FieldView& view, const TextField& field) const;
@@ -174,6 +179,9 @@ class Window {
   TextField address_;
   bool addressHasFocus_ = false;
   bool addressIsEdited_ = false;
+  std::string typed_;  // while a suggestion is in the field
+  std::vector<Suggestion> suggestions_;
+  std::optional<size_t> chosenSuggestion_;
   bool menuIsOpen_ = false;
   std::optional<uint32_t> openFolder_;  // its id, or kNotInBar
   float folderX_ = 0;

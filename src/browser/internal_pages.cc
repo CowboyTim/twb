@@ -177,6 +177,9 @@ std::string settingsPage(const InternalUrl& url, const PageSources& s) {
   for (const SearchEngine& e : kSearchEngines) {
     body += choice("searchEngine", e.id, e.name, &e == &s.settings.searchEngine());
   }
+  const bool suggests = s.settings.suggestsPages();
+  body += "<p class=dim>Pages from your history and bookmarks that match what you type.<p>" +
+          choice("suggestPages", "yes", "Suggest", suggests) + choice("suggestPages", "no", "Do not suggest", !suggests);
   const bool cookies = s.settings.allowsThirdPartyCookies(), history = s.settings.keepsHistory();
   body += "<h2>Third-party cookies</h2><p class=dim>Cookies of other sites than the one you are on. They are mostly "
           "used to follow what you do across sites. Some embedded content needs them.<p>" +

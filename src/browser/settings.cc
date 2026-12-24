@@ -43,6 +43,9 @@ bool Settings::apply(std::string_view name, std::string_view value) {
   } else if (name == "showBookmarksBar" && isYesOrNo) {
     showsBookmarksBar_ = isYes;
     return true;
+  } else if (name == "suggestPages" && isYesOrNo) {
+    suggestsPages_ = isYes;
+    return true;
   }
   return false;
 }

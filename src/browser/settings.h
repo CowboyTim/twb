@@ -28,6 +28,8 @@ class Settings {
   const SearchEngine& searchEngine() const { return *searchEngine_; }
   bool allowsThirdPartyCookies() const { return thirdPartyCookies_; }
   bool keepsHistory() const { return keepsHistory_; }
+  // Whether the address bar lists pages that match what is typed.
+  bool suggestsPages() const { return suggestsPages_; }
   bool showsBookmarksBar() const { return showsBookmarksBar_; }
 
   // Changes one by its name in the file. Returns false if there is no such
@@ -44,6 +46,7 @@ class Settings {
   bool thirdPartyCookies_ = false;
   bool keepsHistory_ = true;
   bool showsBookmarksBar_ = true;
+  bool suggestsPages_ = true;
 };
 
 }  // namespace twb::browser

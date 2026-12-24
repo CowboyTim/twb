@@ -469,12 +469,19 @@ class BrowserTest(unittest.TestCase):
             b.send("text article")
             state = b.state()
             self.assertEqual(state["address"], "article")
+            self.assertEqual(state["suggestions"], [self.url + "/"])
             b.send("key escape")
             self.assertEqual(b.state()["address"], self.url + "/second")
-            # Only what is typed counts, and words go nowhere.
-            b.send("text an article")
+            b.send("text article")
             b.send("key down")
-            self.assertEqual(b.state()["address"], "an article")
+            self.assertEqual(b.state()["address"], self.url + "/")
+            b.send("key enter")
+            b.expect("loaded .*")
+            self.assertArticle(b)
+            b.send("key ctrl+l")
+            # Without choosing one, only what is typed counts. Words go nowhere.
+            b.send("text an article")
+            self.assertEqual(b.state()["suggestions"], [self.url + "/"])
             b.send("key enter")
             b.expect("failed an article: unsupported address")
             b.send("key ctrl+l")
@@ -609,7 +616,7 @@ class BrowserTest(unittest.TestCase):
             self.assertEqual(third_party(1), "")
             self.assertEqual(Handler.seen["/cookie11"], "secret=crumb")
             b.go("twb:settings")
-            b.click(230, 350)  # allow
+            b.click(230, 437)  # allow
             b.expect("loaded twb:settings")
             with open(os.path.join(profile, "settings.json")) as f:
                 self.assertEqual(json.load(f)["allowThirdPartyCookies"], "yes")
@@ -619,7 +626,7 @@ class BrowserTest(unittest.TestCase):
             wait_until(lambda: "twb-network" not in children(b.process.pid), "its end")
             self.assertEqual(third_party(3), "secret=crumb")
             b.go("twb:settings")
-            b.click(170, 350)  # block
+            b.click(170, 437)  # block
             b.expect("loaded twb:settings")
             self.assertEqual(third_party(4), "")
 
@@ -639,8 +646,9 @@ class BrowserTest(unittest.TestCase):
 
     def test_deletes_cookies_after_asking(self):
         with self.open("/cookie-delete1") as b:
+            b.send("resize 1024 1000")
             b.go("twb:settings")
-            b.click(249, 664)
+            b.click(249, 751)
             b.expect("loaded twb:settings.ask=cookies")
             b.go(self.url + "/cookie-delete2")
             self.assertEqual(Handler.seen["/cookie-delete2"], "secret=crumb")
@@ -677,6 +685,9 @@ class BrowserTest(unittest.TestCase):
                 b.go(self.url + "/cookie-again")
                 self.assertEqual(Handler.seen["/cookie-again"], "secret=crumb")
                 b.go(self.url)
+                b.send("key ctrl+l")
+                b.send("text incognito")
+                self.assertEqual(b.state()["suggestions"], [])
                 b.send("key ctrl+w")
                 self.assertEqual(b.process.wait(TIMEOUT), 0)
             self.assertEqual(contents(profile), before)

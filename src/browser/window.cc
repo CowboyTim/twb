@@ -22,6 +22,7 @@ using gfx::Rect;
 constexpr size_t kMaxScreenshotBytes = 1u << 30;
 constexpr size_t kMaxTabs = 500;
 constexpr size_t kMaxClosedTabs = 25;
+constexpr size_t kMaxSuggestions = 8;
 constexpr size_t kMaxText = kMaxMessageSize / 2;
 // A GPU process that ends more often than this will not do better next time.
 constexpr size_t kMaxGpuCrashes = 3;
@@ -61,6 +62,13 @@ constexpr MenuItem kMenu[] = {
 const std::string& labelOf(const Bookmark& b) { return b.title.empty() ? b.url : b.title; }
 
 bool contains(const Rect& r, float x, float y) { return x >= r.x && x < r.right() && y >= r.y && y < r.bottom(); }
+
+void collect(const std::vector<Bookmark>& in, std::string_view query, std::vector<const Bookmark*>& out) {
+  for (const Bookmark& b : in) {
+    if (!b.isFolder() && matchesWords(query, b.url, b.title)) out.push_back(&b);
+    collect(b.children, query, out);
+  }
+}
 
 }  // namespace
 
@@ -208,7 +216,7 @@ void Window::on(Screenshot m) {
 
 std::string Window::describe() const {
   using storage::Json;
-  Json::Array tabs, bookmarks;
+  Json::Array tabs, bookmarks, suggestions;
   for (const auto& t : tabs_) {
     const Tab::Notice* n = t->notice();
     tabs.push_back(Json::Object{{"title", t->title()},
@@ -220,6 +228,7 @@ std::string Window::describe() const {
                                 {"button", n ? n->button : ""},
                                 {"renderer", static_cast<int64_t>(t->rendererPid())}});
   }
+  for (const Suggestion& s : suggestions_) suggestions.push_back(s.url);
   // Those in the bar and in the open folder, and where to click on them.
   for (const Spot& s : spots_) {
     if (s.part != Part::BarItem && s.part != Part::FolderItem && s.part != Part::BarMore) continue;
@@ -234,6 +243,7 @@ std::string Window::describe() const {
                            {"tabs", std::move(tabs)},
                            {"address", address_.text()},
                            {"typing", addressHasFocus_},
+                           {"suggestions", std::move(suggestions)},
                            {"bookmarks", std::move(bookmarks)},
                            {"menu", menuIsOpen_},
                            {"prompt", prompt_ ? prompt_->label : ""}})
@@ -351,7 +361,8 @@ void Window::layOut() {
   add(Part::Back, {6, y, 32, 32});
   add(Part::Forward, {40, y, 32, 32});
   add(Part::Reload, {74, y, 32, 32});
-  add(Part::Address, {112, y + 1, std::max(0.f, w - 76 - 112), 30});
+  const Rect address{112, y + 1, std::max(0.f, w - 76 - 112), 30};
+  add(Part::Address, address);
   add(Part::Star, {w - 72, y, 32, 32});
   add(Part::Menu, {w - 38, y, 32, 32});
 
@@ -359,6 +370,13 @@ void Window::layOut() {
     add(Part::NoticeButton, {w / 2 - 110, (chrome + h) / 2 + 48, 220, 34});
   }
   if (hasBookmarksBar()) layOutBookmarks();
+  if (addressHasFocus_ && !suggestions_.empty()) {
+    const float top = address.bottom() + 2;
+    add(Part::Overlay, {address.x, top, address.w, 8 + kRowHeight * static_cast<float>(suggestions_.size())});
+    for (size_t i = 0; i < suggestions_.size(); ++i) {
+      add(Part::Suggestion, {address.x + 4, top + 4 + kRowHeight * static_cast<float>(i), address.w - 8, kRowHeight}, i);
+    }
+  }
   if (menuIsOpen_) {
     const Rect all{w - 266, kStripHeight + kToolbarHeight - 2, 260, 8 + kRowHeight * static_cast<float>(std::size(kMenu))};
     add(Part::Overlay, all);
@@ -635,6 +653,14 @@ void Window::paint(gfx::Canvas& c) {
         if (isHovered || openFolder_ == kNotInBar) c.fillRoundedRect(scaled(r), 4 * s, theme.hover);
         drawLine(c, "\u00BB", kTextSize + 2, r, theme.text, true);
         break;
+      case Part::Suggestion: {
+        if (isHovered || chosenSuggestion_ == spot.index) c.fillRoundedRect(scaled(r), 4 * s, theme.hover);
+        const Suggestion& g = suggestions_[spot.index];
+        const float half = g.title.empty() ? 0 : std::round((r.w - 20) * 0.45f);
+        if (half > 0) drawLine(c, g.title, kTextSize, {r.x + 8, r.y, half - 10, r.h}, theme.text);
+        drawLine(c, g.url, kTextSize, {r.x + 8 + half, r.y, r.w - 16 - half, r.h}, theme.dim);
+        break;
+      }
       case Part::MenuItem: {
         if (isHovered) c.fillRoundedRect(scaled(r), 4 * s, theme.hover);
         drawLine(c, kMenu[spot.index].text, kTextSize, inset(r, kPadding), theme.text);
@@ -704,6 +730,8 @@ void Window::focusAddress() {
 
 void Window::leaveAddress() {
   addressHasFocus_ = addressIsEdited_ = isSelecting_ = false;
+  suggestions_.clear();
+  chosenSuggestion_.reset();
   showAddress();
   updateTextInput();
   update();
@@ -719,6 +747,44 @@ void Window::acceptAddress(bool inNewTab) {
   if (text.find_first_not_of(' ') == std::string::npos) return;
   if (inNewTab) addTab({.url = ""}, active_ + 1, false);
   openTyped(text);
+}
+
+void Window::setSuggestions() {
+  addressIsEdited_ = true;
+  chosenSuggestion_.reset();
+  suggestions_.clear();
+  typed_ = address_.text();
+  if (browser_.profile().settings().suggestsPages() && typed_.find_first_not_of(' ') != std::string::npos) {
+    Profile& profile = browser_.profile();
+    std::vector<const Bookmark*> bookmarks;
+    collect(profile.bookmarks().items(), typed_, bookmarks);
+    for (const HistoryItem& i : profile.history().suggest(typed_, kMaxSuggestions - 2, std::time(nullptr))) {
+      suggestions_.push_back({i.visited.title, i.url});
+    }
+    for (const Bookmark* b : bookmarks) {
+      if (suggestions_.size() >= kMaxSuggestions) break;
+      const bool isNew = std::none_of(suggestions_.begin(), suggestions_.end(),
+                                      [&](const Suggestion& s) { return s.url == b->url; });
+      if (isNew) suggestions_.push_back({b->title, b->url});
+    }
+  }
+  update();
+}
+
+void Window::chooseSuggestion(int step) {
+  if (suggestions_.empty()) return;
+  const auto count = static_cast<int>(suggestions_.size());
+  // One place more, for what the user has typed.
+  int at = chosenSuggestion_ ? static_cast<int>(*chosenSuggestion_) : count;
+  at = (at + step + count + 1) % (count + 1);
+  if (at == count) {
+    chosenSuggestion_.reset();
+    address_.setText(typed_);
+  } else {
+    chosenSuggestion_ = static_cast<size_t>(at);
+    address_.setText(suggestions_[*chosenSuggestion_].url);
+  }
+  update();
 }
 
 void Window::prompt(std::string label, std::string initial, std::function<void(const std::string&)> onAnswer) {
@@ -857,6 +923,12 @@ void Window::press(const Spot& spot, const PointerEvent& m) {
 void Window::click(const Spot& spot, const PointerEvent& m) {
   const bool isMiddle = m.button == PointerButton::Middle;
   if (isMiddle && (spot.part == Part::Tab || spot.part == Part::CloseTab)) return closeTab(spot.index);
+  if (spot.part == Part::Suggestion && spot.index < suggestions_.size()) {
+    const std::string url = suggestions_[spot.index].url;
+    if (isMiddle || m.ctrl) return openTab({.url = url}, true);
+    if (m.button == PointerButton::Left) openTyped(url);
+    return;
+  }
   if (spot.part == Part::BarItem || spot.part == Part::FolderItem) {
     return clickBookmark(spot, isMiddle || m.ctrl, isMiddle || m.button == PointerButton::Left);
   }
@@ -979,18 +1051,21 @@ void Window::onFieldKey(const KeyPressed& m) {
   if (m.key == Key::Enter) return isAddress ? acceptAddress(m.alt) : answerPrompt(true);
   if (m.key == Key::Escape) {
     if (!isAddress) return answerPrompt(false);
-    if (!addressIsEdited_) return leaveAddress();
+    if (suggestions_.empty() && !addressIsEdited_) return leaveAddress();
+    suggestions_.clear();
+    chosenSuggestion_.reset();
     addressIsEdited_ = false;
     showAddress();
     return update();
   }
+  if (isAddress && (m.key == Key::Up || m.key == Key::Down)) return chooseSuggestion(m.key == Key::Up ? -1 : 1);
   if (m.ctrl && !m.alt && m.key == Key::Character) {
     if (m.character == 'a') field.selectAll();
     if ((m.character == 'c' || m.character == 'x') && field.hasSelection()) {
       gpuChannel_->send(SetClipboard{field.selectedText().substr(0, kMaxText)});
       if (m.character == 'x') {
         field.insert("");
-        if (isAddress) addressIsEdited_ = true;
+        if (isAddress) setSuggestions();
       }
     }
     if (m.character == 'v' && gpuChannel_) {
@@ -1001,7 +1076,7 @@ void Window::onFieldKey(const KeyPressed& m) {
   }
   const std::string before = field.text();
   if (field.onKey(m)) {
-    if (isAddress && field.text() != before) addressIsEdited_ = true;
+    if (isAddress && field.text() != before) setSuggestions();
     update();
   }
 }
@@ -1009,7 +1084,7 @@ void Window::onFieldKey(const KeyPressed& m) {
 void Window::onInput(const TextInput& m) {
   if (!isEditing()) return;
   focusedField().insert(m.text);
-  if (!prompt_) addressIsEdited_ = true;
+  if (!prompt_) setSuggestions();
   update();
 }
 

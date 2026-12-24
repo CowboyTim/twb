@@ -40,6 +40,8 @@ class History {
 
   // Those with every word of the query in the URL or title, the last visited first.
   std::vector<HistoryItem> find(std::string_view query, size_t skip, size_t count) const;
+  // Likely ends of what the user is typing, the best first.
+  std::vector<HistoryItem> suggest(std::string_view typed, size_t count, int64_t now) const;
 
  private:
   void save(const std::string& url, const Visited& v);
@@ -48,5 +50,8 @@ class History {
   std::unordered_map<std::string, Visited> items_;
   std::unique_ptr<storage::RecordLog> log_;
 };
+
+// Whether every word of the query is in one of the texts, whatever its case.
+bool matchesWords(std::string_view query, std::string_view url, std::string_view title);
 
 }  // namespace twb::browser

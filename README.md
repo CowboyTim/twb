@@ -51,8 +51,9 @@ runs without a window and takes commands on standard input; see `--help`.
 The profile is in `~/.local/share/twb` and the cache in `~/.cache/twb`, or where the
 XDG variables say. `--profile DIR` keeps both in another directory, and `--incognito`
 starts with an incognito window. Third-party cookies are blocked; the settings page
-can allow them. The address bar takes addresses only, and suggests nothing; the settings
-page can have it send other words to a search engine.
+can allow them. The address bar takes addresses, and suggests pages from the history
+and bookmarks on this computer. The settings page can turn that off, and have other words
+sent to a search engine.
 
 | Keys | |
 |---|---|
