@@ -38,6 +38,8 @@ bool usesBox(Prop p) {
   switch (p) {
     case Prop::Width:
     case Prop::Height:
+    case Prop::GridTemplateRows:
+    case Prop::GridTemplateColumns:
     case Prop::MarginTop:
     case Prop::MarginRight:
     case Prop::MarginBottom:
@@ -55,6 +57,7 @@ void useLayout(Context& c, const dom::Element& e, css::ComputedStyle& s) {
   if (s.display == css::Display::Inline || s.display == css::Display::None || s.display == css::Display::Contents) return;
   const Metrics m = c.client().metrics(e);
   if (!m.hasBox) return;
+  if (m.grid) s.grid = m.grid;
   float container = 0;
   for (const dom::Element* p = e.parentElement(); p && container == 0; p = p->parentElement()) {
     const Metrics outer = c.client().metrics(*p);

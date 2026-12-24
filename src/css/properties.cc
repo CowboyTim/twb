@@ -7,6 +7,7 @@
 #include <unordered_map>
 
 #include "base/strings.h"
+#include "css/grid_values.h"
 #include "css/variables.h"
 
 namespace twb::css {
@@ -76,6 +77,11 @@ constexpr Named kNames[] = {
     {"place-content", Prop::PlaceContent},
     {"place-items", Prop::PlaceItems},
     {"place-self", Prop::PlaceSelf},
+    {"grid", Prop::Grid},
+    {"grid-template", Prop::GridTemplate},
+    {"grid-area", Prop::GridArea},
+    {"grid-row", Prop::GridRow},
+    {"grid-column", Prop::GridColumn},
     {"background", Prop::Background},
     {"font", Prop::Font},
     {"list-style", Prop::ListStyle},
@@ -363,7 +369,14 @@ std::span<const Keyword> keywordsOf(Prop prop) {
     case Prop::Right:
     case Prop::Bottom:
     case Prop::Left:
+    case Prop::GridRowStart:
+    case Prop::GridColumnStart:
+    case Prop::GridRowEnd:
+    case Prop::GridColumnEnd:
     case Prop::ZIndex: return kAuto;
+    case Prop::GridTemplateRows:
+    case Prop::GridTemplateColumns:
+    case Prop::GridTemplateAreas:
     case Prop::BackgroundImage: return kNone;
     case Prop::BorderTopStyle:
     case Prop::BorderRightStyle:
@@ -794,6 +807,16 @@ bool parseLonghand(Prop prop, Reader& c, ParseContext& context, Value& out) {
       }
       return false;
     }
+    case Prop::GridTemplateRows:
+    case Prop::GridTemplateColumns: return parseGridTracks(c, context, out);
+    case Prop::GridTemplateAreas: return parseGridAreas(c, out);
+    case Prop::GridAutoRows:
+    case Prop::GridAutoColumns: return parseGridAutoTracks(c, context, out);
+    case Prop::GridAutoFlow: return parseGridAutoFlow(c, out);
+    case Prop::GridRowStart:
+    case Prop::GridColumnStart:
+    case Prop::GridRowEnd:
+    case Prop::GridColumnEnd: return parseGridLine(c, context, out);
     case Prop::BorderSpacingX:
     case Prop::BorderSpacingY: return parseNumeric(c, kLength | kNonNegative | kQuirkyLength, context, out);
     case Prop::AspectRatio: return parseAspectRatio(c, context, out);
@@ -1170,6 +1193,18 @@ bool parsePlace(std::span<const Prop> props, Reader& c, ParseContext& context, L
   return true;
 }
 
+// Shorthands of the grid, with one value for each longhand.
+bool parseGridShorthand(Prop prop, std::span<const Prop> props, Reader& c, ParseContext& context, List& out) {
+  context.allowQuirks = false;
+  Value v[6];
+  const bool ok = prop == Prop::Grid           ? parseGrid(c, context, v)
+                  : prop == Prop::GridTemplate ? parseGridTemplate(c, context, std::span(v).first<3>())
+                                               : parseGridPlacement(c, context, std::span(v).first(props.size()));
+  if (!ok) return false;
+  for (size_t i = 0; i < props.size(); ++i) emit(out, props[i], std::move(v[i]));
+  return true;
+}
+
 bool parseUnchecked(Prop prop, Tokens value, ParseContext& context, List& out) {
   Reader c(value);
   const std::span<const Prop> longhands = longhandsOf(prop);
@@ -1202,6 +1237,11 @@ bool parseUnchecked(Prop prop, Tokens value, ParseContext& context, List& out) {
     case Prop::PlaceContent:
     case Prop::PlaceItems:
     case Prop::PlaceSelf: return parsePlace(longhands, c, context, out);
+    case Prop::Grid:
+    case Prop::GridTemplate:
+    case Prop::GridArea:
+    case Prop::GridRow:
+    case Prop::GridColumn: return parseGridShorthand(prop, longhands, c, context, out);
     case Prop::Border:
     case Prop::BorderTop:
     case Prop::BorderRight:
@@ -1392,6 +1432,8 @@ std::span<const Prop> longhandsOf(Prop prop) {
   static constexpr Prop kBlock[] = {Prop::BorderTopWidth,    Prop::BorderBottomWidth,
                                     Prop::BorderTopStyle,    Prop::BorderBottomStyle,
                                     Prop::BorderTopColor,    Prop::BorderBottomColor};
+  static constexpr Prop kGridRow[] = {Prop::GridRowStart, Prop::GridRowEnd};
+  static constexpr Prop kGridColumn[] = {Prop::GridColumnStart, Prop::GridColumnEnd};
   static constexpr Prop kFont[] = {Prop::FontFamily, Prop::FontSize, Prop::FontWeight,
                                    Prop::FontStyle, Prop::LineHeight};
   switch (prop) {
@@ -1432,6 +1474,11 @@ std::span<const Prop> longhandsOf(Prop prop) {
     case Prop::PlaceContent: return range(Prop::AlignContent, 2);
     case Prop::PlaceItems: return range(Prop::AlignItems, 2);
     case Prop::PlaceSelf: return range(Prop::AlignSelf, 2);
+    case Prop::Grid: return range(Prop::GridTemplateRows, 6);
+    case Prop::GridTemplate: return range(Prop::GridTemplateRows, 3);
+    case Prop::GridArea: return range(Prop::GridRowStart, 4);
+    case Prop::GridRow: return kGridRow;
+    case Prop::GridColumn: return kGridColumn;
     case Prop::Background: return range(Prop::BackgroundColor, 3);
     case Prop::Font: return kFont;
     case Prop::ListStyle: return range(Prop::ListStyleType, 2);
@@ -1643,6 +1690,16 @@ void applyValue(Prop prop, const Value& v, ComputeContext& c, ComputedStyle& s) 
     case Prop::JustifySelf: s.justifySelf = alignment(v); return;
     case Prop::RowGap: s.rowGap = length(); return;
     case Prop::ColumnGap: s.columnGap = length(); return;
+    case Prop::GridTemplateRows:
+    case Prop::GridTemplateColumns:
+    case Prop::GridTemplateAreas:
+    case Prop::GridAutoRows:
+    case Prop::GridAutoColumns:
+    case Prop::GridAutoFlow:
+    case Prop::GridRowStart:
+    case Prop::GridColumnStart:
+    case Prop::GridRowEnd:
+    case Prop::GridColumnEnd: return applyGridValue(prop, v, c.lengths, s);
     case Prop::MarginTop: s.margin.top = length(); return;
     case Prop::MarginRight: s.margin.right = length(); return;
     case Prop::MarginBottom: s.margin.bottom = length(); return;
@@ -1820,6 +1877,16 @@ void copyProperty(Prop prop, const ComputedStyle& from, ComputedStyle& to) {
       to.zIndexAuto = from.zIndexAuto;
       return;
     case Prop::Content: to.content = from.content; return;
+    case Prop::GridTemplateRows:
+    case Prop::GridTemplateColumns:
+    case Prop::GridTemplateAreas:
+    case Prop::GridAutoRows:
+    case Prop::GridAutoColumns:
+    case Prop::GridAutoFlow:
+    case Prop::GridRowStart:
+    case Prop::GridColumnStart:
+    case Prop::GridRowEnd:
+    case Prop::GridColumnEnd: return copyGridValue(prop, from, to);
     default: return;
   }
 }

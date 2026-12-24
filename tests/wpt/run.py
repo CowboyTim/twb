@@ -23,12 +23,12 @@ WPT = os.path.join(HERE, "../../.deps/wpt")
 EXPECTED = os.path.join(HERE, "expected.txt")
 DIRECTORIES = ["dom", "domparsing", "webstorage", "html/webappapis", "html/semantics/forms", "html/browsers/history",
                "url", "fetch/api", "FileAPI", "trusted-types", "sanitizer-api", "content-security-policy", "subresource-integrity", "cors",
-               "referrer-policy", "x-frame-options", "html/semantics/embedded-content/the-iframe-element", "css/css-flexbox",
+               "referrer-policy", "x-frame-options", "html/semantics/embedded-content/the-iframe-element", "css/css-flexbox", "css/css-grid",
                "css/css-align", "css/css-sizing", "css/css-display", "css/css-tables"]
 # Tests that need workers, certificates, a remote control, or a person; and
 # suggestions that are not in a standard.
 LEFT_OUT = re.compile(r"\.(https|tentative|serviceworker|sharedworker|worker)\.|-manual\.|/(resources|support|tools|crashtests)/|"
-                      r"/tentative/|/(stream-html|all-stream-methods|idlharness|customizable-select|customizable-combobox|parts|moveBefore)|\.tentative/|"
+                      r"/tentative/|/(grid-lanes|stream-html|all-stream-methods|idlharness|customizable-select|customizable-combobox|parts|moveBefore)|\.tentative/|"
                       r"(Dedicated|Shared|Service)Worker|/gen/.*worker|/README\.html")
 # Made by a program, by the thousand and all alike: one in so many is enough.
 GENERATED, ONE_IN = re.compile(r"/gen/"), 4

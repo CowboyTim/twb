@@ -174,6 +174,8 @@ class Builder {
     switch (style.display) {
       case Display::Flex:
       case Display::InlineFlex: return Box::Inside::Flex;
+      case Display::Grid:
+      case Display::InlineGrid: return Box::Inside::Grid;
       case Display::Table:
       case Display::InlineTable: return Box::Inside::Table;
       case Display::TableRowGroup:
@@ -289,7 +291,8 @@ class Builder {
       case Box::Inside::Flow:
         wrapTableParts(box);
         return wrapInlines(box);
-      case Box::Inside::Flex: return wrapText(box);
+      case Box::Inside::Flex:
+      case Box::Inside::Grid: return wrapText(box);
       case Box::Inside::Table: return completeTable(box);
       case Box::Inside::TableGroup:
         return wrapOthers(box, Display::TableRow, [](const Box& b) { return b.inside == Box::Inside::TableRow; });
@@ -375,7 +378,7 @@ class Builder {
     flush();
   }
 
-  // Makes items of the text between the children of a flex container.
+  // Makes items of the text between the children of a flex container or grid.
   static void wrapText(Box& box) {
     std::vector<std::unique_ptr<Box>> parts = std::move(box.children);
     box.children.clear();

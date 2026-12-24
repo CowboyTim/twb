@@ -41,10 +41,17 @@ struct FlexLine {
   float ascent = 0;  // of the items on a common baseline
 };
 
-// How much goes before the first of `n` things, and between them, to use up the free space.
-struct Distribution {
-  float before = 0, between = 0;
-};
+std::vector<Box*> itemsOf(const Box& box) {
+  std::vector<Box*> out;
+  for (const auto& child : box.children) {
+    if (!child->isOutOfFlow()) out.push_back(child.get());
+  }
+  const auto order = [](const Box* b) { return b->anonymous ? 0 : b->style->order; };
+  std::stable_sort(out.begin(), out.end(), [&](const Box* a, const Box* b) { return order(a) < order(b); });
+  return out;
+}
+
+}  // namespace
 
 Distribution distribute(Alignment how, float free, size_t n, bool isReversed) {
   const auto count = static_cast<float>(n);
@@ -73,18 +80,6 @@ Distribution distribute(Alignment how, float free, size_t n, bool isReversed) {
     default: return {};
   }
 }
-
-std::vector<Box*> itemsOf(const Box& box) {
-  std::vector<Box*> out;
-  for (const auto& child : box.children) {
-    if (!child->isOutOfFlow()) out.push_back(child.get());
-  }
-  const auto order = [](const Box* b) { return b->anonymous ? 0 : b->style->order; };
-  std::stable_sort(out.begin(), out.end(), [&](const Box* a, const Box* b) { return order(a) < order(b); });
-  return out;
-}
-
-}  // namespace
 
 class FlexLayout {
  public:

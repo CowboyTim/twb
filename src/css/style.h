@@ -5,31 +5,13 @@
 #include <string>
 #include <vector>
 
+#include "css/grid_style.h"
 #include "gfx/geometry.h"
 
 namespace twb::css {
 
-// Sizes that depend on the content. Only where a box may have them.
-enum class Intrinsic : uint8_t { None, MinContent, MaxContent, FitContent, Stretch, Content };
-
-// A computed length in CSS pixels: auto (or none), or px + percent% of whatever
-// the property refers to. All other units have been resolved.
-struct Length {
-  bool isAuto = false;
-  float px = 0;
-  float percent = 0;
-  Intrinsic intrinsic = Intrinsic::None;  // else isAuto is set, too
-
-  static constexpr Length automatic() { return {true, 0, 0}; }
-  static constexpr Length pixels(float v) { return {false, v, 0}; }
-  static constexpr Length ofContent(Intrinsic i) { return {true, 0, 0, i}; }
-  float resolve(float base) const { return px + percent * base / 100; }
-  bool operator==(const Length&) const = default;
-};
-
 enum class Display : uint8_t {
   None, Contents, Inline, Block, InlineBlock, ListItem, FlowRoot,
-  // Parsed and kept, but laid out as Block or InlineBlock until M7.
   Flex, InlineFlex, Grid, InlineGrid,
   Table, InlineTable, TableRowGroup, TableHeaderGroup, TableFooterGroup, TableRow, TableCell,
   TableColumnGroup, TableColumn, TableCaption,
@@ -161,6 +143,9 @@ struct ComputedStyle {
   Alignment alignContent, justifyContent, alignItems, justifyItems;
   Alignment alignSelf{Alignment::Kind::Auto}, justifySelf{Alignment::Kind::Auto};
   Length rowGap = Length::automatic(), columnGap = Length::automatic();  // auto: normal
+  // Null where all of it has its initial value, as for most elements.
+  std::shared_ptr<const GridContainer> grid;
+  std::shared_ptr<const GridPlacement> gridPlacement;
   Edges<Length> margin, padding;
   Edges<Length> inset{Length::automatic(), Length::automatic(), Length::automatic(),
                       Length::automatic()};

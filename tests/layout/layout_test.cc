@@ -432,6 +432,76 @@ TEST(flex_baselines_match) {
   EXPECT_RECT(p.at("c"), Page::textWidth("y"), 33, Page::textWidth("x"), 40);
 }
 
+TEST(grid_tracks_share_the_room) {
+  const Page p("#f{display:grid;width:370px;grid-template-columns:50px 1fr 2fr;gap:10px}"
+               "#g{display:grid;width:350px;grid-template-columns:repeat(auto-fill,minmax(100px,1fr));gap:10px}"
+               "#h{display:grid;width:350px;grid-template-columns:repeat(auto-fit,minmax(100px,1fr));gap:10px}",
+               "<div id=f><p id=a>x<p id=b><p id=c><p id=d>x</div><div id=g><p>x<p id=e></div><div id=h><p>x<p id=i></div>");
+  EXPECT_RECT(p.at("a"), 0, 0, 50, 20);
+  EXPECT_RECT(p.at("b"), 60, 0, 100, 20);
+  EXPECT_RECT(p.at("c"), 170, 0, 200, 20);
+  EXPECT_RECT(p.at("d"), 0, 30, 50, 20);
+  EXPECT_RECT(p.at("e"), 120, 50, 110, 20);
+  EXPECT_RECT(p.at("i"), 180, 70, 170, 20);
+}
+
+TEST(grid_areas_name_places) {
+  const Page p("#f{display:grid;height:200px;grid-template:'h h' 30px 'n m' 1fr / 100px 1fr;position:relative}"
+               "#a{grid-area:h}#b{grid-area:m}#c{grid-area:n}#d{position:absolute;grid-area:m;right:0;bottom:0;width:10px;height:10px}"
+               "#e{grid-column:n-start / m-end;grid-row:-2}",
+               "<div id=f><p id=b><p id=a><p id=c><p id=d><p id=e></div>");
+  EXPECT_RECT(p.at("a"), 0, 0, 600, 30);
+  EXPECT_RECT(p.at("b"), 100, 30, 500, 170);
+  EXPECT_RECT(p.at("c"), 0, 30, 100, 170);
+  EXPECT_RECT(p.at("d"), 590, 190, 10, 10);
+  EXPECT_RECT(p.at("e"), 0, 30, 600, 170);
+}
+
+TEST(grid_items_find_a_place) {
+  const std::string items = "<p id=a><p id=b style='grid-column:span 2'><p id=c></div>";
+  const std::string css = "div{display:grid;grid-template-columns:repeat(2,50px);grid-auto-rows:10px}";
+  const Page sparse(css, "<div>" + items);
+  EXPECT_RECT(sparse.at("b"), 0, 10, 100, 10);
+  EXPECT_RECT(sparse.at("c"), 0, 20, 50, 10);
+  const Page dense(css, "<div style='grid-auto-flow:dense'>" + items);
+  EXPECT_RECT(dense.at("c"), 50, 0, 50, 10);
+  const Page columns(css, "<div style='grid:20px 30px / auto-flow 40px'>" + items);
+  EXPECT_RECT(columns.at("b"), 0, 20, 80, 30);
+  EXPECT_RECT(columns.at("c"), 40, 0, 40, 20);
+  // Lines before the explicit grid.
+  const Page before(css, "<div style='grid-auto-columns:7px'><p id=a style='grid-area:1/1'><p id=b style='grid-area:1/-5'></div>");
+  EXPECT_RECT(before.at("b"), 0, 0, 7, 10);
+  EXPECT_RECT(before.at("a"), 14, 0, 50, 10);
+}
+
+TEST(grid_tracks_fit_their_items) {
+  const Page p("#f{display:inline-grid;grid-template-columns:auto minmax(20px,max-content) min-content}#s{grid-column:1 / 3}"
+               "#g{display:grid;width:100px;grid-template-columns:1fr 1fr}",
+               "<div id=f><p id=a>one<p id=b>two two<p id=c>a longest b<p id=s>x</div><div id=g><p id=d>unbreakable<p id=e></div>");
+  const float one = Page::textWidth("one"), two = Page::textWidth("two two"), longest = Page::textWidth("longest");
+  EXPECT_RECT(p.at("b"), one, 0, two, 60);
+  EXPECT_RECT(p.at("c"), one + two, 0, longest, 60);
+  EXPECT_RECT(p.at("s"), 0, 60, one + two, 20);
+  EXPECT(p.at("d").w >= Page::textWidth("unbreakable") - 0.1f);
+}
+
+TEST(grid_alignment) {
+  const Page p("#f{display:grid;width:300px;height:100px;grid-template:20px 20px / 50px 50px;place-content:center space-between}"
+               "#f>*{width:10px;height:10px}#b{place-self:end center}#c{margin:auto}"
+               "#g{display:grid;grid-template-columns:auto auto;align-items:baseline}#d{padding-top:13px}",
+               "<div id=f><p id=a><p id=b><p id=c></div><div id=g><p id=d>x<p id=e>x</div>");
+  EXPECT_RECT(p.at("a"), 0, 30, 10, 10);
+  EXPECT_RECT(p.at("b"), 270, 40, 10, 10);
+  EXPECT_RECT(p.at("c"), 20, 55, 10, 10);
+  EXPECT(p.at("e").y == 113);
+}
+
+TEST(huge_grids_do_not_explode) {
+  const Page p("div{display:grid;grid-template-columns:repeat(100000,1px)}",
+               "<div><p id=a style='grid-area:1/1/99999999/99999999'><p style='grid-row:span 99999999'><p style='grid-area:-99999999/9'></div>");
+  EXPECT(p.at("a").w > 100);
+}
+
 TEST(nested_flex_containers_are_fast) {
   // Without keeping what was measured, every level would double the work.
   std::string body;

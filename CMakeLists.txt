@@ -93,7 +93,7 @@ target_link_libraries(twb_gfx PRIVATE "${TWB_DEPS}/lib/libharfbuzz.a"
   "${TWB_DEPS}/lib/libfreetype.a" "${TWB_DEPS}/lib/libz.a")
 
 add_library(twb_layout STATIC src/layout/block.cc src/layout/box_builder.cc
-  src/layout/control_text.cc src/layout/flex.cc src/layout/inline.cc src/layout/layout.cc src/layout/paint.cc src/layout/table.cc)
+  src/layout/control_text.cc src/layout/flex.cc src/layout/grid.cc src/layout/inline.cc src/layout/layout.cc src/layout/paint.cc src/layout/table.cc)
 target_link_libraries(twb_layout PUBLIC twb_dom twb_gfx PRIVATE icu)
 
 # Shaders become C initialiser lists.

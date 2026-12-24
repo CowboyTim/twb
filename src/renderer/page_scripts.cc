@@ -346,6 +346,7 @@ bindings::Metrics Page::metrics(const dom::Element& e) {
   m.hasBox = true;
   m.border = f->isFixed ? f->rect : f->rect.translated(-scrollX_, -scrollY_);
   const layout::Box& b = *f->box;
+  m.grid = b.usedGrid;
   if (&e == document_.documentElement()) {
     m.clientWidth = cssViewport().width;
     m.clientHeight = cssViewport().height;

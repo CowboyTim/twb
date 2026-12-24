@@ -67,6 +67,16 @@ namespace twb::css {
   X(JustifySelf, "justify-self", false)                 \
   X(RowGap, "row-gap", false)                           \
   X(ColumnGap, "column-gap", false)                     \
+  X(GridTemplateRows, "grid-template-rows", false)      \
+  X(GridTemplateColumns, "grid-template-columns", false)\
+  X(GridTemplateAreas, "grid-template-areas", false)    \
+  X(GridAutoRows, "grid-auto-rows", false)              \
+  X(GridAutoColumns, "grid-auto-columns", false)        \
+  X(GridAutoFlow, "grid-auto-flow", false)              \
+  X(GridRowStart, "grid-row-start", false)              \
+  X(GridColumnStart, "grid-column-start", false)        \
+  X(GridRowEnd, "grid-row-end", false)                  \
+  X(GridColumnEnd, "grid-column-end", false)            \
   X(MarginTop, "margin-top", false)                     \
   X(MarginRight, "margin-right", false)                 \
   X(MarginBottom, "margin-bottom", false)               \
@@ -119,7 +129,8 @@ enum class Prop : uint8_t {
   InsetBlock, Border, BorderTop, BorderRight, BorderBottom, BorderLeft, BorderInline,
   BorderBlock, BorderInlineStart, BorderInlineEnd, BorderWidth, BorderStyle, BorderColor,
   BorderInlineWidth, BorderInlineStyle, BorderInlineColor, BorderBlockWidth, BorderBlockStyle,
-  BorderBlockColor, BorderRadius, BorderSpacing, Flex, FlexFlow, Gap, PlaceContent, PlaceItems, PlaceSelf, Background, Font, ListStyle, TextDecoration, Overflow,
+  BorderBlockColor, BorderRadius, BorderSpacing, Flex, FlexFlow, Gap, PlaceContent, PlaceItems, PlaceSelf,
+  Grid, GridTemplate, GridArea, GridRow, GridColumn, Background, Font, ListStyle, TextDecoration, Overflow,
   // --anything
   Custom,
 };

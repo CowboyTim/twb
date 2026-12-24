@@ -101,7 +101,7 @@ struct Box {
   };
 
   // How a Block arranges its children.
-  enum class Inside : uint8_t { Flow, Flex, Table, TableGroup, TableRow, TableColumns };
+  enum class Inside : uint8_t { Flow, Flex, Grid, Table, TableGroup, TableRow, TableColumns };
 
   Kind kind = Kind::Block;
   Inside inside = Inside::Flow;
@@ -143,6 +143,8 @@ struct Box {
   float freeAbove = 0, contentOffset = 0;
 
   std::unique_ptr<TableGrid> table;
+  // Of a grid: the style, but with the tracks that came out of it.
+  std::shared_ptr<const css::GridContainer> usedGrid;
   // Of a table or cell whose borders are shared with others.
   std::optional<css::Edges<float>> sharedBorder;
   bool isCut = false;  // a cell of which rows or columns are not shown

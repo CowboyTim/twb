@@ -185,6 +185,7 @@ class BlockLayout {
 
  private:
   friend class FlexLayout;
+  friend class GridLayout;
   friend class TableLayout;
 
   // Adjoining margins: the largest positive and the most negative one count.
@@ -206,6 +207,8 @@ class BlockLayout {
     float x, y;      // where, relative to that block
     // Which point of the box goes there: 0 is its start, 1 its end.
     float alignX = 0, alignY = 0;
+    // What it is positioned by, if that is not all of the block.
+    std::optional<gfx::Rect> area = {};
   };
 
   void resolveEdges(Box& box, float containerWidth);
@@ -264,9 +267,18 @@ float layoutLines(BlockLayout& layout, Box& block, float innerHeight, Floats& fl
 ContentSizes inlineContentSizes(BlockLayout& layout, Box& block);
 bool hasInlineContent(const Box& block);  // anything that creates a line
 
+// How much goes before the first of `n` things, and between them, to use up the free space.
+struct Distribution {
+  float before = 0, between = 0;
+};
+Distribution distribute(css::Alignment how, float free, size_t n, bool isReversed);
+
 // The same for flex containers.
 float layoutFlex(BlockLayout& layout, Box& box, float containerHeight, float innerHeight);
 ContentSizes flexContentSizes(BlockLayout& layout, Box& box);  // without the edges
+
+float layoutGrid(BlockLayout& layout, Box& box, float containerHeight, float innerHeight);
+ContentSizes gridContentSizes(BlockLayout& layout, Box& box);
 
 // And for tables. Here the height includes the captions and everything else.
 void layoutTable(BlockLayout& layout, Box& box, float containerHeight);

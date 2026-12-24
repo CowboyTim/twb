@@ -11,6 +11,7 @@ namespace twb::css {
 
 std::string serialize(gfx::Color c);
 std::string serialize(double number);
+std::string serialize(const Length& length, std::string_view automatic = "auto");
 // A computed value. Of a shorthand: "" if it cannot be written as one.
 std::string serialize(Prop prop, const ComputedStyle& style);
 

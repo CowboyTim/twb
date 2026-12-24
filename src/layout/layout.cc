@@ -22,7 +22,7 @@ bool Box::clipsContents() const {
 }
 
 static bool hasOwnZIndex(const Box& b) {
-  return !b.style->zIndexAuto && (b.isPositioned() || (b.isItem && b.parent->inside == Box::Inside::Flex));
+  return !b.style->zIndexAuto && (b.isPositioned() || (b.isItem && (b.parent->inside == Box::Inside::Flex || b.parent->inside == Box::Inside::Grid)));
 }
 
 bool isLayer(const Box& box) {

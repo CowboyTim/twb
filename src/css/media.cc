@@ -345,14 +345,6 @@ std::optional<bool> evaluate(const MediaCondition& c, const Viewport& viewport) 
   return true;
 }
 
-// A display type that is accepted but not laid out. Saying so lets pages use
-// what they have for old browsers.
-bool isUnsupportedDisplay(const Declaration& d) {
-  if (d.prop != Prop::Display || d.raw || d.wide != Wide::None) return false;
-  const auto display = static_cast<Display>(d.value.keyword);
-  return display == Display::Grid || display == Display::InlineGrid;
-}
-
 MediaCondition parseSupportsOperand(Tokens tokens, int depth) {
   if (depth > kMaxDepth) return constant(false);
   const Tokens inside = blockContents(tokens, 0);
@@ -373,8 +365,7 @@ MediaCondition parseSupportsOperand(Tokens tokens, int depth) {
   if (c.done() || !c.peek()->is(TokenType::Colon)) return constant(false);
   ParseContext context;
   DeclarationBlock block;
-  if (!parseDeclaration(name, c.rest().subspan(1), context, block)) return constant(false);
-  return constant(std::none_of(block.list.begin(), block.list.end(), isUnsupportedDisplay));
+  return constant(parseDeclaration(name, c.rest().subspan(1), context, block));
 }
 
 }  // namespace

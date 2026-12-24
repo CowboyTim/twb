@@ -51,11 +51,14 @@ struct RawValue : std::enable_shared_from_this<RawValue> {
   Atom name;        // of a custom property
 };
 
+struct GridData;  // see grid_values.h
+
 struct ValueData {
   std::vector<CalcOp> calc;
   std::vector<std::string> strings;  // font families, or one URL
   std::vector<ContentPart> content;
   std::vector<double> numbers;
+  std::shared_ptr<const GridData> grid;
 };
 
 // A specified value.

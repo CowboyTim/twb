@@ -5,6 +5,7 @@
 #include <cstdio>
 
 #include "base/strings.h"
+#include "css/grid_values.h"
 
 namespace twb::css {
 
@@ -23,14 +24,6 @@ std::string quoted(std::string_view s) {
     }
   }
   return out + '"';
-}
-
-std::string lengthText(const Length& l, std::string_view automatic) {
-  if (l.intrinsic != Intrinsic::None) return std::string(keywordName(Prop::FlexBasis, static_cast<uint8_t>(l.intrinsic)));
-  if (l.isAuto) return std::string(automatic);
-  if (l.percent == 0) return pixels(l.px);
-  if (l.px == 0) return serialize(static_cast<double>(l.percent)) + "%";
-  return "calc(" + serialize(static_cast<double>(l.percent)) + "% " + (l.px < 0 ? "- " : "+ ") + pixels(std::abs(l.px)) + ")";
 }
 
 std::string families(const std::vector<std::string>& list) {
@@ -82,7 +75,7 @@ std::string longhand(Prop p, const ComputedStyle& s) {
                                                              : pixels(s.lineHeight.value);
     case Prop::LetterSpacing: return s.letterSpacing == 0 ? "normal" : pixels(s.letterSpacing);
     case Prop::WordSpacing: return pixels(s.wordSpacing);
-    case Prop::TextIndent: return lengthText(s.textIndent, "0px");
+    case Prop::TextIndent: return serialize(s.textIndent, "0px");
     case Prop::TextAlign: return keyword(p, s.textAlign);
     case Prop::TextTransform: return keyword(p, s.textTransform);
     case Prop::WhiteSpace: return keyword(p, s.whiteSpace);
@@ -108,12 +101,12 @@ std::string longhand(Prop p, const ComputedStyle& s) {
     case Prop::Appearance: return keyword(p, s.appearance);
     case Prop::OverflowX: return keyword(p, s.overflowX);
     case Prop::OverflowY: return keyword(p, s.overflowY);
-    case Prop::Width: return lengthText(s.width, "auto");
-    case Prop::Height: return lengthText(s.height, "auto");
-    case Prop::MinWidth: return lengthText(s.minWidth, "auto");
-    case Prop::MinHeight: return lengthText(s.minHeight, "auto");
-    case Prop::MaxWidth: return lengthText(s.maxWidth, "none");
-    case Prop::MaxHeight: return lengthText(s.maxHeight, "none");
+    case Prop::Width: return serialize(s.width, "auto");
+    case Prop::Height: return serialize(s.height, "auto");
+    case Prop::MinWidth: return serialize(s.minWidth, "auto");
+    case Prop::MinHeight: return serialize(s.minHeight, "auto");
+    case Prop::MaxWidth: return serialize(s.maxWidth, "none");
+    case Prop::MaxHeight: return serialize(s.maxHeight, "none");
     case Prop::AspectRatio: {
       if (s.aspectTerms[0] == 0 && s.aspectTerms[1] == 0 && s.aspectRatioAuto) return "auto";
       return (s.aspectRatioAuto ? "auto " : "") + serialize(static_cast<double>(s.aspectTerms[0])) + " / " +
@@ -123,7 +116,7 @@ std::string longhand(Prop p, const ComputedStyle& s) {
     case Prop::FlexWrap: return keyword(p, s.flexWrap);
     case Prop::FlexGrow: return serialize(static_cast<double>(s.flexGrow));
     case Prop::FlexShrink: return serialize(static_cast<double>(s.flexShrink));
-    case Prop::FlexBasis: return lengthText(s.flexBasis, "auto");
+    case Prop::FlexBasis: return serialize(s.flexBasis, "auto");
     case Prop::Order: return std::to_string(s.order);
     case Prop::AlignContent: return alignmentText(s.alignContent);
     case Prop::JustifyContent: return alignmentText(s.justifyContent);
@@ -131,20 +124,30 @@ std::string longhand(Prop p, const ComputedStyle& s) {
     case Prop::JustifyItems: return alignmentText(s.justifyItems);
     case Prop::AlignSelf: return alignmentText(s.alignSelf);
     case Prop::JustifySelf: return alignmentText(s.justifySelf);
-    case Prop::RowGap: return lengthText(s.rowGap, "normal");
-    case Prop::ColumnGap: return lengthText(s.columnGap, "normal");
-    case Prop::MarginTop: return lengthText(s.margin.top, "auto");
-    case Prop::MarginRight: return lengthText(s.margin.right, "auto");
-    case Prop::MarginBottom: return lengthText(s.margin.bottom, "auto");
-    case Prop::MarginLeft: return lengthText(s.margin.left, "auto");
-    case Prop::PaddingTop: return lengthText(s.padding.top, "0px");
-    case Prop::PaddingRight: return lengthText(s.padding.right, "0px");
-    case Prop::PaddingBottom: return lengthText(s.padding.bottom, "0px");
-    case Prop::PaddingLeft: return lengthText(s.padding.left, "0px");
-    case Prop::Top: return lengthText(s.inset.top, "auto");
-    case Prop::Right: return lengthText(s.inset.right, "auto");
-    case Prop::Bottom: return lengthText(s.inset.bottom, "auto");
-    case Prop::Left: return lengthText(s.inset.left, "auto");
+    case Prop::RowGap: return serialize(s.rowGap, "normal");
+    case Prop::ColumnGap: return serialize(s.columnGap, "normal");
+    case Prop::GridTemplateRows:
+    case Prop::GridTemplateColumns:
+    case Prop::GridTemplateAreas:
+    case Prop::GridAutoRows:
+    case Prop::GridAutoColumns:
+    case Prop::GridAutoFlow:
+    case Prop::GridRowStart:
+    case Prop::GridColumnStart:
+    case Prop::GridRowEnd:
+    case Prop::GridColumnEnd: return gridText(p, s);
+    case Prop::MarginTop: return serialize(s.margin.top, "auto");
+    case Prop::MarginRight: return serialize(s.margin.right, "auto");
+    case Prop::MarginBottom: return serialize(s.margin.bottom, "auto");
+    case Prop::MarginLeft: return serialize(s.margin.left, "auto");
+    case Prop::PaddingTop: return serialize(s.padding.top, "0px");
+    case Prop::PaddingRight: return serialize(s.padding.right, "0px");
+    case Prop::PaddingBottom: return serialize(s.padding.bottom, "0px");
+    case Prop::PaddingLeft: return serialize(s.padding.left, "0px");
+    case Prop::Top: return serialize(s.inset.top, "auto");
+    case Prop::Right: return serialize(s.inset.right, "auto");
+    case Prop::Bottom: return serialize(s.inset.bottom, "auto");
+    case Prop::Left: return serialize(s.inset.left, "auto");
     case Prop::BorderTopWidth: return side(s.border.top, 0);
     case Prop::BorderRightWidth: return side(s.border.right, 0);
     case Prop::BorderBottomWidth: return side(s.border.bottom, 0);
@@ -157,10 +160,10 @@ std::string longhand(Prop p, const ComputedStyle& s) {
     case Prop::BorderRightColor: return side(s.border.right, 2);
     case Prop::BorderBottomColor: return side(s.border.bottom, 2);
     case Prop::BorderLeftColor: return side(s.border.left, 2);
-    case Prop::RadiusTopLeft: return lengthText(s.borderRadius[0], "0px");
-    case Prop::RadiusTopRight: return lengthText(s.borderRadius[1], "0px");
-    case Prop::RadiusBottomRight: return lengthText(s.borderRadius[2], "0px");
-    case Prop::RadiusBottomLeft: return lengthText(s.borderRadius[3], "0px");
+    case Prop::RadiusTopLeft: return serialize(s.borderRadius[0], "0px");
+    case Prop::RadiusTopRight: return serialize(s.borderRadius[1], "0px");
+    case Prop::RadiusBottomRight: return serialize(s.borderRadius[2], "0px");
+    case Prop::RadiusBottomLeft: return serialize(s.borderRadius[3], "0px");
     case Prop::BackgroundColor: return serialize(s.backgroundColor);
     case Prop::BackgroundImage: return s.backgroundImage.empty() ? "none" : "url(" + quoted(s.backgroundImage) + ")";
     case Prop::BackgroundRepeat: return std::string(repeatName(s.backgroundRepeat));
@@ -169,7 +172,7 @@ std::string longhand(Prop p, const ComputedStyle& s) {
                              (s.textDecoration.lineThrough ? 4u : 0u));
     case Prop::TextDecorationColor: return serialize(s.textDecoration.color);
     case Prop::VerticalAlign:
-      return s.verticalAlign == VerticalAlign::Length ? lengthText(s.verticalAlignLength, "0px") : keyword(p, s.verticalAlign);
+      return s.verticalAlign == VerticalAlign::Length ? serialize(s.verticalAlignLength, "0px") : keyword(p, s.verticalAlign);
     case Prop::Opacity: return serialize(static_cast<double>(s.opacity));
     case Prop::ZIndex: return s.zIndexAuto ? "auto" : std::to_string(s.zIndex);
     case Prop::Content: return s.content.empty() ? "normal" : quoted(s.content);
@@ -178,6 +181,13 @@ std::string longhand(Prop p, const ComputedStyle& s) {
       return physical == p ? "" : longhand(physical, s);
     }
   }
+}
+
+// Where an item ends if only this is said about where it starts.
+std::string opposite(const std::string& line) {
+  const bool isName = line != "auto" && line.find(' ') == std::string::npos && !isAsciiDigit(line[0]) &&
+                      !(line[0] == '-' && line.size() > 1 && isAsciiDigit(line[1]));
+  return isName ? line : "auto";
 }
 
 // Puts the values of longhands together, or returns "" if that is not possible.
@@ -233,7 +243,26 @@ std::string shorthand(Prop prop, std::span<const Prop> parts, Get get) {
       return (v[3] == "normal" ? "" : v[3] + " ") + (v[2] == "400" || v[2] == "normal" ? "" : v[2] + " ") + v[1] +
              (v[4] == "normal" ? "" : " / " + v[4]) + " " + v[0];
     case Prop::Display:
-    case Prop::AspectRatio: return v[0];
+    case Prop::AspectRatio:
+    case Prop::GridTemplateRows:
+    case Prop::GridTemplateColumns:
+    case Prop::GridTemplateAreas:
+    case Prop::GridAutoRows:
+    case Prop::GridAutoColumns:
+    case Prop::GridAutoFlow:
+    case Prop::GridRowStart:
+    case Prop::GridColumnStart:
+    case Prop::GridRowEnd:
+    case Prop::GridColumnEnd: return v[0];
+    case Prop::GridRow:
+    case Prop::GridColumn: return v[1] == opposite(v[0]) ? v[0] : v[0] + " / " + v[1];
+    case Prop::GridArea: {
+      size_t n = 4;
+      while (n > 1 && v[n - 1] == opposite(v[n > 2 ? n - 3 : 0])) --n;
+      std::string out = v[0];
+      for (size_t i = 1; i < n; ++i) out += " / " + v[i];
+      return out;
+    }
     case Prop::Flex: return v[0] + " " + v[1] + " " + v[2];
     case Prop::FlexFlow: return v[1] == "nowrap" ? v[0] : v[0] == "row" ? v[1] : v[0] + " " + v[1];
     case Prop::ListStyle: return v[1] + " " + v[0];
@@ -331,7 +360,7 @@ std::string normalized(const TokenList& list, Tokens tokens, Prop prop, const st
 
 // Names that mean exactly the same as a newer one, which is then the one that is written.
 bool isOldName(std::string_view name) {
-  return (name.starts_with("-webkit-") && name != "-webkit-box-orient" && !name.ends_with("-spacing")) || name.starts_with("grid-") || name == "word-wrap";
+  return (name.starts_with("-webkit-") && name != "-webkit-box-orient" && !name.ends_with("-spacing")) || (name.starts_with("grid-") && name.ends_with("gap")) || name == "word-wrap";
 }
 
 // Whether a shorthand is put together from its parts again, rather than kept as it was written.
@@ -343,6 +372,15 @@ bool isRewritten(Prop p) {
     case Prop::Flex:
     case Prop::FlexFlow:
     case Prop::Gap:
+    case Prop::GridTemplateAreas:
+    case Prop::GridAutoFlow:
+    case Prop::GridRowStart:
+    case Prop::GridColumnStart:
+    case Prop::GridRowEnd:
+    case Prop::GridColumnEnd:
+    case Prop::GridArea:
+    case Prop::GridRow:
+    case Prop::GridColumn:
     case Prop::PlaceContent:
     case Prop::PlaceItems:
     case Prop::PlaceSelf: return true;
@@ -399,6 +437,14 @@ std::string serialize(double number) {
   return s == "-0" ? "0" : s;
 }
 
+std::string serialize(const Length& l, std::string_view automatic) {
+  if (l.intrinsic != Intrinsic::None) return std::string(keywordName(Prop::FlexBasis, static_cast<uint8_t>(l.intrinsic)));
+  if (l.isAuto) return std::string(automatic);
+  if (l.percent == 0) return pixels(l.px);
+  if (l.px == 0) return serialize(static_cast<double>(l.percent)) + "%";
+  return "calc(" + serialize(static_cast<double>(l.percent)) + "% " + (l.px < 0 ? "- " : "+ ") + pixels(std::abs(l.px)) + ")";
+}
+
 std::string serialize(gfx::Color c) {
   const std::string rgb = std::to_string(c.r) + ", " + std::to_string(c.g) + ", " + std::to_string(c.b);
   if (c.a == 255) return "rgb(" + rgb + ")";
@@ -411,6 +457,7 @@ std::string serialize(gfx::Color c) {
 std::string serialize(Prop prop, const ComputedStyle& style) {
   const auto parts = longhandsOf(prop);
   if (parts.size() == 1) return longhand(parts[0], style);
+  if (prop == Prop::Grid || prop == Prop::GridTemplate) return gridText(prop, style);
   return shorthand(prop, parts, [&](Prop p) { return longhand(p, style); });
 }
 

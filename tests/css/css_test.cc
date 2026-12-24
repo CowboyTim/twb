@@ -3,6 +3,8 @@
 #include <ctime>
 #include <ostream>
 
+#include "css/properties.h"
+#include "css/serialize.h"
 #include "test.h"
 
 using namespace twb;
@@ -861,13 +863,13 @@ TEST(supports) {
   for (const std::string_view c :
        {"(color:red)", "(--a:b)", "(margin: 1px 2px)", "(color:red) and (width:1px)",
         "(display:var(--a))", "(foo:bar) or (color:red)", "not (foo:bar)", "((color:red))",
-        "(not (foo:bar))", "selector(a > b)", "(selector(a:is(b)))", "not (display:grid)",
+        "(not (foo:bar))", "selector(a > b)", "(selector(a:is(b)))", "(display:grid)",
         "not selector(:bogus)", "(color:red !important)"}) {
     if (!is(c)) twb::test::fail(__FILE__, __LINE__) << c << '\n';
   }
   for (const std::string_view c :
        {"(foo:bar)", "(color:bogus)", "not (color:red)", "(color:red) and (foo:bar)", "",
-        "color:red", "(display:grid)", "(color:red) or (color:red) and (color:red)",
+        "color:red", "not (display:grid)", "(color:red) or (color:red) and (color:red)",
         "selector(:bogus)", "(color)", "font-tech(color-COLRv1)"}) {
     if (is(c)) twb::test::fail(__FILE__, __LINE__) << c << '\n';
   }
@@ -895,6 +897,25 @@ TEST(flex_properties) {
 }
 
 // ---- Built-in styles ----
+
+TEST(grid_properties) {
+  const auto text = [](std::string_view style, Prop p) { return serialize(p, styled(style)); };
+  EXPECT_EQ(text("grid-template-columns:[a] 1fr [b c] minmax(1em, auto) repeat(2, 10px [d])", Prop::GridTemplateColumns),
+            "[a] 1fr [b c] minmax(16px, auto) 10px [d] 10px [d]");
+  EXPECT_EQ(text("grid-template-columns:repeat(auto-fill, minmax(10%, 1fr))", Prop::GridTemplateColumns),
+            "repeat(auto-fill, minmax(10%, 1fr))");
+  EXPECT_EQ(text("grid-template-areas:'a  a' 'b .'", Prop::GridTemplateAreas), "\"a a\" \"b .\"");
+  EXPECT_EQ(text("grid-template-areas:'a b' 'b a'", Prop::GridTemplateAreas), "none");
+  EXPECT_EQ(text("grid-area:x", Prop::GridArea), "x");
+  EXPECT_EQ(text("grid-area:x", Prop::GridColumnEnd), "x");
+  EXPECT_EQ(text("grid-area:1 / 2", Prop::GridArea), "1 / 2");
+  EXPECT_EQ(text("grid-row:span 2 / -1", Prop::GridRow), "span 2 / -1");
+  EXPECT_EQ(text("grid-row:0", Prop::GridRow), "auto");
+  EXPECT_EQ(text("grid-auto-flow:dense", Prop::GridAutoFlow), "dense");
+  EXPECT_EQ(text("grid:auto-flow dense 10px / 1fr", Prop::GridAutoRows), "10px");
+  EXPECT_EQ(text("grid:auto-flow dense 10px / 1fr", Prop::GridTemplateColumns), "1fr");
+  EXPECT_EQ(text("grid-template:'a' 10px 'b' / 1fr", Prop::GridTemplateRows), "10px auto");
+}
 
 TEST(user_agent_styles) {
   const Page page(

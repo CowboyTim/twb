@@ -229,6 +229,8 @@ ContentSizes BlockLayout::innerContentSizes(Box& box) {
   }
   if (box.inside == Box::Inside::Flex) {
     out = flexContentSizes(*this, box);
+  } else if (box.inside == Box::Inside::Grid) {
+    out = gridContentSizes(*this, box);
   } else if (box.inside == Box::Inside::Table) {
     out = tableContentSizes(*this, box);
   } else if (hasInlineContent(box)) {
@@ -493,6 +495,8 @@ BlockLayout::Margins BlockLayout::layoutContents(Box& box, float containerHeight
   Margins below;
   if (box.inside == Box::Inside::Flex) {
     bottom = layoutFlex(*this, box, containerHeight, innerHeight);
+  } else if (box.inside == Box::Inside::Grid) {
+    bottom = layoutGrid(*this, box, containerHeight, innerHeight);
   } else if (hasInlineContent(box)) {
     bottom = layoutLines(*this, box, innerHeight, floats, originX, originY);
   } else {
@@ -707,6 +711,8 @@ void BlockLayout::layoutPositioned(Box& container, size_t firstPending) {
                    container.height - container.borderWidth.top - container.borderWidth.bottom};
     if (isRoot && (fixed || !container.isPositioned())) {
       area = {-container.x, -container.y, viewport_.width, viewport_.height};
+    } else if (item.area && item.container == &container) {
+      area = *item.area;
     }
 
     const ComputedStyle& s = *box.style;
