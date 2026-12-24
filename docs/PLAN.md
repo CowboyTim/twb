@@ -1,5 +1,9 @@
 # TWB plan
 
+**The goal:** TWB replaces Firefox for everyday use, and handles any web page, including
+those that are really applications: WebGL and WebGPU, WebAssembly, Web Serial and so
+on. What is missing on the way there is a matter of order, not of scope.
+
 What TWB is to become, and how. [Milestones](#8-milestones) says how far it is.
 
 ## 1. Scope
@@ -19,8 +23,9 @@ What TWB is to become, and how. [Milestones](#8-milestones) says how far it is.
 First target: Linux x86-64. Platform code stays behind an interface
 so that other systems remain possible.
 
-Not in the first version: extensions, sync, DRM, WebRTC, WebGL/WebGPU, service
-workers, IndexedDB, WebAssembly, a JavaScript JIT, printing and devtools beyond a console.
+Later, but part of the goal (M11 to M14): a JavaScript JIT, WebAssembly, WebGL, WebGPU,
+WebRTC, Web Serial and other devices, extensions, devtools and printing. Open: sync, and
+DRM for video, which needs a licence and closed code from others.
 
 ## 2. Process architecture
 
@@ -135,8 +140,9 @@ called. Object shapes and inline caches. Then generators, async,
 modules, `Proxy`, `Intl` basics and an own regex engine with a step limit.
 WebIDL files generate the DOM bindings.
 
-There is no JIT in this plan. It is a large attack surface, and its absence
-allows forbidding executable memory in renderers.
+There is no JIT before M11. It is a large attack surface, and its absence allows
+forbidding executable memory in renderers until then. M11 has to say how much of that
+stays.
 
 ### Rendering
 Style tree -> layout tree -> display list -> GPU process -> tiles -> compositor.
@@ -313,7 +319,7 @@ in CI, and a fuzz target required with every parser and IPC interface.
 
 ## 8. Milestones
 
-M0 to M4 are done. JavaScript runs in the `twb-js` program, but not in pages yet. Each one ends with something that runs.
+M0 to M5 are done. Each one ends with something that runs.
 
 | | Deliverable | Done when |
 |---|---|---|
@@ -326,10 +332,15 @@ M0 to M4 are done. JavaScript runs in the `twb-js` program, but not in pages yet
 | **M6** | CSP, CORS, Trusted Types, SRI, sandboxed frames, ORB | The matching WPT directories pass, and an XSS test corpus is blocked as each policy demands |
 | **M6b** (investigate) | A window process that alone has the display connection; the GPU process draws off-screen | The GPU process has no connection to X11 or Wayland, and scrolling is as smooth as before |
 | **M7** | Flexbox, grid, tables, transforms, animations, `<canvas>` 2D, SVG, GIF, WebP, AVIF | A chosen list of real sites renders acceptably |
+| **M7b** | What most sites expect of the DOM: shadow DOM, custom elements, `Range` and editing, observers, streams; workers and service workers, `MessageChannel`, WebSocket, IndexedDB; downloads and uploads | The web apps on the list of sites work, if slowly |
 | **M8** | `<video>` and `<audio>` | MP4 and WebM play in sync, with seeking |
 | **M8b** | Microphone and camera through PipeWire and V4L2, with permissions | A page shows the camera and records sound after the user has allowed it, and cannot before |
 | **M9** | Cross-site iframes in their own processes | A cross-site embed has its own PID, with input and drawing working |
 | **M10** | Performance, accessibility, packaging | Budgets for load time, memory and scrolling are set and met |
+| **M11** | WebAssembly, first interpreted, and a JIT for it and JavaScript | Large web apps react as fast as people expect; pages can be denied the JIT |
+| **M12** | WebGL 2, then WebGPU, in a GPU process apart from the one that has the window | The conformance suites pass to an agreed share, and a page that crashes the driver harms only itself |
+| **M13** | WebRTC, Web Serial, WebUSB, gamepads and the like, with permissions | A video call works, and a page can talk to a serial port the user has chosen |
+| **M14** | Everyday use: session restore, passwords, find, zoom, printing, PDF, devtools, extensions, import of Firefox bookmarks | TWB is the only browser its author uses for a month |
 
 JavaScript is not enabled for web pages in released builds before M6.
 
@@ -340,7 +351,14 @@ JavaScript is not enabled for web pages in released builds before M6.
 - **Security.** New engines in C++ will have memory-safety bugs. The sandbox and
   process split limit the damage, but TWB should not be used for sensitive
   accounts until it has had outside review.
-- **JavaScript speed.** Without a JIT, heavy web apps will be slow.
+- **JavaScript speed.** Until the JIT (M11), heavy web apps will be slow. It needs
+  executable memory, which the sandbox denies to renderers today, and is where many
+  browser exploits start. It has to be designed together with the sandbox.
+- **Graphics for pages.** WebGL and WebGPU hand programs written by pages to the
+  graphics driver. Shaders have to be checked and rewritten first. To decide in M12:
+  own translators or a library such as ANGLE.
+- **Devices.** The browser process opens the one that the user has chosen and passes
+  on only that descriptor, so that renderers still open nothing.
 - **Bot checks.** Some sites may reject an unfamiliar browser.
 - **Licensing.** TWB is MIT, but FFmpeg is LGPL (GPL with some options), so it
   is linked dynamically and built without GPL parts. H.264, H.265 and AAC may

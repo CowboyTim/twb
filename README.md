@@ -12,6 +12,8 @@ flexbox and grid are laid out as plain blocks.
 
 ## Goals
 
+To replace Firefox for everyday use, and to handle any web page. On the way there:
+
 - Tabs, incognito windows, bookmarks and settings
 - HTTP/1.1, HTTP/2 and HTTP/3 (QUIC), through libcurl for now
 - HTML, CSS and JavaScript engines written from scratch
