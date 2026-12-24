@@ -2,6 +2,7 @@
 
 #include <pthread.h>
 #include <time.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <cstdlib>
@@ -58,7 +59,18 @@ const Heap::Stack& Heap::stack() {
 
 void Heap::prepareForSandbox() {
   stack();
+  defaultLimit();
   ::tzset();
+}
+
+size_t Heap::defaultLimit() {
+  // A quarter of the machine's memory, but not more than a page can need.
+  static const size_t limit = [] {
+    const long pages = ::sysconf(_SC_PHYS_PAGES), size = ::sysconf(_SC_PAGESIZE);
+    const size_t memory = pages > 0 && size > 0 ? static_cast<size_t>(pages) * static_cast<size_t>(size) : 0;
+    return std::clamp(memory / 4, size_t{256} << 20, size_t{1} << 30);
+  }();
+  return limit;
 }
 
 // The first word of a cell in use is its vtable pointer, which is never null.
@@ -256,8 +268,34 @@ void Heap::collect() {
   for (size_t i = 0; i < tracer.weak_.size(); ++i) tracer.weak_[i]->afterMarking(*this);
   vm_.afterMarking();
   sweep();
-  threshold_ = std::max(kMinThreshold, usedBytes() * 2);
+  threshold_ = nextThreshold();
   isCollecting_ = false;
+  // What is left is in use. The script may take a while to get to a place where
+  // it looks at the limit by itself, so it is told.
+  if (isOverLimit()) {
+    TWB_LOG(Warning) << "a script uses too much memory and has been ended";
+    vm_.terminate();
+  }
+}
+
+size_t Heap::nextThreshold() const {
+  const size_t used = usedBytes(), next = std::max(kMinThreshold, used * 2);
+  // Not far beyond the limit, but neither a collection for every few cells when
+  // the script stays just below it.
+  return std::min(next, std::max(limit_, used + used / 8));
+}
+
+void Heap::setLimit(size_t bytes) {
+  limit_ = bytes;
+  threshold_ = nextThreshold();
+}
+
+bool Heap::hasRoomFor(size_t bytes) {
+  const auto fits = [&] { return usedBytes() <= limit_ && bytes <= limit_ - usedBytes(); };
+  if (fits()) return true;
+  if (bytes > limit_) return false;
+  collect();
+  return fits();
 }
 
 void Heap::sweep() {

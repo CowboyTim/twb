@@ -251,13 +251,17 @@ Value split(VM& vm, Args& args) {
     return list;
   }
   if (separator->empty()) {
-    for (uint32_t i = 0; i < std::min(s->length(), limit); ++i) list->push(vm.character((*s)[i]));
+    for (uint32_t i = 0; i < std::min(s->length(), limit); ++i) {
+      list->push(vm.character((*s)[i]));
+      if ((i & 0xFFFF) == 0 && !vm.checkLimits()) return {};
+    }
     return list;
   }
   size_t from = 0;
   for (size_t at = s->chars().find(separator->chars()); at != SIZE_MAX; at = s->chars().find(separator->chars(), from)) {
     list->push(vm.substring(s, static_cast<uint32_t>(from), static_cast<uint32_t>(at)));
     if (list->length() >= limit) return list;
+    if ((list->length() & 0xFFFF) == 0 && !vm.checkLimits()) return {};
     from = at + separator->length();
   }
   list->push(vm.substring(s, static_cast<uint32_t>(from), s->length()));

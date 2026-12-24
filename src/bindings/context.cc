@@ -17,8 +17,6 @@ using namespace js;
 
 namespace {
 
-// How much a page's scripts may use before they are ended.
-constexpr size_t kMaxHeap = size_t{1} << 30;
 constexpr auto kFrameTime = std::chrono::milliseconds(16);
 
 Value constructNothing(VM& vm, Args&) { return vm.throwTypeError("this cannot be constructed"); }
@@ -145,7 +143,7 @@ double wallTime() {
 Context::Context(Client& client, dom::Document& document, const url::Url& url)
     : client_(client), document_(document), url_(url), vm_(this), observers_(std::make_unique<Observers>()) {
   timeOrigin = wallTime();
-  vm_.heap().setLimit(kMaxHeap);
+  vm_.heap().setLimit(Heap::defaultLimit());
   scripts_ = std::make_unique<Scripts>(*this);
   realm_ = vm_.createRealm();
   roots_ = std::make_unique<Handle<Roots>>(vm_, vm_.heap().make<Roots>(*this));

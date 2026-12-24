@@ -92,7 +92,7 @@ bool canMapExecutable() {
 // instruction that is not allowed.
 bool aborts(Policy policy) {
   const int status = inSandbox(policy, [] { std::abort(); return false; });
-  return status == -SIGABRT || (withoutLandlock && status == -SIGSEGV);
+  return status == -SIGABRT || (withoutLandlock && (status == -SIGSEGV || status == -SIGTRAP));
 }
 bool canExec() {
   char* argv[] = {const_cast<char*>("true"), nullptr};

@@ -416,8 +416,8 @@ class BrowserTest(unittest.TestCase):
             b.click(50, 20)
             b.send("text tea")
             b.click(50, 60)
-            b.expect(r'console log added tea')
-            b.expect(r'console log storage things \["milk"\] \["milk","tea"\] /app')
+            # From two processes, so in any order.
+            b.expect_all("console log added tea", r'console log storage things \["milk"\] \["milk","tea"\] /app')
             wait_until(lambda: [t["title"] for t in b.state()["tabs"]] == ["2 things /app"] * 2, "both titles")
 
     def test_apps_have_a_history(self):

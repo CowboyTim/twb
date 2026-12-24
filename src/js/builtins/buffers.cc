@@ -16,8 +16,9 @@ ArrayBuffer* ArrayBuffer::make(VM& vm, Shape* shape, double size, std::optional<
   if (maxSize && size > *maxSize) return vm.throwRangeError("the buffer is larger than its maximum");
   const double most = maxSize.value_or(size);
   if (most > static_cast<double>(kMaxSize)) return vm.throwRangeError("the buffer is too large");
-  auto* b = vm.heap().make<ArrayBuffer>(shape);
   const auto bytes = static_cast<size_t>(most);
+  if (!vm.heap().hasRoomFor(bytes)) return vm.throwRangeError("not enough memory for the buffer");
+  auto* b = vm.heap().make<ArrayBuffer>(shape);
   // Pages that are not touched cost nothing, so all of it is there from the start.
   if (bytes > 0) {
     b->data = static_cast<uint8_t*>(std::calloc(bytes, 1));

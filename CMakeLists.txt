@@ -26,6 +26,8 @@ target_compile_options(twb_flags INTERFACE
   # uninitialised members in a std::variant that holds something else.
   $<$<CXX_COMPILER_ID:GNU>:-Wno-stringop-overflow;-Wno-maybe-uninitialized>
   -fno-exceptions -fstack-protector-strong
+  # On ARM it would be unsigned.
+  -fsigned-char
   $<$<AND:$<CONFIG:Release,RelWithDebInfo>,$<NOT:$<BOOL:${TWB_SANITIZE}>>>:-U_FORTIFY_SOURCE;-D_FORTIFY_SOURCE=2>)
 # Bounds checks in span, vector and string_view, in every build type.
 target_compile_definitions(twb_flags INTERFACE _GLIBCXX_ASSERTIONS)

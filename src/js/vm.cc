@@ -88,13 +88,8 @@ bool VM::checkStack() {
 }
 
 bool VM::checkLimits() {
-  if (heap_.isOverLimit()) {
-    heap_.collect();
-    if (heap_.isOverLimit()) {
-      TWB_LOG(Warning) << "a script uses too much memory and has been ended";
-      isTerminating_ = true;
-    }
-  }
+  // This calls terminate() if it does not help.
+  if (heap_.isOverLimit()) heap_.collect();
   if (interrupt_.exchange(false, std::memory_order_relaxed)) isTerminating_ = true;
   if (!isTerminating_) return true;
   throwValue(string(std::string("the script has been ended")));

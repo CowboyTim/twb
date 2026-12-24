@@ -31,8 +31,12 @@
 #include "base/unique_fd.h"
 #include "sandbox/view.h"
 
-#ifndef __x86_64__
-#error "The seccomp filters are written for x86-64."
+#if defined(__x86_64__)
+constexpr uint32_t kArchitecture = AUDIT_ARCH_X86_64;
+#elif defined(__aarch64__)
+constexpr uint32_t kArchitecture = AUDIT_ARCH_AARCH64;
+#else
+#error "The seccomp filters are written for x86-64 and ARM64."
 #endif
 
 namespace twb::sandbox {
@@ -197,10 +201,12 @@ class Filter {
   Filter() {
     load(offsetof(seccomp_data, arch));
     // Other architectures number their system calls differently.
-    ifNot(AUDIT_ARCH_X86_64, SECCOMP_RET_KILL_PROCESS);
+    ifNot(kArchitecture, SECCOMP_RET_KILL_PROCESS);
     load(offsetof(seccomp_data, nr));
+#ifdef __x86_64__
     code_.push_back(BPF_JUMP(BPF_JMP | BPF_JGE | BPF_K, 0x40000000u, 0, 1));  // x32 calls
     ret(SECCOMP_RET_KILL_PROCESS);
+#endif
   }
 
   void on(std::initializer_list<long> calls, uint32_t action) {
@@ -321,17 +327,21 @@ void restrictRenderer() {
   f.on({SYS_read, SYS_write, SYS_readv, SYS_writev, SYS_pread64, SYS_lseek, SYS_close, SYS_fstat,
         SYS_sendmsg, SYS_recvmsg, SYS_fcntl, SYS_memfd_create, SYS_ftruncate,
         SYS_mmap, SYS_mprotect, SYS_munmap, SYS_mremap, SYS_madvise, SYS_brk,
-        SYS_epoll_wait, SYS_epoll_pwait, SYS_epoll_ctl, SYS_epoll_create1, SYS_eventfd2,
-        SYS_poll, SYS_ppoll, SYS_futex, SYS_sched_yield, SYS_restart_syscall,
-        SYS_clock_gettime, SYS_clock_getres, SYS_gettimeofday, SYS_time, SYS_nanosleep,
+        SYS_epoll_pwait, SYS_epoll_ctl, SYS_epoll_create1, SYS_eventfd2,
+        SYS_ppoll, SYS_futex, SYS_sched_yield, SYS_restart_syscall,
+        SYS_clock_gettime, SYS_clock_getres, SYS_gettimeofday, SYS_nanosleep,
         SYS_clock_nanosleep, SYS_getrandom, SYS_getpid, SYS_gettid, SYS_tgkill,
         SYS_rt_sigreturn, SYS_rt_sigprocmask, SYS_rt_sigaction, SYS_sigaltstack,
         SYS_exit, SYS_exit_group},
        kAllow);
+#ifdef __x86_64__
+  f.on({SYS_epoll_wait, SYS_poll, SYS_time}, kAllow);
+  f.on({SYS_open, SYS_access, SYS_stat, SYS_lstat, SYS_readlink}, fail(EACCES));
+#endif
   // Libraries try these and carry on without. Landlock does not cover stat
   // calls, which would reveal whether a file exists.
-  f.on({SYS_open, SYS_openat, SYS_access, SYS_faccessat, SYS_faccessat2, SYS_stat, SYS_lstat,
-        SYS_newfstatat, SYS_statx, SYS_readlink, SYS_readlinkat, SYS_ioctl, SYS_prctl},
+  f.on({SYS_openat, SYS_faccessat, SYS_faccessat2, SYS_newfstatat, SYS_statx, SYS_readlinkat, SYS_ioctl,
+        SYS_prctl},
        fail(EACCES));
   f.install(kTrap);
 }
@@ -372,7 +382,12 @@ void restrictNetwork() {
 
   forbidEscapes(f);
   f.onNoBits(SYS_clone, 0, CLONE_THREAD, fail(EPERM));
-  f.on({SYS_fork, SYS_vfork}, fail(EPERM));
+#ifdef __x86_64__
+  // Later systems have only the ones with more arguments, below.
+  f.on({SYS_fork, SYS_vfork, SYS_chmod, SYS_chown, SYS_lchown, SYS_utime, SYS_utimes, SYS_futimesat,
+        SYS_inotify_init},
+       fail(EPERM));
+#endif
   const auto self = static_cast<uint32_t>(::getpid());
   f.onOther(SYS_tgkill, 0, {self}, fail(EPERM));
   f.on({SYS_kill, SYS_tkill, SYS_rt_sigqueueinfo, SYS_rt_tgsigqueueinfo, SYS_pidfd_open,
@@ -387,15 +402,14 @@ void restrictNetwork() {
   f.onBits(SYS_pkey_mprotect, 2, PROT_EXEC, fail(EACCES));
 
   // Landlock does not cover changes to the attributes of files.
-  f.on({SYS_chmod, SYS_fchmod, SYS_fchmodat, SYS_chown, SYS_fchown, SYS_lchown, SYS_fchownat,
-        SYS_utime, SYS_utimes, SYS_futimesat, SYS_utimensat, SYS_setxattr, SYS_lsetxattr,
+  f.on({SYS_fchmod, SYS_fchmodat, SYS_fchown, SYS_fchownat, SYS_utimensat, SYS_setxattr, SYS_lsetxattr,
         SYS_fsetxattr, SYS_removexattr, SYS_lremovexattr, SYS_fremovexattr},
        fail(EPERM));
   // An inherited terminal would accept input for the shell through an ioctl.
   f.onOther(SYS_ioctl, 1, {FIONBIO, FIONREAD, TIOCOUTQ, TCGETS, SIOCGIFINDEX, SIOCGIFNAME,
                            SIOCGIFCONF, SIOCGIFFLAGS, SIOCGIFADDR},
             fail(EPERM));
-  f.on({SYS_inotify_init, SYS_inotify_init1, SYS_fanotify_init, SYS_open_tree, SYS_move_mount,
+  f.on({SYS_inotify_init1, SYS_fanotify_init, SYS_open_tree, SYS_move_mount,
         SYS_fsopen, SYS_fsconfig, SYS_fsmount, SYS_fspick, SYS_mount_setattr, SYS_quotactl,
         SYS_syslog, SYS_acct, SYS_personality, SYS_shmget, SYS_shmat, SYS_shmctl, SYS_msgget,
         SYS_semget, SYS_mq_open},

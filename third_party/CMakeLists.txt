@@ -14,8 +14,23 @@ set(TWB_DEPS_JOBS ${NPROC} CACHE STRING "Parallel jobs within one dependency")
 set(PREFIX "${CMAKE_SOURCE_DIR}/../.deps/prefix" CACHE PATH "Install prefix")
 get_filename_component(PREFIX "${PREFIX}" ABSOLUTE)
 
+# For another processor: a toolchain file, and where the native build of these
+# libraries is, whose programs ICU needs. For example:
+#   -DCMAKE_TOOLCHAIN_FILE=FILE -DPREFIX=DIR -DTWB_NATIVE_BUILD=$PWD/.deps/build
+if(CMAKE_CROSSCOMPILING)
+  set(TWB_NATIVE_BUILD "" CACHE PATH "Build directory for this computer")
+  set(TOOLCHAIN_ARGS "-DCMAKE_TOOLCHAIN_FILE=${CMAKE_TOOLCHAIN_FILE}")
+  set(HOST_ARGS "--host=${CMAKE_SYSTEM_PROCESSOR}-linux-gnu")
+  set(ICU_ARGS "--with-cross-build=${TWB_NATIVE_BUILD}/icu-prefix/src/icu-build")
+  set(OPENSSL_TARGET "linux-${CMAKE_SYSTEM_PROCESSOR}")
+  # For configure scripts and OpenSSL, which know nothing of toolchain files.
+  set(WITH_TOOLS ${CMAKE_COMMAND} -E env "CC=${CMAKE_C_COMPILER}" "CXX=${CMAKE_CXX_COMPILER}"
+    "AR=${CMAKE_AR}" "RANLIB=${CMAKE_RANLIB}")
+endif()
+
 set(HARDEN "-O2 -g1 -fPIC -fstack-protector-strong -D_FORTIFY_SOURCE=2")
 set(COMMON_ARGS
+  ${TOOLCHAIN_ARGS}
   -DCMAKE_INSTALL_PREFIX=${PREFIX}
   -DCMAKE_PREFIX_PATH=${PREFIX}
   -DCMAKE_INSTALL_LIBDIR=lib
@@ -62,7 +77,7 @@ ExternalProject_Add(openssl
   URL_HASH SHA256=809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03
   DOWNLOAD_DIR ${CMAKE_SOURCE_DIR}/../.deps/download
   DOWNLOAD_EXTRACT_TIMESTAMP ON
-  CONFIGURE_COMMAND <SOURCE_DIR>/Configure --prefix=${PREFIX} --libdir=lib
+  CONFIGURE_COMMAND ${WITH_TOOLS} <SOURCE_DIR>/Configure ${OPENSSL_TARGET} --prefix=${PREFIX} --libdir=lib
     --openssldir=/etc/ssl no-shared no-apps no-docs no-tests no-engine
     no-legacy no-ssl3 no-tls1 no-tls1_1 no-dtls no-comp no-module
   BUILD_COMMAND make -j${TWB_DEPS_JOBS} build_libs
@@ -153,7 +168,7 @@ ExternalProject_Add(fontconfig
   DOWNLOAD_DIR ${CMAKE_SOURCE_DIR}/../.deps/download
   DOWNLOAD_EXTRACT_TIMESTAMP ON
   DEPENDS freetype expat
-  CONFIGURE_COMMAND <SOURCE_DIR>/configure --prefix=${PREFIX} --libdir=${PREFIX}/lib
+  CONFIGURE_COMMAND ${WITH_TOOLS} <SOURCE_DIR>/configure ${HOST_ARGS} --prefix=${PREFIX} --libdir=${PREFIX}/lib
     --sysconfdir=/etc --localstatedir=/var --datarootdir=/usr/share
     --disable-shared --enable-static --disable-docs --disable-nls --disable-cache-build
     PKG_CONFIG_PATH=${PREFIX}/lib/pkgconfig "CFLAGS=${HARDEN}"
@@ -170,7 +185,8 @@ ExternalProject_Add(icu
   URL_HASH SHA256=06fa63ecb521048f8082f12ad988f6b678d90cbd88aafce24cbc94902b191d99
   DOWNLOAD_DIR ${CMAKE_SOURCE_DIR}/../.deps/download
   DOWNLOAD_EXTRACT_TIMESTAMP ON
-  CONFIGURE_COMMAND <SOURCE_DIR>/source/configure --prefix=${PREFIX} --libdir=${PREFIX}/lib
+  CONFIGURE_COMMAND ${WITH_TOOLS} <SOURCE_DIR>/source/configure ${HOST_ARGS} ${ICU_ARGS}
+    --prefix=${PREFIX} --libdir=${PREFIX}/lib
     --enable-static --disable-shared --with-data-packaging=static --disable-tests
     --disable-samples --disable-extras --disable-icuio --disable-dyload
     "CFLAGS=${HARDEN}" "CXXFLAGS=${HARDEN}"

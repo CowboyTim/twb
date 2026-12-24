@@ -143,11 +143,25 @@ TEST(endless_scripts_can_be_ended) {
 
 TEST(memory_is_limited) {
   for (const char* source : {"const a = []; for (;;) a.push({});", "let s = 'ab'; const a = []; for (;;) a.push(s = s + s.length);",
-                             "const a = []; for (;;) a.push(new Uint8Array(1e6));", "const m = new Map(); for (let i = 0;; ++i) m.set(i, i);"}) {
+                             "const m = new Map(); for (let i = 0;; ++i) m.set(i, i);", "'x'.repeat(5e7).split('')",
+                             // Much in every round of the loop.
+                             "const a = []; for (let i = 0;; ++i) a.push(String(i).padEnd(1e6));"}) {
     Page page;
     page.vm.heap().setLimit(size_t{64} << 20);
     EXPECT_EQ(page.run(source), "ended");
+    // It ends soon after the limit: tables that grow may have taken the double.
+    EXPECT(page.vm.heap().usedBytes() < size_t{192} << 20);
   }
+}
+
+TEST(buffers_that_do_not_fit_are_refused) {
+  Page page;
+  page.vm.heap().setLimit(size_t{64} << 20);
+  EXPECT_EQ(page.run("const a = []; try { for (;;) a.push(new Uint8Array(1e6)); } catch (e) { e.name + ' ' + (a.length > 50 && a.length < 68); }"),
+            "RangeError true");
+  EXPECT_EQ(page.run("a.length = 0; try { new ArrayBuffer(1e9); } catch (e) { e.name; }"), "RangeError");
+  // Those that are gone make room.
+  EXPECT_EQ(page.run("for (let i = 0; i < 1000; ++i) new Uint8Array(1e6); 'fine'"), "fine");
 }
 
 TEST(deep_recursion_throws) {

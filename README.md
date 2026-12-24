@@ -23,7 +23,7 @@ To replace Firefox for everyday use, and to handle any web page. On the way ther
 
 ## Building
 
-Linux x86-64 only. On Ubuntu 24.04:
+Linux on x86-64 and ARM64, such as a Raspberry Pi 4 or 5 with a 64-bit system. On Ubuntu 24.04:
 
 ```sh
 sudo apt install build-essential clang cmake ninja-build libclang-rt-18-dev \
@@ -38,7 +38,13 @@ ctest --preset debug
 ```
 
 Other presets are `release` (use this one to browse), `clang`, `asan` (sanitizers) and `fuzz`
-(libFuzzer). `scripts/check.sh` builds and tests everything CI does.
+(libFuzzer). `scripts/check.sh` builds and tests everything CI does. On Debian 13 and
+Raspberry Pi OS 13 (older ones have a CMake that is too old), take `libclang-rt-dev`, without the
+version. With less than 8 GB of memory, build with
+fewer jobs: `cmake --build --preset release -j 2`.
+
+`scripts/measure.py` measures the start, memory, scrolling and disk writes of the release build;
+[docs/MEASUREMENTS.md](docs/MEASUREMENTS.md) has the results.
 
 To start the browser:
 

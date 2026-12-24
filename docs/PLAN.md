@@ -362,7 +362,8 @@ in CI, and a fuzz target required with every parser and IPC interface.
 
 ## 8. Milestones
 
-M0 to M5 are done. Each one ends with something that runs.
+M0 to M5b are done, and M6c is under way: TWB builds for ARM64 and is tested in an emulator;
+the measurements on a Raspberry Pi 5 are still missing. Each one ends with something that runs.
 
 | | Deliverable | Done when |
 |---|---|---|

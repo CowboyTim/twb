@@ -15,6 +15,7 @@
 
 #include "base/event_loop.h"
 #include "base/log.h"
+#include "base/user_agent.h"
 #include "ipc/channel.h"
 #include "ipc/network_messages.h"
 #include "sandbox/process.h"
@@ -362,7 +363,7 @@ TEST(navigation_headers) {
   EXPECT(contains(echo, R"(["accept", "text/html,)"));
   EXPECT(contains(echo, R"(["accept-language", "en"])"));
   EXPECT(contains(echo, R"(["upgrade-insecure-requests", "1"])"));
-  EXPECT(contains(echo, R"(["user-agent", "Mozilla/5.0 (X11; Linux x86_64) TWB/0.1"])"));
+  EXPECT(contains(echo, R"(["user-agent", ")" + std::string(kUserAgent) + "\"]"));
   EXPECT(contains(echo, R"(["sec-fetch-mode", "navigate"])"));
   EXPECT(contains(echo, R"(["sec-fetch-dest", "document"])"));
   EXPECT(contains(echo, R"(["sec-fetch-site", "none"])"));  // the user chose it

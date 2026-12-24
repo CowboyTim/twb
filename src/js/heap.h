@@ -123,8 +123,8 @@ class ValueArray {
 class Heap {
  public:
   // Asks the system for all that scripts on this thread will need to know from
-  // it: where the stack is, and the time zone. For processes that are about to
-  // lose the right to ask.
+  // it: where the stack is, the time zone, and how much memory there is. For
+  // processes that are about to lose the right to ask.
   static void prepareForSandbox();
   // Of this thread, as addresses.
   struct Stack {
@@ -157,8 +157,13 @@ class Heap {
   static void addExternal(std::ptrdiff_t bytes) { external_ += bytes; }
   size_t usedBytes() const { return used_ + static_cast<size_t>(external_ > 0 ? external_ : 0); }
   // Beyond this the script has to end; see VM::checkLimits().
-  void setLimit(size_t bytes) { limit_ = bytes; }
+  void setLimit(size_t bytes);
   bool isOverLimit() const { return usedBytes() > limit_; }
+  // Whether this much more fits, after a collection if need be. For native code
+  // that is about to take a lot at once.
+  bool hasRoomFor(size_t bytes);
+  // A limit for a page on this machine.
+  static size_t defaultLimit();
   size_t cellCount() const { return cells_; }
   size_t collections() const { return collections_; }
 
@@ -175,6 +180,7 @@ class Heap {
   void scan(Tracer& tracer, const uintptr_t* from, const uintptr_t* to);
   Cell* cellAt(uintptr_t address) const;
   void sweep();
+  size_t nextThreshold() const;
 
   static inline thread_local std::ptrdiff_t external_ = 0;
 
