@@ -12,6 +12,7 @@
 #include "browser/icons.h"
 #include "browser/internal_pages.h"
 #include "browser/settings.h"
+#include "browser/site_storage.h"
 #include "browser/text_field.h"
 #include "browser/ui_text.h"
 #include "test.h"
@@ -315,4 +316,70 @@ TEST(ui_text_maps_positions) {
   EXPECT_EQ(line.xOf(text.size()), line.width);
   for (const size_t at : {0, 1, 2, 3, 5, 8, 9, 10}) EXPECT_EQ(line.offsetAt(line.xOf(at) + 0.1f, text), at);
   EXPECT(fonts.shape("", 14).width == 0);
+}
+
+TEST(site_storage_is_kept) {
+  const TempDir dir;
+  const std::string origin = "https://a.test";
+  const std::string file = dir.file("https_443_a.test.log");
+  {
+    SiteStorage all(dir.path);
+    const auto area = all.area(origin);
+    EXPECT(all.area(origin) == area);
+    area->remove("x");
+    EXPECT(!std::filesystem::exists(file));  // looking leaves no trace
+    EXPECT(area->set("x", "1"));
+    EXPECT(area->set("x", "2"));
+    EXPECT(area->set("gone", ""));
+    area->remove("gone");
+    EXPECT(std::filesystem::exists(file));
+    EXPECT(all.area("http://a.test")->items().empty());
+    EXPECT(all.area("https://a.test:444")->items().empty());
+  }
+  SiteStorage all(dir.path);
+  {
+    const auto area = all.area(origin);
+    EXPECT_EQ(area->items().size(), size_t{1});
+    EXPECT(area->find("x") && *area->find("x") == "2");
+    all.clear();
+    EXPECT(area->items().empty());
+    EXPECT(!std::filesystem::exists(file));
+    EXPECT(area->set("y", "3"));  // still works, in a new file
+  }
+  EXPECT_EQ(all.area(origin)->items().size(), size_t{1});
+  all.clear();  // while nobody has it open
+  EXPECT(std::filesystem::is_empty(dir.path));
+}
+
+TEST(site_storage_without_a_profile_is_in_memory) {
+  SiteStorage all("");
+  EXPECT(all.area("https://a.test")->set("x", "1"));
+  EXPECT_EQ(all.area("https://a.test")->items().size(), size_t{1});  // though nobody held it
+  all.clear();
+  EXPECT(all.area("https://a.test")->items().empty());
+}
+
+TEST(site_storage_has_a_limit) {
+  const TempDir dir;
+  StorageArea area(dir.file("a.log"));
+  const std::string half(ipc::kMaxStorage / 2, 'x');
+  EXPECT(area.set("a", half.substr(1)));
+  EXPECT(area.set("b", half.substr(1)));
+  EXPECT(!area.set("c", ""));
+  EXPECT(!area.find("c"));
+  EXPECT(area.set("a", half.substr(2)));  // the old value makes room
+  EXPECT(area.set("c", ""));
+  area.remove("b");
+  EXPECT(area.set("d", half.substr(1)));
+}
+
+TEST(site_storage_file_names) {
+  EXPECT_EQ(SiteStorage::fileNameFor("https://a.test"), std::string("https_443_a.test.log"));
+  EXPECT_EQ(SiteStorage::fileNameFor("http://a.test:81"), std::string("http_81_a.test.log"));
+  for (const char* origin : {"", "null", "file:///etc/passwd", "twb:settings", "http://a/../b"}) {
+    const std::string name = SiteStorage::fileNameFor(origin);
+    EXPECT(name.find('/') == std::string::npos);
+    EXPECT(name.empty() || name.starts_with("http_80_"));
+  }
+  EXPECT_EQ(SiteStorage::fileNameFor("https://" + std::string(300, 'a')), std::string());
 }

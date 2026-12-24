@@ -3,6 +3,7 @@
 #include "dump.h"
 #include "html/entities.h"
 #include "html/tree_builder.h"
+#include "html/serialize.h"
 #include "test.h"
 
 namespace {
@@ -156,4 +157,58 @@ TEST(many_attributes) {
   EXPECT_EQ(dom::asElement(document.body()->firstChild())->attributes().size(),
             html::Tokenizer::kMaxAttributes);
   EXPECT(document.elementById("x") != nullptr);
+}
+
+TEST(waits_for_scripts) {
+  dom::Document d;
+  html::Parser p(d, {.scripting = true});
+  p.write("<p>1<script>a()</script><p>2<script>b()</script>");
+  p.write("3");
+  p.finish();
+  dom::Element* first = p.takeScript();
+  EXPECT(first && first->textContent() == "a()" && first->isParserInserted && p.isPaused() && !p.takeScript());
+  EXPECT_EQ(d.textContent(), "1a()");
+  // What the script writes comes before the rest, and may contain another.
+  const size_t outer = p.beginScript();
+  p.insert("<b>x<");
+  p.insert("/b>\r\ny<script>c()</script>z");
+  dom::Element* nested = p.takeScript();
+  EXPECT(nested && nested->textContent() == "c()");
+  p.insert("w");  // waits as well
+  EXPECT_EQ(d.textContent(), "1a()x\nyc()");
+  const size_t inner = p.beginScript();
+  p.insert("n");
+  p.endScript(inner);
+  p.resumeInserted();
+  EXPECT_EQ(d.textContent(), "1a()x\nyc()nzw");
+  p.endScript(outer);
+  p.resume();
+  EXPECT_EQ(d.textContent(), "1a()x\nyc()nzw2b()");
+  EXPECT(p.takeScript());
+  p.resume();
+  EXPECT_EQ(d.textContent(), "1a()x\nyc()nzw2b()3");
+  EXPECT(d.body());
+}
+
+TEST(writes_html_again) {
+  dom::Document d;
+  html::Parser p(d);
+  const std::string text =
+      "<!DOCTYPE html><html><head></head><body a=\"&quot;&amp;&nbsp;\"><p>1 &lt; 2<br>"
+      "<!--c--></p><template><i>t</i></template><script>a<b</script></body></html>";
+  p.write(text);
+  p.finish();
+  EXPECT_EQ(html::serialize(d, false), text);
+  EXPECT_EQ(html::serialize(*d.body()->firstChild(), true), "<p>1 &lt; 2<br><!--c--></p>");
+}
+
+TEST(controls_know_the_form_the_parser_was_in) {
+  dom::Document d;
+  html::Parser p(d);
+  p.write("<table><form id=f><tr><td><input></table>");
+  p.finish();
+  dom::Element* form = d.elementById("f");
+  const dom::Node* n = &d;
+  while (!(dom::asElement(n) && dom::asElement(n)->isHtml("input"))) n = n->next(&d);
+  EXPECT(!form->contains(*n) && dom::asElement(n)->controlState()->parserForm == form);
 }

@@ -1,0 +1,458 @@
+interface mixin HTMLOrSVGElement {
+  readonly attribute DOMStringMap dataset;
+  [Reflect] attribute DOMString nonce;
+  [Reflect] attribute boolean autofocus;
+  attribute long tabIndex;
+  undefined focus(optional any options);
+  undefined blur();
+};
+interface mixin ElementCSSInlineStyle {
+  [PutForwards=cssText] readonly attribute CSSStyleDeclaration style;
+};
+
+interface HTMLElement : Element {
+  [Reflect] attribute DOMString title;
+  [Reflect] attribute DOMString lang;
+  attribute boolean translate;
+  [Reflect, Values="ltr|rtl|auto"] attribute DOMString dir;
+  [Reflect] attribute boolean hidden;
+  [Reflect] attribute boolean inert;
+  undefined click();
+  [Reflect] attribute DOMString accessKey;
+  attribute boolean draggable;
+  attribute boolean spellcheck;
+  [NullToEmpty] attribute DOMString innerText;
+  [NullToEmpty] attribute DOMString outerText;
+  attribute DOMString contentEditable;
+  readonly attribute boolean isContentEditable;
+  [Reflect, Values="none|text|tel|url|email|numeric|decimal|search"] attribute DOMString inputMode;
+  [Reflect, Values="enter|done|go|next|previous|search|send"] attribute DOMString enterKeyHint;
+  readonly attribute Element? offsetParent;
+  readonly attribute long offsetTop;
+  readonly attribute long offsetLeft;
+  readonly attribute long offsetWidth;
+  readonly attribute long offsetHeight;
+};
+HTMLElement includes GlobalEventHandlers;
+HTMLElement includes HTMLOrSVGElement;
+HTMLElement includes ElementCSSInlineStyle;
+
+interface SVGElement : Element {};
+SVGElement includes GlobalEventHandlers;
+SVGElement includes HTMLOrSVGElement;
+SVGElement includes ElementCSSInlineStyle;
+interface MathMLElement : Element {};
+MathMLElement includes GlobalEventHandlers;
+MathMLElement includes HTMLOrSVGElement;
+MathMLElement includes ElementCSSInlineStyle;
+
+interface HTMLUnknownElement : HTMLElement {};
+interface HTMLHtmlElement : HTMLElement { [Reflect] attribute DOMString version; };
+interface HTMLHeadElement : HTMLElement {};
+interface HTMLTitleElement : HTMLElement { attribute DOMString text; };
+interface HTMLBaseElement : HTMLElement {
+  attribute USVString href;
+  [Reflect] attribute DOMString target;
+};
+interface HTMLLinkElement : HTMLElement {
+  [ReflectUrl] attribute USVString href;
+  [Reflect, Values="anonymous|use-credentials", Invalid="anonymous"] attribute DOMString? crossOrigin;
+  [Reflect] attribute DOMString rel;
+  [Reflect] attribute DOMString as;
+  [PutForwards=value] readonly attribute DOMTokenList relList;
+  [Reflect] attribute DOMString media;
+  [Reflect] attribute DOMString integrity;
+  [Reflect] attribute DOMString hreflang;
+  [Reflect] attribute DOMString type;
+  [Reflect] attribute DOMString referrerPolicy;
+  [Reflect] attribute boolean disabled;
+};
+interface HTMLMetaElement : HTMLElement {
+  [Reflect] attribute DOMString name;
+  [Reflect="http-equiv"] attribute DOMString httpEquiv;
+  [Reflect] attribute DOMString content;
+  [Reflect] attribute DOMString media;
+};
+interface HTMLStyleElement : HTMLElement {
+  [Reflect] attribute DOMString media;
+  [Reflect] attribute DOMString type;
+};
+interface HTMLBodyElement : HTMLElement {
+  [Reflect] attribute DOMString text;
+  [Reflect] attribute DOMString link;
+  [Reflect] attribute DOMString bgColor;
+  [Reflect] attribute DOMString background;
+};
+HTMLBodyElement includes WindowEventHandlers;
+interface HTMLHeadingElement : HTMLElement { [Reflect] attribute DOMString align; };
+interface HTMLParagraphElement : HTMLElement { [Reflect] attribute DOMString align; };
+interface HTMLHRElement : HTMLElement { [Reflect] attribute DOMString align; };
+interface HTMLPreElement : HTMLElement {};
+interface HTMLQuoteElement : HTMLElement { [ReflectUrl] attribute USVString cite; };
+interface HTMLOListElement : HTMLElement {
+  [Reflect] attribute boolean reversed;
+  [Reflect, Default=1] attribute long start;
+  [Reflect] attribute DOMString type;
+};
+interface HTMLUListElement : HTMLElement { [Reflect] attribute DOMString type; };
+interface HTMLLIElement : HTMLElement {
+  [Reflect] attribute long value;
+  [Reflect] attribute DOMString type;
+};
+interface HTMLDListElement : HTMLElement {};
+interface HTMLMenuElement : HTMLElement {};
+interface HTMLDivElement : HTMLElement { [Reflect] attribute DOMString align; };
+interface HTMLSpanElement : HTMLElement {};
+interface HTMLBRElement : HTMLElement { [Reflect] attribute DOMString clear; };
+interface HTMLModElement : HTMLElement {
+  [ReflectUrl] attribute USVString cite;
+  [Reflect] attribute DOMString dateTime;
+};
+interface HTMLTimeElement : HTMLElement { [Reflect] attribute DOMString dateTime; };
+interface HTMLDataElement : HTMLElement { [Reflect] attribute DOMString value; };
+interface HTMLPictureElement : HTMLElement {};
+interface HTMLSourceElement : HTMLElement {
+  [ReflectUrl] attribute USVString src;
+  [Reflect] attribute DOMString type;
+  [Reflect] attribute USVString srcset;
+  [Reflect] attribute DOMString sizes;
+  [Reflect] attribute DOMString media;
+};
+interface HTMLImageElement : HTMLElement {
+  [Reflect] attribute DOMString alt;
+  [ReflectUrl] attribute USVString src;
+  [Reflect] attribute USVString srcset;
+  [Reflect] attribute DOMString sizes;
+  [Reflect, Values="anonymous|use-credentials", Invalid="anonymous"] attribute DOMString? crossOrigin;
+  [Reflect] attribute DOMString useMap;
+  [Reflect] attribute boolean isMap;
+  attribute unsigned long width;
+  attribute unsigned long height;
+  readonly attribute unsigned long naturalWidth;
+  readonly attribute unsigned long naturalHeight;
+  readonly attribute boolean complete;
+  readonly attribute USVString currentSrc;
+  [Reflect] attribute DOMString referrerPolicy;
+  [Reflect, Values="sync|async|auto", Missing="auto", Invalid="auto"] attribute DOMString decoding;
+  [Reflect, Values="lazy|eager", Missing="eager", Invalid="eager"] attribute DOMString loading;
+  [Reflect] attribute DOMString name;
+  Promise<undefined> decode();
+};
+interface mixin HTMLHyperlinkElementUtils {
+  stringifier attribute USVString href;
+  readonly attribute USVString origin;
+  attribute USVString protocol;
+  attribute USVString username;
+  attribute USVString password;
+  attribute USVString host;
+  attribute USVString hostname;
+  attribute USVString port;
+  attribute USVString pathname;
+  attribute USVString search;
+  attribute USVString hash;
+};
+interface HTMLAnchorElement : HTMLElement {
+  [Reflect] attribute DOMString target;
+  [Reflect] attribute DOMString download;
+  [Reflect] attribute USVString ping;
+  [Reflect] attribute DOMString rel;
+  [PutForwards=value] readonly attribute DOMTokenList relList;
+  [Reflect] attribute DOMString hreflang;
+  [Reflect] attribute DOMString type;
+  attribute DOMString text;
+  [Reflect] attribute DOMString referrerPolicy;
+  [Reflect] attribute DOMString name;
+};
+HTMLAnchorElement includes HTMLHyperlinkElementUtils;
+interface HTMLAreaElement : HTMLElement {
+  [Reflect] attribute DOMString alt;
+  [Reflect] attribute DOMString coords;
+  [Reflect] attribute DOMString shape;
+  [Reflect] attribute DOMString target;
+  [Reflect] attribute DOMString rel;
+};
+HTMLAreaElement includes HTMLHyperlinkElementUtils;
+interface HTMLIFrameElement : HTMLElement {
+  [ReflectUrl] attribute USVString src;
+  [Reflect] attribute DOMString srcdoc;
+  [Reflect] attribute DOMString name;
+  [Reflect] attribute DOMString allow;
+  [Reflect] attribute DOMString width;
+  [Reflect] attribute DOMString height;
+  readonly attribute any contentDocument;
+  readonly attribute any contentWindow;
+};
+interface HTMLEmbedElement : HTMLElement { [ReflectUrl] attribute USVString src; };
+interface HTMLObjectElement : HTMLElement {
+  [ReflectUrl] attribute USVString data;
+  [Reflect] attribute DOMString type;
+  [Reflect] attribute DOMString name;
+};
+interface HTMLMapElement : HTMLElement { [Reflect] attribute DOMString name; };
+interface HTMLMediaElement : HTMLElement {
+  [ReflectUrl] attribute USVString src;
+  [Reflect] attribute boolean autoplay;
+  [Reflect] attribute boolean loop;
+  [Reflect] attribute boolean controls;
+};
+interface HTMLVideoElement : HTMLMediaElement {
+  [Reflect] attribute unsigned long width;
+  [Reflect] attribute unsigned long height;
+  [ReflectUrl] attribute USVString poster;
+};
+interface HTMLAudioElement : HTMLMediaElement {};
+interface HTMLCanvasElement : HTMLElement {
+  [Reflect, Default=300] attribute unsigned long width;
+  [Reflect, Default=150] attribute unsigned long height;
+  any getContext(DOMString id, optional any options);
+};
+interface HTMLTableElement : HTMLElement {
+  readonly attribute HTMLElement? caption;
+  readonly attribute HTMLElement? tHead;
+  readonly attribute HTMLElement? tFoot;
+  readonly attribute HTMLCollection tBodies;
+  readonly attribute HTMLCollection rows;
+  HTMLElement createTHead();
+  HTMLElement createTBody();
+  HTMLElement insertRow(optional long index = -1);
+  undefined deleteRow(long index);
+  [Reflect] attribute DOMString border;
+  [Reflect] attribute DOMString width;
+};
+interface HTMLTableCaptionElement : HTMLElement {};
+interface HTMLTableColElement : HTMLElement { [Reflect, Default=1] attribute unsigned long span; };
+interface HTMLTableSectionElement : HTMLElement {
+  readonly attribute HTMLCollection rows;
+  HTMLElement insertRow(optional long index = -1);
+  undefined deleteRow(long index);
+};
+interface HTMLTableRowElement : HTMLElement {
+  readonly attribute long rowIndex;
+  readonly attribute long sectionRowIndex;
+  readonly attribute HTMLCollection cells;
+  HTMLElement insertCell(optional long index = -1);
+  undefined deleteCell(long index);
+};
+interface HTMLTableCellElement : HTMLElement {
+  [Reflect, Default=1] attribute unsigned long colSpan;
+  [Reflect, Default=1] attribute unsigned long rowSpan;
+  [Reflect] attribute DOMString headers;
+  [Reflect] attribute DOMString scope;
+  readonly attribute long cellIndex;
+};
+interface HTMLTemplateElement : HTMLElement { readonly attribute DocumentFragment content; };
+interface HTMLSlotElement : HTMLElement { [Reflect] attribute DOMString name; };
+interface HTMLDetailsElement : HTMLElement {
+  [Reflect] attribute boolean open;
+  [Reflect] attribute DOMString name;
+};
+interface HTMLDialogElement : HTMLElement {
+  [Reflect] attribute boolean open;
+  attribute DOMString returnValue;
+  undefined show();
+  undefined showModal();
+  undefined close(optional DOMString value);
+};
+interface HTMLScriptElement : HTMLElement {
+  [ReflectUrl] attribute USVString src;
+  [Reflect] attribute DOMString type;
+  [Reflect] attribute boolean noModule;
+  attribute boolean async;
+  [Reflect] attribute boolean defer;
+  [Reflect, Values="anonymous|use-credentials", Invalid="anonymous"] attribute DOMString? crossOrigin;
+  attribute DOMString text;
+  [Reflect] attribute DOMString integrity;
+  [Reflect] attribute DOMString referrerPolicy;
+  [Reflect] attribute DOMString charset;
+  static boolean supports(DOMString type);
+};
+
+interface HTMLFormElement : HTMLElement {
+  [Reflect="accept-charset"] attribute DOMString acceptCharset;
+  attribute USVString action;
+  [Reflect, Values="on|off", Missing="on", Invalid="on"] attribute DOMString autocomplete;
+  [Reflect, Values="application/x-www-form-urlencoded|multipart/form-data|text/plain", Missing="application/x-www-form-urlencoded"] attribute DOMString enctype;
+  [Reflect=enctype, Values="application/x-www-form-urlencoded|multipart/form-data|text/plain", Missing="application/x-www-form-urlencoded"] attribute DOMString encoding;
+  [Reflect, Values="get|post|dialog", Missing="get"] attribute DOMString method;
+  [Reflect] attribute DOMString name;
+  [Reflect] attribute boolean noValidate;
+  [Reflect] attribute DOMString target;
+  [Reflect] attribute DOMString rel;
+  readonly attribute HTMLFormControlsCollection elements;
+  readonly attribute unsigned long length;
+  undefined submit();
+  undefined requestSubmit(optional HTMLElement? submitter);
+  undefined reset();
+  boolean checkValidity();
+  boolean reportValidity();
+  [OnlyIterator] iterable<Element>;
+};
+[Cpp="dom::Element"] interface mixin FormControl {
+  readonly attribute HTMLFormElement? form;
+  readonly attribute boolean willValidate;
+  readonly attribute ValidityState validity;
+  readonly attribute DOMString validationMessage;
+  boolean checkValidity();
+  boolean reportValidity();
+  undefined setCustomValidity(DOMString error);
+  readonly attribute NodeList labels;
+};
+[Cpp="dom::Element"] interface mixin TextControl {
+  undefined select();
+  attribute unsigned long? selectionStart;
+  attribute unsigned long? selectionEnd;
+  attribute DOMString? selectionDirection;
+  undefined setRangeText(DOMString text, optional unsigned long start, optional unsigned long end, optional DOMString mode = "preserve");
+  undefined setSelectionRange(unsigned long? start, unsigned long? end, optional DOMString direction);
+};
+interface HTMLInputElement : HTMLElement {
+  [Reflect] attribute DOMString accept;
+  [Reflect] attribute DOMString alt;
+  [Reflect] attribute DOMString autocomplete;
+  [Reflect=checked] attribute boolean defaultChecked;
+  attribute boolean checked;
+  [Reflect] attribute DOMString dirName;
+  [Reflect] attribute boolean disabled;
+  readonly attribute any files;
+  attribute USVString formAction;
+  [Reflect, Values="application/x-www-form-urlencoded|multipart/form-data|text/plain", Invalid="application/x-www-form-urlencoded"] attribute DOMString formEnctype;
+  [Reflect, Values="get|post|dialog", Invalid="get"] attribute DOMString formMethod;
+  [Reflect] attribute boolean formNoValidate;
+  [Reflect] attribute DOMString formTarget;
+  attribute boolean indeterminate;
+  readonly attribute HTMLElement? list;
+  [Reflect] attribute DOMString max;
+  [Reflect, Default=-1] attribute long maxLength;
+  [Reflect] attribute DOMString min;
+  [Reflect, Default=-1] attribute long minLength;
+  [Reflect] attribute boolean multiple;
+  [Reflect] attribute DOMString name;
+  [Reflect] attribute DOMString pattern;
+  [Reflect] attribute DOMString placeholder;
+  [Reflect] attribute boolean readOnly;
+  [Reflect] attribute boolean required;
+  [Reflect, Default=20] attribute unsigned long size;
+  [ReflectUrl] attribute USVString src;
+  [Reflect] attribute DOMString step;
+  attribute DOMString type;
+  [Reflect=value] attribute DOMString defaultValue;
+  [NullToEmpty] attribute DOMString value;
+  attribute any valueAsDate;
+  attribute unrestricted double valueAsNumber;
+  undefined stepUp(optional long n = 1);
+  undefined stepDown(optional long n = 1);
+  undefined showPicker();
+};
+HTMLInputElement includes FormControl;
+HTMLInputElement includes TextControl;
+interface HTMLTextAreaElement : HTMLElement {
+  [Reflect] attribute DOMString autocomplete;
+  [Reflect, Default=20] attribute unsigned long cols;
+  [Reflect] attribute boolean disabled;
+  [Reflect, Default=-1] attribute long maxLength;
+  [Reflect, Default=-1] attribute long minLength;
+  [Reflect] attribute DOMString name;
+  [Reflect] attribute DOMString placeholder;
+  [Reflect] attribute boolean readOnly;
+  [Reflect] attribute boolean required;
+  [Reflect, Default=2] attribute unsigned long rows;
+  [Reflect] attribute DOMString wrap;
+  readonly attribute DOMString type;
+  attribute DOMString defaultValue;
+  [NullToEmpty] attribute DOMString value;
+  readonly attribute unsigned long textLength;
+};
+HTMLTextAreaElement includes FormControl;
+HTMLTextAreaElement includes TextControl;
+interface HTMLButtonElement : HTMLElement {
+  [Reflect] attribute boolean disabled;
+  attribute USVString formAction;
+  [Reflect, Values="application/x-www-form-urlencoded|multipart/form-data|text/plain", Invalid="application/x-www-form-urlencoded"] attribute DOMString formEnctype;
+  [Reflect, Values="get|post|dialog", Invalid="get"] attribute DOMString formMethod;
+  [Reflect] attribute boolean formNoValidate;
+  [Reflect] attribute DOMString formTarget;
+  [Reflect] attribute DOMString name;
+  [Reflect, Values="submit|reset|button", Missing="submit"] attribute DOMString type;
+  [Reflect] attribute DOMString value;
+};
+HTMLButtonElement includes FormControl;
+interface HTMLSelectElement : HTMLElement {
+  [Reflect] attribute DOMString autocomplete;
+  [Reflect] attribute boolean disabled;
+  [Reflect] attribute boolean multiple;
+  [Reflect] attribute DOMString name;
+  [Reflect] attribute boolean required;
+  [Reflect] attribute unsigned long size;
+  readonly attribute DOMString type;
+  readonly attribute HTMLOptionsCollection options;
+  attribute unsigned long length;
+  Element? item(unsigned long index);
+  Element? namedItem(DOMString name);
+  undefined add(HTMLElement element, optional any before);
+  undefined remove(optional long index);
+  readonly attribute HTMLCollection selectedOptions;
+  attribute long selectedIndex;
+  attribute DOMString value;
+  [OnlyIterator] iterable<Element>;
+};
+HTMLSelectElement includes FormControl;
+interface HTMLDataListElement : HTMLElement { readonly attribute HTMLCollection options; };
+interface HTMLOptGroupElement : HTMLElement {
+  [Reflect] attribute boolean disabled;
+  [Reflect] attribute DOMString label;
+};
+interface HTMLOptionElement : HTMLElement {
+  [Reflect] attribute boolean disabled;
+  readonly attribute HTMLFormElement? form;
+  attribute DOMString label;
+  [Reflect=selected] attribute boolean defaultSelected;
+  attribute boolean selected;
+  attribute DOMString value;
+  attribute DOMString text;
+  readonly attribute long index;
+};
+interface HTMLLabelElement : HTMLElement {
+  readonly attribute HTMLFormElement? form;
+  [Reflect=for] attribute DOMString htmlFor;
+  readonly attribute HTMLElement? control;
+};
+interface HTMLFieldSetElement : HTMLElement {
+  [Reflect] attribute boolean disabled;
+  [Reflect] attribute DOMString name;
+  readonly attribute DOMString type;
+  readonly attribute HTMLCollection elements;
+};
+HTMLFieldSetElement includes FormControl;
+interface HTMLLegendElement : HTMLElement { readonly attribute HTMLFormElement? form; };
+interface HTMLOutputElement : HTMLElement {
+  [Reflect] attribute DOMString name;
+  readonly attribute DOMString type;
+  attribute DOMString value;
+  attribute DOMString defaultValue;
+};
+HTMLOutputElement includes FormControl;
+interface HTMLProgressElement : HTMLElement {
+  attribute double value;
+  attribute double max;
+  readonly attribute double position;
+};
+interface HTMLMeterElement : HTMLElement {
+  attribute double value;
+  attribute double min;
+  attribute double max;
+};
+
+interface ValidityState {
+  readonly attribute boolean valueMissing;
+  readonly attribute boolean typeMismatch;
+  readonly attribute boolean patternMismatch;
+  readonly attribute boolean tooLong;
+  readonly attribute boolean tooShort;
+  readonly attribute boolean rangeUnderflow;
+  readonly attribute boolean rangeOverflow;
+  readonly attribute boolean stepMismatch;
+  readonly attribute boolean badInput;
+  readonly attribute boolean customError;
+  readonly attribute boolean valid;
+};
+[Cpp=Dataset] interface DOMStringMap {};

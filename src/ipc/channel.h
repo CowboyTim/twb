@@ -1,8 +1,11 @@
 #pragma once
 
+#include <chrono>
+#include <cstring>
 #include <deque>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string_view>
 #include <utility>
@@ -37,15 +40,26 @@ class RawChannel {
   // Never blocks. Messages to a closed channel are dropped.
   void send(std::vector<uint8_t> bytes, std::vector<UniqueFd> fds);
   void close();
+  size_t queued() const { return queue_.size(); }
 
- private:
-  struct Outgoing {
+  struct Message {
     std::vector<uint8_t> bytes;
     std::vector<UniqueFd> fds;
   };
+  // Blocks until there is a message that `isWanted` accepts, and returns it. All
+  // others are handled later, in their order. Nothing if the other side is gone
+  // or does not answer in time.
+  std::optional<Message> waitFor(const std::function<bool(std::span<const uint8_t>)>& isWanted,
+                                 std::chrono::milliseconds limit);
 
   void onReady(uint32_t events);
   void receive();
+  enum class Status { Got, Empty, Closed, Lost, Oversized };
+  Status read(Message& out);
+  static std::string_view describe(Status s);
+  // Returns false if there is nothing more to do, as this may be gone.
+  bool handle(Message m);
+  void handlePostponed();
   bool flush();
   void updateWatch();
   void fail(std::string_view reason);
@@ -54,7 +68,8 @@ class RawChannel {
   UniqueFd socket_;
   MessageHandler onMessage_;
   ClosedHandler onClosed_;
-  std::deque<Outgoing> queue_;
+  std::deque<Message> queue_;
+  std::deque<Message> postponed_;  // came in while waiting for another
   std::shared_ptr<int> alive_ = std::make_shared<int>(0);
 };
 
@@ -83,6 +98,27 @@ class Channel {
     raw_.send(std::move(w.bytes), std::move(w.fds));
   }
   void close() { raw_.close(); }
+  // Messages that the other side has not made room for yet.
+  size_t queued() const { return raw_.queued(); }
+
+  // Blocks until the other side sends a T, which does not go to the handler.
+  // Only for asking someone who is trusted to answer at once.
+  template <typename T>
+  std::optional<T> waitFor(std::chrono::milliseconds limit = std::chrono::seconds(10)) {
+    uint32_t wanted = static_cast<uint32_t>(In(std::in_place_type<T>).index());
+    auto m = raw_.waitFor(
+        [wanted](std::span<const uint8_t> bytes) {
+          uint32_t index = 0;
+          if (bytes.size() < sizeof index) return false;
+          std::memcpy(&index, bytes.data(), sizeof index);
+          return index == wanted;
+        },
+        limit);
+    if (!m) return std::nullopt;
+    auto message = decode<In>(m->bytes, m->fds);
+    if (!message) return std::nullopt;
+    return std::get<T>(std::move(*message));
+  }
 
  private:
   RawChannel raw_;

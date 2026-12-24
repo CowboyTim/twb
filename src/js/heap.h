@@ -122,6 +122,16 @@ class ValueArray {
 // malloc(), as in a std::vector, they would not be found: use ValueList or Handle.
 class Heap {
  public:
+  // Asks the system for all that scripts on this thread will need to know from
+  // it: where the stack is, and the time zone. For processes that are about to
+  // lose the right to ask.
+  static void prepareForSandbox();
+  // Of this thread, as addresses.
+  struct Stack {
+    uintptr_t low = 0, high = 0;
+  };
+  static const Stack& stack();
+
   // `traceRoots` visits what the owner needs.
   explicit Heap(VM& vm);
   ~Heap();

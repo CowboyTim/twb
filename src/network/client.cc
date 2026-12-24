@@ -22,15 +22,16 @@ constexpr size_t kMaxOutstandingMessages = 96;
 constexpr size_t kMaxRunning = 32;
 constexpr size_t kMaxWaiting = 10000;
 
+constexpr size_t kMaxCookieText = 48 * 1024;
+
 }  // namespace
 
 class Client::Fetch final : public Loader::Delegate {
  public:
   Fetch(Client& client, ipc::FetchId id) : client_(client), id_(id) {}
 
-  void start(LoadKind kind, url::Url url) {
-    loader_ = std::make_unique<Loader>(
-        client_.session_, LoadRequest{kind, std::move(url), client_.page_, client_.cacheMode_}, this);
+  void start(LoadRequest request) {
+    loader_ = std::make_unique<Loader>(client_.session_, std::move(request), this);
   }
   void adopt(std::unique_ptr<Loader> navigation) {
     loader_ = std::move(navigation);
@@ -65,7 +66,16 @@ class Client::Fetch final : public Loader::Delegate {
 
  private:
   void onResponse(const Response& r) override {
-    client_.channel_.send(ipc::ResponseStart{id_, r.url, r.status, r.mimeType, r.charset});
+    ipc::ResponseStart m{.fetch = id_,
+                         .url = r.url,
+                         .status = r.status,
+                         .mimeType = r.mimeType,
+                         .charset = r.charset,
+                         .statusText = r.statusText,
+                         .isRedirected = r.isRedirected,
+                         .isOpaque = r.isOpaque};
+    for (const net::Header& h : r.headers) m.headers.push_back({h.name, h.value});
+    client_.channel_.send(std::move(m));
   }
   // HTTP/2 and 3 deliver data in small pieces, so gathers what comes in together.
   void onBody(std::span<const uint8_t> data) override {
@@ -146,8 +156,10 @@ void Client::on(ipc::StartFetch m) {
   if (waiting_.size() >= kMaxWaiting) {
     return channel_.send(ipc::ResponseEnd{m.fetch, "too many requests"});
   }
-  // Nothing can be shown before the stylesheets are there.
-  if (m.kind == ipc::FetchKind::Stylesheet) {
+  if (m.body.size() > 1) return misbehave("a request with several bodies");
+  // Nothing can be shown before the stylesheets are there, and scripts hold up
+  // the page.
+  if (m.kind != ipc::FetchKind::Image) {
     waiting_.push_front(std::move(m));
   } else {
     waiting_.push_back(std::move(m));
@@ -157,17 +169,40 @@ void Client::on(ipc::StartFetch m) {
 
 void Client::startWaiting() {
   while (running_ < kMaxRunning && !waiting_.empty()) {
-    const ipc::StartFetch m = std::move(waiting_.front());
+    ipc::StartFetch m = std::move(waiting_.front());
     waiting_.pop_front();
     auto url = m.url.size() <= kMaxUrlLength ? url::Url::parse(m.url) : std::nullopt;
     if (!url || !url->isHttp() || url->href().size() > kMaxUrlLength) {
       channel_.send(ipc::ResponseEnd{m.fetch, "invalid URL"});
       continue;
     }
+    LoadRequest request{.url = std::move(*url), .page = page_, .cacheMode = cacheMode_};
+    switch (m.kind) {
+      case ipc::FetchKind::Image: request.kind = LoadKind::Image; break;
+      case ipc::FetchKind::Stylesheet: request.kind = LoadKind::Stylesheet; break;
+      case ipc::FetchKind::Script: request.kind = LoadKind::Script; break;
+      case ipc::FetchKind::Module: request.kind = LoadKind::Module; break;
+      case ipc::FetchKind::Fetch: {
+        request.kind = LoadKind::Fetch;
+        request.method = m.method;
+        for (ipc::HttpHeader& h : m.headers) request.headers.push_back({std::move(h.name), std::move(h.value)});
+        if (!m.body.empty()) {
+          const auto body = m.body[0].map(ipc::kMaxRequestBody);
+          if (!body) {
+            channel_.send(ipc::ResponseEnd{m.fetch, "the request is too large"});
+            continue;
+          }
+          request.body.assign(body->bytes().begin(), body->bytes().end());
+        }
+        request.withCredentials = m.withCredentials;
+        request.redirect = m.redirect;
+        if (m.cacheMode != ipc::CacheMode::Normal) request.cacheMode = m.cacheMode;
+        break;
+      }
+    }
     Fetch& fetch = *fetches_.emplace(m.fetch, std::make_unique<Fetch>(*this, m.fetch)).first->second;
     ++running_;
-    fetch.start(m.kind == ipc::FetchKind::Image ? LoadKind::Image : LoadKind::Stylesheet,
-                std::move(*url));
+    fetch.start(std::move(request));
   }
 }
 
@@ -195,6 +230,27 @@ void Client::on(ipc::DataUsed m) {
   }
   if (!it->second->dataUsed(m.bytes)) return misbehave("use of data it does not have");
   if (it->second->isSettled()) fetches_.erase(it);
+}
+
+std::optional<url::Url> Client::ownUrl(const std::string& text) const {
+  auto url = page_ && text.size() <= kMaxUrlLength ? url::Url::parse(text) : std::nullopt;
+  if (!url || url->origin() != page_->origin()) return std::nullopt;
+  return url;
+}
+
+void Client::on(ipc::GetCookies m) {
+  const auto url = ownUrl(m.url);
+  if (!url) return misbehave("a question about the cookies of others");
+  std::string text = session_.cookies.header(*url, {.topSite = page_->site(), .isScript = true});
+  // More than any server takes, and it has to fit into the message.
+  if (text.size() > kMaxCookieText) text.resize(text.rfind("; ", kMaxCookieText));
+  channel_.send(ipc::Cookies{std::move(text)});
+}
+
+void Client::on(ipc::SetCookie m) {
+  const auto url = ownUrl(m.url);
+  if (!url) return misbehave("a cookie for others");
+  session_.cookies.set(*url, m.cookie, {.topSite = page_->site(), .isScript = true});
 }
 
 void Client::misbehave(std::string_view what) {

@@ -30,4 +30,5 @@ endforeach()
 
 if(TWB_ALL_MODULES)
   twb_fuzz(page twb_page)
+  twb_fuzz(page_script twb_page)
 endif()

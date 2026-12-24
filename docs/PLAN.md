@@ -121,7 +121,14 @@ own UI uses the same drawing library with a small widget toolkit.
 ### Media
 FFmpeg does demuxing and decoding; frames reach the GPU process through shared
 memory first and Vulkan Video later. Autoplay with sound is blocked until the
-user interacts. Media Source Extensions come after plain `<video>`.
+user interacts. Media Source Extensions come after plain `<video>`. SDL3 plays
+the sound, through whatever the system has (PipeWire, PulseAudio or ALSA).
+
+Microphone and camera (`getUserMedia`, `MediaRecorder`) use what Linux offers:
+PipeWire for sound, V4L2 or PipeWire for pictures. A process of its own opens the
+devices, only on HTTPS pages, only after the user has allowed it for that site, and
+the tab shows it for as long as they are in use. Calls with others need WebRTC too,
+which is not in the first version.
 
 ## 4. Networking
 
@@ -168,7 +175,15 @@ There is no database. Two small pieces in `src/storage` cover everything:
 - **Record log** for cookies, localStorage, history and the cache index: an
   append-only file of checksummed records, loaded into memory at start and
   compacted when mostly stale. A torn record at the end after a crash is
-  dropped. localStorage uses one log per key, opened on first use.
+  dropped. localStorage uses one log per origin, opened on first use and deleted
+  when it is cleared.
+
+A page gets a copy of its localStorage or sessionStorage when it first asks, and
+then only the changes. Its own changes apply at once in the copy; the browser
+process decides on one order for all of them and tells every page of the origin,
+so that all copies end up the same. A page that is too busy to listen gets a new
+copy later. The quota is per origin only: a site with many
+subdomains can use more.
 
 HTTP cache bodies are separate files. History is capped by age and count, so
 address bar search can run in memory. Each file has one writing process, and a
@@ -228,13 +243,23 @@ src/dom
 src/css       parser, cascade, computed styles
 src/layout    boxes, lines, painting, hit testing
 src/js        parser, VM, GC, builtins
+src/bindings  the DOM and other web interfaces for scripts, generated from WebIDL
 src/gfx       display lists, text
 src/gpu       compositor, Vulkan painter, window
-src/renderer  the renderer process: loading, stylesheets, images, input
+src/renderer  the renderer process: loading, stylesheets, images, scripts, input, forms
 src/decoder   the decoder process
 src/browser   windows, tabs, internal pages, bookmarks, history, settings, profiles
 tests/  fuzz/  third_party/
 ```
+
+**What scripts cannot use yet** (each is simply not there, so that pages can
+tell): `Range` and `Selection`, custom elements and shadow DOM, streams,
+`MessageChannel` and `BroadcastChannel`, `FileReader`, Intersection- and
+ResizeObserver, XML parsing, synchronous `XMLHttpRequest`, import maps, clipboard
+events, and events for leaving a page. `alert()`, `confirm()` and `prompt()` only
+write to the console. `window.open()` opens a tab after the user has clicked, but
+the page gets no handle to it. Only the page as a whole scrolls, not single
+elements.
 
 Dependencies are pinned by version and hash in `third_party/`. Memory safety
 comes from bounds-checked containers in all builds, GC handles, sanitizer runs
@@ -250,6 +275,11 @@ in CI, and a fuzz target required with every parser and IPC interface.
   `staging` parts. At least 95 % of the rest has to pass, and
   `tests/js/test262_expected.txt` lists every test that does not. Builds with
   sanitizers run only a sample.
+- `tests/wpt/run.py` runs the Web Platform Tests for the DOM, forms, storage,
+  history, URLs and some more in the whole browser. `tests/wpt/expected.txt` lists
+  what fails; tests that pass although they are in there fail the build, too, so the
+  list stays true. Pages that wait for something that never comes, mostly for
+  frames, are not run.
 - Reference-image tests on Mesa's software Vulkan driver, needing no GPU.
 - A local server offering HTTP/1.1, 2 and 3 with broken and slow responses.
 - Sandbox tests that try forbidden operations from inside each process type.
@@ -269,6 +299,7 @@ M0 to M4 are done. JavaScript runs in the `twb-js` program, but not in pages yet
 | **M6** | CSP, CORS, Trusted Types, SRI, sandboxed frames, ORB | The matching WPT directories pass, and an XSS test corpus is blocked as each policy demands |
 | **M7** | Flexbox, grid, tables, transforms, animations, `<canvas>` 2D, SVG, GIF, WebP, AVIF | A chosen list of real sites renders acceptably |
 | **M8** | `<video>` and `<audio>` | MP4 and WebM play in sync, with seeking |
+| **M8b** | Microphone and camera through PipeWire and V4L2, with permissions | A page shows the camera and records sound after the user has allowed it, and cannot before |
 | **M9** | Cross-site iframes in their own processes | A cross-site embed has its own PID, with input and drawing working |
 | **M10** | Performance, accessibility, packaging | Budgets for load time, memory and scrolling are set and met |
 

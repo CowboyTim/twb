@@ -3,6 +3,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <span>
 #include <unordered_set>
 #include <vector>
 
@@ -316,6 +317,10 @@ class TypedArray final : public Object {
   const size_t byteOffset, fixedLength;
   const bool isTracking;
 };
+
+// The bytes of an ArrayBuffer, or those that a view of one shows. Returns false
+// for anything else. Valid until a script runs.
+bool bytesOf(Value v, std::span<uint8_t>& out);
 
 // ---- Regular expressions ----
 

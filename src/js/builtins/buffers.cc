@@ -1018,6 +1018,19 @@ void setupTypes(VM& v, Object* parent, Object* parentPrototype, std::index_seque
 
 }  // namespace
 
+bool bytesOf(Value v, std::span<uint8_t>& out) {
+  if (const auto* b = as<ArrayBuffer>(v)) {
+    out = {b->data, b->size};
+  } else if (const auto* t = as<TypedArray>(v)) {
+    out = {t->isOutOfBounds() ? nullptr : t->data(), t->length() * elementSize(t->type)};
+  } else if (const auto* d = as<DataView>(v)) {
+    out = d->isOutOfBounds() ? std::span<uint8_t>() : std::span(d->buffer->data + d->byteOffset, d->length());
+  } else {
+    return false;
+  }
+  return true;
+}
+
 void setupBuffers(VM& v) {
   Realm* const realm = v.realm();
   Object* p = makeIntrinsic(v, Intrinsic::ArrayBufferPrototype);

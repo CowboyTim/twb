@@ -1,6 +1,8 @@
 #include <cmath>
 #include <limits>
 
+#include "dom/forms.h"
+#include "layout/control_text.h"
 #include "layout/layout.h"
 
 namespace twb::layout {
@@ -12,6 +14,11 @@ namespace {
 constexpr float kIndefinite = -1;  // for heights
 // What browsers use for replaced elements without a size of their own.
 constexpr float kDefaultWidth = 300, kDefaultHeight = 150;
+
+// Controls with one line have it in the middle.
+bool centersContents(const dom::Element& e) {
+  return e.isHtml("input") || e.isHtml("button") || (e.isHtml("select") && dom::isDropDown(e));
+}
 
 bool isFlowChild(const Box& b) { return !b.isFloating() && !b.isOutOfFlow(); }
 
@@ -174,7 +181,7 @@ void BlockLayout::sizeReplaced(Box& box, float containerWidth, float containerHe
   const ComputedStyle& s = *box.style;
   const dom::Element& e = *dom::asElement(box.node);
   float naturalWidth = kDefaultWidth, naturalHeight = kDefaultHeight;
-  if (e.isHtml("img")) {
+  if (isImage(e)) {
     const ImageInfo info = images_.imageFor(e);
     naturalWidth = info.width;
     naturalHeight = info.height;
@@ -331,6 +338,11 @@ BlockLayout::Margins BlockLayout::layoutContents(Box& box, float containerHeight
   float height = bottom + box.padding.bottom + box.borderWidth.bottom;
   if (definite) height = *definite;
   box.height = constrainHeight(box, height, containerHeight);
+  if (const dom::Element* e = dom::asElement(box.node); e && !box.anonymous && centersContents(*e)) {
+    const float free = box.height - box.padding.bottom - box.borderWidth.bottom - bottom;
+    // Fields show the middle of a line that is too high, but the start of other things.
+    if (free > 0 || e->isHtml("input")) shiftContents(box, 0, free / 2);
+  }
 
   if (box.isPositioned()) layoutPositioned(box, firstPending);
   return below;

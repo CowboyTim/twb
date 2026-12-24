@@ -18,7 +18,6 @@ constexpr auto kMinLayoutInterval = 50ms;
 constexpr int kMaxImportDepth = 8;
 constexpr size_t kMaxSheets = 1000;
 constexpr size_t kMaxSheetBytes = 32u << 20;
-constexpr float kLineStep = 40;
 
 constexpr std::string_view kTextPage =
     "<!DOCTYPE html><style>body{margin:8px}pre{white-space:pre-wrap;overflow-wrap:break-word;"
@@ -88,8 +87,9 @@ std::string percentDecoded(const std::string& s) {
 
 }  // namespace
 
-Page::Page(PageHost& host, const ipc::Viewport& viewport)
+Page::Page(PageHost& host, const ipc::Viewport& viewport, PageOptions options)
     : host_(host),
+      options_(std::move(options)),
       viewport_(viewport),
       fonts_(host),
       images_(host),
@@ -101,13 +101,31 @@ Page::Page(PageHost& host, const ipc::Viewport& viewport)
   styles_.setViewport(cssViewport());
 }
 
-Page::~Page() = default;
+Page::~Page() {
+  // What scripts hold refers to the document.
+  watchedImages_.clear();
+  scriptFetches_.clear();
+  context_ = nullptr;
+}
 
 // ---- Loading ----
 
 void Page::onResponseStart(const ipc::ResponseStart& m) {
   if (m.fetch != 0) {
     if (images_.onResponseStart(m)) return;
+    if (const auto it = scriptFetches_.find(m.fetch); it != scriptFetches_.end()) {
+      const auto handler = it->second;
+      bindings::ResponseHead head{.url = m.url,
+                                  .status = m.status,
+                                  .statusText = m.statusText,
+                                  .mimeType = m.mimeType,
+                                  .charset = m.charset,
+                                  .isRedirected = m.isRedirected,
+                                  .isOpaque = m.isOpaque};
+      for (const ipc::HttpHeader& h : m.headers) head.headers.push_back({h.name, h.value});
+      handler->onStart(head);
+      return afterTask();
+    }
     if (const auto it = sheetFetches_.find(m.fetch); it != sheetFetches_.end()) {
       LinkedSheet& s = *it->second;
       s.url = m.url;
@@ -133,7 +151,8 @@ void Page::onResponseStart(const ipc::ResponseStart& m) {
   } else {
     kind_ = Kind::Unsupported;
   }
-  parser_ = std::make_unique<html::Parser>(document_);
+  if (options_.javascript && kind_ == Kind::Html && url_ && url_->isHttp()) startScripts();
+  parser_ = std::make_unique<html::Parser>(document_, html::ParserOptions{.scripting = context_ != nullptr});
   if (kind_ == Kind::Html || kind_ == Kind::Text) {
     decoder_ = std::make_unique<html::DocumentDecoder>(m.charset);
   }
@@ -145,30 +164,45 @@ void Page::onResponseStart(const ipc::ResponseStart& m) {
 void Page::onResponseData(const ipc::ResponseData& m) {
   if (m.fetch != 0) {
     if (images_.onResponseData(m.fetch, m.bytes)) return;
+    if (const auto it = scriptFetches_.find(m.fetch); it != scriptFetches_.end()) {
+      const auto handler = it->second;
+      handler->onData(m.bytes);
+      return afterTask();
+    }
     if (const auto it = sheetFetches_.find(m.fetch); it != sheetFetches_.end()) {
       std::string& bytes = it->second->bytes;
       if (bytes.size() + m.bytes.size() <= kMaxSheetBytes) bytes.append(m.bytes.begin(), m.bytes.end());
     }
     return;
   }
-  if (documentDone_) return;
+  if (inputEnded_) return;
   if (kind_ == Kind::Image) imageFile_.insert(imageFile_.end(), m.bytes.begin(), m.bytes.end());
   if (decoder_) parse(decoder_->write(m.bytes));
+  afterTask();
 }
 
 void Page::onResponseEnd(const ipc::ResponseEnd& m) {
   if (m.fetch != 0) {
-    if (images_.onResponseEnd(m)) return changed();
+    if (images_.onResponseEnd(m)) {
+      changed();
+      return afterTask();
+    }
+    if (const auto handler = scriptFetches_.extract(m.fetch)) {
+      handler.mapped()->onEnd(m.error);
+      return afterTask();
+    }
     if (const auto it = sheetFetches_.find(m.fetch); it != sheetFetches_.end()) {
       LinkedSheet& s = *it->second;
       sheetFetches_.erase(it);
       if (!m.error.empty()) s.isCss = false;
       finishSheet(s);
       changed();
+      if (context_) context_->scripts().sheetsLoaded();
+      afterTask();
     }
     return;
   }
-  if (documentDone_) return;
+  if (inputEnded_) return;
   if (kind_ == Kind::None) {  // it ended before it began
     onResponseStart({0, "", 0, "text/html", "UTF-8"});
   }
@@ -182,6 +216,7 @@ void Page::onResponseEnd(const ipc::ResponseEnd& m) {
     imageFile_ = {};
   }
   finishDocument();
+  afterTask();
 }
 
 void Page::parse(std::string_view text) {
@@ -191,33 +226,38 @@ void Page::parse(std::string_view text) {
   } else {
     parser_->write(text);
   }
+  pump();
   changed();
 }
 
 void Page::finishDocument() {
   parser_->finish();
-  documentDone_ = true;
+  inputEnded_ = true;
+  pump();
   changed();
 }
 
 void Page::changed() {
   needsLayout_ = true;
+  ++changes_;
   host_.scheduleFrame();
 }
 
 bool Page::isComplete() const {
-  return isDocumentDone() && sheetFetches_.empty() && !images_.isWaiting() && !fonts_.isWaiting() &&
+  return isDocumentDone() && (!context_ || isLoadFired_) && sheetFetches_.empty() && !images_.isWaiting() && !fonts_.isWaiting() &&
          !needsLayout_ && !needsPaint_ && layout_;
 }
 
 void Page::onImageDecoded(ipc::ImageDecoded m) {
   images_.onDecoded(std::move(m));
   changed();
+  afterTask();
 }
 
 void Page::onDecoderGone() {
   images_.onDecoderGone();
   changed();
+  afterTask();
 }
 
 void Page::onFont(uint32_t request, const UniqueFd& file, const gfx::FontOptions& options) {
@@ -282,10 +322,12 @@ void Page::addImports(const css::Stylesheet& sheet, int depth, std::vector<css::
 
 // Finds the document's stylesheets, loading those that are new.
 void Page::updateSheets() {
+  if (sheetsChanges_ == changes_) return;
+  sheetsChanges_ = changes_;
   std::vector<css::AuthorSheet> sheets;
   bool hasBase = false;
-  for (const dom::Node* n = document_.firstChild(); n; n = n->next(&document_)) {
-    const dom::Element* e = dom::asElement(n);
+  for (dom::Node* n = document_.firstChild(); n; n = n->next(&document_)) {
+    dom::Element* e = dom::asElement(n);
     if (!e) continue;
     const std::string* mediaAttribute = e->attribute("media");
     const std::string media = mediaAttribute ? *mediaAttribute : "";
@@ -307,6 +349,8 @@ void Page::updateSheets() {
       if (!styles_.matchesMedia(media)) continue;
       addImports(*s.sheet, 0, sheets);
       sheets.push_back({s.sheet, media});
+    } else if (context_ && e->isHtml("img")) {
+      watchImage(*e);
     } else if (e->isHtml("link")) {
       const std::string* rel = e->attribute("rel");
       const std::string* href = e->attribute("href");
@@ -317,6 +361,11 @@ void Page::updateSheets() {
       const auto address = url::Url::parse(*href, baseUrl_ ? &*baseUrl_ : nullptr);
       if (address) addSheet(address->href(false), media, 0, sheets);
     }
+  }
+  if (!hasBase && url_) {
+    // It may have gone, or a script may have changed the address.
+    baseUrl_ = url_;
+    images_.setBaseUrl(*url_);
   }
   styles_.setAuthorSheets(std::move(sheets));
 }
@@ -333,6 +382,8 @@ void Page::resize(const ipc::Viewport& viewport) {
   styles_.setViewport(cssViewport());
   nextLayout_ = {};
   changed();
+  if (context_) context_->viewportChanged();
+  afterTask();
 }
 
 // Whether now is the time for a layout. If not, there will be a frame later.
@@ -354,51 +405,81 @@ bool Page::mayLayOut() {
     return false;
   }
   updateSheets();
-  if (layout_) return true;
+  if (isShown_) return true;
   // Show nothing before there is something to see, or without its style.
   if (!document_.body() && !documentDone_) return false;
-  if (sheetFetches_.empty()) return true;
+  if (sheetFetches_.empty()) return isShown_ = true;
   if (!sheetDeadline_) sheetDeadline_ = now + kMaxSheetWait;
-  if (now >= *sheetDeadline_) return true;
+  if (now >= *sheetDeadline_) return isShown_ = true;
   retry(*sheetDeadline_);
   return false;
 }
 
-void Page::layOut() {
+void Page::layOut(bool isForced) {
+  if (overlay_.list && !overlay_.list->isConnected()) overlay_ = {};
+  if (overlay_.control && !overlay_.control->isConnected()) overlay_ = {};
   const auto start = Clock::now();
-  auto next = layout::Layout::create(document_, styles_, cssViewport(), fonts_, images_);
+  auto next = layout::Layout::create(document_, styles_, cssViewport(), fonts_, images_, overlay_, scrollY_);
   const auto end = Clock::now();
   const bool isLoading = !documentDone_ || !sheetFetches_.empty() || images_.isWaiting();
   nextLayout_ = isLoading ? end + std::max<Clock::duration>(kMinLayoutInterval, 3 * (end - start))
                           : Clock::time_point();
   // Text set in the wrong font would only flash up; the right one is on its way.
-  if (fonts_.isWaiting()) return;
-  needsLayout_ = false;
-  needsPaint_ = true;
+  if (fonts_.isWaiting() && !isForced) return;
+  isDraft_ = fonts_.isWaiting();
+  needsLayout_ = isDraft_;
+  if (!isDraft_) needsPaint_ = true;
+  layoutChanges_ = changes_;
   layout_ = std::move(next);
-  scrollTo(scrollX_, scrollY_);
+  if (isDocumentDone()) wasLaidOutWhole_ = true;
+  restoreControlScroll();
+  moveTo(scrollX_, scrollY_);
   if (!hasScrolled_ && scrollGoal_) {
-    scrollTo(scrollGoal_->first, scrollGoal_->second);
+    moveTo(scrollGoal_->first, scrollGoal_->second);
     if (isDocumentDone() && !images_.isWaiting()) scrollGoal_.reset();
   } else if (!hasScrolled_ && url_ && url_->fragment()) {
     scrollToFragment(*url_->fragment());
   }
-  updateHover();
+  if (isForced) {
+    hoverIsOld_ = true;  // now would be the wrong moment to change the style
+  } else {
+    updateHover();
+  }
+}
+
+void Page::ensureLayout() {
+  if (layout_ && layoutChanges_ == changes_) return;
+  updateSheets();
+  layOut(true);
 }
 
 std::optional<gfx::Frame> Page::paint() {
+  if (context_) context_->runFrameCallbacks();
+  if (std::exchange(hoverIsOld_, false)) updateHover();
   // Hovering may lead to a second layout.
-  for (int i = 0; i < 2 && needsLayout_ && kind_ != Kind::None && mayLayOut(); ++i) {
-    layOut();
+  for (int i = 0; i < 2 && (needsLayout_ || !isShown_) && kind_ != Kind::None && mayLayOut(); ++i) {
+    if (needsLayout_) layOut(false);
     if (fonts_.isWaiting()) break;
   }
+  if (wasLaidOutWhole_ && !std::exchange(isFocusChecked_, true) && !focused()) {
+    for (dom::Node* n = document_.firstChild(); n; n = n->next(&document_)) {
+      dom::Element* e = dom::asElement(n);
+      if (!e || !e->hasAttribute("autofocus") || !isFocusable(*e)) continue;
+      focus(e, false);
+      if (needsLayout_ && !fonts_.isWaiting()) layOut(false);
+      break;
+    }
+  }
+  sweep();
   std::string title = document_.title();
   if (title != title_) host_.setTitle(title_ = std::move(title));
-  if (!layout_ || !needsPaint_) return std::nullopt;
+  afterTask();
+  if (!layout_ || !isShown_ || isDraft_ || !needsPaint_) return std::nullopt;
+  updateTextInput();
   needsPaint_ = false;
   images_.setPainting(true);
   gfx::Frame frame = gfx::recordFrame(glyphs_, [&](gfx::Canvas& canvas) {
-    layout_->paint(canvas, scrollX_, scrollY_, images_);
+    layout_->paint(canvas, scrollX_, scrollY_, images_, {focused(), showsRing_});
   });
   images_.setPainting(false);
   images_.addNewImages(frame);
@@ -407,7 +488,7 @@ std::optional<gfx::Frame> Page::paint() {
 
 // ---- Scrolling ----
 
-void Page::scrollTo(float x, float y) {
+void Page::moveTo(float x, float y) {
   if (!layout_) return;
   const css::Viewport v = cssViewport();
   // Whole device pixels, so that text looks the same everywhere.
@@ -419,6 +500,12 @@ void Page::scrollTo(float x, float y) {
   scrollY_ = y;
   needsPaint_ = true;
   host_.scheduleFrame();
+  if (context_ && !std::exchange(scrollEventIsDue_, true)) {
+    context_->post([this] {
+      scrollEventIsDue_ = false;
+      send("scroll", document_, true);
+    });
+  }
 }
 
 bool Page::scrollToFragment(const std::string& fragment) {
@@ -433,141 +520,39 @@ bool Page::scrollToFragment(const std::string& fragment) {
   }
   if (target) {
     const auto bounds = layout_->boundsOf(*target);
-    if (bounds) scrollTo(scrollX_, bounds->y);
+    if (bounds) moveTo(scrollX_, bounds->y);
     return bounds.has_value();
   }
   if (!decoded.empty() && lower(decoded) != "top") return false;
-  scrollTo(scrollX_, 0);
+  moveTo(scrollX_, 0);
   return true;
-}
-
-void Page::onWheel(const ipc::WheelEvent& m) {
-  hasScrolled_ = true;
-  scrollBy(m.dx, m.dy);
-  updateHover();
 }
 
 void Page::scrollLater(float x, float y) {
   if (x > 0 || y > 0) scrollGoal_ = {x, y};
 }
 
-void Page::returnTo(const std::string& url, float x, float y) {
-  if (const auto parsed = url::Url::parse(url)) url_ = parsed;
+void Page::returnTo(const std::string& url, float x, float y, const std::string& state) {
+  const auto parsed = url::Url::parse(url);
+  if (parsed && url_ && context_) {
+    const url::Url before = *std::exchange(url_, parsed);
+    context_->setUrl(*parsed);
+    changed();
+    context_->popState(state, before);
+  } else if (parsed) {
+    url_ = parsed;
+  }
   hasScrolled_ = true;
-  scrollTo(x, y);
+  if (context_) ensureLayout();  // a script may just have made the page that is to be scrolled
+  moveTo(x, y);
   updateHover();
+  afterTask();
 }
 
 void Page::surfaceLost() {
   glyphs_ = {};
   images_.surfaceLost();
   needsPaint_ = true;
-}
-
-void Page::onKey(const ipc::KeyPressed& m) {
-  if (m.ctrl || m.alt) return;
-  hasScrolled_ = true;
-  // Leaves a little of what was visible, to find one's place again.
-  const float page = std::max(kLineStep, cssViewport().height - 2 * kLineStep);
-  switch (m.key) {
-    case ipc::Key::Up: return scrollBy(0, -kLineStep);
-    case ipc::Key::Down: return scrollBy(0, kLineStep);
-    case ipc::Key::Left: return scrollBy(-kLineStep, 0);
-    case ipc::Key::Right: return scrollBy(kLineStep, 0);
-    case ipc::Key::PageUp: return scrollBy(0, -page);
-    case ipc::Key::PageDown: return scrollBy(0, page);
-    case ipc::Key::Space: return scrollBy(0, m.shift ? -page : page);
-    case ipc::Key::Home: return scrollTo(scrollX_, 0);
-    case ipc::Key::End: return layout_ ? scrollTo(scrollX_, layout_->height()) : void();
-    default: return;
-  }
-}
-
-// ---- Pointer ----
-
-const dom::Element* Page::linkAround(const dom::Node* node) {
-  for (; node; node = node->parent()) {
-    const dom::Element* e = dom::asElement(node);
-    if (e && (e->isHtml("a") || e->isHtml("area")) && e->hasAttribute("href")) return e;
-  }
-  return nullptr;
-}
-
-void Page::setInteraction(const css::Interaction& next) {
-  if (next.hover == interaction_.hover && next.active == interaction_.active) return;
-  interaction_ = next;
-  styles_.setInteraction(next);
-  if (styles_.dependsOnHover()) changed();
-}
-
-void Page::updateHover() {
-  css::Interaction next = interaction_;
-  next.hover = nullptr;
-  ipc::Cursor cursor = ipc::Cursor::Default;
-  if (layout_ && pointer_) {
-    const float s = cssViewport().scale;
-    const auto hit = layout_->nodeAt(pointer_->first / s + scrollX_, pointer_->second / s + scrollY_,
-                                     scrollX_, scrollY_);
-    const dom::Element* e = dom::asElement(hit.node);
-    next.hover = e || !hit.node ? e : hit.node->parentElement();
-    switch (hit.cursor) {
-      case css::Cursor::Auto:
-        cursor = linkAround(hit.node)     ? ipc::Cursor::Pointer
-                 : dom::asText(hit.node) ? ipc::Cursor::Text
-                                          : ipc::Cursor::Default;
-        break;
-      case css::Cursor::Pointer: cursor = ipc::Cursor::Pointer; break;
-      case css::Cursor::Text: cursor = ipc::Cursor::Text; break;
-      default: break;
-    }
-  }
-  if (cursor != cursor_) host_.setCursor(cursor_ = cursor);
-  setInteraction(next);
-}
-
-void Page::onPointer(const ipc::PointerEvent& m) {
-  if (m.action == ipc::PointerAction::Leave) {
-    pointer_.reset();
-  } else {
-    pointer_ = {m.x, m.y};
-  }
-  updateHover();
-  const bool isMiddle = m.button == ipc::PointerButton::Middle;
-  if (m.button != ipc::PointerButton::Left && !isMiddle) return;
-  css::Interaction next = interaction_;
-  if (m.action == ipc::PointerAction::Press) {
-    pressedLink_ = linkAround(interaction_.hover);
-    next.active = interaction_.hover;
-    setInteraction(next);
-  } else if (m.action == ipc::PointerAction::Release) {
-    const dom::Element* link = std::exchange(pressedLink_, nullptr);
-    next.active = nullptr;
-    setInteraction(next);
-    if (link && link == linkAround(interaction_.hover)) follow(*link, isMiddle || m.ctrl);
-  }
-}
-
-void Page::follow(const dom::Element& link, bool inNewTab) {
-  const auto target = url::Url::parse(*link.attribute("href"), baseUrl_ ? &*baseUrl_ : nullptr);
-  if (!target) return;
-  const std::string* name = link.attribute("target");
-  const bool wantsTab = name && !name->empty() && lower(*name) != "_self" && lower(*name) != "_parent" &&
-                        lower(*name) != "_top";
-  if (!inNewTab && !wantsTab && url_ && target->fragment() && target->href(false) == url_->href(false)) {
-    hasScrolled_ = true;
-    if (target->href() != url_->href()) {
-      url_ = target;
-      host_.wentToPart(url_->href());
-    }
-    scrollToFragment(*target->fragment());
-    return;
-  }
-  // Only the browser's own pages link to each other.
-  const bool isInternal = target->scheme() == "twb" && url_ && url_->scheme() == "twb";
-  if (!target->isHttp() && !isInternal) return;
-  host_.followLink(target->href(), inNewTab    ? ipc::LinkTarget::BackgroundTab
-                                   : wantsTab ? ipc::LinkTarget::NewTab
-                                              : ipc::LinkTarget::Current);
 }
 
 }  // namespace twb::renderer

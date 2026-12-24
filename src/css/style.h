@@ -33,6 +33,7 @@ enum class Position : uint8_t { Static, Relative, Absolute, Fixed, Sticky };
 enum class Float : uint8_t { None, Left, Right };
 enum class Clear : uint8_t { None, Left, Right, Both };
 enum class BoxSizing : uint8_t { ContentBox, BorderBox };
+enum class Appearance : uint8_t { Auto, None };
 enum class Overflow : uint8_t { Visible, Hidden, Clip, Scroll, Auto };
 enum class Visibility : uint8_t { Visible, Hidden, Collapse };
 enum class BorderStyle : uint8_t {
@@ -107,6 +108,7 @@ struct ComputedStyle {
   Float floating = Float::None;
   Clear clear = Clear::None;
   BoxSizing boxSizing = BoxSizing::ContentBox;
+  Appearance appearance = Appearance::Auto;  // None: form controls draw no marks
   Overflow overflowX = Overflow::Visible;
   Overflow overflowY = Overflow::Visible;
   Length width = Length::automatic(), height = Length::automatic();

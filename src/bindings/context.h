@@ -1,0 +1,386 @@
+#pragma once
+
+#include <chrono>
+#include <deque>
+#include <functional>
+#include <map>
+#include <memory>
+#include <optional>
+#include <span>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+#include "bindings/wrapper.h"
+#include "css/style_engine.h"
+#include "dom/dom.h"
+#include "gfx/geometry.h"
+#include "url/url.h"
+
+namespace twb::bindings {
+
+class Scripts;
+
+struct HttpHeader {
+  std::string name, value;
+};
+
+// A request, as scripts make it.
+struct FetchRequest {
+  enum class Kind : uint8_t { Script, Module, Fetch } kind = Kind::Fetch;
+  std::string method = "GET";
+  std::string url;
+  std::vector<HttpHeader> headers;
+  std::string body;
+  bool hasBody = false;
+  bool withCredentials = true;
+  enum class Redirect : uint8_t { Follow, Error, Manual } redirect = Redirect::Follow;
+  enum class Cache : uint8_t { Default, NoStore, Reload, NoCache, ForceCache } cache = Cache::Default;
+};
+struct ResponseHead {
+  std::string url;
+  int status = 0;
+  std::string statusText, mimeType, charset;
+  std::vector<HttpHeader> headers;
+  bool isRedirected = false;
+  // Of another origin, which must not learn anything about it.
+  bool isOpaque = false;
+};
+struct FetchHandler {
+  std::function<void(const ResponseHead&)> onStart;
+  std::function<void(std::span<const uint8_t>)> onData;
+  std::function<void(const std::string& error)> onEnd;  // empty if complete
+};
+
+// Where an element is, in CSS pixels from the top left of the viewport.
+struct Metrics {
+  bool hasBox = false;
+  gfx::Rect border;
+  float clientLeft = 0, clientTop = 0, clientWidth = 0, clientHeight = 0;
+  float scrollWidth = 0, scrollHeight = 0;
+};
+struct ImageState {
+  bool isComplete = true, hasFailed = false;
+  uint32_t width = 0, height = 0;
+};
+
+// One storage area, as this page sees it. Strings are any UTF-16.
+class StorageArea {
+ public:
+  virtual ~StorageArea() = default;
+  virtual const std::map<std::u16string, std::u16string>& items() = 0;
+  // Returns false if there is no space left.
+  virtual bool set(const std::u16string& key, const std::u16string& value) = 0;
+  virtual void remove(const std::u16string& key) = 0;
+  virtual void clear() = 0;
+};
+
+// What the page around the scripts has to provide.
+class Client {
+ public:
+  virtual ~Client() = default;
+
+  // The handler is called later, until it has got onEnd or the fetch is cancelled.
+  virtual uint32_t fetch(FetchRequest request, FetchHandler handler) = 0;
+  virtual void cancelFetch(uint32_t id) = 0;
+  virtual void runAfter(std::chrono::milliseconds delay, std::function<void()> task) = 0;
+  virtual void console(const std::string& level, const std::string& text) = 0;
+
+  // The tree or something about it is different.
+  virtual void documentChanged() = 0;
+  virtual void scheduleFrame() = 0;
+  virtual bool hasPendingSheets() = 0;
+  // Parsing goes on after a script.
+  virtual void resumeParser() = 0;
+  // Around a script that the parser has come to. What it writes comes right
+  // after it.
+  virtual void parserScriptStarts() = 0;
+  virtual void parserScriptEnds() = 0;
+  virtual void writeDocument(const std::string& html) = 0;
+  virtual void openDocument() = 0;
+  virtual void closeDocument() = 0;
+
+  // These bring the layout up to date first.
+  virtual Metrics metrics(const dom::Element& e) = 0;
+  virtual std::optional<css::ComputedStyle> style(const dom::Element& e, std::optional<css::PseudoElement> pseudo) = 0;
+  virtual dom::Element* elementAt(float x, float y) = 0;
+  virtual void scrollTo(float x, float y) = 0;
+  virtual void scrollIntoView(const dom::Element& e) = 0;
+  virtual std::pair<float, float> scrollPosition() = 0;
+
+  virtual css::Viewport viewport() = 0;
+  virtual bool matchesMedia(const std::string& query) = 0;
+  virtual ImageState imageState(const dom::Element& img) = 0;
+  // An <img>, perhaps not in the document, has another source now.
+  virtual void imageChanged(dom::Element& img) = 0;
+
+  virtual void setFocus(dom::Element* e) = 0;  // null: none
+  virtual dom::Element* focused() = 0;
+  // Shows the user what is wrong with a control.
+  virtual void reportInvalid(dom::Element& control) = 0;
+  // Around the dispatch of a click. The first returns the element whose
+  // activation it is, perhaps after changing it already.
+  virtual dom::Element* beforeClick(dom::Node& target) = 0;
+  virtual void afterClick(dom::Element& activated, bool isCancelled, bool isTrusted, float x, float y) = 0;
+  virtual void submit(dom::Element& form, dom::Element* submitter) = 0;  // without asking anyone
+
+  virtual void navigate(const std::string& url, bool replace) = 0;
+  virtual void reload() = 0;
+  virtual void go(int offset) = 0;
+  virtual uint32_t historyLength() = 0;
+  virtual void openWindow(const std::string& url) = 0;
+  // The page changes its own address, without loading anything.
+  virtual void setUrl(const std::string& url, bool replace) = 0;
+
+  virtual std::string cookies() = 0;
+  virtual void setCookie(const std::string& cookie) = 0;
+  // Null if the page may not have any.
+  virtual StorageArea* storage(bool isSession) = 0;
+};
+
+// Whole milliseconds since 1970.
+double wallTime();
+
+// The scripts of one page and the objects they see.
+class Context final : public js::Host, private dom::Observer {
+ public:
+  Context(Client& client, dom::Document& document, const url::Url& url);
+  ~Context() override;
+  static Context& of(js::VM& vm) { return static_cast<Context&>(vm.host()); }
+
+  js::VM& vm() { return vm_; }
+  Client& client() { return client_; }
+  dom::Document& document() { return document_; }
+  Scripts& scripts() { return *scripts_; }
+  EventTarget& window() { return *window_; }
+  js::Object* global() { return realm_->global; }
+  js::Realm* realm() { return realm_; }
+
+  const url::Url& url() const { return url_; }
+  std::string origin() const { return url_.origin(); }
+  url::Url baseUrl() const;
+  // Relative to the document; nullopt if invalid.
+  std::optional<url::Url> resolve(std::string_view url) const;
+
+  // ---- Objects ----
+
+  template <typename T, typename... Args>
+  T* make(Id id, Args&&... args) {
+    return vm_.heap().make<T>(vm_.rootShape(prototype(id)), id, std::forward<Args>(args)...);
+  }
+  js::Object* prototype(Id id) { return prototypes_[static_cast<size_t>(id)]; }
+  NodeWrapper* wrap(dom::Node& node);
+  // The part of the wrapper with this name, made the first time.
+  template <typename F>
+  auto part(dom::Node& node, const char* name, F makePart) -> decltype(makePart()) {
+    NodeWrapper* w = wrap(node);
+    for (const auto& [n, o] : w->parts) {
+      if (n == std::string_view(name)) return static_cast<decltype(makePart())>(o);
+    }
+    auto* o = makePart();
+    w->parts.emplace_back(name, o);
+    return o;
+  }
+  // The same for things that exist once, such as `navigator`.
+  template <typename F>
+  auto single(const char* name, F makeObject) -> decltype(makeObject()) {
+    const auto it = singles_.find(name);
+    if (it != singles_.end()) return static_cast<decltype(makeObject())>(it->second);
+    auto* o = makeObject();
+    singles_[name] = o;
+    return o;
+  }
+  js::Object* findSingle(const char* name) const {
+    const auto it = singles_.find(name);
+    return it == singles_.end() ? nullptr : it->second;
+  }
+
+  js::Thrown throwDom(const char* name, const std::string& message);
+  js::Object* domException(const char* name, const std::string& message);
+
+  // Documents that scripts have made; they last while anything refers to them.
+  dom::Document& createDocument();
+
+  // ---- Running ----
+
+  // Calls the function and reports what it throws. Then come the jobs, if
+  // nothing else is running.
+  js::Value callback(js::Value function, js::Value thisValue, std::span<const js::Value> args);
+  js::Value callback(js::Value function, js::Value thisValue, std::initializer_list<js::Value> args) {
+    return callback(function, thisValue, std::span(args.begin(), args.size()));
+  }
+  // Around everything that runs scripts, so that jobs run after the outermost.
+  class Entry {
+   public:
+    explicit Entry(Context& c) : c_(c) { ++c_.depth_; }
+    ~Entry() {
+      if (--c_.depth_ == 0) c_.checkpoint();
+    }
+
+   private:
+    Context& c_;
+  };
+  bool isRunning() const { return depth_ > 0; }
+  void reportException();  // the one that the VM has, if any
+  void report(js::Value error, bool isRejection = false);
+  // Runs it soon, as a task of its own.
+  void post(std::function<void()> task);
+  // Unless this is gone by then.
+  void postAfter(std::chrono::milliseconds delay, std::function<void()> task);
+
+  // As those of the client. What the handler holds is gone with this at the latest.
+  uint32_t fetch(FetchRequest request, FetchHandler handler);
+  void cancelFetch(uint32_t id);
+
+  // Called after every function of the platform that a script has used.
+  void afterOperation() {
+    if (needsWork_) work();
+  }
+
+  // ---- Events ----
+
+  // Returns false if something called preventDefault().
+  bool dispatch(Event& event, EventTarget& target);
+  bool dispatch(Event& event, dom::Node& target);
+  // Makes and sends an event without further data.
+  bool fire(EventTarget& target, const char* type, bool bubbles = false, bool cancelable = false);
+  bool fire(dom::Node& target, const char* type, bool bubbles = false, bool cancelable = false);
+  Event* event(Id id, const char* type, bool bubbles, bool cancelable,
+               std::initializer_list<std::pair<const char*, js::Value>> fields = {});
+  js::Value currentEvent;
+
+  // ---- For timers ----
+  struct Timer {
+    js::Value callback;
+    std::vector<js::Value> args;
+    std::chrono::milliseconds delay{0};
+    int nesting = 0;
+    bool isRepeated = false;
+  };
+  int32_t setTimer(Timer timer);
+  void clearTimer(int32_t id) { timers_.erase(id); }
+  uint32_t requestFrame(js::Value callback);
+  void cancelFrame(uint32_t id);
+  bool wantsFrame() const;
+  void runFrameCallbacks();
+
+  double now() const;  // milliseconds since the page began
+
+  // ---- For the page ----
+
+  void setUrl(const url::Url& url) {
+    url_ = url;
+    document_.url = url.href();
+  }
+  // Runs what a javascript: URL has. Only for those from the page itself.
+  void runUrl(const std::string& url);
+  // Another tab has changed the storage. A missing key: all of it is gone.
+  void storageChanged(const std::optional<std::u16string>& key, const std::optional<std::u16string>& oldValue,
+                      const std::optional<std::u16string>& newValue, const std::string& url);
+  // The user has moved through the history to a state of this document.
+  void popState(const std::string& state, const url::Url& oldUrl);
+  void viewportChanged();
+  // Frees nodes that nobody can reach. Only when nothing else refers to nodes.
+  void sweep(std::span<dom::Node* const> kept, const std::function<void(dom::Node&)>& onFree);
+
+  // ---- For the other parts ----
+
+  struct Observers;  // see mutation.cc
+  Observers& observers() { return *observers_; }
+  void domChanged() { client_.documentChanged(); }
+  struct Mark {
+    std::string name;
+    double start = 0, duration = 0;
+    bool isMeasure = false;
+  };
+  std::vector<Mark> marks;
+  std::string historyState;  // what clone.cc has made of it; empty for null
+  void setState(std::string state) {
+    historyState = std::move(state);
+    singles_.erase("historyState");
+  }
+  std::string windowName, readyState = "loading", referrer;
+  double timeOrigin = 0;
+  std::unordered_map<std::string, js::Value> objectUrls;
+  // For the console.
+  std::map<std::string, uint32_t> counts;
+  std::map<std::string, double> stopwatches;
+  size_t groupDepth = 0;
+
+  // JSON.parse and JSON.stringify, whatever scripts have done to them.
+  js::Value parseJson(const std::string& text);
+  std::string toJson(js::Value v);
+  // The time of a Date; nothing for other values.
+  std::optional<double> timeOf(js::Value v);
+  js::Value dateFrom(double time);
+
+  void trace(js::Tracer& t);
+
+ private:
+  friend class NodeWrapper;
+  class Roots;
+
+  // js::Host
+  void onRejection(js::PromiseObject* p, bool isHandled) override;
+  void loadModule(js::VM& vm, js::Module* referrer, js::String* specifier, const std::string& type,
+                  uint32_t token) override;
+  void fillImportMeta(js::VM& vm, js::Module* m, js::Object* meta) override;
+
+  // dom::Observer
+  void childrenChanged(const Children& change) override;
+  void attributeChanged(dom::Element& element, const dom::Attribute& attribute, const std::string* oldValue) override;
+  void characterDataChanged(dom::Node& node, const std::string& oldValue) override;
+
+  void install();
+  void checkpoint();
+  void work();
+  void invoke(Event& event, EventTarget& target, bool isCapturing);
+  js::Value compileHandler(EventTarget& target, Listener& l);
+  void timerFired(int32_t id);
+  void traceTree(js::Tracer& t, dom::Node& root);
+
+  Client& client_;
+  dom::Document& document_;
+  url::Url url_;
+  js::VM vm_;
+  std::vector<js::Object*> prototypes_;
+  std::unordered_map<std::string_view, js::Object*> singles_;
+  js::Realm* realm_ = nullptr;
+  EventTarget* window_ = nullptr;
+  std::unique_ptr<js::Handle<Roots>> roots_;
+  std::unique_ptr<Observers> observers_;
+  std::unique_ptr<Scripts> scripts_;
+  std::vector<std::unique_ptr<dom::Document>> documents_;
+  // The trees whose wrappers the current collection has seen already.
+  std::unordered_set<const dom::Node*> tracedRoots_;
+  size_t tracedBy_ = SIZE_MAX;
+
+  int depth_ = 0;
+  bool needsWork_ = false;
+  std::vector<js::PromiseObject*> rejections_;   // that nobody has handled yet
+  std::vector<js::PromiseObject*> reported_;
+  bool isReportingScheduled_ = false;
+
+  std::map<int32_t, Timer> timers_;
+  int32_t lastTimer_ = 0;
+  int timerNesting_ = 0;
+  std::map<uint32_t, js::Value> frames_;
+  uint32_t lastFrame_ = 0;
+  std::chrono::steady_clock::time_point start_ = std::chrono::steady_clock::now();
+  std::chrono::steady_clock::time_point lastFrameTime_{};
+  bool isFrameTimerRunning_ = false;
+  // What the client still has to do. It only knows the numbers, since what the
+  // functions hold cannot outlive the heap.
+  std::unordered_map<uint64_t, std::function<void()>> tasks_;
+  uint64_t lastTask_ = 0;
+  struct Fetch {
+    FetchHandler handler;
+    uint32_t id = 0;  // that of the client
+  };
+  std::unordered_map<uint32_t, std::shared_ptr<Fetch>> fetches_;
+  uint32_t lastFetch_ = 0;
+  std::shared_ptr<int> alive_ = std::make_shared<int>(0);
+};
+
+}  // namespace twb::bindings

@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "base/unique_fd.h"
+#include "ipc/shared_blob.h"
 
 // The network process loads everything. The browser asks it for pages; it alone
 // decides which renderer gets a page, once it knows where redirects have led.
@@ -17,6 +18,14 @@ namespace twb::ipc {
 using ClientId = uint32_t;      // a renderer, as numbered by the browser
 using NavigationId = uint32_t;  // numbered by the browser
 using FetchId = uint32_t;       // numbered upwards by the renderer; 0 is the page itself
+
+struct HttpHeader {
+  std::string name, value;
+  template <typename V> void visit(V& v) { v(name, value); }
+};
+
+// What a request sends. A longer one would only fill the memory.
+inline constexpr size_t kMaxRequestBody = 64u << 20;
 
 // ---- Browser to network ----
 
@@ -31,7 +40,8 @@ enum class CacheMode : uint8_t {
   Validate,     // ask the server whether the page is still right
   Bypass,       // load everything again, also what belongs to the page
   PreferCache,  // take what is there, however old; for going back
-  kLast = PreferCache
+  NoStore,      // leave the cache alone
+  kLast = NoStore
 };
 
 // Leads to one NavigationReady or NavigationFailed, unless it is cancelled.
@@ -40,7 +50,9 @@ struct Navigate {
   std::string url;
   std::string initiator;  // the page whose link this is; empty if the user chose the URL
   CacheMode cacheMode = CacheMode::Normal;
-  template <typename V> void visit(V& v) { v(navigation, url, initiator, cacheMode); }
+  std::vector<SharedBlob> post = {};  // one if this is a POST with that body, else none
+  std::string contentType = {};       // of the body
+  template <typename V> void visit(V& v) { v(navigation, url, initiator, cacheMode, post, contentType); }
 };
 
 // Sends the response, held back until now, to this client. The client's
@@ -109,13 +121,24 @@ using NetworkToBrowser =
 
 // ---- Renderer to network ----
 
-enum class FetchKind : uint8_t { Image, Stylesheet, kLast = Stylesheet };
+// Module and Fetch only get what is of the page's own origin.
+enum class FetchKind : uint8_t { Image, Stylesheet, Script, Module, Fetch, kLast = Fetch };
+enum class RedirectMode : uint8_t { Follow, Error, Manual, kLast = Manual };
 
 struct StartFetch {
   FetchId fetch = 0;
   FetchKind kind = FetchKind::Image;
   std::string url;
-  template <typename V> void visit(V& v) { v(fetch, kind, url); }
+  // The rest is for FetchKind::Fetch only.
+  std::string method = "GET";
+  std::vector<HttpHeader> headers = {};
+  std::vector<SharedBlob> body = {};  // at most one
+  bool withCredentials = true;
+  RedirectMode redirect = RedirectMode::Follow;
+  CacheMode cacheMode = CacheMode::Normal;
+  template <typename V> void visit(V& v) {
+    v(fetch, kind, url, method, headers, body, withCredentials, redirect, cacheMode);
+  }
 };
 
 // Nothing more is sent for this fetch, not even ResponseEnd. Messages already on
@@ -135,7 +158,18 @@ struct DataUsed {
   template <typename V> void visit(V& v) { v(fetch, bytes); }
 };
 
-using RendererToNetwork = std::variant<StartFetch, CancelFetch, DataUsed>;
+// For document.cookie. The URL is that of the page, which may have changed its
+// path. Leads to one Cookies.
+struct GetCookies {
+  std::string url;
+  template <typename V> void visit(V& v) { v(url); }
+};
+struct SetCookie {
+  std::string url, cookie;
+  template <typename V> void visit(V& v) { v(url, cookie); }
+};
+
+using RendererToNetwork = std::variant<StartFetch, CancelFetch, DataUsed, GetCookies, SetCookie>;
 
 // ---- Network to renderer ----
 
@@ -147,7 +181,14 @@ struct ResponseStart {
   int32_t status = 0;
   std::string mimeType;
   std::string charset;  // from Content-Type; may be empty
-  template <typename V> void visit(V& v) { v(fetch, url, status, mimeType, charset); }
+  std::string statusText = {};
+  // Only for what scripts asked for, and never with cookies.
+  std::vector<HttpHeader> headers = {};
+  bool isRedirected = false;
+  bool isOpaque = false;  // another origin had a part in it, so scripts learn nothing about it
+  template <typename V> void visit(V& v) {
+    v(fetch, url, status, mimeType, charset, statusText, headers, isRedirected, isOpaque);
+  }
 };
 
 struct ResponseData {
@@ -162,6 +203,11 @@ struct ResponseEnd {
   template <typename V> void visit(V& v) { v(fetch, error); }
 };
 
-using NetworkToRenderer = std::variant<ResponseStart, ResponseData, ResponseEnd>;
+struct Cookies {
+  std::string text;
+  template <typename V> void visit(V& v) { v(text); }
+};
+
+using NetworkToRenderer = std::variant<ResponseStart, ResponseData, ResponseEnd, Cookies>;
 
 }  // namespace twb::ipc

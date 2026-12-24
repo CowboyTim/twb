@@ -61,11 +61,20 @@ void Service::on(ipc::Navigate m) {
     m.url.resize(std::min(m.url.size(), kMaxUrlLength));
     return browser_.send(ipc::NavigationFailed{m.navigation, std::move(m.url), "invalid URL", ""});
   }
-  navigations_.insert_or_assign(m.navigation,
-                                std::make_unique<Navigation>(
-                                    *this, m.navigation,
-                                    LoadRequest{LoadKind::Navigation, std::move(*url),
-                                                url::Url::parse(m.initiator), m.cacheMode}));
+  LoadRequest request{.kind = LoadKind::Navigation,
+                      .url = std::move(*url),
+                      .page = url::Url::parse(m.initiator),
+                      .cacheMode = m.cacheMode};
+  if (!m.post.empty()) {
+    const auto body = m.post[0].map(ipc::kMaxRequestBody);
+    if (!body) {
+      return browser_.send(ipc::NavigationFailed{m.navigation, std::move(m.url), "the form is too large", ""});
+    }
+    request.method = "POST";
+    request.body.assign(body->bytes().begin(), body->bytes().end());
+    if (!m.contentType.empty()) request.headers.push_back({"Content-Type", std::move(m.contentType)});
+  }
+  navigations_.insert_or_assign(m.navigation, std::make_unique<Navigation>(*this, m.navigation, std::move(request)));
 }
 
 void Service::on(ipc::Deliver m) {

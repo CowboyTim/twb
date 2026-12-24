@@ -29,8 +29,6 @@ add_test(NAME painter COMMAND painter_test)
 set_tests_properties(painter PROPERTIES
   ENVIRONMENT "TWB_VULKAN_VALIDATION=1;ASAN_OPTIONS=detect_leaks=0")
 
-find_package(Python3 REQUIRED COMPONENTS Interpreter)
-
 if(TWB_ALL_MODULES)
   twb_test(browser_model_test twb_browser browser/browser_model_test.cc)
   add_test(NAME browser_model COMMAND browser_model_test)
@@ -44,6 +42,21 @@ if(TWB_ALL_MODULES)
       "${CMAKE_CURRENT_SOURCE_DIR}/browser/browser_test.py" $<TARGET_FILE:twb> ${case})
     set_tests_properties(browser.${case} PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77)
   endforeach()
+
+  # A part of the Web Platform Tests; a sample where everything is slower.
+  if(EXISTS "${CMAKE_SOURCE_DIR}/.deps/wpt/dom")
+    set(options --limit=10)
+    if(TWB_SANITIZE OR TWB_FUZZ)
+      set(options --limit=30 --step=10)
+    endif()
+    foreach(part RANGE 7)
+      add_test(NAME wpt.${part} COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/wpt/run.py"
+        --shard=${part}/8 ${options} $<TARGET_FILE:twb>)
+      set_tests_properties(wpt.${part} PROPERTIES TIMEOUT 300)
+    endforeach()
+  else()
+    message(WARNING "The Web Platform Tests are not run: .deps/wpt is missing. See README.md.")
+  endif()
 
   add_subdirectory(layout)
   add_subdirectory(renderer)
@@ -66,7 +79,7 @@ else()
   message(WARNING "Transport tests are disabled: ${TWB_TEST_PYTHON} is missing. See README.md.")
 endif()
 
-twb_test(dom_test twb_dom dom/dom_test.cc)
+twb_test(dom_test twb_dom dom/dom_test.cc dom/forms_test.cc)
 add_test(NAME dom COMMAND dom_test)
 
 foreach(module ${TWB_MODULES})

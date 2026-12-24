@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <variant>
 #include <vector>
@@ -57,7 +58,8 @@ struct KeyPressed {
   Key key = Key::Character;
   uint32_t character = 0;  // for Key::Character: what the key gives without modifiers, in lower case
   bool ctrl = false, shift = false, alt = false;
-  template <typename V> void visit(V& v) { v(key, character, ctrl, shift, alt); }
+  bool isUp = false, isRepeat = false;  // released, or still held down
+  template <typename V> void visit(V& v) { v(key, character, ctrl, shift, alt, isUp, isRepeat); }
 };
 
 struct TextInput {
@@ -165,6 +167,83 @@ struct FrameDone {
 
 using GpuToRenderer = std::variant<FrameDone>;
 
+// ---- Storage ----
+
+// The browser process keeps localStorage and sessionStorage. A page gets a copy
+// when it first asks, and is told of all changes after that. Each change that a
+// page makes comes back to it too, in the order that holds for everyone.
+
+// Text as raw UTF-16, which need not be valid, or any other bytes.
+struct Bytes {
+  std::string small;
+  std::vector<SharedBlob> large = {};  // one, instead of `small`, if it is too long for a message
+  template <typename V> void visit(V& v) { v(small, large); }
+
+  static constexpr size_t kMaxSmall = 8 * 1024;
+  static Bytes of(std::string bytes) {
+    if (bytes.size() <= kMaxSmall) return {std::move(bytes), {}};
+    Bytes b;
+    b.large.push_back(SharedBlob::create({reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size()}));
+    return b;
+  }
+  // Nothing if it is longer than that, or invalid.
+  std::optional<std::string> take(size_t maxSize) const {
+    if (large.empty()) return small.size() <= maxSize ? std::optional(small) : std::nullopt;
+    const auto map = large.size() == 1 ? large[0].map(maxSize) : std::nullopt;
+    if (!map) return std::nullopt;
+    return std::string(reinterpret_cast<const char*>(map->bytes().data()), map->bytes().size());
+  }
+};
+
+// Bytes of keys and values together, for each origin.
+inline constexpr size_t kMaxStorage = 10u << 20;
+
+// Of what a page says about an entry of the history.
+inline constexpr size_t kMaxHistoryState = 1u << 20;
+
+// Leads to one StorageContents.
+struct GetStorage {
+  bool isSession = false;
+  template <typename V> void visit(V& v) { v(isSession); }
+};
+struct StorageItem {
+  std::string key, value;
+  template <typename V> void visit(V& v) { v(key, value); }
+};
+struct StorageContents {
+  SharedBlob items;  // an encoded std::vector<StorageItem>
+  uint64_t version = 0;  // of the last change that is in there
+  template <typename V> void visit(V& v) { v(items, version); }
+};
+
+// Without a value: the key is removed. Without a key either: everything is.
+struct ChangeStorage {
+  bool isSession = false;
+  std::vector<Bytes> key, value;  // at most one of each
+  template <typename V> void visit(V& v) { v(isSession, key, value); }
+};
+// Waits until the browser has read all changes, and leads to a StorageSynced. A
+// script that makes many would otherwise fill the queues on both sides.
+struct SyncStorage {
+  template <typename V> void visit(V&) {}
+};
+struct StorageSynced {
+  template <typename V> void visit(V&) {}
+};
+// The page was too busy to hear of all changes of localStorage. No more come until
+// it has asked for the contents again.
+struct StorageMissed {
+  template <typename V> void visit(V&) {}
+};
+struct StorageChanged {
+  bool isSession = false;
+  bool isOwn = false;  // what this page has asked for
+  std::vector<Bytes> key, oldValue, value;
+  std::string url;  // of the page that did it
+  uint64_t version = 0;
+  template <typename V> void visit(V& v) { v(isSession, isOwn, key, oldValue, value, url, version); }
+};
+
 // ---- Browser and renderer ----
 
 // The first message to a renderer.
@@ -174,7 +253,13 @@ struct Start {
   UniqueFd network;
   UniqueFd decoder;
   float scrollX = 0, scrollY = 0;  // where to be once the page is long enough; CSS pixels
-  template <typename V> void visit(V& v) { v(viewport, gpu, network, decoder, scrollX, scrollY); }
+  bool javascript = false;
+  uint32_t historyLength = 1;
+  Bytes state = {};  // what the page has said about this entry of the history
+  std::string referrer = {};
+  template <typename V> void visit(V& v) {
+    v(viewport, gpu, network, decoder, scrollX, scrollY, javascript, historyLength, state, referrer);
+  }
 };
 
 // The GPU process has ended and there is a new one, which knows nothing yet.
@@ -187,7 +272,19 @@ struct ReplaceGpu {
 struct ReturnTo {
   std::string url;  // of the document, with that place's fragment
   float scrollX = 0, scrollY = 0;
-  template <typename V> void visit(V& v) { v(url, scrollX, scrollY); }
+  Bytes state = {};
+  template <typename V> void visit(V& v) { v(url, scrollX, scrollY, state); }
+};
+
+struct HistoryChanged {
+  uint32_t length = 1;
+  template <typename V> void visit(V& v) { v(length); }
+};
+
+// The user has asked to paste this. Pages cannot ask for the clipboard.
+struct PasteText {
+  std::string text;
+  template <typename V> void visit(V& v) { v(text); }
 };
 
 struct Resize {
@@ -210,7 +307,9 @@ struct FontMissing {
 };
 
 using BrowserToRenderer =
-    std::variant<Start, Resize, ReplaceGpu, ReturnTo, FontFound, FontMissing, PointerEvent, WheelEvent, KeyPressed>;
+    std::variant<Start, Resize, ReplaceGpu, ReturnTo, FontFound, FontMissing, PointerEvent, WheelEvent, KeyPressed,
+                 TextInput, PasteText, HistoryChanged, StorageContents, StorageChanged, StorageSynced,
+                 StorageMissed>;
 
 // The surface shows a frame for this viewport.
 struct Painted {
@@ -231,17 +330,35 @@ struct TitleChanged {
 
 enum class LinkTarget : uint8_t { Current, NewTab, BackgroundTab, kLast = BackgroundTab };
 
-// The user followed a link. The browser decides whether to go there.
+// The user followed a link or sent a form, or a script wants to go somewhere.
+// The browser decides whether to go there.
 struct FollowLink {
   std::string url;
   LinkTarget target = LinkTarget::Current;
-  template <typename V> void visit(V& v) { v(url, target); }
+  bool replace = false;  // the entry in the history
+  std::vector<SharedBlob> post = {};  // at most one, for a POST
+  std::string contentType = {};
+  template <typename V> void visit(V& v) { v(url, target, replace, post, contentType); }
 };
 
-// The user followed a link to a part of the same document, which is shown.
+// The same document has another address now: a part of it, or what a script has
+// said, which has to be of the same origin.
 struct WentToPart {
-  std::string url;  // differs from the old one in the fragment only
-  template <typename V> void visit(V& v) { v(url); }
+  std::string url;
+  bool replace = false;
+  Bytes state = {};
+  template <typename V> void visit(V& v) { v(url, replace, state); }
+};
+
+// By a script. 0 loads the page again.
+struct GoInHistory {
+  int32_t offset = 0;
+  template <typename V> void visit(V& v) { v(offset); }
+};
+
+struct ConsoleMessage {
+  std::string level, text;
+  template <typename V> void visit(V& v) { v(level, text); }
 };
 
 // Asks for the first of these families that is installed, or, if a codepoint is
@@ -256,6 +373,8 @@ struct RequestFont {
 };
 
 using RendererToBrowser =
-    std::variant<Painted, Loaded, TitleChanged, FollowLink, WentToPart, SetCursor, RequestFont>;
+    std::variant<Painted, Loaded, TitleChanged, FollowLink, WentToPart, SetCursor, RequestFont, SetTextInput,
+                 SetClipboard, GoInHistory, ConsoleMessage, GetStorage, ChangeStorage,
+                 SyncStorage>;
 
 }  // namespace twb::ipc

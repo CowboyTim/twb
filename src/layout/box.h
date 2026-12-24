@@ -30,11 +30,18 @@ struct Fragment {
   const gfx::Font* font = nullptr;
   gfx::ShapedText shaped;
   bool first = true, last = true;  // InlineBox: has the element's start or end
+  bool rtl = false;                // Text only
+  // For the text of form controls: the offset of each byte in Box::text, and of the end.
+  std::vector<uint32_t> sources;
 };
 
 struct Line {
   float top = 0, height = 0, baseline = 0;
   std::vector<Fragment> fragments;
+  // For the text of form controls: what of it is on this line.
+  float startX = 0;
+  uint32_t sourceBegin = 0, sourceEnd = 0;
+  bool endsHard = false;  // with a line break
 };
 
 // A node of the layout tree. It lives until the next layout, which starts
@@ -59,6 +66,9 @@ struct Box {
   bool hasMarker = false;
   std::unique_ptr<Fragment> markerFragment;  // text, or the area of the bullet
   bool anonymous = false;
+  bool isControlText = false;  // what a form control has for its value
+  std::string widest;  // for a <select>: the label that it needs to have room for
+  float scrollX = 0, scrollY = 0;  // how far the contents have been moved, in form controls
   std::vector<css::TextDecoration> decorations;  // that apply to text in here
 
   // The border box, relative to that of the box that placed this one.

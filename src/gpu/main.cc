@@ -306,7 +306,12 @@ class GpuProcess {
         scheduleDraw();
         break;
       case SDL_EVENT_KEY_DOWN:
-        if (const auto key = keyFor(e.key)) browser_.send(*key);
+      case SDL_EVENT_KEY_UP:
+        if (auto key = keyFor(e.key)) {
+          key->isUp = !e.key.down;
+          key->isRepeat = e.key.repeat;
+          browser_.send(*key);
+        }
         break;
       case SDL_EVENT_TEXT_INPUT:
         browser_.send(TextInput{std::string(e.text.text).substr(0, kMaxText)});

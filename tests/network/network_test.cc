@@ -111,6 +111,13 @@ struct Renderer {
     r.error = std::move(m.error);
   }
 
+  void on(Cookies m) { cookies.push_back(std::move(m.text)); }
+
+  FetchId start(StartFetch m) {
+    m.fetch = ++last;
+    channel.send(std::move(m));
+    return last;
+  }
   FetchId start(FetchKind kind, const std::string& url) {
     channel.send(StartFetch{++last, kind, url});
     return last;
@@ -118,6 +125,7 @@ struct Renderer {
 
   Channel<NetworkToRenderer, RendererToNetwork> channel;
   std::map<FetchId, Result> results;
+  std::vector<std::string> cookies;
   FetchId last = 0;
   bool acknowledge = true;
   bool closed = false;
@@ -835,4 +843,166 @@ TEST(profile_survives_the_process) {
     EXPECT(f.body(https("/echo")).find("kept") == std::string::npos);
     EXPECT_EQ(f.body(url), "2");
   }
+}
+
+// ---- For scripts ----
+
+namespace {
+
+SharedBlob blob(std::string_view s) { return SharedBlob::create({reinterpret_cast<const uint8_t*>(s.data()), s.size()}); }
+
+StartFetch request(const std::string& url, const std::string& method = "GET", std::vector<HttpHeader> headers = {},
+                   std::optional<std::string_view> body = {}) {
+  StartFetch m{.kind = FetchKind::Fetch, .url = url, .method = method, .headers = std::move(headers)};
+  if (body) m.body.push_back(blob(*body));
+  return m;
+}
+
+}  // namespace
+
+TEST(scripts_choose_method_headers_and_body) {
+  Fixture f;
+  const auto r = f.open(https("/hello"));
+  const std::string echo =
+      f.finish(*r, r->start(request(https("/echo"), "PUT",
+                                    {{"Content-Type", "text/x"}, {"X-Mine", "1"}, {"Accept", "a/b"}, {"Cookie", "no=1"},
+                                     {"Host", "evil"}, {"Origin", "evil"}, {"Sec-Fetch-Site", "evil"}},
+                                    "some data")))
+          .body;
+  EXPECT(contains(echo, "\"method\": \"PUT\""));
+  EXPECT(contains(echo, "\"body\": \"some data\""));
+  EXPECT(contains(echo, R"(["x-mine", "1"])"));
+  EXPECT(contains(echo, R"(["accept", "a/b"])"));
+  EXPECT(contains(echo, R"(["content-type", "text/x"])"));
+  EXPECT(contains(echo, R"(["sec-fetch-mode", "cors"])"));
+  EXPECT(contains(echo, "[\"origin\", \"" + https("") + "\"]"));
+  EXPECT(echo.find("evil") == std::string::npos);
+  EXPECT(echo.find("no=1") == std::string::npos);
+}
+
+TEST(scripts_see_headers_but_no_cookies) {
+  Fixture f;
+  const auto r = f.open(https("/hello"));
+  const auto& got = f.finish(*r, r->start(request(https(withHeaders("x-a: 1|set-cookie: c=2")))));
+  const auto has = [&](std::string_view name) {
+    return std::any_of(got.start->headers.begin(), got.start->headers.end(), [&](const HttpHeader& h) { return h.name == name; });
+  };
+  EXPECT(has("x-a"));
+  EXPECT(!has("set-cookie"));
+  EXPECT(contains(f.finish(*r, r->start(request(https("/echo")))).body, "c=2"));
+  StartFetch without = request(https("/echo"));
+  without.withCredentials = false;
+  EXPECT(f.finish(*r, r->start(std::move(without))).body.find("c=2") == std::string::npos);
+  // An image has none, as only scripts could read them.
+  EXPECT(f.fetch(*r, FetchKind::Stylesheet, https("/content?type=text/css")).start->headers.empty());
+}
+
+TEST(scripts_only_fetch_from_their_own_origin) {
+  Fixture f;
+  const auto r = f.open(https("/hello"));
+  for (const FetchKind kind : {FetchKind::Fetch, FetchKind::Module}) {
+    EXPECT_EQ(*f.fetch(*r, kind, elsewhere(https("/hello"))).error, "blocked");
+    EXPECT_EQ(*f.fetch(*r, kind, https("/redirect-to?url=") + escape(elsewhere(https("/hello")))).error, "blocked");
+    EXPECT_EQ(f.fetch(*r, kind, https("/hello")).body, "hello\n");
+  }
+}
+
+TEST(redirects_of_requests_with_a_body) {
+  Fixture f;
+  const auto r = f.open(https("/hello"));
+  const auto after = [&](const std::string& status, const std::string& method) {
+    return f.finish(*r, r->start(request(https("/redirect-to?status=" + status + "&url=/echo"), method, {{"Content-Type", "a/b"}}, "data"))).body;
+  };
+  EXPECT(contains(after("307", "POST"), "\"body\": \"data\""));
+  for (const char* status : {"301", "302", "303"}) {
+    const std::string echo = after(status, "POST");
+    EXPECT(contains(echo, "\"method\": \"GET\""));
+    EXPECT(contains(echo, "\"body\": \"\""));
+    EXPECT(echo.find("a/b") == std::string::npos);
+  }
+  EXPECT(contains(after("302", "PUT"), "\"method\": \"PUT\""));
+  StartFetch m = request(https("/redirect-to?url=/echo"));
+  m.redirect = RedirectMode::Error;
+  EXPECT_EQ(*f.finish(*r, r->start(std::move(m))).error, "redirected");
+  m = request(https("/redirect-to?url=/echo"));
+  m.redirect = RedirectMode::Manual;
+  const auto& manual = f.finish(*r, r->start(std::move(m)));
+  EXPECT_EQ(manual.start->status, 0);
+  EXPECT_EQ(manual.body, "");
+  EXPECT(f.finish(*r, r->start(request(https("/redirect-to?url=/echo")))).start->isRedirected);
+}
+
+TEST(scripts_from_elsewhere_must_look_like_scripts) {
+  Fixture f;
+  const auto r = f.open(https("/hello"));
+  const auto load = [&](const std::string& type, bool isOwn, const std::string& more = "") {
+    const std::string url = https(content(type, "x()", more));
+    return *f.fetch(*r, FetchKind::Script, isOwn ? url : elsewhere(url)).error;
+  };
+  for (const bool isOwn : {true, false}) {
+    EXPECT_EQ(load("text/javascript", isOwn), "");
+    EXPECT_EQ(load("text/plain", isOwn), "");
+    EXPECT_EQ(load("image/png", isOwn), "blocked");
+    EXPECT_EQ(load("application/json", isOwn), isOwn ? "" : "blocked");
+    EXPECT_EQ(load("text/html", isOwn), isOwn ? "" : "blocked");
+  }
+  EXPECT(f.fetch(*r, FetchKind::Script, elsewhere(https(content("text/javascript", "x")))).start->isOpaque);
+  EXPECT(!f.fetch(*r, FetchKind::Script, https(content("text/javascript", "x"))).start->isOpaque);
+}
+
+TEST(cookies_for_scripts) {
+  Fixture f;
+  const auto r = f.open(https(withHeaders("set-cookie: open=1|set-cookie: hidden=1; HttpOnly")));
+  const auto cookies = [&](const std::string& path = "/hello") {
+    const size_t before = r->cookies.size();
+    r->channel.send(GetCookies{https(path)});
+    EXPECT(f.wait([&] { return r->cookies.size() > before; }));
+    return r->cookies.back();
+  };
+  EXPECT_EQ(cookies(), "open=1");
+  for (const char* c : {"mine=2", "hidden=3", "x=4; HttpOnly", "deep=5; path=/deep"}) r->channel.send(SetCookie{https("/hello"), c});
+  EXPECT_EQ(cookies(), "open=1; mine=2");
+  EXPECT_EQ(cookies("/deep/er"), "deep=5; open=1; mine=2");
+  EXPECT(contains(f.finish(*r, r->start(request(https("/echo")))).body, "hidden=1"));
+  r->channel.send(GetCookies{elsewhere(https("/hello"))});
+  EXPECT(f.wait([&] { return f.misbehaved.size() == 1; }));
+}
+
+TEST(forms_are_posted) {
+  Fixture f;
+  f.body(https(withHeaders("set-cookie: none=1; SameSite=None; Secure|set-cookie: lax=1")));
+  const auto post = [&](const std::string& initiator) {
+    const NavigationId id = ++f.lastNavigation;
+    Navigate m{.navigation = id, .url = https("/echo"), .initiator = initiator, .contentType = "text/form"};
+    m.post.push_back(blob("a=1"));
+    f.channel->send(std::move(m));
+    EXPECT(f.wait([&] { return f.ready.contains(id); }));
+    const auto r = f.addRenderer();
+    f.channel->send(Deliver{id, f.lastClient});
+    return f.finish(*r, 0).body;
+  };
+  const std::string own = post(https("/hello"));
+  EXPECT(contains(own, "\"method\": \"POST\""));
+  EXPECT(contains(own, "\"body\": \"a=1\""));
+  EXPECT(contains(own, R"(["content-type", "text/form"])"));
+  EXPECT(contains(own, "lax=1"));
+  // Another site must not act in the user's name.
+  const std::string other = post(elsewhere(https("/hello")));
+  EXPECT(contains(other, "none=1"));
+  EXPECT(other.find("lax=1") == std::string::npos);
+  EXPECT(contains(other, "[\"origin\", \"" + elsewhere(https("")) + "\"]"));
+}
+
+TEST(what_is_posted_leaves_the_cache) {
+  Fixture f;
+  const auto r = f.open(https("/hello"));
+  const std::string url = https("/counted?key=posted&control=max-age%3D1000");
+  const std::string first = f.finish(*r, r->start(request(url))).body;
+  EXPECT_EQ(f.finish(*r, r->start(request(url))).body, first);
+  StartFetch m = request(url);
+  m.cacheMode = CacheMode::NoStore;
+  EXPECT(f.finish(*r, r->start(std::move(m))).body != first);
+  EXPECT_EQ(f.finish(*r, r->start(request(url))).body, first);
+  f.finish(*r, r->start(request(url, "POST", {}, "x")));
+  EXPECT(f.finish(*r, r->start(request(url))).body != first);
 }

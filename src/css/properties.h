@@ -37,6 +37,7 @@ namespace twb::css {
   X(Float, "float", false)                              \
   X(Clear, "clear", false)                              \
   X(BoxSizing, "box-sizing", false)                     \
+  X(Appearance, "appearance", false)                    \
   X(OverflowX, "overflow-x", false)                     \
   X(OverflowY, "overflow-y", false)                     \
   X(Width, "width", false)                              \
@@ -124,6 +125,10 @@ struct DeclarationBlock {
 
 // Case-insensitive; Custom for names that start with two dashes.
 std::optional<Prop> propertyFromName(std::string_view name);
+// "" for Custom.
+std::string_view nameOf(Prop prop);
+// How a keyword of the property is written, or "".
+std::string_view keywordName(Prop longhand, uint8_t keyword);
 // The longhands that a property sets: itself if it is one.
 std::span<const Prop> longhandsOf(Prop prop);
 bool isInherited(Prop longhand);

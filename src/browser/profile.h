@@ -27,6 +27,8 @@ class Profile {
   Bookmarks& bookmarks() { return bookmarks_; }
   Settings& settings() { return settings_; }
 
+  // With a file for each origin that keeps something. Empty if in memory.
+  const std::string& storageDirectory() const { return storageDirectory_; }
   // For the network process alone. Empty if in memory.
   const std::string& networkDirectory() const { return networkDirectory_; }
   const std::string& cacheDirectory() const { return cacheDirectory_; }
@@ -35,7 +37,7 @@ class Profile {
   Profile(const std::string& directory, std::string cacheDirectory, UniqueFd lock);
 
   const UniqueFd lock_;
-  const std::string networkDirectory_, cacheDirectory_;
+  const std::string networkDirectory_, storageDirectory_, cacheDirectory_;
   History history_;
   Bookmarks bookmarks_;
   Settings settings_;

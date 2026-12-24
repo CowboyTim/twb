@@ -166,7 +166,7 @@ std::string settingsPage(const InternalUrl& url, const PageSources& s) {
   if (ask == "history" || ask == "cookies" || ask == "cache") {
     const std::string what = ask == "history" ? "all history" : ask == "cookies" ? "all cookies" : "the cache";
     body = "<p>Delete " + what + "? This cannot be undone." +
-           (ask == "cookies" ? " You will have to sign in to sites again." : "") + "<p>" +
+           (ask == "cookies" ? " You will have to sign in to sites again, and what they keep here is gone, too." : "") + "<p>" +
            link(action("clear", "data", ask), "Delete", "'button on'") + link("twb:settings", "Cancel", "button");
     return document("Settings", body, s.incognito);
   }

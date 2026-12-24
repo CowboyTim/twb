@@ -1,6 +1,5 @@
 #include "js/vm.h"
 
-#include <sys/resource.h>
 
 #include <algorithm>
 #include <cstdlib>
@@ -51,9 +50,7 @@ void Host::loadModule(VM& vm, Module*, String* specifier, const std::string&, ui
 }
 
 VM::VM(Host* host) : host_(host ? host : &defaultHost_), heap_(*this) {
-  rlimit limit{};
-  size_t size = 8u << 20;
-  if (getrlimit(RLIMIT_STACK, &limit) == 0 && limit.rlim_cur != RLIM_INFINITY) size = limit.rlim_cur;
+  const size_t size = stackPointer() - Heap::stack().low;
   // Leaves some to whoever has called us.
   const size_t use = std::min(kStackUse, size > 2 * kStackReserve ? size - 2 * kStackReserve : size / 2);
   stackLimit_ = stackPointer() - use;
@@ -304,6 +301,8 @@ void VM::runJobs() {
   // The script before was a job, too.
   kept_.clear();
   while (!jobs_.empty() && !isTerminating_) {
+    // Jobs can go on for ever by adding more, without a loop in any of them.
+    if (shouldCheck() && !checkLimits()) break;
     // Stays on the native stack, where the collector finds it.
     volatile Job job = {};
     const_cast<Job&>(job) = jobs_.front();
@@ -313,6 +312,8 @@ void VM::runJobs() {
     if (hasException_ && !isTerminating_) takeException();
     kept_.clear();
   }
+  // Those that are left belong to what has been ended.
+  if (isTerminating_) jobs_.clear();
   isRunningJobs_ = false;
 }
 

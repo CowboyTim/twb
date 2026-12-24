@@ -1,0 +1,1034 @@
+// What the user does with a page.
+
+#include <algorithm>
+#include <cmath>
+
+#include "base/strings.h"
+#include "bindings/form_util.h"
+#include "bindings/glue.h"
+#include "renderer/page.h"
+#include "renderer/text_edit.h"
+
+namespace twb::renderer {
+namespace {
+
+using bindings::Id;
+using dom::Element;
+using ipc::Key;
+using js::Value;
+
+constexpr float kLineStep = 40;
+
+bool isInside(const dom::Node& node, const dom::Node& ancestor) {
+  for (const dom::Node* n = &node; n; n = n->parent()) {
+    if (n == &ancestor) return true;
+  }
+  return false;
+}
+
+template <typename Test>
+Element* closest(Element* e, Test test) {
+  while (e && !test(*e)) e = e->parentElement();
+  return e;
+}
+
+// A control that does not react to anything, or null.
+Element* disabledAround(Element& e) {
+  return closest(&e, [](const Element& p) { return dom::isListed(p) && !p.isHtml("fieldset") && dom::isDisabled(p); });
+}
+
+bool isLink(const Element& e) { return (e.isHtml("a") || e.isHtml("area")) && e.hasAttribute("href"); }
+
+// The one that opens and closes its <details>.
+bool isActiveSummary(const Element& e) {
+  const Element* details = e.parentElement();
+  if (!e.isHtml("summary") || !details || !details->isHtml("details")) return false;
+  const Element* first = details->firstElementChild();
+  while (first && !first->isHtml("summary")) first = first->nextElement();
+  return first == &e;
+}
+
+std::optional<int> tabIndexOf(const Element& e) {
+  const std::string* text = e.attribute("tabindex");
+  const auto n = text ? dom::parseNumber(*text) : std::nullopt;
+  return n && std::abs(*n) < 1e6 ? std::optional(static_cast<int>(*n)) : std::nullopt;
+}
+
+std::string utf8Of(uint32_t c) {
+  std::string out;
+  if (c < 0x80) return {static_cast<char>(c)};
+  if (c < 0x800) return {static_cast<char>(0xC0 | c >> 6), static_cast<char>(0x80 | (c & 63))};
+  if (c < 0x10000) {
+    return {static_cast<char>(0xE0 | c >> 12), static_cast<char>(0x80 | (c >> 6 & 63)), static_cast<char>(0x80 | (c & 63))};
+  }
+  return {static_cast<char>(0xF0 | (c >> 18 & 7)), static_cast<char>(0x80 | (c >> 12 & 63)),
+          static_cast<char>(0x80 | (c >> 6 & 63)), static_cast<char>(0x80 | (c & 63))};
+}
+
+struct KeyNames {
+  Key key;
+  const char *name, *code;
+  int number;  // keyCode
+};
+constexpr KeyNames kKeys[] = {
+    {Key::Space, " ", "Space", 32},           {Key::Enter, "Enter", "Enter", 13},
+    {Key::Escape, "Escape", "Escape", 27},    {Key::Tab, "Tab", "Tab", 9},
+    {Key::Backspace, "Backspace", "Backspace", 8}, {Key::Delete, "Delete", "Delete", 46},
+    {Key::Up, "ArrowUp", "ArrowUp", 38},      {Key::Down, "ArrowDown", "ArrowDown", 40},
+    {Key::Left, "ArrowLeft", "ArrowLeft", 37}, {Key::Right, "ArrowRight", "ArrowRight", 39},
+    {Key::PageUp, "PageUp", "PageUp", 33},    {Key::PageDown, "PageDown", "PageDown", 34},
+    {Key::Home, "Home", "Home", 36},          {Key::End, "End", "End", 35},
+    {Key::F5, "F5", "F5", 116},               {Key::F6, "F6", "F6", 117}};
+
+struct KeyDescription {
+  std::string name, code;
+  int number = 0;
+};
+KeyDescription describe(const ipc::KeyPressed& m) {
+  for (const KeyNames& k : kKeys) {
+    if (k.key == m.key) return {k.name, k.code, k.number};
+  }
+  const uint32_t c = m.character;
+  if (c >= 'a' && c <= 'z') {
+    const char upper = static_cast<char>(c - 32);
+    return {std::string(1, m.shift ? upper : static_cast<char>(c)), std::string("Key") + upper, upper};
+  }
+  if (c >= '0' && c <= '9') return {utf8Of(c), std::string("Digit") + static_cast<char>(c), static_cast<int>(c)};
+  return {c ? utf8Of(c) : "Unidentified", "", 0};
+}
+
+// The next option in this direction that can be chosen, or `from`.
+int optionBeside(const Element& select, int from, int step) {
+  const auto options = dom::optionsOf(select);
+  for (int i = from + step; i >= 0 && i < static_cast<int>(options.size()); i += step) {
+    if (!dom::isDisabled(*options[static_cast<size_t>(i)])) return i;
+  }
+  return from;
+}
+
+int indexOf(const Element& select, const Element& option) {
+  const auto options = dom::optionsOf(select);
+  const auto it = std::find(options.begin(), options.end(), &option);
+  return it == options.end() ? -1 : static_cast<int>(it - options.begin());
+}
+
+}  // namespace
+
+// ---- Events ----
+
+bool Page::send(const char* type, dom::Node& target, bool bubbles, bool cancelable) {
+  return !context_ || context_->fire(target, type, bubbles, cancelable);
+}
+
+bool Page::sendMouse(const char* type, dom::Node& target, const ipc::PointerEvent& m, bool bubbles, dom::Node* related) {
+  if (!context_) return true;
+  const bindings::Context::Entry entry(*context_);
+  const double s = static_cast<double>(cssViewport().scale);
+  const Value x = Value::number(static_cast<double>(m.x) / s), y = Value::number(static_cast<double>(m.y) / s);
+  const int button = m.button == ipc::PointerButton::Middle ? 1 : m.button == ipc::PointerButton::Right ? 2 : 0;
+  const std::string_view name = type;
+  const bool isPointer = name.starts_with("pointer") || name == "click" || name == "auxclick" || name == "contextmenu";
+  const bool counts = name == "click" || name == "dblclick" || name == "mousedown" || name == "mouseup";
+  return context_->dispatch(
+      *context_->event(isPointer ? Id::PointerEvent : Id::MouseEvent, type, bubbles, bubbles,
+                       {{"clientX", x},
+                        {"clientY", y},
+                        {"screenX", x},
+                        {"screenY", y},
+                        {"button", button},
+                        {"buttons", Value::number(buttons_)},
+                        {"ctrlKey", m.ctrl},
+                        {"shiftKey", m.shift},
+                        {"detail", counts ? static_cast<int>(clicks_) : 0},
+                        {"relatedTarget", bindings::toJs(*context_, related)}}),
+      target);
+}
+
+bool Page::sendKey(const char* type, const ipc::KeyPressed& m, const std::string& text) {
+  if (!context_) return true;
+  const bindings::Context::Entry entry(*context_);
+  dom::Node* target = focused();
+  if (!target) target = document_.body();
+  if (!target) target = &document_;
+  KeyDescription k = describe(m);
+  const bool isPress = !text.empty();
+  if (isPress && m.key != Key::Enter) k.name = text;
+  uint32_t character = 0;
+  if (isPress) {
+    const auto b = static_cast<uint8_t>(text[0]);
+    character = b < 0x80 ? b : b < 0xE0 ? b & 31 : b < 0xF0 ? b & 15 : b & 7;
+    for (size_t i = 1; i < text.size() && (text[i] & 0xC0) == 0x80; ++i) character = character << 6 | (text[i] & 63);
+  }
+  return context_->dispatch(
+      *context_->event(Id::KeyboardEvent, type, true, true,
+                       {{"key", context_->vm().string(k.name)},
+                        {"code", context_->vm().string(k.code)},
+                        {"ctrlKey", m.ctrl},
+                        {"shiftKey", m.shift},
+                        {"altKey", m.alt},
+                        {"repeat", m.isRepeat},
+                        {"charCode", Value::number(character)},
+                        {"keyCode", isPress ? Value::number(character) : Value(k.number)}}),
+      *target);
+}
+
+bool Page::sendInput(const char* type, Element& target, const char* inputType, const std::string& data) {
+  if (!context_) return true;
+  const bindings::Context::Entry entry(*context_);
+  return context_->dispatch(
+      *context_->event(Id::InputEvent, type, true, std::string_view(type) == "beforeinput",
+                       {{"inputType", context_->vm().string(std::string(inputType))},
+                        {"data", data.empty() ? Value::null() : Value(context_->vm().string(data))}}),
+      target);
+}
+
+void Page::sendFocus(const char* type, Element& target, bool bubbles, Element* related) {
+  if (!context_) return;
+  const bindings::Context::Entry entry(*context_);
+  context_->dispatch(*context_->event(Id::FocusEvent, type, bubbles, false,
+                                      {{"relatedTarget", bindings::toJs(*context_, related)}}),
+                     target);
+}
+
+// ---- Pointer ----
+
+const Element* Page::linkAround(const dom::Node* node) {
+  for (; node; node = node->parent()) {
+    const Element* e = dom::asElement(node);
+    if (e && isLink(*e)) return e;
+  }
+  return nullptr;
+}
+
+void Page::setInteraction(const css::Interaction& next) {
+  if (next.hover == interaction_.hover && next.active == interaction_.active) return;
+  interaction_ = next;
+  styles_.setInteraction(next);
+  if (styles_.dependsOnHover()) changed();
+}
+
+void Page::updateHover() {
+  css::Interaction next = interaction_;
+  next.hover = nullptr;
+  ipc::Cursor cursor = ipc::Cursor::Default;
+  if (layout_ && pointer_) {
+    const float s = cssViewport().scale;
+    const auto hit = layout_->nodeAt(pointer_->first / s + scrollX_, pointer_->second / s + scrollY_, scrollX_, scrollY_);
+    const Element* e = dom::asElement(hit.node);
+    next.hover = e || !hit.node ? e : hit.node->parentElement();
+    switch (hit.cursor) {
+      case css::Cursor::Auto:
+        cursor = linkAround(hit.node)                                         ? ipc::Cursor::Pointer
+                 : dom::asText(hit.node) || (e && dom::isTextControl(*e)) ? ipc::Cursor::Text
+                                                                          : ipc::Cursor::Default;
+        break;
+      case css::Cursor::Pointer: cursor = ipc::Cursor::Pointer; break;
+      case css::Cursor::Text: cursor = ipc::Cursor::Text; break;
+      default: break;
+    }
+  }
+  if (cursor != cursor_) host_.setCursor(cursor_ = cursor);
+  setInteraction(next);
+}
+
+Element* Page::elementUnderPointer() const {
+  // Nodes stay until the next layout, even those that a script has removed.
+  auto* e = const_cast<Element*>(interaction_.hover);
+  return e && e->isConnected() ? e : nullptr;
+}
+
+void Page::movePointer(Element* to, const ipc::PointerEvent& m) {
+  Element* const from = std::exchange(pointerTarget_, to);
+  if (from == to || !context_) return;
+  if (from && from->isConnected()) {
+    sendMouse("pointerout", *from, m, true, to);
+    sendMouse("mouseout", *from, m, true, to);
+    for (Element* e = from; e && !(to && isInside(*to, *e)); e = e->parentElement()) sendMouse("mouseleave", *e, m, false, to);
+  }
+  if (!to) return;
+  sendMouse("pointerover", *to, m, true, from);
+  sendMouse("mouseover", *to, m, true, from);
+  std::vector<Element*> entered;
+  for (Element* e = to; e && !(from && isInside(*from, *e)); e = e->parentElement()) entered.push_back(e);
+  for (size_t i = entered.size(); i-- > 0;) sendMouse("mouseenter", *entered[i], m, false, from);
+}
+
+void Page::onPointer(const ipc::PointerEvent& m) {
+  if (m.action == ipc::PointerAction::Leave) {
+    pointer_.reset();
+    movePointer(nullptr, m);
+    updateHover();
+    return afterTask();
+  }
+  pointer_ = {m.x, m.y};
+  updateHover();
+  Element* const target = elementUnderPointer();
+  movePointer(target, m);
+  switch (m.action) {
+    case ipc::PointerAction::Move:
+      if (target && !disabledAround(*target)) {
+        sendMouse("pointermove", *target, m);
+        sendMouse("mousemove", *target, m);
+      }
+      drag();
+      if (Element* option = overlay_.list && target ? closest(target, [](const Element& e) { return e.isHtml("option"); }) : nullptr) {
+        if (const int i = indexOf(*overlay_.list, *option); i >= 0 && !dom::isDisabled(*option)) highlight(i);
+      }
+      break;
+    case ipc::PointerAction::Press:
+      if (target) press(*target, m);
+      break;
+    case ipc::PointerAction::Release: release(target, m); break;
+    default: break;
+  }
+  afterTask();
+}
+
+void Page::press(Element& target, const ipc::PointerEvent& m) {
+  buttons_ |= m.button == ipc::PointerButton::Left ? 1 : m.button == ipc::PointerButton::Right ? 2 : 4;
+  clicks_ = m.clicks;
+  pressTarget_ = nullptr;
+  if (overlay_.control) closeOverlay();
+  if (overlay_.list) {
+    const Element* list = overlay_.list;
+    const Element* option = closest(&target, [](const Element& e) { return e.isHtml("option"); });
+    if (option && indexOf(*list, *option) >= 0) return;  // chosen when the button is released
+    closeOverlay();
+    if (&target == list) return;
+  }
+  if (disabledAround(target)) return;
+  pressTarget_ = &target;
+  css::Interaction next = interaction_;
+  next.active = &target;
+  setInteraction(next);
+  // Both are sent, whatever the first one's listeners say.
+  bool isAllowed = sendMouse("pointerdown", target, m);
+  isAllowed &= sendMouse("mousedown", target, m);
+  if (m.button == ipc::PointerButton::Right) sendMouse("contextmenu", target, m);
+  if (!isAllowed || !target.isConnected()) return;
+  ensureLayout();  // a listener may have changed something
+  focus(closest(&target, [this](const Element& e) { return isFocusable(e); }), false);
+  if (m.button != ipc::PointerButton::Left) return;
+  Element* const control = closest(&target, [](const Element& e) {
+    return dom::isTextControl(e) || e.isHtml("select") || dom::isInput(e, dom::InputType::Range);
+  });
+  if (!control || !control->isConnected() || dom::isDisabled(*control)) return;
+  if (dom::isTextControl(*control)) {
+    ensureLayout();
+    const float s = cssViewport().scale;
+    const auto at = layout_->textOffsetAt(*control, m.x / s + scrollX_, m.y / s + scrollY_);
+    if (!at) return;
+    if (m.clicks == 2) {
+      TextEdit(*control).selectWord(*at);
+    } else if (m.clicks > 2) {
+      TextEdit(*control).selectLine(*at);
+    } else {
+      moveCursor(*control, *at, m.shift);
+      drag_ = Drag::Text;
+      dragged_ = control;
+    }
+    cursorX_.reset();
+    needsPaint_ = true;
+    scheduleFrame();
+  } else if (control->isHtml("select")) {
+    if (dom::isDropDown(*control)) return openList(*control);
+    if (Element* option = closest(&target, [](const Element& e) { return e.isHtml("option"); })) clickOption(*option, m);
+  } else {
+    drag_ = Drag::Range;
+    dragged_ = control;
+    drag();
+  }
+}
+
+void Page::drag() {
+  if (drag_ == Drag::None || !pointer_ || !dragged_->isConnected()) return;
+  ensureLayout();
+  const float s = cssViewport().scale, x = pointer_->first / s + scrollX_, y = pointer_->second / s + scrollY_;
+  if (drag_ == Drag::Range) return setRange(*dragged_, x);
+  if (const auto at = layout_->textOffsetAt(*dragged_, x, y)) moveCursor(*dragged_, *at, true);
+}
+
+void Page::release(Element* target, const ipc::PointerEvent& m) {
+  buttons_ &= ~(m.button == ipc::PointerButton::Left ? 1u : m.button == ipc::PointerButton::Right ? 2u : 4u);
+  Element* const from = std::exchange(pressTarget_, nullptr);
+  const Drag dragEnded = std::exchange(drag_, Drag::None);
+  Element* const dragged = std::exchange(dragged_, nullptr);
+  css::Interaction next = interaction_;
+  next.active = nullptr;
+  setInteraction(next);
+  if (overlay_.list && target) {
+    Element* option = closest(target, [](const Element& e) { return e.isHtml("option"); });
+    Element& list = const_cast<Element&>(*overlay_.list);
+    if (const int i = option ? indexOf(list, *option) : -1; i >= 0) return choose(list, i);
+  }
+  if (target && !disabledAround(*target)) {
+    sendMouse("pointerup", *target, m);
+    sendMouse("mouseup", *target, m);
+  }
+  if (dragEnded == Drag::Range && dragged->isConnected()) controlChanged(*dragged, false, true);
+  if (!from || !target || !from->isConnected()) return;
+  // Pressed on one and released on another: they mean what is around both.
+  Element* const clicked = closest(target, [&](const Element& e) { return isInside(*from, e); });
+  if (!clicked || disabledAround(*clicked)) return;
+  if (m.button == ipc::PointerButton::Left) {
+    click(*clicked, m);
+    if (clicks_ == 2 && clicked->isConnected()) sendMouse("dblclick", *clicked, m);
+  } else if (m.button == ipc::PointerButton::Middle && sendMouse("auxclick", *clicked, m)) {
+    if (const Element* link = linkAround(clicked)) follow(*link, true);
+  }
+}
+
+void Page::onWheel(const ipc::WheelEvent& m) {
+  Element* const target = elementUnderPointer();
+  if (target && context_) {
+    const bindings::Context::Entry entry(*context_);
+    const double s = static_cast<double>(cssViewport().scale);
+    const bool isAllowed = context_->dispatch(
+        *context_->event(Id::WheelEvent, "wheel", true, true,
+                         {{"clientX", Value::number(static_cast<double>(m.x) / s)},
+                          {"clientY", Value::number(static_cast<double>(m.y) / s)},
+                          {"deltaX", Value::number(static_cast<double>(m.dx))},
+                          {"deltaY", Value::number(static_cast<double>(m.dy))}}),
+        *target);
+    if (!isAllowed) return;
+  }
+  if (overlay_.list && layout_) {
+    const float to = std::clamp(overlay_.listScroll + m.dy, 0.f, layout_->maxListScroll());
+    if (to != std::exchange(overlay_.listScroll, to)) changed();
+    return afterTask();
+  }
+  // Text within a control goes first, as long as there is more of it.
+  if (target && target->isConnected() && dom::isTextControl(*target)) {
+    ensureLayout();
+    dom::ControlState& c = target->control();
+    const auto to = layout_->scrollControl(*target, c.scrollX + m.dx, c.scrollY + m.dy);
+    const bool hasMoved = to.first != c.scrollX || to.second != c.scrollY;
+    std::tie(c.scrollX, c.scrollY) = to;
+    scrolledControls_.insert(target);
+    if (hasMoved) {
+      needsPaint_ = true;
+      return scheduleFrame();
+    }
+  }
+  hasScrolled_ = true;
+  scrollBy(m.dx, m.dy);
+  updateHover();
+  afterTask();
+}
+
+// ---- Clicks ----
+
+void Page::click(Element& target, const ipc::PointerEvent& m, const char* type) {
+  for (const Element* e = &target; e; e = e->parentElement()) {
+    if (dom::isListed(*e) && !e->isHtml("fieldset") && dom::isDisabled(*e)) return;
+  }
+  opensTab_ = m.ctrl;
+  if (context_) {
+    sendMouse(type, target, m);
+  } else if (Element* e = beforeClick(target)) {
+    const float s = cssViewport().scale;
+    afterClick(*e, false, true, m.x / s, m.y / s);
+  }
+  opensTab_ = false;
+}
+
+Element* Page::beforeClick(dom::Node& target) {
+  Element* e = dom::asElement(&target);
+  if (!e) e = target.parentElement();
+  for (; e; e = e->parentElement()) {
+    // A script can still tick a box that the user cannot.
+    if (dom::isListed(*e) && !e->isHtml("fieldset") && dom::isDisabled(*e) && !dom::isCheckable(*e)) return nullptr;
+    if (isLink(*e) || dom::isButton(*e) || dom::isCheckable(*e) || isActiveSummary(*e)) break;
+    if (const Element* control = e->isHtml("label") ? dom::controlOfLabel(*e) : nullptr) {
+      // A click on the control itself, such as the one that this leads to, is enough.
+      for (const dom::Node* n = &target; n; n = n->parent()) {
+        if (n == control) return nullptr;
+      }
+      break;
+    }
+    if (dom::isTextControl(*e) || e->isHtml("select") || e->isHtml("input")) return nullptr;
+  }
+  if (!e) return nullptr;
+  Activation a{.element = e};
+  if (dom::isCheckable(*e)) {
+    a.wasChecked = dom::isChecked(*e);
+    a.wasIndeterminate = e->controlState() && e->controlState()->isIndeterminate;
+    const bool isRadio = dom::isInput(*e, dom::InputType::Radio);
+    if (isRadio) {
+      for (Element* r : dom::radioGroup(*e)) {
+        if (dom::isChecked(*r)) a.checkedBefore = r;
+      }
+    }
+    e->control().isIndeterminate = false;
+    dom::setChecked(*e, isRadio || !a.wasChecked);
+    changed();
+  }
+  activations_.push_back(a);
+  return e;
+}
+
+void Page::afterClick(Element& e, bool isCancelled, bool isTrusted, float x, float y) {
+  const Activation a = activations_.back();
+  activations_.pop_back();
+  if (dom::isCheckable(e)) {
+    const bool isRadio = dom::isInput(e, dom::InputType::Radio);
+    if (isCancelled) {
+      dom::setChecked(e, a.wasChecked);
+      if (a.checkedBefore) dom::setChecked(*a.checkedBefore, true);
+      e.control().isIndeterminate = a.wasIndeterminate;
+      changed();
+    } else if (e.isConnected() && !(isRadio && a.wasChecked)) {
+      controlChanged(e, true, true);
+    }
+    return;
+  }
+  if (isCancelled) return;
+  if (isLink(e)) return follow(e, isTrusted && opensTab_);
+  if (e.isHtml("label")) {
+    Element* control = dom::controlOfLabel(e);
+    if (!control || dom::isDisabled(*control)) return;
+    if (isTrusted) focus(control, false);
+    return click(*control, {});
+  }
+  if (e.isHtml("summary")) {
+    Element& details = *e.parentElement();
+    if (details.hasAttribute("open")) {
+      details.removeAttribute("open");
+    } else {
+      details.setAttribute(Atom("open"), "");
+    }
+    changed();
+    send("toggle", details, false);
+    return;
+  }
+  Element* const form = dom::formOwner(e);
+  if (!form || !form->isConnected()) return;
+  if (dom::isSubmitButton(e)) {
+    if (dom::isInput(e, dom::InputType::Image) && isTrusted) {
+      const bindings::Metrics m = metrics(e);
+      imageX_ = std::max(0.f, x - m.border.x);
+      imageY_ = std::max(0.f, y - m.border.y);
+    }
+    sendForm(*form, &e);
+    imageX_ = imageY_ = 0;
+  } else if (dom::isInput(e, dom::InputType::Reset) || (e.isHtml("button") && equalsIgnoreAsciiCase(e.attributeOrEmpty("type"), "reset"))) {
+    if (context_) return bindings::resetForm(*context_, *form);
+    for (Element* c : dom::controlsOf(*form)) dom::resetControl(*c);
+    changed();
+  }
+}
+
+void Page::follow(const Element& link, bool inNewTab) {
+  const auto target = url::Url::parse(link.attributeOrEmpty("href"), baseUrl_ ? &*baseUrl_ : nullptr);
+  if (target) open(*target, inNewTab ? ipc::LinkTarget::BackgroundTab : targetOf(link.attributeOrEmpty("target")), false);
+}
+
+// ---- Forms ----
+
+void Page::sendForm(Element& form, Element* submitter) {
+  if (context_) return bindings::requestSubmit(*context_, form, submitter);
+  if (!form.hasAttribute("novalidate") && !(submitter && submitter->hasAttribute("formnovalidate"))) {
+    for (Element* c : dom::controlsOf(form)) {
+      if (dom::willValidate(*c) && !dom::validityOf(*c, {}).isValid()) return reportInvalid(*c);
+    }
+  }
+  submit(form, submitter);
+}
+
+void Page::reportInvalid(Element& control) {
+  focus(&control, false);
+  ensureLayout();
+  const auto bounds = layout_ ? layout_->boundsOf(control) : std::nullopt;
+  if (!bounds) return;
+  if (bounds->y < scrollY_ || bounds->bottom() > scrollY_ + cssViewport().height) moveTo(scrollX_, bounds->y - kLineStep);
+  const auto matcher = context_ ? bindings::patternMatcher(*context_) : dom::PatternMatcher();
+  overlay_ = {.control = &control, .message = dom::validityOf(control, matcher).message};
+  changed();
+}
+
+// Enter in a text field works as if the form's first button had been pressed.
+void Page::submitImplicitly(Element& control) {
+  commitText();
+  Element* const form = dom::formOwner(control);
+  if (!form) return;
+  if (Element* button = dom::defaultButton(*form)) {
+    if (!dom::isDisabled(*button)) click(*button, {});
+    return;
+  }
+  const auto controls = dom::controlsOf(*form);
+  const auto fields = std::count_if(controls.begin(), controls.end(),
+                                    [](const Element* e) { return e->isHtml("input") && dom::isTextControl(*e); });
+  if (fields <= 1) sendForm(*form, nullptr);
+}
+
+void Page::controlChanged(Element& control, bool isInput, bool isChange) {
+  changed();
+  if (isInput) send("input", control, true);
+  if (isChange) send("change", control, true);
+}
+
+void Page::setRange(Element& range, float x) {
+  const layout::Layout::Found* f = layout_ ? layout_->find(range) : nullptr;
+  if (!f) return;
+  // The knob is 14 pixels wide, and its middle follows the pointer.
+  const float left = f->x + f->box->contentX() + 7, width = std::max(1.f, f->box->contentWidth() - 14);
+  const std::string before = dom::valueOf(range);
+  dom::setRangePosition(range, std::clamp(static_cast<double>((x - left) / width), 0.0, 1.0));
+  if (dom::valueOf(range) != before) controlChanged(range, true, false);
+}
+
+// ---- Lists ----
+
+void Page::openList(Element& select) {
+  overlay_ = {.list = &select, .highlighted = dom::selectedIndex(select)};
+  changed();
+  ensureLayout();
+  highlight(overlay_.highlighted);
+}
+
+void Page::closeOverlay() {
+  overlay_ = {};
+  changed();
+}
+
+void Page::highlight(int index) {
+  if (!overlay_.list || !layout_) return;
+  const auto area = layout_->overlayRect();
+  const auto count = static_cast<float>(dom::optionsOf(*overlay_.list).size());
+  float scroll = overlay_.listScroll;
+  if (area && index >= 0 && count > 0 && layout_->maxListScroll() > 0) {
+    // All rows are about as high as each other.
+    const float row = (area->h + layout_->maxListScroll()) / count, top = row * static_cast<float>(index);
+    scroll = std::clamp(scroll, std::min(top, top + row - area->h), std::max(0.f, top));
+  }
+  if (index == overlay_.highlighted && scroll == overlay_.listScroll) return;
+  overlay_.highlighted = index;
+  overlay_.listScroll = scroll;
+  changed();
+}
+
+void Page::choose(Element& select, int index) {
+  if (overlay_.list) closeOverlay();
+  const auto options = dom::optionsOf(select);
+  if (index < 0 || index >= static_cast<int>(options.size()) || dom::isDisabled(*options[static_cast<size_t>(index)])) return;
+  if (index == dom::selectedIndex(select)) return;
+  dom::select(select, index);
+  controlChanged(select, true, true);
+}
+
+void Page::clickOption(Element& option, const ipc::PointerEvent& m) {
+  Element* const select = dom::selectOf(option);
+  if (!select || dom::isDisabled(option)) return;
+  if (m.ctrl && select->hasAttribute("multiple")) {
+    dom::setSelected(option, !dom::isSelected(option));
+  } else {
+    dom::select(*select, indexOf(*select, option));
+  }
+  controlChanged(*select, true, true);
+}
+
+bool Page::onSelectKey(Element& select, const ipc::KeyPressed& m) {
+  if (m.ctrl) return false;
+  const bool isOpen = overlay_.list == &select;
+  const int count = static_cast<int>(dom::optionsOf(select).size());
+  const int current = isOpen ? overlay_.highlighted : dom::selectedIndex(select);
+  const auto go = [&](int to) {
+    if (isOpen) {
+      highlight(to);
+    } else {
+      choose(select, to);
+    }
+    return true;
+  };
+  if (m.alt && (m.key == Key::Down || m.key == Key::Up)) {
+    if (isOpen) {
+      closeOverlay();
+    } else if (dom::isDropDown(select)) {
+      openList(select);
+    }
+    return true;
+  }
+  switch (m.key) {
+    case Key::Left:
+    case Key::Up: return go(optionBeside(select, current, -1));
+    case Key::Right:
+    case Key::Down: return go(optionBeside(select, current, 1));
+    case Key::Home:
+    case Key::PageUp: return go(optionBeside(select, -1, 1));
+    case Key::End:
+    case Key::PageDown: return go(optionBeside(select, count, -1));
+    case Key::Escape:
+      if (isOpen) closeOverlay();
+      return isOpen;
+    case Key::Tab:
+      if (isOpen) choose(select, current);
+      return false;  // and on to the next control
+    case Key::Enter:
+    case Key::Space:
+      if (isOpen) {
+        choose(select, current);
+      } else if (dom::isDropDown(select)) {
+        openList(select);
+      }
+      return true;
+    default: return false;
+  }
+}
+
+// ---- Focus ----
+
+bool Page::isFocusable(const Element& e) const {
+  if (!e.isConnected() || dom::isDisabled(e)) return false;
+  const bool isMeantTo = tabIndexOf(e) || isLink(e) || e.isHtml("button") || e.isHtml("select") || e.isHtml("textarea") ||
+                         isActiveSummary(e) || (e.isHtml("input") && !dom::isInput(e, dom::InputType::Hidden));
+  return isMeantTo && layout_ && layout_->find(e);
+}
+
+void Page::focus(Element* e, bool byKeyboard) {
+  if (e) {
+    ensureLayout();
+    if (!isFocusable(*e)) return;
+  }
+  Element* const before = focused();
+  if (e == before) return;
+  if (before) commitText();
+  if (overlay_.list || overlay_.control) closeOverlay();
+  focus_ = e;
+  showsRing_ = e && (byKeyboard || dom::isTextControl(*e));
+  spacePressed_ = nullptr;
+  cursorX_.reset();
+  textAtFocus_ = e && dom::isTextControl(*e) ? dom::textOf(*e) : "";
+  interaction_.focus = e;
+  styles_.setInteraction(interaction_);
+  if (e && byKeyboard) {
+    if (e->isHtml("input") && dom::isTextControl(*e)) TextEdit(*e).selectAll();
+    const auto bounds = layout_->boundsOf(*e);
+    const float height = cssViewport().height;
+    if (bounds && (bounds->y < scrollY_ || bounds->bottom() > scrollY_ + height)) {
+      hasScrolled_ = true;
+      moveTo(scrollX_, bounds->y - height / 3);
+    }
+  }
+  changed();
+  if (before) {
+    sendFocus("blur", *before, false, e);
+    sendFocus("focusout", *before, true, e);
+  }
+  if (e && focus_ == e) {
+    sendFocus("focus", *e, false, before);
+    sendFocus("focusin", *e, true, before);
+  }
+}
+
+void Page::focusNext(bool isBackwards) {
+  ensureLayout();
+  struct Stop {
+    int index;
+    Element* element;
+  };
+  std::vector<Stop> stops;
+  for (dom::Node* n = document_.firstChild(); n; n = n->next(&document_)) {
+    Element* e = dom::asElement(n);
+    if (!e || !isFocusable(*e)) continue;
+    const int index = tabIndexOf(*e).value_or(0);
+    if (index < 0 && e != focused()) continue;
+    if (dom::isInput(*e, dom::InputType::Radio) && e != focused()) {
+      // A group counts as one: the button that is chosen, or else the first.
+      const auto group = dom::radioGroup(*e);
+      const auto chosen = std::find_if(group.begin(), group.end(), [](const Element* r) { return dom::isChecked(*r); });
+      if (chosen != group.end() ? *chosen != e : group.front() != e) continue;
+      if (focused() && std::find(group.begin(), group.end(), focused()) != group.end()) continue;
+    }
+    stops.push_back({index > 0 ? index : INT32_MAX, e});
+  }
+  std::stable_sort(stops.begin(), stops.end(), [](const Stop& a, const Stop& b) { return a.index < b.index; });
+  if (stops.empty()) return;
+  const auto at = std::find_if(stops.begin(), stops.end(), [&](const Stop& s) { return s.element == focused(); });
+  Element* next = nullptr;
+  if (at == stops.end()) {
+    next = isBackwards ? stops.back().element : stops.front().element;
+  } else if (isBackwards) {
+    next = at == stops.begin() ? stops.back().element : (at - 1)->element;
+  } else {
+    next = at + 1 == stops.end() ? stops.front().element : (at + 1)->element;
+  }
+  focus(next, true);
+}
+
+void Page::commitText() {
+  Element* const e = focused();
+  if (!e || !dom::isTextControl(*e) || !e->controlState() || !e->controlState()->isChangedByUser) return;
+  std::string text = dom::textOf(*e);
+  if (text == std::exchange(textAtFocus_, text)) return;
+  send("change", *e, true);
+}
+
+// Tells the browser where text goes, for input methods and the keyboard.
+void Page::updateTextInput() {
+  Element* const e = focused();
+  std::pair<bool, gfx::Rect> next{e && dom::isEditable(*e), {}};
+  if (next.first) {
+    const auto caret = layout_->caretRect(*e, TextEdit(*e).cursor());
+    const float s = cssViewport().scale;
+    if (caret) next.second = {(caret->x - scrollX_) * s, (caret->y - scrollY_) * s, caret->w * s, caret->h * s};
+  }
+  const gfx::Rect &a = next.second, &b = textInput_.second;
+  if (next.first == textInput_.first && a.x == b.x && a.y == b.y && a.w == b.w && a.h == b.h) return;
+  textInput_ = next;
+  host_.setTextInput(next.first, next.second);
+}
+
+// ---- Text ----
+
+template <typename Edit>
+void Page::edit(Element& control, const char* inputType, const std::string& data, Edit change) {
+  if (!sendInput("beforeinput", control, inputType, data) || !control.isConnected()) return;
+  TextEdit text(control);
+  cursorX_.reset();
+  const bool isDifferent = change(text);
+  showsCursorOf_ = &control;
+  changed();
+  if (isDifferent) sendInput("input", control, inputType, data);
+}
+
+void Page::moveCursor(Element& control, size_t to, bool select) {
+  TextEdit(control).moveTo(to, select);
+  ensureLayout();
+  showCursor(control);
+  needsPaint_ = true;
+  scheduleFrame();
+}
+
+void Page::showCursor(Element& control) {
+  const auto caret = layout_->caretRect(control, TextEdit(control).cursor());
+  const auto area = layout_->controlArea(control);
+  if (!caret || !area) return;
+  const auto missing = [](float from, float to, float low, float high) {
+    return from < low ? from - low : to > high ? std::min(to - high, from - low) : 0;
+  };
+  const float dx = missing(caret->x, caret->right(), area->x, area->right());
+  const float dy = missing(caret->y, caret->bottom(), area->y, area->bottom());
+  if (dx == 0 && dy == 0) return;
+  dom::ControlState& c = control.control();
+  std::tie(c.scrollX, c.scrollY) = layout_->scrollControl(control, c.scrollX + dx, c.scrollY + dy);
+  scrolledControls_.insert(&control);
+}
+
+void Page::restoreControlScroll() {
+  for (Element* e : scrolledControls_) {
+    if (!e->isConnected()) continue;
+    dom::ControlState& c = e->control();
+    std::tie(c.scrollX, c.scrollY) = layout_->scrollControl(*e, c.scrollX, c.scrollY);
+  }
+  Element* const e = std::exchange(showsCursorOf_, nullptr);
+  if (e && e->isConnected()) showCursor(*e);
+}
+
+// Where the cursor gets to from line to line; nothing at the first and last one.
+std::optional<size_t> Page::lineAbove(Element& control, bool isBelow) {
+  ensureLayout();
+  const auto caret = layout_->caretRect(control, TextEdit(control).cursor());
+  if (!caret) return std::nullopt;
+  if (!cursorX_) cursorX_ = caret->x;
+  const float y = isBelow ? caret->bottom() + 1 : caret->y - 1;
+  const auto at = layout_->textOffsetAt(control, *cursorX_, y);
+  if (!at) return std::nullopt;
+  const auto there = layout_->caretRect(control, *at);
+  return there && std::abs(there->y - caret->y) > 0.5f ? at : std::nullopt;
+}
+
+bool Page::onEditKey(Element& control, const ipc::KeyPressed& m) {
+  const bool isEditable = dom::isEditable(control), hasLines = control.isHtml("textarea");
+  TextEdit text(control);
+  const auto [from, to] = text.selection();
+  if (m.ctrl && m.key == Key::Character) {
+    if (m.character == 'a') {
+      text.selectAll();
+      needsPaint_ = true;
+      scheduleFrame();
+      return true;
+    }
+    if (m.character != 'c' && m.character != 'x') return false;
+    const std::string copied = text.copiedText();
+    if (copied.empty()) return true;
+    host_.setClipboard(copied);
+    if (m.character == 'x' && isEditable) edit(control, "deleteByCut", "", [](TextEdit& t) { return t.erase(true, false); });
+    return true;
+  }
+  if (m.alt) return false;
+  const auto move = [&](size_t at) {
+    if (m.key != Key::Up && m.key != Key::Down) cursorX_.reset();
+    moveCursor(control, at, m.shift);
+    return true;
+  };
+  const auto atEdge = [&](bool isEnd) {
+    if (!hasLines || m.ctrl) return isEnd ? text.text().size() : 0;
+    ensureLayout();
+    const auto caret = layout_->caretRect(control, text.cursor());
+    const auto at = caret ? layout_->textOffsetAt(control, isEnd ? 1e7f : -1e7f, caret->y + caret->h / 2) : std::nullopt;
+    return at.value_or(text.cursor());
+  };
+  switch (m.key) {
+    case Key::Left: return move(text.hasSelection() && !m.shift && !m.ctrl ? from : text.previous(text.cursor(), m.ctrl));
+    case Key::Right: return move(text.hasSelection() && !m.shift && !m.ctrl ? to : text.next(text.cursor(), m.ctrl));
+    case Key::Home: return move(atEdge(false));
+    case Key::End: return move(atEdge(true));
+    case Key::Up:
+    case Key::Down: {
+      const bool isDown = m.key == Key::Down;
+      if (dom::isInput(control, dom::InputType::Number)) {
+        if (!isEditable) return true;
+        dom::setValue(control, bindings::stepped(control, isDown ? -1 : 1));
+        control.control().isChangedByUser = true;
+        controlChanged(control, true, false);
+        return true;
+      }
+      const auto line = hasLines ? lineAbove(control, isDown) : std::nullopt;
+      return move(line.value_or(isDown ? text.text().size() : 0));
+    }
+    case Key::Backspace:
+    case Key::Delete: {
+      const bool isForwards = m.key == Key::Delete;
+      const char* kind = m.ctrl ? (isForwards ? "deleteWordForward" : "deleteWordBackward")
+                                : (isForwards ? "deleteContentForward" : "deleteContentBackward");
+      if (isEditable) edit(control, kind, "", [&](TextEdit& t) { return t.erase(isForwards, m.ctrl); });
+      return true;
+    }
+    case Key::Enter:
+      if (!sendKey("keypress", m, "\r") || !control.isConnected()) return true;
+      if (!hasLines) {
+        submitImplicitly(control);
+      } else if (isEditable) {
+        edit(control, "insertLineBreak", "", [](TextEdit& t) { return t.insert("\n"); });
+      }
+      return true;
+    case Key::Space:
+    case Key::Character: return !m.ctrl;  // the text comes by itself
+    default: return false;
+  }
+}
+
+void Page::onText(const std::string& text) {
+  if (dropsText_ || text.empty()) return;
+  if (overlay_.control) closeOverlay();
+  Element* e = focused();
+  const bool isAllowed = sendKey("keypress", {}, text);
+  if (isAllowed && e && e->isConnected() && e == focused()) {
+    if (dom::isEditable(*e)) {
+      edit(*e, "insertText", text, [&](TextEdit& t) { return t.insert(text); });
+    } else if (e->isHtml("select") && text != " " && !dom::isDisabled(*e)) {
+      // On to the next option that begins with it.
+      const auto options = dom::optionsOf(*e);
+      const int count = static_cast<int>(options.size());
+      const int now = overlay_.list == e ? overlay_.highlighted : dom::selectedIndex(*e);
+      for (int i = 1; i <= count; ++i) {
+        const int at = (std::max(now, -1) + i) % count;
+        const Element& o = *options[static_cast<size_t>(at)];
+        if (dom::isDisabled(o) || !toAsciiLower(dom::labelOf(o)).starts_with(toAsciiLower(text))) continue;
+        if (overlay_.list == e) {
+          highlight(at);
+        } else {
+          choose(*e, at);
+        }
+        break;
+      }
+    }
+  }
+  afterTask();
+}
+
+void Page::onPaste(const std::string& text) {
+  Element* const e = focused();
+  if (!dropsText_ && e && dom::isEditable(*e)) {
+    edit(*e, "insertFromPaste", text, [&](TextEdit& t) { return t.insert(text); });
+  }
+  afterTask();
+}
+
+// ---- Keyboard ----
+
+bool Page::onControlKey(Element& e, const ipc::KeyPressed& m) {
+  if (m.ctrl || m.alt) return false;
+  const bool isRadio = dom::isInput(e, dom::InputType::Radio), isRange = dom::isInput(e, dom::InputType::Range);
+  const bool isForwards = m.key == Key::Right || (isRange ? m.key == Key::Up : m.key == Key::Down);
+  switch (m.key) {
+    case Key::Space:
+      if (!dom::isButton(e) && !dom::isCheckable(e) && !isActiveSummary(e)) return false;
+      if (!m.isRepeat) spacePressed_ = &e;  // clicked when it is released
+      return true;
+    case Key::Enter:
+      if (!sendKey("keypress", m, "\r") || !e.isConnected()) return true;
+      if (isLink(e) || dom::isButton(e) || isActiveSummary(e)) {
+        click(e, {});
+      } else if (e.isHtml("input")) {
+        submitImplicitly(e);
+      }
+      return true;
+    case Key::Up:
+    case Key::Down:
+    case Key::Left:
+    case Key::Right:
+      if (isRange) {
+        const std::string before = dom::valueOf(e);
+        dom::setValue(e, bindings::stepped(e, isForwards ? 1 : -1));
+        if (dom::valueOf(e) != before) controlChanged(e, true, true);
+        return true;
+      }
+      if (isRadio) {
+        std::vector<Element*> group = dom::radioGroup(e);
+        std::erase_if(group, [this](const Element* r) { return !isFocusable(*r); });
+        const auto at = std::find(group.begin(), group.end(), &e);
+        if (at == group.end() || group.size() < 2) return true;
+        const size_t i = static_cast<size_t>(at - group.begin()), n = group.size();
+        Element* const next = group[(i + (isForwards ? 1 : n - 1)) % n];
+        focus(next, true);
+        click(*next, {});
+        return true;
+      }
+      return false;
+    default: return false;
+  }
+}
+
+void Page::onKey(const ipc::KeyPressed& m) {
+  if (m.isUp) {
+    const bool isAllowed = sendKey("keyup", m);
+    Element* const pressed = m.key == Key::Space ? std::exchange(spacePressed_, nullptr) : nullptr;
+    if (isAllowed && pressed && pressed == focused()) click(*pressed, {});
+    return afterTask();
+  }
+  dropsText_ = !sendKey("keydown", m);
+  if (dropsText_) return afterTask();
+  if (overlay_.control) closeOverlay();
+  Element* const e = focused();
+  bool isDone = false;
+  if (e && !dom::isDisabled(*e)) {
+    isDone = e->isHtml("select") ? onSelectKey(*e, m) : dom::isTextControl(*e) ? onEditKey(*e, m) : onControlKey(*e, m);
+  }
+  if (!isDone && m.key == Key::Tab && !m.ctrl && !m.alt) {
+    focusNext(m.shift);
+    isDone = true;
+  }
+  if (isDone || m.ctrl || m.alt) return afterTask();
+  // Leaves a little of what was visible, to find one's place again.
+  const float page = std::max(kLineStep, cssViewport().height - 2 * kLineStep);
+  const auto scroll = [&](float dx, float dy) {
+    hasScrolled_ = true;
+    scrollBy(dx, dy);
+  };
+  switch (m.key) {
+    case Key::Up: scroll(0, -kLineStep); break;
+    case Key::Down: scroll(0, kLineStep); break;
+    case Key::Left: scroll(-kLineStep, 0); break;
+    case Key::Right: scroll(kLineStep, 0); break;
+    case Key::PageUp: scroll(0, -page); break;
+    case Key::PageDown: scroll(0, page); break;
+    case Key::Space: scroll(0, m.shift ? -page : page); break;
+    case Key::Home: scroll(0, -scrollY_); break;
+    case Key::End: scroll(0, layout_ ? layout_->height() : 0); break;
+    default: break;
+  }
+  afterTask();
+}
+
+}  // namespace twb::renderer

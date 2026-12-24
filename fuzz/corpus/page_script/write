@@ -1,0 +1,2 @@
+<p>a<script>document.write('<script>document.write("<p id=q>b")<\/script><i>c');onload=()=>{document.open();document.write('<h1>n');document.close()}</script><p>d
+<style>p{color:red}</style><script>const s=document.styleSheets;getComputedStyle(document.querySelector('p')).color;document.body.style.setProperty('--x','1');document.body.getBoundingClientRect();location.hash='z';scrollTo(0,9)</script>

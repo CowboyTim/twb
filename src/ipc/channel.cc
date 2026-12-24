@@ -1,5 +1,6 @@
 #include "ipc/channel.h"
 
+#include <poll.h>
 #include <sys/epoll.h>
 #include <sys/socket.h>
 
@@ -39,6 +40,7 @@ void RawChannel::close() {
   loop_.unwatch(socket_.get());
   socket_.reset();
   queue_.clear();
+  postponed_.clear();
 }
 
 void RawChannel::fail(std::string_view reason) {
@@ -72,7 +74,7 @@ void RawChannel::send(std::vector<uint8_t> bytes, std::vector<UniqueFd> fds) {
 // Returns false on a broken connection.
 bool RawChannel::flush() {
   while (!queue_.empty()) {
-    Outgoing& m = queue_.front();
+    Message& m = queue_.front();
     iovec iov{m.bytes.data(), m.bytes.size()};
     msghdr msg{};
     msg.msg_iov = &iov;
@@ -111,41 +113,112 @@ void RawChannel::onReady(uint32_t events) {
   if (events & (EPOLLIN | EPOLLHUP | EPOLLERR)) receive();
 }
 
-void RawChannel::receive() {
-  const std::weak_ptr<int> alive = alive_;
-  std::vector<uint8_t> buffer(kMaxMessageSize);
-  for (int i = 0; i < kReceiveBatch; ++i) {
-    iovec iov{buffer.data(), buffer.size()};
-    msghdr msg{};
-    msg.msg_iov = &iov;
-    msg.msg_iovlen = 1;
-    alignas(cmsghdr) std::array<char, CMSG_SPACE(sizeof(int) * kMaxMessageFds)> control{};
-    msg.msg_control = control.data();
-    msg.msg_controllen = control.size();
-    const ssize_t n = ::recvmsg(socket_.get(), &msg, MSG_CMSG_CLOEXEC | MSG_DONTWAIT);
-    if (n < 0) {
-      if (errno == EINTR) continue;
-      if (errno == EAGAIN) return;
-      return fail("connection lost");
+// Reads one message, without waiting.
+RawChannel::Status RawChannel::read(Message& out) {
+  out.bytes.resize(kMaxMessageSize);
+  out.fds.clear();
+  iovec iov{out.bytes.data(), out.bytes.size()};
+  msghdr msg{};
+  msg.msg_iov = &iov;
+  msg.msg_iovlen = 1;
+  alignas(cmsghdr) std::array<char, CMSG_SPACE(sizeof(int) * kMaxMessageFds)> control{};
+  msg.msg_control = control.data();
+  msg.msg_controllen = control.size();
+  ssize_t n;
+  do {
+    n = ::recvmsg(socket_.get(), &msg, MSG_CMSG_CLOEXEC | MSG_DONTWAIT);
+  } while (n < 0 && errno == EINTR);
+  if (n < 0) return errno == EAGAIN ? Status::Empty : Status::Lost;
+  // Take ownership first, so that nothing leaks on the error paths.
+  for (cmsghdr* c = CMSG_FIRSTHDR(&msg); c; c = CMSG_NXTHDR(&msg, c)) {
+    if (c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_RIGHTS) continue;
+    const size_t count = (c->cmsg_len - CMSG_LEN(0)) / sizeof(int);
+    for (size_t k = 0; k < count; ++k) {
+      int fd;
+      std::memcpy(&fd, CMSG_DATA(c) + k * sizeof(int), sizeof fd);
+      out.fds.emplace_back(fd);
     }
-    // Take ownership first, so that nothing leaks on the error paths.
-    std::vector<UniqueFd> fds;
-    for (cmsghdr* c = CMSG_FIRSTHDR(&msg); c; c = CMSG_NXTHDR(&msg, c)) {
-      if (c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_RIGHTS) continue;
-      const size_t count = (c->cmsg_len - CMSG_LEN(0)) / sizeof(int);
-      for (size_t k = 0; k < count; ++k) {
-        int fd;
-        std::memcpy(&fd, CMSG_DATA(c) + k * sizeof(int), sizeof fd);
-        fds.emplace_back(fd);
-      }
-    }
-    // Every message has at least a type, so nothing at all means end of file.
-    if (n == 0) return fail("closed by peer");
-    if (msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) return fail("oversized message");
-    const bool valid = onMessage_({buffer.data(), static_cast<size_t>(n)}, fds);
-    if (alive.expired() || !socket_) return;
-    if (!valid) return fail("malformed message");
   }
+  // Every message has at least a type, so nothing at all means end of file.
+  if (n == 0) return Status::Closed;
+  if (msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) return Status::Oversized;
+  out.bytes.resize(static_cast<size_t>(n));
+  return Status::Got;
+}
+
+std::string_view RawChannel::describe(Status s) {
+  return s == Status::Closed ? "closed by peer" : s == Status::Oversized ? "oversized message" : "connection lost";
+}
+
+bool RawChannel::handle(Message m) {
+  const std::weak_ptr<int> alive = alive_;
+  const bool valid = onMessage_(m.bytes, m.fds);
+  if (alive.expired() || !socket_) return false;
+  if (!valid) fail("malformed message");
+  return valid;
+}
+
+void RawChannel::receive() {
+  Message m;
+  for (int i = 0; i < kReceiveBatch; ++i) {
+    if (!postponed_.empty()) {
+      m = std::move(postponed_.front());
+      postponed_.pop_front();
+    } else if (const Status s = read(m); s == Status::Empty) {
+      return;
+    } else if (s != Status::Got) {
+      return fail(describe(s));
+    }
+    if (!handle(std::move(m))) return;
+  }
+  if (!postponed_.empty()) handlePostponed();
+}
+
+std::optional<RawChannel::Message> RawChannel::waitFor(const std::function<bool(std::span<const uint8_t>)>& isWanted,
+                                                       std::chrono::milliseconds limit) {
+  const auto end = std::chrono::steady_clock::now() + limit;
+  std::optional<Message> found;
+  const bool hadPostponed = !postponed_.empty();
+  while (socket_ && !found) {
+    // The question may still be in the queue itself.
+    if (!queue_.empty() && !flush()) queue_.clear();
+    Message m;
+    const Status s = read(m);
+    if (s == Status::Got) {
+      if (isWanted(m.bytes)) {
+        found = std::move(m);
+      } else {
+        postponed_.push_back(std::move(m));
+      }
+      continue;
+    }
+    // The loop finds out about a closed socket by itself, after what came before.
+    if (s == Status::Closed || s == Status::Lost) break;
+    if (s == Status::Oversized) {
+      // The caller expects no calls from here.
+      loop_.post([this, s, alive = std::weak_ptr<int>(alive_)] {
+        if (!alive.expired()) fail(describe(s));
+      });
+      break;
+    }
+    const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(end - std::chrono::steady_clock::now());
+    if (left.count() <= 0) break;
+    pollfd p{socket_.get(), static_cast<short>(POLLIN | (queue_.empty() ? 0 : POLLOUT)), 0};
+    if (::poll(&p, 1, static_cast<int>(left.count()) + 1) < 0 && errno != EINTR) break;
+  }
+  if (socket_) updateWatch();
+  if (!hadPostponed && !postponed_.empty()) handlePostponed();
+  return found;
+}
+
+// The socket does not wake the loop for these.
+void RawChannel::handlePostponed() {
+  loop_.post([this, alive = std::weak_ptr<int>(alive_)] {
+    if (alive.expired() || !socket_ || postponed_.empty()) return;
+    Message m = std::move(postponed_.front());
+    postponed_.pop_front();
+    if (handle(std::move(m)) && !postponed_.empty()) handlePostponed();
+  });
 }
 
 }  // namespace twb::ipc

@@ -3,6 +3,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <unordered_map>
 
 #include "css/style_engine.h"
 #include "dom/dom.h"
@@ -33,6 +34,21 @@ class ImageProvider {
   virtual ImageInfo backgroundFor(const std::string& url) = 0;
 };
 
+// What is shown on top of the document. At most one of them is.
+struct Overlay {
+  const dom::Element* list = nullptr;  // a <select> whose options are shown
+  int highlighted = -1;                // the one that would be chosen
+  float listScroll = 0;
+  const dom::Element* control = nullptr;  // that something is wrong with
+  std::string message;
+};
+
+// What the keyboard goes to.
+struct Focus {
+  const dom::Element* element = nullptr;
+  bool showsRing = false;
+};
+
 // The positions of everything on a page. Lengths are CSS pixels, relative to
 // the top left of the page.
 class Layout {
@@ -41,7 +57,8 @@ class Layout {
   static std::unique_ptr<Layout> create(const dom::Document& document,
                                         const css::StyleEngine& styles,
                                         const css::Viewport& viewport, FontProvider& fonts,
-                                        ImageProvider& images);
+                                        ImageProvider& images, const Overlay& overlay = {},
+                                        float scrollY = 0);
 
   const Box* root() const { return root_.get(); }
   // The area that can be scrolled to, at least as large as the viewport.
@@ -49,18 +66,46 @@ class Layout {
   float height() const { return height_; }
 
   // Draws the part that is visible at this scroll position.
-  void paint(gfx::Canvas& canvas, float scrollX, float scrollY, ImageProvider& images) const;
+  void paint(gfx::Canvas& canvas, float scrollX, float scrollY, ImageProvider& images, const Focus& focus = {}) const;
   struct Hit {
     const dom::Node* node = nullptr;
     css::Cursor cursor = css::Cursor::Auto;
   };
   // The innermost node at a point of the page.
   Hit nodeAt(float x, float y, float scrollX, float scrollY) const;
+  // Where an element is, or if it has no box, what comes after it.
   std::optional<gfx::Rect> boundsOf(const dom::Element& element) const;
+  struct Found {
+    gfx::Rect rect;  // around all its boxes
+    const Box* box = nullptr;  // the first of them
+    float x = 0, y = 0;        // of that
+    bool isFixed = false;      // the position is the one when nothing is scrolled
+  };
+  const Found* find(const dom::Element& element) const;
+
+  // ---- Text in form controls ----
+
+  // On the page. Nothing if the control is not shown.
+  std::optional<gfx::Rect> caretRect(const dom::Element& control, size_t offset) const;
+  std::optional<size_t> textOffsetAt(const dom::Element& control, float x, float y) const;
+  // Moves the text within the control, as far as there is any. Returns where it is.
+  std::pair<float, float> scrollControl(const dom::Element& control, float x, float y);
+  // The visible part of the control, on the page.
+  std::optional<gfx::Rect> controlArea(const dom::Element& control) const;
+
+  // The list or message on top, if there is one.
+  std::optional<gfx::Rect> overlayRect() const;
+  float maxListScroll() const { return maxListScroll_; }
 
  private:
   Layout();
+  void index() const;
+  void addOverlay(const Overlay& overlay, float scrollY, FontProvider& fonts, ImageProvider& images);
   std::unique_ptr<Box> root_;
+  std::unique_ptr<Box> overlay_;
+  float overlayHeight_ = 0, maxListScroll_ = 0;
+  mutable std::unordered_map<const dom::Node*, Found> found_;  // filled when needed
+  mutable bool isIndexed_ = false;
   const Box* canvasBox_ = nullptr;  // whose background covers the whole canvas
   css::Viewport viewport_;
   float width_ = 0, height_ = 0;
@@ -71,6 +116,11 @@ class Layout {
 // Boxes for the document, or null if it has none.
 std::unique_ptr<Box> buildBoxes(const dom::Document& document, const css::StyleEngine& styles,
                                 ImageProvider& images);
+
+std::unique_ptr<Box> buildList(const dom::Element& select, const css::ComputedStyle& around, int highlighted);
+std::unique_ptr<Box> buildMessage(const dom::Element& about, const css::ComputedStyle& around, const std::string& text);
+
+bool isImage(const dom::Element& e);  // also <input type=image>
 
 // Positions floats within a block formatting context. Coordinates are relative
 // to the border box of the context's root.
@@ -108,6 +158,12 @@ class BlockLayout {
       : viewport_(viewport), fonts_(fonts), images_(images) {}
 
   void layoutRoot(Box& root);
+  // A box of its own, as wide as it needs to be.
+  void layoutPanel(Box& box, float minWidth) {
+    box.width = std::max(minWidth, shrinkToFit(box, viewport_.width, viewport_.width));
+    box.width = constrainWidth(box, box.width, viewport_.width);
+    layoutAsRoot(box, viewport_.height);
+  }
 
   // For use by inline layout.
   void layoutAtomic(Box& box, float containerWidth, float containerHeight);

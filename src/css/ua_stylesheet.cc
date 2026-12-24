@@ -90,18 +90,25 @@ input, select, button, textarea { margin: 0; font: 13.3333px sans-serif; letter-
   color: fieldtext; background-color: field; border: 1px solid buttonborder; padding: 1px 2px;
   cursor: text; white-space: normal; }
 input { overflow: clip; white-space: pre; }
-textarea { font-family: monospace; white-space: pre-wrap; padding: 2px; overflow: auto; }
+textarea { font-family: monospace; line-height: 1.2; white-space: pre-wrap; overflow-wrap: break-word;
+  padding: 2px; overflow: auto; }
 select { box-sizing: border-box; border-radius: 3px; cursor: default; white-space: pre; }
-select:not([multiple], [size]) > * { display: none; }
-select:not([multiple], [size]) > option:first-of-type { display: block; }
-select:not([multiple], [size]):has(> option[selected]) > option { display: none; }
-select:not([multiple], [size]) > option[selected] { display: block; }
+select:not([multiple], [size]) { padding: 1px 20px 1px 4px; }
+select > :not(option, optgroup) { display: none; }
+option:checked { background-color: accentcolor; color: accentcolortext; }
+option:disabled { color: graytext; }
 button, input:is([type=button i], [type=submit i], [type=reset i], [type=color i]) {
   box-sizing: border-box; padding: 1px 6px; border-radius: 3px; text-align: center;
   color: buttontext; background-color: buttonface; cursor: default; }
 input:is([type=checkbox i], [type=radio i]) { box-sizing: border-box; width: 13px; height: 13px;
   margin: 3px 3px 3px 4px; padding: 0; cursor: default; }
 input[type=radio i] { border-radius: 50%; margin: 3px 3px 0 5px; }
+input:is([type=checkbox i], [type=radio i]) { border-color: #767676; border-radius: 2px; }
+input[type=radio i] { border-radius: 50%; }
+input:is([type=checkbox i], [type=radio i]):is(:checked, :indeterminate):enabled {
+  background-color: accentcolor; border-color: accentcolor; }
+input[type=color i] { width: 44px; height: 23px; }
+input[type=range i] { width: 129px; height: 16px; margin: 2px; }
 input[type=file i], input[type=image i], input[type=range i] { border: none; padding: 0;
   background-color: transparent; cursor: default; }
 input[type=image i] { cursor: pointer; }

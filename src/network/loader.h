@@ -15,7 +15,7 @@ namespace twb::network {
 // Longer URLs fail. They would not fit in a message.
 inline constexpr size_t kMaxUrlLength = 32 * 1024;
 
-enum class LoadKind { Navigation, Image, Stylesheet };
+enum class LoadKind { Navigation, Image, Stylesheet, Script, Module, Fetch };
 
 struct LoadRequest {
   LoadKind kind = LoadKind::Navigation;
@@ -24,6 +24,11 @@ struct LoadRequest {
   // none if the user chose the URL.
   std::optional<url::Url> page;
   ipc::CacheMode cacheMode = ipc::CacheMode::Normal;
+  std::string method = "GET";
+  std::vector<net::Header> headers = {};  // those that a script may not set are left out
+  std::string body = {};
+  bool withCredentials = true;
+  ipc::RedirectMode redirect = ipc::RedirectMode::Follow;
 };
 
 struct Response {
@@ -31,6 +36,9 @@ struct Response {
   int status = 0;
   std::string mimeType;
   std::string charset;
+  std::string statusText = {};
+  std::vector<net::Header> headers = {};
+  bool isRedirected = false, isOpaque = false;
 };
 
 // Loads one resource: follows redirects, chooses request headers, determines
@@ -81,7 +89,9 @@ class Loader final : private net::TransportClient {
   CookieContext cookieContext() const;
   void takeCookies(const net::ResponseHead& head);
   std::vector<net::Header> requestHeaders() const;
-  void followRedirect(std::string_view location);
+  void followRedirect(int status, std::string_view location);
+  // Whether scripts may only use it for the page's own origin.
+  bool isSameOriginOnly() const { return kind_ == LoadKind::Module || kind_ == LoadKind::Fetch; }
   void sniff();
   bool decideType();
   void respond();
@@ -92,6 +102,12 @@ class Loader final : private net::TransportClient {
   url::Url url_;
   const std::optional<url::Url> page_;
   const ipc::CacheMode cacheMode_;
+  std::string method_;
+  std::vector<net::Header> extraHeaders_;
+  std::string body_;
+  const bool withCredentials_;
+  const ipc::RedirectMode redirectMode_;
+  bool isTainted_ = false;  // another origin has sent it on, so ours must not be named
   Delegate* delegate_;
 
   CachingTransport::RequestId request_ = 0;
@@ -108,6 +124,7 @@ class Loader final : private net::TransportClient {
     std::string error, detail;
   };
   std::optional<End> end_;  // while held
+  std::shared_ptr<int> alive_ = std::make_shared<int>(0);
 };
 
 }  // namespace twb::network

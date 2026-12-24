@@ -38,6 +38,12 @@ layout::ImageInfo ImageStore::imageFor(const dom::Element& img) {
   return load(url->href(false));
 }
 
+bindings::ImageState ImageStore::stateOf(const dom::Element& img) {
+  if (img.attributeOrEmpty("src").empty() && img.attributeOrEmpty("srcset").empty()) return {};
+  const layout::ImageInfo info = imageFor(img);
+  return {info.id != 0 || info.failed, info.failed, static_cast<uint32_t>(info.width), static_cast<uint32_t>(info.height)};
+}
+
 layout::ImageInfo ImageStore::backgroundFor(const std::string& url) { return load(url); }
 
 layout::ImageInfo ImageStore::load(const std::string& url) {

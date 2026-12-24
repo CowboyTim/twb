@@ -1,0 +1,779 @@
+#include "bindings/context.h"
+
+#include <algorithm>
+#include <cmath>
+#include <ctime>
+
+#include "base/strings.h"
+#include "bindings/glue.h"
+#include "bindings/mutation.h"
+#include "bindings/objects.h"
+#include "bindings/scripts.h"
+#include "dom/forms.h"
+
+namespace twb::bindings {
+
+using namespace js;
+
+namespace {
+
+// How much a page's scripts may use before they are ended.
+constexpr size_t kMaxHeap = size_t{1} << 30;
+constexpr auto kFrameTime = std::chrono::milliseconds(16);
+
+Value constructNothing(VM& vm, Args&) { return vm.throwTypeError("this cannot be constructed"); }
+
+Atom handlerType(const Args& args) {
+  return Atom(captured(args, 0).asString()->toUtf8());
+}
+
+// Whose handler it is: <body> has some of the window.
+EventTarget* handlerTarget(Context& c, Args& args, const Atom& type) {
+  auto* t = static_cast<EventTarget*>(nativeThis(c, args, Id::EventTarget));
+  if (t && t->isA(Id::HTMLBodyElement) && isForwardedToWindow(type.str())) return &c.window();
+  return t;
+}
+
+const Member* pairsMember(const Args& args) {
+  const Interface& i = kInterfaces[captured(args, 0).asInt()];
+  for (size_t k = 0; k < i.memberCount; ++k) {
+    if (i.members[k].kind == Member::Pairs) return &i.members[k];
+  }
+  return nullptr;
+}
+
+bool readPairs(Context& c, Args& args, ValueList& keys, ValueList& values) {
+  void* self = nativeThis(c, args, static_cast<Id>(captured(args, 0).asInt()));
+  if (!self) return illegal(c.vm(), kInterfaces[captured(args, 0).asInt()].name, "entries"), false;
+  pairsMember(args)->pairs(c, self, keys, values);
+  return !c.vm().hasException();
+}
+
+template <ArrayIterator::Kind K>
+Value iteratePairs(VM& vm, Args& args) {
+  ValueList keys(vm), values(vm);
+  if (!readPairs(Context::of(vm), args, keys, values)) return {};
+  Array* a = vm.array();
+  for (size_t i = 0; i < keys.size(); ++i) {
+    a->push(K == ArrayIterator::Keys ? keys[i] : K == ArrayIterator::Values ? values[i] : Value(vm.arrayFrom({keys[i], values[i]})));
+  }
+  return makeArrayIterator(vm, a, ArrayIterator::Values);
+}
+
+Value forEachPair(VM& vm, Args& args) {
+  ValueList keys(vm), values(vm);
+  if (!readPairs(Context::of(vm), args, keys, values)) return {};
+  if (!isCallable(args[0])) return vm.throwTypeError("argument 1 is not a function");
+  for (size_t i = 0; i < keys.size(); ++i) {
+    TRY_VOID(call(vm, args[0], args[1], {values[i], keys[i], args.thisValue}));
+  }
+  return {};
+}
+
+// Elements of the document whose id or name a script may use like a variable.
+class WindowProperties final : public Exotic {
+ public:
+  using Exotic::Exotic;
+  bool hasIndices() const override { return false; }
+  bool areNamesEnumerable() const override { return false; }
+  Value named(Context& c, String* name) override {
+    if (name->empty()) return Value::empty();
+    const std::string s = name->toUtf8();
+    if (const dom::Element* e = c.document().elementById(s)) return toJs(c, e);
+    if (names_ != c.document().version()) {
+      names_ = c.document().version();
+      byName_.clear();
+      for (dom::Node* n = &c.document(); n; n = n->next(&c.document())) {
+        dom::Element* e = dom::asElement(n);
+        if (!e || !(e->isHtml("form") || e->isHtml("img") || e->isHtml("embed") || e->isHtml("object"))) continue;
+        if (const std::string* own = e->attribute("name")) byName_.emplace(*own, e);
+      }
+    }
+    const auto it = byName_.find(s);
+    return it == byName_.end() ? Value::empty() : toJs(c, it->second);
+  }
+
+ private:
+  uint64_t names_ = UINT64_MAX;
+  std::unordered_map<std::string, dom::Element*> byName_;
+};
+
+// Controls as properties of their form, and forms as those of the document. This
+// stands among the prototypes, behind that of the interface itself.
+class NamedElements final : public Wrapper {
+ public:
+  NamedElements(Shape* shape, Id i) : Wrapper(shape, i) { flags_ |= kExoticIndex; }
+  Value get(VM& vm, PropertyKey key, Value receiver) override {
+    Context& c = Context::of(vm);
+    dom::Node* self = key.isSymbol() ? nullptr : objectOf<dom::Node>(c, receiver, Id::Node);
+    if (!self) return Object::get(vm, key, receiver);
+    if (dom::Element* e = dom::asElement(self); e && e->isHtml("form")) {
+      Collection* controls = HTMLFormElement_elements(c, *e);
+      if (key.isIndex()) return key.index() < controls->size(c) ? controls->at(c, key.index()) : Value();
+      const Value v = controls->named(c, key.string());
+      if (!v.isEmpty()) return v;
+    } else if (self == &c.document() && key.isString()) {
+      const std::string name = key.string()->toUtf8();
+      for (dom::Node* n = self; n; n = n->next(self)) {
+        const dom::Element* found = dom::asElement(n);
+        if (found && (found->isHtml("form") || found->isHtml("img")) && found->attributeOrEmpty("name") == name) return toJs(c, found);
+      }
+    }
+    return Object::get(vm, key, receiver);
+  }
+  using Object::get;
+};
+
+}  // namespace
+
+// Keeps what the context needs.
+class Context::Roots final : public Cell {
+ public:
+  explicit Roots(Context& c) : Cell(CellKind::Other), c_(c) {}
+  void trace(Tracer& t) override { c_.trace(t); }
+
+ private:
+  Context& c_;
+};
+
+double wallTime() {
+  timespec now{};
+  ::clock_gettime(CLOCK_REALTIME, &now);
+  return std::floor(static_cast<double>(now.tv_sec) * 1e3 + static_cast<double>(now.tv_nsec) / 1e6);
+}
+
+Context::Context(Client& client, dom::Document& document, const url::Url& url)
+    : client_(client), document_(document), url_(url), vm_(this), observers_(std::make_unique<Observers>()) {
+  timeOrigin = wallTime();
+  vm_.heap().setLimit(kMaxHeap);
+  scripts_ = std::make_unique<Scripts>(*this);
+  realm_ = vm_.createRealm();
+  roots_ = std::make_unique<Handle<Roots>>(vm_, vm_.heap().make<Roots>(*this));
+  vm_.enterRealm(realm_);
+  install();
+  document_.observer = this;
+  wrap(document_);
+}
+
+Context::~Context() {
+  alive_.reset();
+  for (const auto& [id, f] : fetches_) client_.cancelFetch(f->id);
+  document_.observer = nullptr;
+  for (const auto& d : documents_) d->observer = nullptr;
+}
+
+void Context::install() {
+  prototypes_.resize(kInterfaceCount);
+  std::vector<Object*> constructors(kInterfaceCount);
+  std::unordered_map<std::string_view, std::pair<Object*, Object*>> handlers;
+  Object* const global = realm_->global;
+  const auto accessor = [&](Object* o, const char* name, Value get, Value set, uint8_t attributes) {
+    o->setDirect(vm_, vm_.key(name), Value::cell(vm_.heap().make<Accessor>(get, set)), static_cast<uint8_t>(attributes | kAccessor));
+  };
+  for (size_t n = 1; n < kInterfaceCount; ++n) {
+    const Interface& i = kInterfaces[n];
+    const Id id = static_cast<Id>(n);
+    Object* parent = i.parent ? prototypes_[i.parent] : vm_.intrinsic(Intrinsic::ObjectPrototype);
+    if (id == Id::DOMException) parent = vm_.intrinsic(Intrinsic::ErrorPrototype);
+    if (id == Id::Window) {
+      auto* names = vm_.heap().make<WindowProperties>(vm_.rootShape(parent), Id::EventTarget);
+      defineTag(vm_, names, "WindowProperties");
+      parent = names;
+    }
+    if (id == Id::Document || id == Id::HTMLFormElement) parent = vm_.heap().make<NamedElements>(vm_.rootShape(parent), Id::EventTarget);
+    Object* const p = prototypes_[n] = vm_.objectWith(parent);
+    NativeFunction* f = makeNative(vm_, i.construct ? i.construct : constructNothing, vm_.key(i.name), i.constructLength, true,
+                                   i.parent ? constructors[i.parent] : nullptr);
+    constructors[n] = f;
+    f->setDirect(vm_, vm_.names.prototype, p, kNone);
+    p->setDirect(vm_, vm_.names.constructor, f, kHidden);
+    defineTag(vm_, p, i.name);
+    if (!(i.flags & kNoObject)) global->setDirect(vm_, vm_.key(i.name), f, kHidden);
+    for (size_t k = 0; k < i.constantCount; ++k) {
+      for (Object* o : {static_cast<Object*>(f), p}) {
+        o->setDirect(vm_, vm_.key(i.constants[k].name), Value::number(i.constants[k].value), kEnumerable);
+      }
+    }
+    for (size_t k = 0; k < i.memberCount; ++k) {
+      const Member& m = i.members[k];
+      // What cannot be changed would have to be on each object. Only those of the
+      // window, of which there is one, are.
+      Object* const o = m.flags & kStatic ? f : i.flags & kGlobal ? global : p;
+      const uint8_t configurable = m.flags & kUnforgeable ? 0 : kConfigurable;
+      switch (m.kind) {
+        case Member::Attribute: {
+          const PropertyKey name = vm_.key(m.name);
+          const Value set = m.setter ? Value(makeNative(vm_, m.setter, name, 1, false, nullptr, "set")) : Value();
+          accessor(o, m.name, makeNative(vm_, m.code, name, 0, false, nullptr, "get"), set, kEnumerable | configurable);
+          break;
+        }
+        case Member::Operation: {
+          const PropertyKey name = vm_.key(m.name);
+          o->setDirect(vm_, name, makeNative(vm_, m.code, name, m.length),
+                       static_cast<uint8_t>(kEnumerable | configurable | (configurable ? kWritable : 0)));
+          break;
+        }
+        case Member::Handler: {
+          auto& [get, set] = handlers[m.name];
+          if (!get) {
+            String* type = vm_.string(Chars(std::string_view(m.name).substr(2)));
+            get = makeClosure(vm_, [](VM& vm, Args& args) -> Value {
+              Context& c = Context::of(vm);
+              const Atom type_ = handlerType(args);
+              EventTarget* t = handlerTarget(c, args, type_);
+              if (!t) return Value::null();
+              Listener* l = t->handler(type_);
+              if (!l) return Value::null();
+              return l->callback.isUndefined() ? c.compileHandler(*t, *l) : l->callback;
+            }, 0, {type});
+            set = makeClosure(vm_, [](VM& vm, Args& args) -> Value {
+              Context& c = Context::of(vm);
+              const Atom type_ = handlerType(args);
+              EventTarget* t = handlerTarget(c, args, type_);
+              if (!t) return vm.throwTypeError("'this' is no event target");
+              t->setHandler(type_, args[0].isObject() ? args[0] : Value::null());
+              return {};
+            }, 1, {type});
+          }
+          accessor(o, m.name, get, set, kEnumerable | kConfigurable);
+          break;
+        }
+        case Member::Items: {
+          Object* array = vm_.intrinsic(Intrinsic::ArrayPrototype);
+          o->setDirect(vm_, vm_.symbols.iterator, vm_.intrinsic(Intrinsic::ArrayValues), kHidden);
+          if (m.flags & kOnlyIterator) break;
+          o->setDirect(vm_, vm_.key("values"), vm_.intrinsic(Intrinsic::ArrayValues), kDefault);
+          for (const char* name : {"keys", "entries", "forEach"}) {
+            o->setDirect(vm_, vm_.key(name), array->get(vm_, vm_.key(name)), kDefault);
+          }
+          break;
+        }
+        case Member::Pairs: {
+          const Value which = static_cast<int32_t>(n);
+          Object* entries = makeClosure(vm_, iteratePairs<ArrayIterator::Entries>, 0, {which});
+          setFunctionName(vm_, entries, vm_.key("entries"));
+          o->setDirect(vm_, vm_.symbols.iterator, entries, kHidden);
+          o->setDirect(vm_, vm_.key("entries"), entries, kDefault);
+          o->setDirect(vm_, vm_.key("keys"), makeClosure(vm_, iteratePairs<ArrayIterator::Keys>, 0, {which}), kDefault);
+          o->setDirect(vm_, vm_.key("values"), makeClosure(vm_, iteratePairs<ArrayIterator::Values>, 0, {which}), kDefault);
+          o->setDirect(vm_, vm_.key("forEach"), makeClosure(vm_, forEachPair, 1, {which}), kDefault);
+          break;
+        }
+      }
+    }
+  }
+  global->setPrototype(vm_, prototype(Id::Window));
+  // What the platform uses itself.
+  const Value json = global->get(vm_, vm_.key("JSON"));
+  singles_["JSON.parse"] = member(vm_, json, "parse").asObject();
+  singles_["JSON.stringify"] = member(vm_, json, "stringify").asObject();
+  singles_["Date"] = global->get(vm_, vm_.key("Date")).asObject();
+  singles_["getTime"] = member(vm_, vm_.intrinsic(Intrinsic::DatePrototype), "getTime").asObject();
+  window_ = make<EventTarget>(Id::Window);
+
+  // Constructors with a name of their own.
+  const auto element = [&](const char* name, NativeCode code, int length, Id id) {
+    NativeFunction* f = makeNative(vm_, code, vm_.key(name), length, true);
+    f->setDirect(vm_, vm_.names.prototype, prototype(id), kNone);
+    global->setDirect(vm_, vm_.key(name), f, kHidden);
+  };
+  element("Image", [](VM& vm, Args& args) -> Value {
+    if (!args.isConstruct()) return needsNew(vm, "Image");
+    Context& c = Context::of(vm);
+    dom::Element& e = c.document().createElement("img");
+    const char* const names[] = {"width", "height"};
+    for (size_t i = 0; i < 2; ++i) {
+      if (args[i].isUndefined()) continue;
+      TRY(const uint32_t n, toUnsignedLong(vm, args[i]));
+      e.setAttribute(Atom(names[i]), std::to_string(n));
+    }
+    return c.wrap(e);
+  }, 0, Id::HTMLImageElement);
+  element("Audio", [](VM& vm, Args& args) -> Value {
+    if (!args.isConstruct()) return needsNew(vm, "Audio");
+    Context& c = Context::of(vm);
+    dom::Element& e = c.document().createElement("audio");
+    if (!args[0].isUndefined()) {
+      TRY(const std::string src, toText(vm, args[0]));
+      e.setAttribute(Atom("src"), src);
+    }
+    return c.wrap(e);
+  }, 0, Id::HTMLAudioElement);
+  element("Option", [](VM& vm, Args& args) -> Value {
+    if (!args.isConstruct()) return needsNew(vm, "Option");
+    Context& c = Context::of(vm);
+    dom::Element& e = c.document().createElement("option");
+    if (!args[0].isUndefined()) {
+      TRY(const std::string s, toText(vm, args[0]));
+      if (!s.empty()) e.append(c.document().createText(s));
+    }
+    if (!args[1].isUndefined()) {
+      TRY(const std::string s, toText(vm, args[1]));
+      e.setAttribute(Atom("value"), s);
+    }
+    if (toBoolean(args[2])) e.setAttribute(Atom("selected"), "");
+    if (toBoolean(args[3])) {
+      e.control().isChecked = e.control().hasChecked = true;
+    }
+    return c.wrap(e);
+  }, 0, Id::HTMLOptionElement);
+  global->setDirect(vm_, vm_.key("webkitURL"), constructors[static_cast<size_t>(Id::URL)], kHidden);
+  installConsole(*this);
+}
+
+void Context::trace(Tracer& t) {
+  t.visit(realm_);
+  t.visit(window_);
+  t.visitAll(prototypes_);
+  for (const auto& [name, o] : singles_) t.visit(o);
+  t.visit(static_cast<NodeWrapper*>(document_.wrapper));
+  t.visit(currentEvent);
+  for (const auto& [id, timer] : timers_) {
+    t.visit(timer.callback);
+    t.visitAll(timer.args);
+  }
+  for (const auto& [id, f] : frames_) t.visit(f);
+  for (const auto& [url, v] : objectUrls) t.visit(v);
+  t.visitAll(rejections_);
+  t.visitAll(reported_);
+  observers_->trace(t);
+  scripts_->trace(t);
+}
+
+void Context::traceTree(Tracer& t, dom::Node& start) {
+  if (tracedBy_ != vm_.heap().collections()) {
+    tracedBy_ = vm_.heap().collections();
+    tracedRoots_.clear();
+  }
+  if (!tracedRoots_.insert(&start).second) return;
+  std::vector<dom::Node*> roots{&start};
+  const auto add = [&](dom::Node& root) {
+    if (tracedRoots_.insert(&root).second) roots.push_back(&root);
+  };
+  while (!roots.empty()) {
+    dom::Node* const root = roots.back();
+    roots.pop_back();
+    if (root->type() == dom::NodeType::DocumentFragment) {
+      if (dom::Element* host = static_cast<dom::DocumentFragment*>(root)->host()) add(host->root());
+    }
+    for (dom::Node* n = root; n; n = n->next(root)) {
+      t.visit(static_cast<NodeWrapper*>(n->wrapper));
+      const dom::Element* e = dom::asElement(n);
+      if (e && e->templateContents()) add(*e->templateContents());
+    }
+  }
+}
+
+// ---- Objects ----
+
+url::Url Context::baseUrl() const {
+  for (dom::Node* n = &document_; n; n = n->next(&document_)) {
+    const dom::Element* e = dom::asElement(n);
+    if (e && e->isHtml("body")) break;
+    const std::string* href = e && e->isHtml("base") ? e->attribute("href") : nullptr;
+    if (!href) continue;
+    const auto base = url::Url::parse(*href, &url_);
+    if (base && base->isHttp()) return *base;
+    break;
+  }
+  return url_;
+}
+
+std::optional<url::Url> Context::resolve(std::string_view url) const {
+  const url::Url base = baseUrl();
+  return url::Url::parse(url, &base);
+}
+
+NodeWrapper* Context::wrap(dom::Node& node) {
+  if (node.wrapper) return static_cast<NodeWrapper*>(node.wrapper);
+  Id id = Id::Node;
+  switch (node.type()) {
+    case dom::NodeType::Document: id = static_cast<dom::Document&>(node).isHtml ? Id::HTMLDocument : Id::XMLDocument; break;
+    case dom::NodeType::DocumentType: id = Id::DocumentType; break;
+    case dom::NodeType::DocumentFragment: id = Id::DocumentFragment; break;
+    case dom::NodeType::Element: id = interfaceOf(static_cast<dom::Element&>(node)); break;
+    case dom::NodeType::Text: id = Id::Text; break;
+    case dom::NodeType::Comment: id = Id::Comment; break;
+    case dom::NodeType::ProcessingInstruction: id = Id::ProcessingInstruction; break;
+  }
+  // A document has to be there before its nodes, which keep it.
+  if (&node != &node.document()) wrap(node.document());
+  auto* w = make<NodeWrapper>(id, *this, node);
+  if (const dom::Element* e = dom::asElement(&node); e && &node.document() == &document_) {
+    for (const dom::Attribute& a : e->attributes()) {
+      const std::string& name = a.name.str();
+      if (!name.starts_with("on")) continue;
+      EventTarget& t = id == Id::HTMLBodyElement && isForwardedToWindow(name.substr(2)) ? *window_ : *w;
+      if (&t == w) t.setHandler(Atom(name.substr(2)), {}, a.value);
+    }
+  }
+  return w;
+}
+
+Object* Context::domException(const char* name, const std::string& message) {
+  auto* e = make<DOMException>(Id::DOMException, std::string(name), message);
+  vm_.attachStack(e);
+  return e;
+}
+
+Thrown Context::throwDom(const char* name, const std::string& message) { return vm_.throwValue(domException(name, message)); }
+
+dom::Document& Context::createDocument() {
+  documents_.push_back(std::make_unique<dom::Document>());
+  dom::Document& d = *documents_.back();
+  d.observer = this;
+  d.url = "about:blank";
+  return d;
+}
+
+void Context::sweep(std::span<dom::Node* const> kept, const std::function<void(dom::Node&)>& onFree) {
+  std::vector<dom::Node*> all(kept.begin(), kept.end());
+  scripts_->keep(all);
+  document_.sweep(all, onFree);
+  // All wrappers of nodes keep that of their document.
+  std::erase_if(documents_, [](const auto& d) { return !d->wrapper; });
+  for (const auto& d : documents_) d->sweep({}, [](dom::Node&) {});
+}
+
+// ---- Running ----
+
+void Context::post(std::function<void()> task) { postAfter(std::chrono::milliseconds(0), std::move(task)); }
+
+void Context::postAfter(std::chrono::milliseconds delay, std::function<void()> task) {
+  const uint64_t id = ++lastTask_;
+  tasks_[id] = std::move(task);
+  client_.runAfter(delay, [this, id, alive = std::weak_ptr<int>(alive_)] {
+    if (alive.expired()) return;
+    const auto it = tasks_.find(id);
+    const std::function<void()> run = std::move(it->second);
+    tasks_.erase(it);
+    const Entry entry(*this);
+    run();
+  });
+}
+
+uint32_t Context::fetch(FetchRequest request, FetchHandler handler) {
+  const uint32_t id = ++lastFetch_;
+  const auto f = std::make_shared<Fetch>();
+  f->handler = std::move(handler);
+  fetches_[id] = f;
+  // The handler may cancel its own fetch, but has to last until it returns.
+  const auto find = [this, id, alive = std::weak_ptr<int>(alive_)]() -> std::shared_ptr<Fetch> {
+    if (alive.expired()) return nullptr;
+    const auto it = fetches_.find(id);
+    return it == fetches_.end() ? nullptr : it->second;
+  };
+  FetchHandler outer;
+  outer.onStart = [this, find](const ResponseHead& head) {
+    if (const auto known = find()) {
+      const Entry entry(*this);
+      known->handler.onStart(head);
+    }
+  };
+  outer.onData = [this, find](std::span<const uint8_t> data) {
+    if (const auto known = find()) {
+      const Entry entry(*this);
+      known->handler.onData(data);
+    }
+  };
+  outer.onEnd = [this, find, id](const std::string& error) {
+    if (const auto known = find()) {
+      fetches_.erase(id);
+      const Entry entry(*this);
+      known->handler.onEnd(error);
+    }
+  };
+  f->id = client_.fetch(std::move(request), std::move(outer));
+  return id;
+}
+
+void Context::cancelFetch(uint32_t id) {
+  const auto it = fetches_.find(id);
+  if (it == fetches_.end()) return;
+  const std::shared_ptr<Fetch> f = it->second;
+  fetches_.erase(it);
+  client_.cancelFetch(f->id);
+}
+
+Value Context::callback(Value function, Value thisValue, std::span<const Value> args) {
+  const Entry entry(*this);
+  const Value result = js::call(vm_, function, thisValue, args.data(), args.size());
+  if (vm_.hasException()) {
+    reportException();
+    return Value::empty();
+  }
+  return result;
+}
+
+void Context::reportException() {
+  if (!vm_.hasException()) return;
+  if (vm_.isTerminating()) {
+    vm_.takeException();
+    vm_.resetTermination();
+    return client_.console("error", "a script was ended, as it used too much memory");
+  }
+  report(vm_.takeException());
+}
+
+void Context::report(Value error, bool isRejection) {
+  VM& vm = vm_;
+  std::string message = inspect(*this, error);
+  if (!isRejection) {
+    // As much as an ErrorEvent says.
+    std::string first = text(*this, error);
+    static int nested = 0;  // a listener that throws leads here again
+    if (nested < 3) {
+      ++nested;
+      Event* e = event(Id::ErrorEvent, "error", false, true,
+                       {{"message", vm.string("Uncaught " + first)}, {"filename", vm.string(url_.href())}, {"lineno", 0}, {"colno", 0}, {"error", error}});
+      const bool wantsMore = dispatch(*e, *window_);
+      --nested;
+      if (!wantsMore) return;
+    }
+  }
+  client_.console("error", (isRejection ? "Uncaught (in promise) " : "Uncaught ") + message);
+}
+
+void Context::checkpoint() {
+  ++depth_;
+  do {
+    vm_.runJobs();
+    reportException();
+    if (needsWork_) work();
+  } while (vm_.hasJobs());
+  --depth_;
+  if ((rejections_.empty() && reported_.empty()) || isReportingScheduled_) return;
+  isReportingScheduled_ = true;
+  post([this] {
+    isReportingScheduled_ = false;
+    ValueList list(vm_);
+    for (PromiseObject* p : std::exchange(rejections_, {})) list.push(p);
+    for (const Value v : list) {
+      auto* p = static_cast<PromiseObject*>(v.asObject());
+      if (p->isHandled) continue;
+      Event* e = event(Id::PromiseRejectionEvent, "unhandledrejection", false, true, {{"promise", p}, {"reason", p->result}});
+      if (dispatch(*e, *window_)) report(p->result, true);
+    }
+  });
+}
+
+void Context::work() {
+  needsWork_ = false;
+  scripts_->runInserted();
+}
+
+void Context::onRejection(PromiseObject* p, bool isHandled) {
+  if (isHandled) {
+    std::erase(rejections_, p);
+  } else {
+    rejections_.push_back(p);
+  }
+}
+
+void Context::loadModule(VM&, Module* from, String* specifier, const std::string& type, uint32_t token) {
+  scripts_->importModule(from, specifier->toUtf8(), type, token);
+}
+
+void Context::fillImportMeta(VM& vm, Module* m, Object* meta) { put(*this, meta, "url", vm.string(m->name)); }
+
+// ---- Timers ----
+
+double Context::now() const {
+  // Coarse, to make measuring what others do harder.
+  const auto us = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start_).count();
+  return static_cast<double>(us / 100) / 10;
+}
+
+int32_t Context::setTimer(Timer timer) {
+  timer.nesting = timerNesting_ + 1;
+  if (timer.nesting > 5) timer.delay = std::max(timer.delay, std::chrono::milliseconds(4));
+  const int32_t id = ++lastTimer_;
+  const auto delay = timer.delay;
+  timers_[id] = std::move(timer);
+  postAfter(delay, [this, id] { timerFired(id); });
+  return id;
+}
+
+void Context::timerFired(int32_t id) {
+  const auto it = timers_.find(id);
+  if (it == timers_.end()) return;
+  const int before = std::exchange(timerNesting_, it->second.nesting);
+  const Value function = it->second.callback;
+  ValueList args(vm_);
+  args.vector() = it->second.args;
+  const bool isRepeated = it->second.isRepeated;
+  if (!isRepeated) timers_.erase(it);
+  if (isCallable(function)) {
+    callback(function, realm_->global, std::span<const Value>(args.data(), args.size()));
+  } else {
+    vm_.runScript(function.asString()->toU16(), url_.href());
+    reportException();
+  }
+  timerNesting_ = before;
+  if (!isRepeated) return;
+  const auto again = timers_.find(id);
+  if (again == timers_.end()) return;
+  Timer& t = again->second;
+  if (++t.nesting > 5) t.delay = std::max(t.delay, std::chrono::milliseconds(4));
+  postAfter(t.delay, [this, id] { timerFired(id); });
+}
+
+uint32_t Context::requestFrame(Value f) {
+  frames_[++lastFrame_] = f;
+  if (!isFrameTimerRunning_) {
+    isFrameTimerRunning_ = true;
+    const auto due = lastFrameTime_ + kFrameTime - std::chrono::steady_clock::now();
+    postAfter(std::max(std::chrono::milliseconds(0), std::chrono::duration_cast<std::chrono::milliseconds>(due)), [this] {
+      isFrameTimerRunning_ = false;
+      if (!frames_.empty()) client_.scheduleFrame();
+    });
+  }
+  return lastFrame_;
+}
+
+void Context::cancelFrame(uint32_t id) { frames_.erase(id); }
+bool Context::wantsFrame() const { return !frames_.empty() && !isFrameTimerRunning_; }
+
+void Context::runFrameCallbacks() {
+  if (!wantsFrame()) return;
+  const Entry entry(*this);
+  lastFrameTime_ = std::chrono::steady_clock::now();
+  const uint32_t last = lastFrame_;
+  const Value time = Value::number(now());
+  while (!frames_.empty() && frames_.begin()->first <= last) {
+    const Value f = frames_.begin()->second;
+    frames_.erase(frames_.begin());
+    callback(f, realm_->global, {time});
+  }
+}
+
+// ---- Helpers ----
+
+Value Context::parseJson(const std::string& text) { return js::call(vm_, findSingle("JSON.parse"), {}, {vm_.string(text)}); }
+
+std::string Context::toJson(Value v) {
+  VM& vm = vm_;
+  TRY(const Value s, js::call(vm, findSingle("JSON.stringify"), {}, {v}));
+  if (!s.isString()) return vm.throwTypeError("the value cannot be written as JSON");
+  return s.asString()->toUtf8();
+}
+
+std::optional<double> Context::timeOf(Value v) {
+  if (!v.isObject() || v.asObject()->objectClass() != ObjectClass::Date) return std::nullopt;
+  return js::call(vm_, findSingle("getTime"), v, {}).asNumber();
+}
+
+Value Context::dateFrom(double time) { return construct(vm_, findSingle("Date"), {Value::number(time)}); }
+
+void Context::runUrl(const std::string& url) {
+  const auto u = url::Url::parse(url);
+  if (!u || u->scheme() != "javascript") return;
+  const std::string source = u->href().substr(11);
+  std::string out;
+  const auto digit = [](char ch) { return isAsciiDigit(ch) ? ch - '0' : asciiLower(ch) >= 'a' && asciiLower(ch) <= 'f' ? asciiLower(ch) - 'a' + 10 : -1; };
+  for (size_t i = 0; i < source.size(); ++i) {
+    if (source[i] == '%' && i + 2 < source.size() && digit(source[i + 1]) >= 0 && digit(source[i + 2]) >= 0) {
+      out += static_cast<char>(digit(source[i + 1]) * 16 + digit(source[i + 2]));
+      i += 2;
+    } else {
+      out += source[i];
+    }
+  }
+  const Entry entry(*this);
+  vm_.runScriptUtf8(out, url_.href());
+  reportException();
+}
+
+// ---- Changes of the tree ----
+
+void Context::childrenChanged(const Children& change) {
+  observers_->childrenChanged(*this, change);
+  if (&change.parent.document() != &document_) return;
+  if (change.parent.isConnected()) {
+    for (dom::Node* a : change.added) {
+      for (dom::Node* n = a; n; n = n->next(a)) {
+        dom::Element* e = dom::asElement(n);
+        if (e && (e->isHtml("script") || (e->name() == "script" && e->ns() == dom::Namespace::Svg)) && !e->isParserInserted && !e->isAlreadyStarted) {
+          scripts_->inserted(*e);
+          needsWork_ = true;
+        }
+      }
+    }
+    dom::Element* parent = dom::asElement(&change.parent);
+    if (parent && parent->isHtml("script") && !change.added.empty() && !parent->isParserInserted && !parent->isAlreadyStarted) {
+      scripts_->inserted(*parent);
+      needsWork_ = true;
+    }
+  }
+  client_.documentChanged();
+}
+
+void Context::attributeChanged(dom::Element& element, const dom::Attribute& attribute, const std::string* oldValue) {
+  observers_->attributeChanged(*this, element, attribute, oldValue);
+  if (&element.document() != &document_) return;
+  const std::string& name = attribute.name.str();
+  if (name.starts_with("on")) {
+    const std::string type = name.substr(2);
+    const std::string* value = element.attribute(name);
+    EventTarget* t = static_cast<NodeWrapper*>(element.wrapper);
+    if (element.isHtml("body") && isForwardedToWindow(type)) t = window_;
+    if (t) t->setHandler(Atom(type), value ? Value() : Value::null(), value ? *value : "");
+  } else if (name == "src" && element.isHtml("script") && element.isConnected() && !element.isParserInserted && !element.isAlreadyStarted) {
+    scripts_->inserted(element);
+    needsWork_ = true;
+  } else if ((name == "src" || name == "srcset") && element.isHtml("img")) {
+    client_.imageChanged(element);
+  }
+  client_.documentChanged();
+}
+
+void Context::characterDataChanged(dom::Node& node, const std::string& oldValue) {
+  observers_->characterDataChanged(*this, node, oldValue);
+  if (&node.document() == &document_) client_.documentChanged();
+}
+
+// ---- News for the page ----
+
+void Context::storageChanged(const std::optional<std::u16string>& key, const std::optional<std::u16string>& oldValue,
+                             const std::optional<std::u16string>& newValue, const std::string& url) {
+  const Entry entry(*this);
+  const auto value = [&](const std::optional<std::u16string>& s) { return s ? Value(vm_.string(Chars(std::u16string_view(*s)))) : Value::null(); };
+  Value area = Value::null();
+  if (StorageArea* a = client_.storage(false)) {
+    area = single("localStorage", [&] { return make<Storage>(Id::Storage, *a); });
+  }
+  dispatch(*event(Id::StorageEvent, "storage", false, false,
+                  {{"key", value(key)}, {"oldValue", value(oldValue)}, {"newValue", value(newValue)}, {"url", vm_.string(url)}, {"storageArea", area}}),
+           *window_);
+}
+
+void Context::popState(const std::string& state, const url::Url& oldUrl) {
+  const Entry entry(*this);
+  const url::Url before = oldUrl;
+  setState(state);
+  const Value v = History_state(*this, *Window_history(*this, *window_));
+  reportException();
+  dispatch(*event(Id::PopStateEvent, "popstate", false, false, {{"state", v}}), *window_);
+  if (before.fragment() != url_.fragment()) {
+    dispatch(*event(Id::HashChangeEvent, "hashchange", false, false, {{"oldURL", vm_.string(before.href())}, {"newURL", vm_.string(url_.href())}}), *window_);
+  }
+}
+
+void Context::viewportChanged() {
+  const Entry entry(*this);
+  fire(*window_, "resize");
+  if (Object* o = findSingle("mediaQueries")) {
+    auto* list = static_cast<Array*>(o);
+    for (uint32_t i = 0; i < list->length(); ++i) {
+      auto* q = static_cast<MediaQueryList*>(list->elements()[i].asObject());
+      const bool now_ = client_.matchesMedia(q->query);
+      if (now_ == std::exchange(q->matches, now_)) continue;
+      Event* e = event(Id::Event, "change", false, false, {{"matches", now_}, {"media", vm_.string(q->query)}});
+      put(*this, e, "matches", now_);
+      put(*this, e, "media", vm_.string(q->query));
+      dispatch(*e, *q);
+    }
+  }
+}
+
+}  // namespace twb::bindings

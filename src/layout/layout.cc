@@ -3,6 +3,8 @@
 #include <cmath>
 #include <unordered_map>
 
+#include "dom/forms.h"
+#include "layout/control_text.h"
 #include "layout/placed.h"
 
 namespace twb::layout {
@@ -13,6 +15,7 @@ using gfx::Rect;
 bool Box::clipsContents() const {
   if (anonymous || !parent || kind == Kind::Inline || kind == Kind::Text) return false;
   const dom::Element* e = dom::asElement(node);
+  if (e && dom::isTextControl(*e)) return true;  // whatever the page says
   if (e && e->isHtml("body")) return false;  // applies to the page instead
   return style->overflowX != Overflow::Visible || style->overflowY != Overflow::Visible;
 }
@@ -290,29 +293,40 @@ class HitTester {
 
 // ---- Finding elements ----
 
-using Bounds = std::unordered_map<const dom::Node*, Rect>;
+using Index = std::unordered_map<const dom::Node*, Layout::Found>;
 
-void addBounds(Bounds& bounds, const dom::Node* node, const Rect& r) {
-  const auto [it, isNew] = bounds.try_emplace(node, r);
+void addFound(Index& all, const dom::Node* node, const Rect& r, const Placed& p, bool isFixed) {
+  const auto [it, isNew] = all.try_emplace(node, Layout::Found{r, p.box, p.x, p.y, isFixed});
   if (isNew) return;
-  Rect& all = it->second;
-  const float right = std::max(all.right(), r.right()), bottom = std::max(all.bottom(), r.bottom());
-  all.x = std::min(all.x, r.x);
-  all.y = std::min(all.y, r.y);
-  all.w = right - all.x;
-  all.h = bottom - all.y;
+  Rect& whole = it->second.rect;
+  const float right = std::max(whole.right(), r.right()), bottom = std::max(whole.bottom(), r.bottom());
+  whole.x = std::min(whole.x, r.x);
+  whole.y = std::min(whole.y, r.y);
+  whole.w = right - whole.x;
+  whole.h = bottom - whole.y;
 }
 
-void collectBounds(const Placed& p, Bounds& bounds) {
+void collectFound(const Placed& p, bool isFixed, Index& all) {
   const Box& box = *p.box;
-  if (!box.anonymous) addBounds(bounds, box.node, p.rect());
+  isFixed |= !box.anonymous && box.style->position == Position::Fixed;
+  if (!box.anonymous) addFound(all, box.node, p.rect(), p, isFixed);
   for (const Line& line : box.lines) {
     for (const Fragment& f : line.fragments) {
       const Rect r = f.rect.translated(p.x, p.y);
-      for (const Box* b = f.box; b && b != &box; b = b->parent) addBounds(bounds, b->node, r);
+      for (const Box* b = f.box; b && b != &box; b = b->parent) addFound(all, b->node, r, {b, r.x, r.y}, isFixed);
     }
   }
-  eachPlaced(box, [&](const Box& child) { collectBounds(p.child(child), bounds); });
+  eachPlaced(box, [&](const Box& child) { collectFound(p.child(child), isFixed, all); });
+}
+
+// How far the lines of a control reach, from its content box.
+std::pair<float, float> textSize(const Box& box) {
+  float right = 0, bottom = 0;
+  for (const Line& line : box.lines) {
+    for (const Fragment& f : line.fragments) right = std::max(right, f.rect.right());
+    bottom = std::max(bottom, line.top + line.height);
+  }
+  return {right + box.scrollX - box.contentX(), bottom + box.scrollY - box.contentY()};
 }
 
 }  // namespace
@@ -332,7 +346,7 @@ Layout::~Layout() = default;
 
 std::unique_ptr<Layout> Layout::create(const dom::Document& document, const StyleEngine& styles,
                                        const Viewport& viewport, FontProvider& fonts,
-                                       ImageProvider& images) {
+                                       ImageProvider& images, const Overlay& overlay, float scrollY) {
   std::unique_ptr<Layout> out(new Layout);
   out->viewport_ = viewport;
   out->width_ = viewport.width;
@@ -348,25 +362,106 @@ std::unique_ptr<Layout> Layout::create(const dom::Document& document, const Styl
   out->width_ = std::max(out->width_, std::ceil(root.overflow.right()));
   out->height_ = std::max(
       out->height_, std::ceil(std::max(root.overflow.bottom(), root.y + root.height + root.margin.bottom)));
+  out->addOverlay(overlay, scrollY, fonts, images);
   return out;
 }
 
 Layout::Hit Layout::nodeAt(float x, float y, float scrollX, float scrollY) const {
   if (!root_) return {};
+  if (overlay_) {
+    const Rect r = *overlayRect();
+    if (x >= r.x && x < r.right() && y >= r.y && y < r.bottom()) {
+      const Box* b = HitTester(x, y, scrollX, scrollY).hitBox({overlay_.get(), overlay_->x, overlay_->y}, true);
+      return {b ? b->node : overlay_->node, Cursor::Default};
+    }
+  }
   const Box* b = HitTester(x, y, scrollX, scrollY).hitBox({root_.get(), root_->x, root_->y}, true);
   if (!b) b = root_.get();
   return {b->node, b->style->cursor};
 }
 
+void Layout::addOverlay(const Overlay& overlay, float scrollY, FontProvider& fonts, ImageProvider& images) {
+  const dom::Element* e = overlay.list ? overlay.list : overlay.control;
+  const Found* around = e ? find(*e) : nullptr;
+  if (!around) return;
+  const float top = scrollY + (around->isFixed ? -scrollY : 0), viewBottom = top + viewport_.height;
+  const Rect r = around->rect;
+  overlay_ = overlay.list ? buildList(*e, *around->box->style, overlay.highlighted)
+                          : buildMessage(*e, *around->box->style, overlay.message);
+  BlockLayout(viewport_, fonts, images).layoutPanel(*overlay_, overlay.list ? r.w : 0);
+  Finisher(fonts).finish(*overlay_);
+  // Below the element, or above it if there is more room.
+  const float below = viewBottom - r.bottom() - 4, above = r.y - top - 4;
+  const float limit = overlay.list ? 420 : overlay_->height;
+  const bool goesUp = overlay_->height > below && above > below;
+  overlayHeight_ = std::min({overlay_->height, limit, std::max(40.f, goesUp ? above : below)});
+  overlay_->x = std::clamp(r.x, 0.f, std::max(0.f, viewport_.width - overlay_->width));
+  overlay_->y = goesUp ? r.y - overlayHeight_ : r.bottom();
+  if (around->isFixed) overlay_->y += scrollY;
+  overlay_->overflow = {overlay_->x, overlay_->y, overlay_->width, overlay_->height};
+  maxListScroll_ = std::max(0.f, overlay_->height - overlayHeight_);
+  shiftContents(*overlay_, 0, -std::clamp(overlay.listScroll, 0.f, maxListScroll_));
+  overlay_->height = overlayHeight_;
+}
+
+std::optional<Rect> Layout::overlayRect() const {
+  if (!overlay_) return std::nullopt;
+  return Rect{overlay_->x, overlay_->y, overlay_->width, overlay_->height};
+}
+
+void Layout::index() const {
+  if (std::exchange(isIndexed_, true) || !root_) return;
+  collectFound({root_.get(), root_->x, root_->y}, false, found_);
+}
+
+const Layout::Found* Layout::find(const dom::Element& element) const {
+  index();
+  const auto it = found_.find(&element);
+  return it == found_.end() ? nullptr : &it->second;
+}
+
 std::optional<Rect> Layout::boundsOf(const dom::Element& element) const {
-  if (!root_) return std::nullopt;
-  Bounds bounds;
-  collectBounds({root_.get(), root_->x, root_->y}, bounds);
+  index();
   // An empty element has no box; what follows shows where it is.
   for (const dom::Node* n = &element; n; n = n->next(nullptr)) {
-    if (const auto it = bounds.find(n); it != bounds.end()) return it->second;
+    if (const auto it = found_.find(n); it != found_.end()) return it->second.rect;
   }
   return std::nullopt;
+}
+
+// ---- Text in form controls ----
+
+std::optional<Rect> Layout::caretRect(const dom::Element& control, size_t offset) const {
+  const Found* f = find(control);
+  if (!f || !dom::isTextControl(control)) return std::nullopt;
+  return caretIn({f->box, f->x, f->y}, offset);
+}
+
+std::optional<size_t> Layout::textOffsetAt(const dom::Element& control, float x, float y) const {
+  const Found* f = find(control);
+  if (!f || !dom::isTextControl(control)) return std::nullopt;
+  return offsetIn({f->box, f->x, f->y}, x, y);
+}
+
+std::optional<Rect> Layout::controlArea(const dom::Element& control) const {
+  const Found* f = find(control);
+  if (!f) return std::nullopt;
+  const Box& b = *f->box;
+  return Rect{f->x + b.contentX(), f->y + b.contentY(), b.contentWidth(), std::max(0.f, b.height - b.verticalEdges())};
+}
+
+std::pair<float, float> Layout::scrollControl(const dom::Element& control, float x, float y) {
+  const Found* f = find(control);
+  if (!f || !dom::isTextControl(control)) return {0, 0};
+  Box& b = const_cast<Box&>(*f->box);  // one of ours
+  const auto [width, height] = textSize(b);
+  // The cursor needs some room at the end.
+  x = std::clamp(x, 0.f, std::max(0.f, width + 2 - b.contentWidth()));
+  y = control.isHtml("textarea") ? std::clamp(y, 0.f, std::max(0.f, height - (b.height - b.verticalEdges()))) : 0;
+  shiftContents(b, b.scrollX - x, b.scrollY - y);
+  b.scrollX = x;
+  b.scrollY = y;
+  return {x, y};
 }
 
 }  // namespace twb::layout

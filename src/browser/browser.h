@@ -3,6 +3,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -14,7 +15,7 @@
 
 namespace twb::browser {
 
-class Network;
+struct Session;
 class Window;
 
 struct Options {
@@ -22,6 +23,7 @@ struct Options {
   sandbox::Strictness sandbox = sandbox::Strictness::Full;
   std::string url;  // to open at the start; may be empty
   bool incognito = false;
+  bool javascript = false;  // in web pages
   std::string profileDirectory, cacheDirectory;  // empty: keep everything in memory
 };
 
@@ -58,15 +60,27 @@ class Browser {
 
   void onSettingsChanged();
   void onBookmarksChanged();
-  void clearNetworkData(bool cookies, bool cache);
+  // What sites have kept, or the cache.
+  void clearSiteData();
+  void clearCache();
+  // A page has changed localStorage, or nobody in particular if it is 0. Tells
+  // all pages of that origin in the session.
+  struct StorageChange {
+    std::string origin;
+    uint32_t page = 0;
+    std::string url;
+    std::optional<std::string> key, oldValue, value;
+    uint64_t version = 0;
+  };
+  void onStorageChanged(const Session& session, const StorageChange& change);
   void onPageMisbehaved(uint32_t page, const std::string& reason);
 
   // Progress for headless callers: "ready", "painted 800x600", "loaded URL", "title T",
-  // "failed URL: why", "crashed", "saved FILE".
+  // "failed URL: why", "crashed", "saved FILE", "console LEVEL TEXT".
   std::function<void(const std::string&)> onEvent = [](const std::string&) {};
 
  private:
-  std::vector<std::shared_ptr<Network>> networks() const;
+  std::vector<std::shared_ptr<Session>> sessions() const;
 
   EventLoop& loop_;
   const Options options_;
@@ -75,9 +89,9 @@ class Browser {
   gfx::FontMatcher fontMatcher_;
   std::unique_ptr<UiFonts> fonts_;
   std::unique_ptr<Profile> profile_;
-  std::shared_ptr<Network> network_;
+  std::shared_ptr<Session> session_;
   // Belongs to the incognito windows, and goes with the last of them.
-  std::weak_ptr<Network> incognitoNetwork_;
+  std::weak_ptr<Session> incognitoSession_;
   std::vector<std::shared_ptr<Window>> windows_;
 };
 

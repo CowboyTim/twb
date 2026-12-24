@@ -1,0 +1,3 @@
+<form id=f onsubmit="return false"><input name=a value=1 required pattern=\d+><input type=checkbox name=b checked><select name=s><option>1<option selected>2</select><textarea name=t>q</textarea><button>go</button></form><script>
+const f=document.forms[0];f.a.value='x';f.a.setSelectionRange(0,1);f.a.setRangeText('yy');f.checkValidity();f.s.selectedIndex=0;f.s.options[1].remove();
+const d=new FormData(f);d.append('f',new File(['x'],'n.txt'));for(const [k,v] of d)console.log(k,v);f.requestSubmit();f.reset();f.a.focus();new URLSearchParams(d).toString()</script>

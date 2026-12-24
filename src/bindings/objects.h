@@ -1,0 +1,428 @@
+#pragma once
+
+#include <functional>
+#include <map>
+#include <memory>
+#include <optional>
+#include <string>
+#include <vector>
+
+#include "bindings/context.h"
+#include "bindings/wrapper.h"
+#include "url/url.h"
+
+// The classes behind the interfaces that are no nodes.
+namespace twb::bindings {
+
+// ---- Events ----
+
+class Event final : public Wrapper {
+ public:
+  Event(js::Shape* shape, Id i, std::string t, double time) : Wrapper(shape, i), type(std::move(t)), timeStamp(time) {}
+  void trace(js::Tracer& t) override;
+
+  std::string type;
+  EventTarget *target = nullptr, *currentTarget = nullptr;
+  dom::Node* targetNode = nullptr;  // `target` is its wrapper then
+  // From the target outwards, while it is being sent.
+  std::vector<dom::Node*> path;
+  bool endsAtWindow = false;
+  uint8_t phase = 0;
+  bool bubbles = false, cancelable = false, composed = false, isTrusted = false;
+  bool isStopped = false, isStoppedNow = false, isCancelled = false, isInPassive = false;
+  bool isInitialised = true, isDispatching = false;
+  double timeStamp;
+  // What the interfaces derived from Event have, by name.
+  std::vector<std::pair<std::string, js::Value>> fields;
+};
+Event* Event_make(Context& c, Id id, const std::string& type, js::Value init);
+js::Value field(Context& c, Event& e, std::string_view name);
+
+class AbortSignal final : public EventTarget {
+ public:
+  using EventTarget::EventTarget;
+  void trace(js::Tracer& t) override;
+  bool isAborted = false;
+  js::Value reason;
+  std::vector<std::function<void()>> algorithms;  // must not hold values
+  std::vector<AbortSignal*> dependents;
+};
+void abortSignal(Context& c, AbortSignal& s, js::Value reason);
+class AbortController final : public Wrapper {
+ public:
+  using Wrapper::Wrapper;
+  void trace(js::Tracer& t) override {
+    Wrapper::trace(t);
+    t.visit(signal);
+  }
+  AbortSignal* signal = nullptr;
+};
+
+// ---- Lists of nodes ----
+
+class Collection final : public Exotic {
+ public:
+  using Fill = std::function<void(std::vector<dom::Node*>&)>;
+  // A live one, which looks again after the document has changed. It must not
+  // refer to nodes other than those in the tree of `root`.
+  Collection(js::Shape* shape, Id i, dom::Node& r, Fill f) : Exotic(shape, i), root(&r), fill(std::move(f)) {}
+  // One that stays the same.
+  Collection(js::Shape* shape, Id i) : Exotic(shape, i) {}
+  void trace(js::Tracer& t) override;
+
+  const std::vector<dom::Node*>& nodes();
+  uint32_t size(Context& c) override;
+  js::Value at(Context& c, uint32_t i) override;
+  js::Value named(Context& c, js::String* name) override;
+  void names(Context& c, js::ValueList& out) override;
+  bool areNamesEnumerable() const override { return false; }
+  bool setAt(Context& c, uint32_t i, js::Value v) override;
+
+  dom::Node* const root = nullptr;
+  js::Object* rootWrapper = nullptr;
+  js::ValueArray fixed;  // the wrappers
+
+ private:
+  const Fill fill;
+  std::vector<dom::Node*> nodes_;
+  const dom::Document* document_ = nullptr;
+  uint64_t version_ = 0;
+};
+Collection* makeCollection(Context& c, Id id, dom::Node& root, Collection::Fill fill);
+Collection* makeStaticList(Context& c, std::span<dom::Node* const> nodes);
+Collection* elementsBelow(Context& c, dom::Node& root, std::function<bool(const dom::Element&)> filter);
+
+class Attr final : public Wrapper {
+ public:
+  Attr(js::Shape* shape, Id i, dom::Attribute a) : Wrapper(shape, i), attribute(std::move(a)) {}
+  void trace(js::Tracer& t) override {
+    Wrapper::trace(t);
+    t.visit(owner);
+  }
+  dom::Element* element() const { return owner ? static_cast<dom::Element*>(owner->node) : nullptr; }
+  std::string value() const;
+  dom::Attribute attribute;  // its value only while there is no owner
+  NodeWrapper* owner = nullptr;
+};
+class NamedNodeMap final : public Exotic {
+ public:
+  NamedNodeMap(js::Shape* shape, Id i, NodeWrapper* o) : Exotic(shape, i), owner(o) {}
+  void trace(js::Tracer& t) override {
+    Exotic::trace(t);
+    t.visit(owner);
+    for (const Attr* a : attrs) t.visit(a);
+  }
+  dom::Element& element() const { return static_cast<dom::Element&>(*owner->node); }
+  uint32_t size(Context&) override { return static_cast<uint32_t>(element().attributes().size()); }
+  js::Value at(Context& c, uint32_t i) override;
+  js::Value named(Context& c, js::String* name) override;
+  void names(Context& c, js::ValueList& out) override;
+  bool areNamesEnumerable() const override { return false; }
+
+  NodeWrapper* const owner;
+  std::vector<Attr*> attrs;  // those that were asked for
+};
+NamedNodeMap* attributesOf(Context& c, dom::Element& e);
+
+class DOMTokenList final : public Exotic {
+ public:
+  DOMTokenList(js::Shape* shape, Id i, NodeWrapper* o, const char* a) : Exotic(shape, i), owner(o), attribute(a) {}
+  void trace(js::Tracer& t) override {
+    Exotic::trace(t);
+    t.visit(owner);
+  }
+  dom::Element& element() const { return static_cast<dom::Element&>(*owner->node); }
+  std::vector<std::string> tokens() const;
+  uint32_t size(Context&) override { return static_cast<uint32_t>(tokens().size()); }
+  js::Value at(Context& c, uint32_t i) override;
+  NodeWrapper* const owner;
+  const char* const attribute;
+};
+DOMTokenList* tokenList(Context& c, dom::Element& e, const char* attribute);
+
+class Dataset final : public Exotic {
+ public:
+  Dataset(js::Shape* shape, Id i, NodeWrapper* o) : Exotic(shape, i), owner(o) {}
+  void trace(js::Tracer& t) override {
+    Exotic::trace(t);
+    t.visit(owner);
+  }
+  dom::Element& element() const { return static_cast<dom::Element&>(*owner->node); }
+  bool hasIndices() const override { return false; }
+  js::Value named(Context& c, js::String* name) override;
+  bool canSetNames() const override { return true; }
+  void setNamed(Context& c, js::String* name, js::Value v) override;
+  void removeNamed(Context& c, js::String* name) override;
+  void names(Context& c, js::ValueList& out) override;
+  bool overridesBuiltIns() const override { return true; }
+  NodeWrapper* const owner;
+};
+
+class DOMImplementation final : public Wrapper {
+ public:
+  using Wrapper::Wrapper;
+};
+class DOMException final : public Wrapper {
+ public:
+  DOMException(js::Shape* shape, Id i, std::string n, std::string m) : Wrapper(shape, i), name(std::move(n)), message(std::move(m)) {}
+  const std::string name, message;
+};
+class DOMRect final : public Wrapper {
+ public:
+  DOMRect(js::Shape* shape, Id i, double x_, double y_, double w, double h) : Wrapper(shape, i), x(x_), y(y_), width(w), height(h) {}
+  double x, y, width, height;
+};
+DOMRect* makeRect(Context& c, const gfx::Rect& r);
+
+class MutationRecord final : public Wrapper {
+ public:
+  MutationRecord(js::Shape* shape, Id i, std::string t) : Wrapper(shape, i), type(std::move(t)) {}
+  void trace(js::Tracer& t) override {
+    Wrapper::trace(t);
+    for (const auto& [name, v] : fields) t.visit(v);
+  }
+  const std::string type;
+  std::vector<std::pair<const char*, js::Value>> fields;
+};
+js::Value field(Context& c, MutationRecord& r, std::string_view name);
+class MutationObserver final : public Wrapper {
+ public:
+  MutationObserver(js::Shape* shape, Id i, js::Value f) : Wrapper(shape, i), callback(f) {}
+  void trace(js::Tracer& t) override {
+    Wrapper::trace(t);
+    t.visit(callback);
+    for (const MutationRecord* r : records) t.visit(r);
+  }
+  const js::Value callback;
+  std::vector<MutationRecord*> records;
+};
+
+class Walker final : public Wrapper {  // also NodeIterator
+ public:
+  Walker(js::Shape* shape, Id i, NodeWrapper* r, uint32_t what, js::Value f) : Wrapper(shape, i), root(r), current(r), whatToShow(what), filter(f) {}
+  void trace(js::Tracer& t) override {
+    Wrapper::trace(t);
+    t.visit(root);
+    t.visit(current);
+    t.visit(filter);
+  }
+  NodeWrapper *const root, *current;
+  const uint32_t whatToShow;
+  const js::Value filter;
+  bool isBefore = true, isActive = false;
+};
+
+// ---- Styles ----
+
+class StyleDeclaration final : public Exotic {
+ public:
+  // The style attribute of the element, or what applies to it.
+  StyleDeclaration(js::Shape* shape, Id i, NodeWrapper* o, bool computed, std::optional<css::PseudoElement> p)
+      : Exotic(shape, i), owner(o), isComputed(computed), pseudo(p) {}
+  void trace(js::Tracer& t) override {
+    Exotic::trace(t);
+    t.visit(owner);
+  }
+  dom::Element& element() const { return static_cast<dom::Element&>(*owner->node); }
+  uint32_t size(Context& c) override;
+  js::Value at(Context& c, uint32_t i) override;
+  js::Value named(Context& c, js::String* name) override;
+  bool canSetNames() const override { return true; }
+  bool canRemoveNames() const override { return false; }
+  void setNamed(Context& c, js::String* name, js::Value v) override;
+
+  NodeWrapper* const owner;
+  const bool isComputed;
+  const std::optional<css::PseudoElement> pseudo;
+};
+class MediaQueryList final : public EventTarget {
+ public:
+  MediaQueryList(js::Shape* shape, Id i, std::string q, bool m) : EventTarget(shape, i), query(std::move(q)), matches(m) {}
+  const std::string query;
+  bool matches;
+};
+
+class ValidityState final : public Wrapper {
+ public:
+  ValidityState(js::Shape* shape, Id i, NodeWrapper* o) : Wrapper(shape, i), owner(o) {}
+  void trace(js::Tracer& t) override {
+    Wrapper::trace(t);
+    t.visit(owner);
+  }
+  NodeWrapper* const owner;
+};
+
+// ---- The window ----
+
+class Location final : public Wrapper {
+ public:
+  using Wrapper::Wrapper;
+};
+class Storage final : public Exotic {
+ public:
+  Storage(js::Shape* shape, Id i, StorageArea& a) : Exotic(shape, i), area(a) {}
+  bool hasIndices() const override { return false; }
+  js::Value named(Context& c, js::String* name) override;
+  bool canSetNames() const override { return true; }
+  void setNamed(Context& c, js::String* name, js::Value v) override;
+  void removeNamed(Context& c, js::String* name) override;
+  void names(Context& c, js::ValueList& out) override;
+  StorageArea& area;
+};
+class Performance final : public EventTarget {
+ public:
+  using EventTarget::EventTarget;
+};
+
+// ---- URLs and loading ----
+
+using Pairs = std::vector<std::pair<std::string, std::string>>;
+Pairs parsePairs(std::string_view query);
+std::string serializePairs(const Pairs& pairs);
+
+class UrlObject;
+class URLSearchParams final : public Wrapper {
+ public:
+  using Wrapper::Wrapper;
+  void trace(js::Tracer& t) override;
+  Pairs pairs;
+  UrlObject* owner = nullptr;
+};
+class UrlObject final : public Wrapper {
+ public:
+  UrlObject(js::Shape* shape, Id i, url::Url u) : Wrapper(shape, i), url(std::move(u)) {}
+  void trace(js::Tracer& t) override {
+    Wrapper::trace(t);
+    t.visit(params);
+  }
+  url::Url url;
+  URLSearchParams* params = nullptr;
+};
+
+class Headers final : public Wrapper {
+ public:
+  using Wrapper::Wrapper;
+  enum class Guard : uint8_t { None, Request, Immutable } guard = Guard::None;
+  std::vector<HttpHeader> list;  // with names in lower case
+};
+class Blob final : public Wrapper {  // also File
+ public:
+  Blob(js::Shape* shape, Id i, std::string b, std::string t) : Wrapper(shape, i), bytes(std::make_shared<std::string>(std::move(b))), type(std::move(t)) {}
+  std::shared_ptr<const std::string> bytes;
+  std::string type, name;
+  double lastModified = 0;
+};
+class FormData final : public Wrapper {
+ public:
+  using Wrapper::Wrapper;
+  void trace(js::Tracer& t) override {
+    Wrapper::trace(t);
+    for (const auto& [name, v] : entries) t.visit(v);
+  }
+  std::vector<std::pair<std::string, js::Value>> entries;  // strings and files
+};
+
+// What Request and Response have in common.
+class BodyObject : public Wrapper {
+ public:
+  using Wrapper::Wrapper;
+  void trace(js::Tracer& t) override {
+    Wrapper::trace(t);
+    t.visit(headers);
+    t.visit(error);
+    for (const Waiting& w : waiting) t.visit(w.promise);
+  }
+  enum class Form : uint8_t { Text, Json, Buffer, Bytes, Blob, FormData };
+  struct Waiting {
+    js::PromiseObject* promise;
+    Form form;
+  };
+  Headers* headers = nullptr;
+  std::string body;
+  bool hasBody = false, isUsed = false;
+  bool isLoading = false;
+  js::Value error;  // if loading has failed
+  std::vector<Waiting> waiting;  // until everything is there
+};
+class Request final : public BodyObject {
+ public:
+  using BodyObject::BodyObject;
+  void trace(js::Tracer& t) override {
+    BodyObject::trace(t);
+    t.visit(signal);
+  }
+  std::string method = "GET", url;
+  std::string mode = "cors", credentials = "same-origin", cache = "default", redirect = "follow", integrity;
+  bool isKeptAlive = false;
+  AbortSignal* signal = nullptr;
+};
+class Response final : public BodyObject {
+ public:
+  using BodyObject::BodyObject;
+  void trace(js::Tracer& t) override {
+    BodyObject::trace(t);
+    for (const Response* r : copies) t.visit(r);
+  }
+  std::vector<Response*> copies;  // that get what is still to come
+  std::string type = "default", url, statusText;
+  uint32_t status = 200;
+  bool isRedirected = false;
+};
+
+class XhrUpload final : public EventTarget {
+ public:
+  using EventTarget::EventTarget;
+};
+class Xhr final : public EventTarget {
+ public:
+  using EventTarget::EventTarget;
+  void trace(js::Tracer& t) override;
+  XhrUpload* upload = nullptr;
+  uint32_t state = 0;
+  FetchRequest request;
+  ResponseHead head;
+  std::string body, responseType, overrideType, error;
+  bool isSent = false, isAsync = true, isWithCredentials = false;
+  uint32_t fetch = 0, timeout = 0;
+  uint32_t run = 0;  // grows with every open(), so that old answers are ignored
+  double lastProgress = 0;
+  js::Value response;  // made from the body, the first time
+};
+class TextDecoder final : public Wrapper {
+ public:
+  TextDecoder(js::Shape* shape, Id i, std::string e, bool f, bool b) : Wrapper(shape, i), encoding(std::move(e)), isFatal(f), ignoresBom(b) {}
+  const std::string encoding;
+  const bool isFatal, ignoresBom;
+  std::string pending;  // a character that is not complete yet
+  bool hasStarted = false;
+};
+
+// ---- Copies of values, as structuredClone() makes them ----
+
+// Text that parseClone() understands. Throws a DataCloneError for what cannot be copied.
+std::string serializeClone(Context& c, js::Value v);
+js::Value parseClone(Context& c, const std::string& s);
+
+// For the console.
+std::string inspect(Context& c, js::Value v);
+void installConsole(Context& c);
+
+// 32 hexadecimal digits with dashes, as crypto.randomUUID() gives them.
+std::string randomUuid();
+void fillRandom(std::span<uint8_t> out);
+
+// The parts of URLs that scripts can set by themselves.
+enum class UrlPart : uint8_t { Protocol, Username, Password, Host, Hostname, Port, Pathname, Search, Hash };
+std::string urlPart(const url::Url& u, UrlPart part);
+void setUrlPart(url::Url& u, UrlPart part, const std::string& value);
+
+// A new Uint8Array with a buffer of its own.
+js::TypedArray* bytesArray(Context& c, std::string_view bytes);
+js::ArrayBuffer* bufferFrom(Context& c, std::string_view bytes);
+
+// Lets the element handle attributes such as onclick, which it has already.
+Id interfaceOf(const dom::Element& e);
+// Whether a handler with this name on <body> is one of the window.
+bool isForwardedToWindow(std::string_view type);
+
+}  // namespace twb::bindings

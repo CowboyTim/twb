@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "base/event_loop.h"
+#include "base/user_agent.h"
 #include "net/transport.h"
 #include "network/service.h"
 #include "sandbox/process.h"
@@ -18,7 +19,7 @@ int main(int argc, char** argv) {
   net::TransportConfig config;
   network::Session::Options options;
   // Some sites turn away anything that does not start like this.
-  config.userAgent = "Mozilla/5.0 (X11; Linux x86_64) TWB/0.1";
+  config.userAgent = kUserAgent;
   for (int i = 1; i < argc; ++i) {
     const std::string_view arg = argv[i];
     if (arg == "--no-sandbox") sandboxed = false;

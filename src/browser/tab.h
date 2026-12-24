@@ -1,20 +1,22 @@
 #pragma once
 
+#include <chrono>
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
 #include <vector>
 
 #include "browser/address.h"
-#include "browser/network.h"
+#include "browser/browser.h"
+#include "browser/session.h"
 #include "ipc/messages.h"
 #include "ipc/network_messages.h"
 #include "sandbox/process.h"
 
 namespace twb::browser {
 
-class Browser;
 class Window;
 
 // One tab: the pages that were shown in it, and the processes of the one that
@@ -25,6 +27,11 @@ class Tab : public std::enable_shared_from_this<Tab> {
   // Ends its processes. The object may go only once nothing on the stack uses it.
   void close();
 
+  // A form to send.
+  struct Post {
+    ipc::SharedBlob body;
+    std::string contentType;
+  };
   struct Target {
     std::string url;
     std::string initiator;  // the page whose link this is
@@ -33,6 +40,10 @@ class Tab : public std::enable_shared_from_this<Tab> {
     bool isGuess = false;  // https was not typed, so offer http if it fails
     std::optional<size_t> entry;  // to go back to; otherwise the page becomes a new entry
     float scrollX = 0, scrollY = 0;
+    // The page is a new one, in the place of what `entry` had.
+    bool replaces = false;
+    std::string state = {};  // what the page has said about the entry
+    std::shared_ptr<Post> post = {};  // sent once; loading the page again does not
   };
   void open(Target target);
   // Takes what a user would type.
@@ -60,6 +71,12 @@ class Tab : public std::enable_shared_from_this<Tab> {
   void onInput(const ipc::PointerEvent& m);
   void onInput(const ipc::WheelEvent& m);
   void onInput(const ipc::KeyPressed& m);
+  void onInput(const ipc::TextInput& m);
+  void paste(std::string text);
+  // The field in the page that the user is typing into, in device pixels.
+  const std::optional<gfx::Rect>& textField() const;
+  void onStorageChanged(const Browser::StorageChange& change);
+  void onSiteDataCleared();
   void onResized();
   // There is a new GPU process.
   void onGpuReplaced();
@@ -67,11 +84,13 @@ class Tab : public std::enable_shared_from_this<Tab> {
   bool onPageMisbehaved(uint32_t id, const std::string& reason);
 
  private:
+  using Clock = std::chrono::steady_clock;
   struct Entry {
     std::string url;
     std::string title;
     float scrollX = 0, scrollY = 0;
     uint32_t page = 0;  // whose document this is a part of
+    std::string state = {};
   };
   struct Page {
     uint32_t id = 0;  // of its surface, and as a client of the network process
@@ -81,8 +100,17 @@ class Tab : public std::enable_shared_from_this<Tab> {
     ipc::Cursor cursor = ipc::Cursor::Default;
     size_t fontRequests = 0;
     float scrollX = 0, scrollY = 0;
-    // The user has just done something in the page, so it may open a tab.
-    bool mayOpenTab = false;
+    // When the user last did something in the page, and whether a tab has been
+    // opened for that, or an address been remembered.
+    std::optional<Clock::time_point> lastInput;
+    bool mayOpenTab = false, mayAddVisit = false;
+    bool isUsed() const { return lastInput && Clock::now() - *lastInput < std::chrono::seconds(5); }
+    bool hasScripts = false;
+    std::string origin;
+    std::shared_ptr<StorageArea> localStorage = {};  // once it has asked for it
+    bool missesChanges = false;  // of that, until it asks again
+    std::optional<gfx::Rect> textField;
+    uint32_t historyLength = 1;  // as it knows
     bool isInternal() const { return target.url.starts_with("twb:"); }
     std::unique_ptr<sandbox::Process> process;
     std::unique_ptr<sandbox::Process> decoder;
@@ -115,6 +143,19 @@ class Tab : public std::enable_shared_from_this<Tab> {
   void on(Page& page, ipc::WentToPart m);
   void on(Page& page, ipc::SetCursor m);
   void on(Page& page, ipc::RequestFont m);
+  void on(Page& page, ipc::SetTextInput m);
+  void on(Page& page, ipc::SetClipboard m);
+  void on(Page& page, ipc::GoInHistory m);
+  void on(Page& page, ipc::ConsoleMessage m);
+  void on(Page& page, ipc::GetStorage m);
+  void on(Page& page, ipc::ChangeStorage m);
+  void on(Page& page, ipc::SyncStorage) { page.channel->send(ipc::StorageSynced{}); }
+
+  void onUsed();  // by the user
+  // A page that nobody is using must not keep the user from leaving it.
+  bool mayNavigate(const Page& page) const;
+  StorageArea& areaFor(Page& page, bool isSession);
+  void sendChange(Page& page, bool isSession, const Browser::StorageChange& change);
 
   Browser& browser_;
   Window& window_;
@@ -124,6 +165,7 @@ class Tab : public std::enable_shared_from_this<Tab> {
   std::unique_ptr<Page> page_;      // in the window
   std::unique_ptr<Page> nextPage_;  // replaces it once there is something to see
   std::optional<Notice> notice_;
+  std::map<std::string, StorageArea> sessionStorage_;  // by origin
 };
 
 }  // namespace twb::browser

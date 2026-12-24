@@ -65,7 +65,7 @@ target_compile_definitions(icu INTERFACE U_STATIC_IMPLEMENTATION)
 target_link_libraries(icu INTERFACE "${TWB_DEPS}/lib/libicui18n.a" "${TWB_DEPS}/lib/libicuuc.a"
   "${TWB_DEPS}/lib/libicudata.a" Threads::Threads ${CMAKE_DL_LIBS})
 
-add_library(twb_dom STATIC src/dom/dom.cc)
+add_library(twb_dom STATIC src/dom/dom.cc src/dom/forms.cc)
 target_link_libraries(twb_dom PUBLIC twb_base)
 
 add_library(twb_ipc STATIC src/ipc/channel.cc src/ipc/shared_blob.cc)
@@ -79,6 +79,7 @@ target_link_libraries(twb_sandbox PUBLIC twb_base)
 add_library(twb_net STATIC src/net/alt_svc.cc src/net/curl_transport.cc)
 target_link_libraries(twb_net PUBLIC twb_base PRIVATE curl)
 
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
 find_package(Vulkan REQUIRED COMPONENTS glslc)
 
 add_library(twb_gfx STATIC src/gfx/canvas.cc src/gfx/display_list.cc src/gfx/font.cc src/gfx/png.cc)
@@ -88,8 +89,8 @@ target_include_directories(twb_gfx SYSTEM PRIVATE "${TWB_DEPS}/include"
 target_link_libraries(twb_gfx PRIVATE "${TWB_DEPS}/lib/libharfbuzz.a"
   "${TWB_DEPS}/lib/libfreetype.a" "${TWB_DEPS}/lib/libz.a")
 
-add_library(twb_layout STATIC src/layout/block.cc src/layout/box_builder.cc src/layout/inline.cc
-  src/layout/layout.cc src/layout/paint.cc)
+add_library(twb_layout STATIC src/layout/block.cc src/layout/box_builder.cc
+  src/layout/control_text.cc src/layout/inline.cc src/layout/layout.cc src/layout/paint.cc)
 target_link_libraries(twb_layout PUBLIC twb_dom twb_gfx PRIVATE icu)
 
 # Shaders become C initialiser lists.
@@ -113,12 +114,12 @@ target_link_libraries(twb-fetch PRIVATE twb_net)
 
 # Each module has its own CMakeLists.txt in src/, tests/ and, for fuzz targets,
 # a file in fuzz/. Leaving some out allows building others on their own.
-set(TWB_MODULES url html css js network decoder CACHE STRING "Modules to build")
+set(TWB_MODULES url html css js bindings network decoder CACHE STRING "Modules to build")
 foreach(module ${TWB_MODULES})
   add_subdirectory(src/${module})
 endforeach()
 set(TWB_ALL_MODULES ON)
-foreach(module url html css js network decoder)
+foreach(module url html css js bindings network decoder)
   if(NOT module IN_LIST TWB_MODULES)
     set(TWB_ALL_MODULES OFF)
   endif()
@@ -127,15 +128,17 @@ endforeach()
 if(TWB_ALL_MODULES)
   # The browser and its child processes. They must stay in one directory.
   add_library(twb_browser STATIC src/browser/address.cc src/browser/bookmarks.cc src/browser/history.cc
-    src/browser/icons.cc src/browser/internal_pages.cc src/browser/profile.cc src/browser/settings.cc src/browser/text_field.cc
+    src/browser/icons.cc src/browser/internal_pages.cc src/browser/profile.cc src/browser/settings.cc
+    src/browser/site_storage.cc src/browser/text_field.cc
     src/browser/ui_text.cc)
   target_link_libraries(twb_browser PUBLIC twb_font_matcher twb_gfx twb_storage twb_url)
   add_executable(twb src/browser/browser.cc src/browser/main.cc src/browser/network.cc src/browser/tab.cc
     src/browser/window.cc)
   target_link_libraries(twb PRIVATE twb_browser twb_sandbox)
   add_library(twb_page STATIC src/renderer/data_url.cc src/renderer/font_set.cc
-    src/renderer/image_store.cc src/renderer/page.cc)
-  target_link_libraries(twb_page PUBLIC twb_css twb_html twb_layout twb_url)
+    src/renderer/image_store.cc src/renderer/page.cc src/renderer/page_input.cc src/renderer/page_scripts.cc
+    src/renderer/storage_copy.cc src/renderer/text_edit.cc)
+  target_link_libraries(twb_page PUBLIC twb_bindings twb_css twb_html twb_layout twb_url)
   add_executable(twb-renderer src/renderer/main.cc)
   target_link_libraries(twb-renderer PRIVATE twb_page twb_sandbox)
   add_executable(twb-gpu src/gpu/main.cc)

@@ -22,6 +22,8 @@ int usage(int code) {
       << "usage: twb [OPTIONS] [ADDRESS]\n"
          "  --incognito              start with an incognito window\n"
          "  --profile DIR            keep everything in this directory, also the cache\n"
+         "  --javascript             run the scripts of web pages. Unfinished: sites are not yet\n"
+         "                           protected from each other as well as in other browsers\n"
          "  --headless               no window; read commands from standard input.\n"
          "                           Keeps nothing unless there is a --profile\n"
          "  --allow-partial-sandbox  run even if the system denies namespaces\n"
@@ -82,7 +84,10 @@ class CommandReader {
     } else if (command == "wheel" && in >> x >> y >> dx >> dy) {
       window->onInput(ipc::WheelEvent{x, y, dx, dy});
     } else if (command == "key" && in >> path && keyNamed(path)) {
-      window->onInput(*keyNamed(path));
+      auto key = *keyNamed(path);
+      window->onInput(key);
+      key.isUp = true;
+      if (!browser_.windows().empty()) current().onInput(key);
     } else if (command == "text" && std::getline(in >> std::ws, path)) {
       window->onInput(ipc::TextInput{path});
     } else if (command == "renderer-pid") {
@@ -157,6 +162,8 @@ int main(int argc, char** argv) {
       options.headless = true;
     } else if (arg == "--incognito") {
       options.incognito = true;
+    } else if (arg == "--javascript") {
+      options.javascript = true;
     } else if (arg == "--profile" && i + 1 < argc && argv[i + 1][0] != '\0') {
       profile = std::filesystem::absolute(argv[++i]).lexically_normal().string();
     } else if (arg == "--allow-partial-sandbox") {

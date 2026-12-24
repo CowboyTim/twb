@@ -72,8 +72,8 @@ void collect(const std::vector<Bookmark>& in, std::string_view query, std::vecto
 
 }  // namespace
 
-Window::Window(Browser& browser, std::shared_ptr<Network> network, bool incognito)
-    : browser_(browser), network_(std::move(network)), isIncognito_(incognito) {}
+Window::Window(Browser& browser, std::shared_ptr<Session> session, bool incognito)
+    : browser_(browser), session_(std::move(session)), isIncognito_(incognito) {}
 
 Window::~Window() {
   for (const auto& t : tabs_) t->close();
@@ -115,9 +115,9 @@ bool Window::startGpu() {
   iconSize_ = 0;
   shownTitle_ = "TWB";
   shownCursor_ = Cursor::Default;
-  textInputIsOn_ = false;
+  shownTextField_.reset();
   screenshotPaths_.clear();
-  pastesWanted_ = 0;
+  pastes_.clear();
   return true;
 }
 
@@ -283,6 +283,7 @@ void Window::activate(size_t index) {
   active_ = index;
   children_ = 0;
   pageHasPointer_ = false;
+  keysInPage_.clear();
   dismissOverlays();
   leaveAddress();
   updateTitle();
@@ -330,12 +331,21 @@ void Window::onTabChanged(Tab& tab) {
     showAddress();
     updateTitle();
     updateCursor();
+    updateTextInput();
   }
   update();
 }
 
 void Window::onCursorChanged(Tab& tab) {
   if (&tab == activeTab()) updateCursor();
+}
+
+void Window::onTextFieldChanged(Tab& tab) {
+  if (&tab == activeTab()) updateTextInput();
+}
+
+void Window::setClipboard(const Tab& tab, std::string text) {
+  if (&tab == activeTab() && gpuChannel_) gpuChannel_->send(SetClipboard{text.substr(0, kMaxText)});
 }
 
 // ---- Layout ----
@@ -712,10 +722,18 @@ void Window::updateCursor() {
 }
 
 void Window::updateTextInput() {
-  if (isEditing() == textInputIsOn_ || !gpuChannel_) return;
-  textInputIsOn_ = isEditing();
+  if (!gpuChannel_) return;
   const float s = viewport_.scale;
-  gpuChannel_->send(SetTextInput{textInputIsOn_, {112 * s, 41 * s, std::max(1.f, cssWidth() - 188) * s, 30 * s}});
+  std::optional<Rect> field;
+  if (isEditing()) {
+    field = Rect{112 * s, 41 * s, std::max(1.f, cssWidth() - 188) * s, 30 * s};
+  } else if (activeTab() && activeTab()->textField()) {
+    field = activeTab()->textField()->translated(0, static_cast<float>(viewport_.height - pageViewport().height));
+  }
+  const auto isSame = [](const Rect& a, const Rect& b) { return a.x == b.x && a.y == b.y && a.w == b.w && a.h == b.h; };
+  if (field ? shownTextField_ && isSame(*field, *shownTextField_) : !shownTextField_) return;
+  shownTextField_ = field;
+  gpuChannel_->send(SetTextInput{field.has_value(), field.value_or(Rect{})});
 }
 
 // ---- Address bar, menu and prompt ----
@@ -993,13 +1011,23 @@ void Window::onInput(const WheelEvent& m) {
 // ---- Keyboard ----
 
 void Window::onInput(const KeyPressed& m) {
+  const auto it = std::find(keysInPage_.begin(), keysInPage_.end(), std::pair(m.key, m.character));
+  if (m.isUp) {
+    if (it == keysInPage_.end()) return;
+    keysInPage_.erase(it);
+    if (activeTab()) activeTab()->onInput(m);
+    return;
+  }
   if (!activeTab() || onShortcut(m)) return;
   if (isEditing()) return onFieldKey(m);
   if (m.key == Key::Escape) {
     if (menuIsOpen_ || openFolder_) return dismissOverlays();
     if (activeTab()->isLoading()) return activeTab()->stop();
   }
+  if (it == keysInPage_.end()) keysInPage_.emplace_back(m.key, m.character);
   activeTab()->onInput(m);
+  // The page ignores the text if it did something else with the key.
+  if (m.key == Key::Character && m.character == 'v' && m.ctrl && !m.alt) readClipboard(tabs_[active_]);
 }
 
 bool Window::onShortcut(const KeyPressed& m) {
@@ -1068,10 +1096,7 @@ void Window::onFieldKey(const KeyPressed& m) {
         if (isAddress) setSuggestions();
       }
     }
-    if (m.character == 'v' && gpuChannel_) {
-      ++pastesWanted_;
-      gpuChannel_->send(ReadClipboard{});
-    }
+    if (m.character == 'v') readClipboard(nullptr);
     return update();
   }
   const std::string before = field.text();
@@ -1082,16 +1107,30 @@ void Window::onFieldKey(const KeyPressed& m) {
 }
 
 void Window::onInput(const TextInput& m) {
-  if (!isEditing()) return;
+  if (!isEditing()) {
+    if (activeTab()) activeTab()->onInput(m);
+    return;
+  }
   focusedField().insert(m.text);
   if (!prompt_) setSuggestions();
   update();
 }
 
+void Window::readClipboard(std::shared_ptr<Tab> tab) {
+  if (!gpuChannel_) return;
+  pastes_.push_back(std::move(tab));
+  gpuChannel_->send(ReadClipboard{});
+}
+
 void Window::on(ClipboardText m) {
-  if (pastesWanted_ == 0) return;
-  --pastesWanted_;
-  onInput(TextInput{std::move(m.text)});
+  if (pastes_.empty()) return;
+  const std::shared_ptr<Tab> tab = std::move(pastes_.front());
+  pastes_.pop_front();
+  if (tab) {
+    if (tab.get() == activeTab()) tab->paste(std::move(m.text));
+  } else if (isEditing()) {
+    onInput(TextInput{std::move(m.text)});
+  }
 }
 
 }  // namespace twb::browser

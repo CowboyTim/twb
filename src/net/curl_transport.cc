@@ -334,6 +334,10 @@ class CurlTransport final : public Transport {
 
     if (line.starts_with("HTTP/")) {
       t.head = {};
+      // "HTTP/1.1 404 Not Found"
+      const size_t code = line.find(' ');
+      const size_t reason = code == std::string_view::npos ? code : line.find(' ', code + 1);
+      if (reason != std::string_view::npos) t.head.reason = trimHttpSpace(line.substr(reason));
       return size;
     }
     if (!line.empty()) {

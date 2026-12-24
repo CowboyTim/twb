@@ -35,6 +35,10 @@ class Client {
   void on(ipc::StartFetch m);
   void on(ipc::CancelFetch m);
   void on(ipc::DataUsed m);
+  void on(ipc::GetCookies m);
+  void on(ipc::SetCookie m);
+  // The page's URL as the renderer gives it, if it can be true.
+  std::optional<url::Url> ownUrl(const std::string& url) const;
 
   void startWaiting();
   void fetchEnded(ipc::FetchId id, const std::string& error);

@@ -1,0 +1,18 @@
+// The properties themselves are found by name; see StyleDeclaration.
+[Cpp=StyleDeclaration] interface CSSStyleDeclaration {
+  attribute DOMString cssText;
+  readonly attribute unsigned long length;
+  DOMString item(unsigned long index);
+  DOMString getPropertyValue(DOMString name);
+  DOMString getPropertyPriority(DOMString name);
+  undefined setProperty(DOMString name, [NullToEmpty] DOMString value, [NullToEmpty] optional DOMString priority = "");
+  DOMString removeProperty(DOMString name);
+  iterable<DOMString>;
+};
+interface MediaQueryList : EventTarget {
+  readonly attribute DOMString media;
+  readonly attribute boolean matches;
+  undefined addListener(any callback);
+  undefined removeListener(any callback);
+  attribute EventHandler onchange;
+};

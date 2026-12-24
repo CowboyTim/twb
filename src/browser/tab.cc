@@ -2,12 +2,12 @@
 
 #include <algorithm>
 #include <charconv>
+#include <cmath>
 #include <ctime>
 #include <utility>
 
 #include "base/log.h"
 #include "base/strings.h"
-#include "browser/browser.h"
 #include "browser/internal_pages.h"
 #include "browser/window.h"
 
@@ -24,6 +24,32 @@ constexpr size_t kMaxData = 32 * 1024;
 // A page needs a few dozen. More would only tie up this process.
 constexpr size_t kMaxFontRequests = 2000;
 
+// As one line for whoever reads the output.
+std::string oneLine(std::string text) {
+  for (char& c : text) {
+    if (static_cast<unsigned char>(c) < 0x20) c = ' ';
+  }
+  return text;
+}
+
+// The three that forms have.
+bool isFormType(const std::string& type) {
+  if (type.size() > 200 || !std::all_of(type.begin(), type.end(), [](char c) { return c >= 0x20 && c < 0x7F; })) {
+    return false;
+  }
+  return type == "application/x-www-form-urlencoded" || type == "text/plain" ||
+         type.starts_with("multipart/form-data; boundary=");
+}
+
+std::vector<Bytes> optionalBytes(const std::optional<std::string>& s) {
+  std::vector<Bytes> out;
+  if (s) out.push_back(Bytes::of(*s));
+  return out;
+}
+
+// A page that is busy with a script can catch up with this many messages later.
+constexpr size_t kMaxWaiting = 1000;
+
 std::string withoutFragment(const std::string& url) { return url.substr(0, url.find('#')); }
 
 }  // namespace
@@ -38,7 +64,7 @@ void Tab::close() {
 // ---- Going to pages ----
 
 void Tab::cancelPending() {
-  if (pending_) window_.network().cancel(pending_->id);
+  if (pending_) window_.session().network.cancel(pending_->id);
   pending_.reset();
   nextPage_ = nullptr;
 }
@@ -62,8 +88,12 @@ void Tab::open(Target target) {
     return browser_.onEvent("failed " + shown + ": unsupported address");
   }
   Navigate request{.url = target.url, .initiator = target.initiator, .cacheMode = target.cacheMode};
+  if (const auto post = std::exchange(target.post, nullptr)) {
+    request.post.push_back(std::move(post->body));
+    request.contentType = std::move(post->contentType);
+  }
   pending_ = Pending{0, std::move(target), {}};
-  pending_->id = window_.network().navigate(
+  pending_->id = window_.session().network.navigate(
       std::move(request), {[this](NavigationReady m) { onReady(std::move(m)); },
                            [this](NavigationFailed m) { onFailed(std::move(m)); }});
   window_.onTabChanged(*this);
@@ -92,14 +122,14 @@ void Tab::onReady(NavigationReady m) {
     return;
   }
   if (m.url.size() > kMaxUrl) {
-    window_.network().cancel(m.navigation);
+    window_.session().network.cancel(m.navigation);
     return onFailed({m.navigation, m.url.substr(0, kMaxUrl), "the address is too long", ""});
   }
   Target target = std::move(pending_->target);
   pending_.reset();
   target.url = m.url;
   createPage(std::move(target), m.status, {});
-  if (nextPage_) window_.network().deliver(m.navigation, nextPage_->id);
+  if (nextPage_) window_.session().network.deliver(m.navigation, nextPage_->id);
 }
 
 void Tab::onFailed(NavigationFailed m) {
@@ -126,7 +156,7 @@ void Tab::fail(const Target& target, Notice notice) {
 }
 
 void Tab::commit(const Target& target, const std::string& title, uint32_t page) {
-  const Entry entry{target.url, title, target.scrollX, target.scrollY, page};
+  const Entry entry{target.url, title, target.scrollX, target.scrollY, page, target.state};
   if (target.entry && *target.entry < entries_.size()) {
     index_ = *target.entry;
     entries_[index_] = entry;
@@ -135,6 +165,10 @@ void Tab::commit(const Target& target, const std::string& title, uint32_t page) 
     entries_.push_back(entry);
     if (entries_.size() > kMaxEntries) entries_.erase(entries_.begin());
     index_ = entries_.size() - 1;
+  }
+  if (const auto length = static_cast<uint32_t>(entries_.size()); page_ && page_->historyLength != length) {
+    page_->historyLength = length;
+    page_->channel->send(HistoryChanged{length});
   }
   window_.onTabChanged(*this);
 }
@@ -146,7 +180,8 @@ void Tab::reload(bool bypassCache) {
         .cacheMode = bypassCache ? CacheMode::Bypass : CacheMode::Validate,
         .entry = index_,
         .scrollX = e.scrollX,
-        .scrollY = e.scrollY});
+        .scrollY = e.scrollY,
+        .state = e.state});
 }
 
 void Tab::stop() {
@@ -169,10 +204,15 @@ void Tab::go(int offset) {
     cancelPending();
     index_ = to;
     page_->target.url = e.url;
-    page_->channel->send(ReturnTo{e.url, e.scrollX, e.scrollY});
+    page_->channel->send(ReturnTo{e.url, e.scrollX, e.scrollY, Bytes::of(e.state)});
     return window_.onTabChanged(*this);
   }
-  open({.url = e.url, .cacheMode = CacheMode::PreferCache, .entry = to, .scrollX = e.scrollX, .scrollY = e.scrollY});
+  open({.url = e.url,
+        .cacheMode = CacheMode::PreferCache,
+        .entry = to,
+        .scrollX = e.scrollX,
+        .scrollY = e.scrollY,
+        .state = e.state});
 }
 
 std::string Tab::shownUrl() const {
@@ -232,10 +272,24 @@ void Tab::createPage(Target target, int32_t status, std::optional<std::string> h
     }
     p->source->send(ResponseEnd{0, ""});
   } else {
-    window_.network().addClient(id, std::move(networkEnd));
+    window_.session().network.addClient(id, std::move(networkEnd));
   }
-  p->channel->send(Start{window_.pageViewport(), window_.addSurface(id), std::move(rendererNetworkEnd),
-                         std::move(rendererDecoderEnd), p->target.scrollX, p->target.scrollY});
+  const auto url = url::Url::parse(p->target.url);
+  const auto from = url::Url::parse(p->target.initiator);
+  p->origin = url ? url->origin() : "";
+  p->hasScripts = browser_.options().javascript && url && url->isHttp();
+  const size_t others = p->target.entry ? entries_.size() - 1 : entries_.empty() ? 0 : index_ + 1;
+  p->historyLength = static_cast<uint32_t>(std::min(others + 1, kMaxEntries));
+  p->channel->send(Start{.viewport = window_.pageViewport(),
+                         .gpu = window_.addSurface(id),
+                         .network = std::move(rendererNetworkEnd),
+                         .decoder = std::move(rendererDecoderEnd),
+                         .scrollX = p->target.scrollX,
+                         .scrollY = p->target.scrollY,
+                         .javascript = p->hasScripts,
+                         .historyLength = p->historyLength,
+                         .state = Bytes::of(p->target.state),
+                         .referrer = url && from ? url::referrerFor(*from, *url) : ""});
   nextPage_ = std::move(p);
 }
 
@@ -279,7 +333,7 @@ void Tab::on(Page& page, Painted m) {
     const bool isGood = page_->status < 400 && !page_->isInternal();
     if (isGood && !window_.isIncognito() && browser_.profile().settings().keepsHistory()) {
       // Going back or reloading is no new visit.
-      if (!page_->target.entry) {
+      if (!page_->target.entry || page_->target.replaces) {
         browser_.profile().history().add(page_->target.url, page_->title, page_->target.isTyped, std::time(nullptr));
       }
     }
@@ -299,9 +353,8 @@ void Tab::on(Page& page, TitleChanged m) {
   page.title = cleanText(m.title, kMaxTitle);
   browser_.onEvent("title " + page.title);
   if (&page != page_.get()) return;
-  for (Entry& e : entries_) {
-    if (e.page == page.id) e.title = page.title;
-  }
+  // Earlier entries of the same document may have had another.
+  entries_[index_].title = page.title;
   // This has no effect on pages that are not in there.
   if (!window_.isIncognito() && !page.isInternal() && page.status < 400) {
     browser_.profile().history().setTitle(page.target.url, page.title);
@@ -310,28 +363,53 @@ void Tab::on(Page& page, TitleChanged m) {
 }
 
 void Tab::on(Page& page, FollowLink m) {
-  if (&page != page_.get()) return;
+  const bool isNext = &page == nextPage_.get();  // which a script leaves before it is there
   const auto parsed = url::Url::parse(m.url);
   const bool isInternal = parsed && parsed->scheme() == "twb" && page.isInternal();
   if (!parsed || (!parsed->isHttp() && !isInternal)) return onPageGone(page.id, "forbidden link");
+  if (!m.post.empty() && (isInternal || !isFormType(m.contentType))) return onPageGone(page.id, "forbidden form");
+  if (isNext && m.target == LinkTarget::Current && !page.hasScripts) return;
   if (isInternal) {
     if (const auto url = parseInternal(*parsed); url->page == "do") return runAction(*url);
   }
   Target target{.url = parsed->href()};
   if (!page.isInternal()) target.initiator = page.target.url;
-  if (m.target == LinkTarget::Current) return open(std::move(target));
-  if (!std::exchange(page.mayOpenTab, false)) return;
+  if (!m.post.empty()) target.post = std::make_shared<Post>(Post{std::move(m.post[0]), std::move(m.contentType)});
+  if (m.target == LinkTarget::Current) {
+    if (!mayNavigate(page)) return;
+    if (isNext) {
+      target.entry = page.target.entry;
+      target.replaces = target.entry.has_value();
+      target.isTyped = page.target.isTyped;
+    } else if (m.replace) {
+      target.entry = index_;
+      target.replaces = true;
+    }
+    return open(std::move(target));
+  }
+  if (!page.isUsed() || !std::exchange(page.mayOpenTab, false)) return;
   window_.openTab(std::move(target), m.target == LinkTarget::BackgroundTab);
 }
 
 void Tab::on(Page& page, WentToPart m) {
-  if (&page != page_.get()) return;
   const auto parsed = url::Url::parse(m.url);
-  if (!parsed || m.url.size() > kMaxUrl || withoutFragment(parsed->href()) != withoutFragment(page.target.url)) {
+  const bool isSamePage = parsed && withoutFragment(parsed->href()) == withoutFragment(page.target.url);
+  auto state = m.state.take(kMaxHistoryState);
+  if (!parsed || !state || m.url.size() > kMaxUrl ||
+      !(isSamePage || (page.hasScripts && parsed->origin() == page.origin))) {
     return onPageGone(page.id, "forbidden address");
   }
   page.target.url = parsed->href();
-  commit({.url = page.target.url, .scrollX = page.scrollX, .scrollY = page.scrollY}, page.title, page.id);
+  // Before it is in the window, it has only the entry that it will get.
+  if (&page != page_.get()) return void(page.target.state = std::move(*state));
+  Target target{.url = page.target.url, .scrollX = page.scrollX, .scrollY = page.scrollY, .state = std::move(*state)};
+  if (m.replace) target.entry = index_;
+  commit(target, page.title, page.id);
+  // Pages that change by themselves must not fill the history.
+  if (!isSamePage && !m.replace && std::exchange(page.mayAddVisit, false) && page.status < 400 &&
+      !window_.isIncognito() && browser_.profile().settings().keepsHistory()) {
+    browser_.profile().history().add(page.target.url, page.title, false, std::time(nullptr));
+  }
 }
 
 void Tab::on(Page& page, SetCursor m) {
@@ -356,6 +434,135 @@ void Tab::on(Page& page, RequestFont m) {
   page.channel->send(FontFound{m.request, std::move(f->fd), f->faceIndex, f->syntheticBold, f->syntheticItalic});
 }
 
+void Tab::on(Page& page, SetTextInput m) {
+  page.textField.reset();
+  if (m.enabled) {
+    const Viewport v = window_.pageViewport();
+    const auto within = [](float x, uint32_t end) {
+      return std::isfinite(x) ? std::clamp(x, 0.f, static_cast<float>(end)) : 0.f;
+    };
+    const float x = within(m.field.x, v.width), y = within(m.field.y, v.height);
+    page.textField = gfx::Rect{x, y, std::max(1.f, within(m.field.x + m.field.w, v.width) - x),
+                               std::max(1.f, within(m.field.y + m.field.h, v.height) - y)};
+  }
+  if (&page == page_.get()) window_.onTextFieldChanged(*this);
+}
+
+void Tab::on(Page& page, SetClipboard m) {
+  if (&page == page_.get() && page.isUsed()) window_.setClipboard(*this, std::move(m.text));
+}
+
+void Tab::on(Page& page, GoInHistory m) {
+  if (!page.hasScripts) return onPageGone(page.id, "no scripts here");
+  if (!mayNavigate(page)) return;
+  if (m.offset != 0) return go(std::clamp(m.offset, -static_cast<int>(kMaxEntries), static_cast<int>(kMaxEntries)));
+  if (&page == page_.get()) return reload();
+  open(Target(page.target));
+}
+
+void Tab::on(Page&, ConsoleMessage m) {
+  browser_.onEvent("console " + oneLine(m.level.substr(0, 20)) + " " + oneLine(std::move(m.text)));
+}
+
+bool Tab::mayNavigate(const Page& page) const {
+  const bool isLeaving = &page == page_.get() && ((pending_ && pending_->target.isTyped) ||
+                                                  (nextPage_ && nextPage_->target.isTyped));
+  return !isLeaving || page.isUsed();
+}
+
+// ---- Storage ----
+
+StorageArea& Tab::areaFor(Page& page, bool isSession) {
+  if (isSession) return sessionStorage_.try_emplace(page.origin, "").first->second;
+  if (!page.localStorage) page.localStorage = window_.session().storage.area(page.origin);
+  return *page.localStorage;
+}
+
+void Tab::on(Page& page, GetStorage m) {
+  if (!page.hasScripts) return onPageGone(page.id, "no scripts here");
+  const StorageArea& area = areaFor(page, m.isSession);
+  if (!m.isSession) page.missesChanges = false;
+  page.channel->send(StorageContents{area.contents(), area.version()});
+}
+
+void Tab::on(Page& page, ChangeStorage m) {
+  if (!page.hasScripts) return onPageGone(page.id, "no scripts here");
+  Browser::StorageChange change{.origin = page.origin, .page = page.id, .url = page.target.url};
+  const auto take = [](const std::vector<Bytes>& from, std::optional<std::string>& to) {
+    if (from.empty()) return true;
+    to = from.size() == 1 ? from[0].take(kMaxStorage) : std::nullopt;
+    return to && to->size() % 2 == 0;
+  };
+  if (!take(m.key, change.key) || !take(m.value, change.value) || (change.value && !change.key)) {
+    return onPageGone(page.id, "invalid change of the storage");
+  }
+  StorageArea& area = areaFor(page, m.isSession);
+  if (change.key) {
+    if (const std::string* old = area.find(*change.key)) change.oldValue = *old;
+  }
+  bool isDone = true;
+  if (!change.key) {
+    area.clear();
+  } else if (change.value) {
+    isDone = area.set(*change.key, *change.value);
+  } else {
+    area.remove(*change.key);
+  }
+  change.version = area.nextVersion();
+  // Its own copy has it already, and only has to know that it is done.
+  page.channel->send(StorageChanged{.isSession = m.isSession,
+                                    .isOwn = true,
+                                    .key = optionalBytes(change.key),
+                                    .version = change.version});
+  if (!isDone) {
+    // Another page has just used up the space. This one has to hear what there really is.
+    change.value = change.oldValue;
+    change.version = area.nextVersion();
+    return sendChange(page, m.isSession, change);
+  }
+  // The other page of this tab is about to replace this one, or to be replaced.
+  if (m.isSession) {
+    for (Page* p : {page_.get(), nextPage_.get()}) {
+      if (p && p != &page && p->hasScripts && p->origin == page.origin) sendChange(*p, true, change);
+    }
+  } else if (!change.key || change.value != change.oldValue) {
+    browser_.onStorageChanged(window_.session(), change);
+  }
+}
+
+void Tab::sendChange(Page& page, bool isSession, const Browser::StorageChange& change) {
+  page.channel->send(StorageChanged{.isSession = isSession,
+                                    .key = optionalBytes(change.key),
+                                    .oldValue = optionalBytes(change.oldValue),
+                                    .value = optionalBytes(change.value),
+                                    .url = change.url,
+                                    .version = change.version});
+}
+
+void Tab::onStorageChanged(const Browser::StorageChange& change) {
+  for (Page* p : {page_.get(), nextPage_.get()}) {
+    if (!p || !p->hasScripts || p->id == change.page || p->origin != change.origin || p->missesChanges) continue;
+    if (p->channel->queued() < kMaxWaiting) {
+      sendChange(*p, false, change);
+    } else {
+      p->missesChanges = true;
+      p->channel->send(StorageMissed{});
+    }
+  }
+}
+
+void Tab::onSiteDataCleared() {
+  for (auto& [origin, area] : sessionStorage_) area.clear();
+  for (Page* p : {page_.get(), nextPage_.get()}) {
+    if (!p || !p->hasScripts) continue;
+    for (const bool isSession : {false, true}) {
+      Browser::StorageChange change;
+      change.version = areaFor(*p, isSession).nextVersion();
+      sendChange(*p, isSession, change);
+    }
+  }
+}
+
 // ---- What the links in the browser's own pages do ----
 
 void Tab::runAction(const InternalUrl& url) {
@@ -372,7 +579,8 @@ void Tab::runAction(const InternalUrl& url) {
   } else if (what == "clear") {
     const std::string data = url.get("data");
     if (data == "history") profile.history().clear();
-    if (data == "cookies" || data == "cache") browser_.clearNetworkData(data == "cookies", data == "cache");
+    if (data == "cookies") browser_.clearSiteData();
+    if (data == "cache") browser_.clearCache();
     return open({.url = "twb:settings", .entry = index_});
   } else if (what == "forget") {
     profile.history().remove(url.get("url"));
@@ -400,18 +608,40 @@ void Tab::runAction(const InternalUrl& url) {
 
 // ---- Input ----
 
+void Tab::onUsed() {
+  page_->lastInput = Clock::now();
+  page_->mayOpenTab = page_->mayAddVisit = true;
+}
+
 void Tab::onInput(const PointerEvent& m) {
   if (!page_) return;
-  if (m.action == PointerAction::Press || m.action == PointerAction::Release) page_->mayOpenTab = true;
+  if (m.action == PointerAction::Press || m.action == PointerAction::Release) onUsed();
+  // Where the pointer was in the meantime does not matter any more.
+  if (m.action == PointerAction::Move && page_->channel->queued() > 0) return;
   page_->channel->send(m);
 }
 
 void Tab::onInput(const WheelEvent& m) {
-  if (page_) page_->channel->send(m);
+  if (page_ && page_->channel->queued() < kMaxWaiting) page_->channel->send(m);
 }
 
 void Tab::onInput(const KeyPressed& m) {
+  if (!page_ || page_->channel->queued() >= kMaxWaiting) return;
+  if (!m.isUp && !m.isRepeat && m.key != Key::Escape) onUsed();
+  page_->channel->send(m);
+}
+
+void Tab::onInput(const TextInput& m) {
   if (page_) page_->channel->send(m);
+}
+
+void Tab::paste(std::string text) {
+  if (page_) page_->channel->send(PasteText{std::move(text)});
+}
+
+const std::optional<gfx::Rect>& Tab::textField() const {
+  static const std::optional<gfx::Rect> kNone;
+  return page_ ? page_->textField : kNone;
 }
 
 void Tab::onResized() {

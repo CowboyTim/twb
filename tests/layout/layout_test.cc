@@ -4,6 +4,7 @@
 
 #include <cmath>
 
+#include "dom/forms.h"
 #include "html/parser.h"
 #include "test.h"
 
@@ -73,6 +74,11 @@ class Page {
 
   static float textWidth(std::string_view text, float size = 16) {
     return Fonts().fontFor({}, 'x')->shape(text, size).width;
+  }
+
+  dom::Element& element(std::string_view id) { return *document_.elementById(id); }
+  void layOutAgain(const layout::Overlay& overlay = {}, float scrollY = 0) {
+    layout = layout::Layout::create(document_, styles_, viewport_, fonts_, images_, overlay, scrollY);
   }
 
   std::unique_ptr<layout::Layout> layout;
@@ -335,4 +341,77 @@ TEST(survives_deep_nesting_and_odd_sizes) {
   p.paint();
   Page huge("div{width:1e30px;height:1e30px;border:1e10px dashed red;margin:-1e20px}", "<div>x</div>", 0, 0);
   huge.paint();
+}
+
+// ---- Form controls ----
+
+// The place of the cursor leads back to the same offset, for all of them.
+void expectCaretsToMatch(Page& p, std::string_view id, int line) {
+  const dom::Element& e = p.element(id);
+  const std::string text = dom::textOf(e);
+  for (size_t i = 0; i <= text.size(); ++i) {
+    if (i < text.size() && (static_cast<uint8_t>(text[i]) & 0xC0) == 0x80) continue;
+    const auto caret = p.layout->caretRect(e, i);
+    const auto back = caret ? p.layout->textOffsetAt(e, caret->x, caret->y + caret->h / 2) : std::nullopt;
+    if (back != i) test::fail(__FILE__, line) << "offset " << i << " leads to " << (back ? std::to_string(*back) : "nothing") << '\n';
+  }
+}
+
+TEST(carets_and_offsets_match) {
+  Page p("textarea{width:300px;height:100px}",
+         "<input id=a value='h\xC3\xA9llo w\xC3\xB6rld'><input id=b type=password value='p\xC3\xA4ss'><input id=c>"
+         "<textarea id=d>\none\n\ntwo\n</textarea>");
+  for (const char* id : {"a", "b", "c", "d"}) expectCaretsToMatch(p, id, __LINE__);
+}
+
+TEST(carets_move_down_with_the_lines) {
+  Page p("textarea{width:300px;height:100px}", "<textarea id=d>\none\n\ntwo</textarea>");
+  const auto y = [&](size_t at) { return p.layout->caretRect(p.element("d"), at)->y; };
+  EXPECT(y(3) < y(4));
+  EXPECT(y(4) < y(5));
+  EXPECT_EQ(y(5), y(8));
+  EXPECT_EQ(*p.layout->textOffsetAt(p.element("d"), 0, 1000), size_t{5});
+}
+
+TEST(controls_scroll_to_the_end_of_their_text) {
+  Page p("input{width:60px}", "<input id=a value='a text that is much longer than its control'>");
+  const dom::Element& e = p.element("a");
+  const Rect area = *p.layout->controlArea(e);
+  const size_t end = dom::textOf(e).size();
+  EXPECT(p.layout->caretRect(e, end)->x > area.right());
+  const auto [x, y] = p.layout->scrollControl(e, 10000, 10000);
+  EXPECT(x > 0);
+  EXPECT_EQ(y, 0.f);
+  const Rect caret = *p.layout->caretRect(e, end);
+  EXPECT(caret.x >= area.x && caret.right() <= area.right() + 0.1f);
+  EXPECT_EQ(p.layout->scrollControl(e, -5, 0).first, 0.f);
+}
+
+TEST(option_lists_are_on_top) {
+  Page p("p{height:300px}", "<select id=s><option id=o1>one<option id=o2>two<option id=o3>three</select><p id=p>");
+  EXPECT(!p.layout->overlayRect());
+  p.layOutAgain({.list = &p.element("s"), .highlighted = 1});
+  const Rect list = p.layout->overlayRect().value_or(Rect());
+  EXPECT(list.y >= p.at("s").bottom() - 1);
+  EXPECT(list.w >= p.at("s").w - 0.1f);
+  EXPECT_EQ(p.hit(list.x + 5, list.y + list.h / 2), "o2");
+  EXPECT_EQ(p.hit(list.right() + 5, list.y + list.h / 2), "p");
+  EXPECT_EQ(p.layout->maxListScroll(), 0.f);
+}
+
+TEST(long_option_lists_scroll_within_the_window) {
+  std::string options;
+  for (int i = 0; i < 100; ++i) options += "<option>" + std::to_string(i);
+  Page p("", "<select id=s>" + options + "</select>");
+  p.layOutAgain({.list = &p.element("s"), .highlighted = 0});
+  EXPECT(p.layout->overlayRect()->h <= 400);
+  EXPECT(p.layout->maxListScroll() > 0);
+}
+
+TEST(appearance_none_removes_the_mark) {
+  Page p("#b{appearance:none}", "<input type=checkbox id=a checked><input type=checkbox id=b checked>");
+  const size_t both = p.paint().size();
+  p.element("a").setAttribute(Atom("style"), "display:none");
+  p.layOutAgain();
+  EXPECT(p.paint().size() < both);
 }

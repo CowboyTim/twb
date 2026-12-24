@@ -2,6 +2,7 @@
 
 #include <unistd.h>
 
+#include <algorithm>
 #include <memory>
 #include <set>
 #include <string_view>
@@ -9,7 +10,9 @@
 #include "base/event_loop.h"
 #include "base/log.h"
 #include "ipc/messages.h"
+#include "js/heap.h"
 #include "renderer/page.h"
+#include "renderer/storage_copy.h"
 #include "sandbox/process.h"
 #include "sandbox/sandbox.h"
 
@@ -57,7 +60,11 @@ class RendererProcess final : public renderer::PageHost {
           page_->onDecoderGone();
         });
     viewport_ = m.viewport;
-    page_ = std::make_unique<renderer::Page>(*this, viewport_);
+    page_ = std::make_unique<renderer::Page>(*this, viewport_,
+                                             renderer::PageOptions{.javascript = m.javascript,
+                                                                   .historyLength = m.historyLength,
+                                                                   .historyState = m.state.take(kMaxHistoryState).value_or(""),
+                                                                   .referrer = std::move(m.referrer)});
     page_->scrollLater(m.scrollX, m.scrollY);
   }
   void on(ReplaceGpu m) {
@@ -67,7 +74,7 @@ class RendererProcess final : public renderer::PageHost {
     scheduleFrame();
   }
   void on(ReturnTo m) {
-    if (page_) page_->returnTo(m.url, m.scrollX, m.scrollY);
+    if (page_) page_->returnTo(m.url, m.scrollX, m.scrollY, m.state.take(kMaxHistoryState).value_or(""));
   }
   void connectGpu(UniqueFd fd) {
     frameInFlight_ = wantsFrame_ = false;
@@ -99,6 +106,24 @@ class RendererProcess final : public renderer::PageHost {
   void on(KeyPressed m) {
     if (page_) page_->onKey(m);
   }
+  void on(TextInput m) {
+    if (page_) page_->onText(m.text);
+  }
+  void on(PasteText m) {
+    if (page_) page_->onPaste(m.text);
+  }
+  void on(HistoryChanged m) {
+    if (page_) page_->onHistoryChanged(m.length);
+  }
+  void on(StorageContents) {}  // only as answers
+  void on(StorageSynced) {}
+  void on(StorageMissed) { localStorage_.reload(); }
+  void on(StorageChanged m) {
+    const auto change = (m.isSession ? sessionStorage_ : localStorage_).onChanged(m);
+    if (page_ && change && !m.isOwn && !m.isSession) {
+      page_->onStorageChanged(change->key, change->oldValue, change->value, m.url);
+    }
+  }
 
   // ---- From the network process ----
 
@@ -107,6 +132,7 @@ class RendererProcess final : public renderer::PageHost {
     page_->onResponseData(m);
     network_->send(DataUsed{m.fetch, static_cast<uint32_t>(m.bytes.size())});
   }
+  void onResponse(Cookies) {}  // only as an answer
   void onResponse(ResponseEnd m) {
     openFetches_.erase(m.fetch);
     page_->onResponseEnd(m);
@@ -114,26 +140,51 @@ class RendererProcess final : public renderer::PageHost {
 
   // ---- For the page ----
 
-  FetchId fetch(FetchKind kind, const std::string& url) override {
-    const FetchId id = nextFetch_++;
-    if (url.size() < kMaxMessageSize / 2) {
-      openFetches_.insert(id);
-      network_->send(StartFetch{id, kind, url});
+  using PageHost::fetch;
+  FetchId fetch(StartFetch request) override {
+    const FetchId id = request.fetch = nextFetch_++;
+    size_t size = request.url.size() + request.method.size();
+    for (const HttpHeader& h : request.headers) size += h.name.size() + h.value.size() + 8;
+    openFetches_.insert(id);
+    if (size < kMaxMessageSize / 2) {
+      network_->send(std::move(request));
     } else {
-      loop_.post([this, id] { page_->onResponseEnd({id, "URL too long"}); });
+      loop_.post([this, id] {
+        if (openFetches_.erase(id)) page_->onResponseEnd({id, "the request is too long"});
+      });
     }
     return id;
+  }
+  void cancelFetch(FetchId id) override {
+    if (openFetches_.erase(id)) network_->send(CancelFetch{id});
   }
   void decodeImage(uint32_t request, std::span<const uint8_t> file) override {
     decoder_->send(DecodeImage{request, SharedBlob::create(file)});
   }
   void requestFont(RequestFont request) override { browser_.send(std::move(request)); }
-  void followLink(const std::string& url, LinkTarget target) override {
-    if (url.size() < kMaxMessageSize / 2) browser_.send(FollowLink{url, target});
+  void followLink(FollowLink link) override {
+    if (link.url.size() < kMaxMessageSize / 2) browser_.send(std::move(link));
   }
-  void wentToPart(const std::string& url) override {
-    if (url.size() < kMaxMessageSize / 2) browser_.send(WentToPart{url});
+  void wentToPart(WentToPart m) override {
+    if (m.url.size() < kMaxMessageSize / 2) browser_.send(std::move(m));
   }
+  void goInHistory(int offset) override { browser_.send(GoInHistory{offset}); }
+  void setTextInput(bool isOn, const gfx::Rect& field) override { browser_.send(SetTextInput{isOn, field}); }
+  void setClipboard(const std::string& text) override { browser_.send(SetClipboard{shortened(text, kMaxMessageSize / 2)}); }
+  void console(const std::string& level, const std::string& text) override {
+    browser_.send(ConsoleMessage{level, shortened(text, 4000)});
+  }
+
+  // A page without a network process has no cookies.
+  std::string cookies(const std::string& url) override {
+    network_->send(GetCookies{url});
+    auto answer = network_->waitFor<Cookies>();
+    return answer ? std::move(answer->text) : "";
+  }
+  void setCookie(const std::string& url, const std::string& cookie) override {
+    if (url.size() + cookie.size() < kMaxMessageSize / 2) network_->send(SetCookie{url, cookie});
+  }
+  bindings::StorageArea* storage(bool isSession) override { return isSession ? &sessionStorage_ : &localStorage_; }
   void setTitle(const std::string& title) override { browser_.send(TitleChanged{title.substr(0, 1000)}); }
   void setCursor(Cursor cursor) override { browser_.send(SetCursor{cursor}); }
   void runAfter(std::chrono::milliseconds delay, std::function<void()> task) override {
@@ -179,6 +230,23 @@ class RendererProcess final : public renderer::PageHost {
     }
   }
 
+  static std::string shortened(const std::string& s, size_t most) {
+    size_t end = std::min(s.size(), most);
+    while (end > 0 && end < s.size() && (static_cast<uint8_t>(s[end]) & 0xC0) == 0x80) --end;
+    return s.substr(0, end);
+  }
+
+  std::optional<StorageContents> loadStorage(bool isSession) {
+    browser_.send(GetStorage{isSession});
+    return browser_.waitFor<StorageContents>();
+  }
+  void changeStorage(ChangeStorage m) {
+    browser_.send(std::move(m));
+    if (++storageChanges_ % 256 != 0) return;
+    browser_.send(SyncStorage{});
+    browser_.waitFor<StorageSynced>();
+  }
+
   void reportLoaded() {
     if (!page_->isComplete() || std::exchange(isLoaded_, true)) return;
     browser_.send(Loaded{});
@@ -189,10 +257,13 @@ class RendererProcess final : public renderer::PageHost {
   std::unique_ptr<Channel<GpuToRenderer, RendererToGpu>> gpu_;
   std::unique_ptr<Channel<NetworkToRenderer, RendererToNetwork>> network_;
   std::unique_ptr<Channel<DecoderToRenderer, RendererToDecoder>> decoder_;
+  renderer::StorageCopy localStorage_{false, [this] { return loadStorage(false); }, [this](ChangeStorage m) { changeStorage(std::move(m)); }};
+  renderer::StorageCopy sessionStorage_{true, [this] { return loadStorage(true); }, [this](ChangeStorage m) { changeStorage(std::move(m)); }};
   std::unique_ptr<renderer::Page> page_;
   Viewport viewport_;
   Painted painted_;
   FetchId nextFetch_ = 1;
+  uint32_t storageChanges_ = 0;
   std::set<FetchId> openFetches_{0};  // 0 is the page itself
   bool frameScheduled_ = false;
   bool frameInFlight_ = false;
@@ -204,6 +275,7 @@ class RendererProcess final : public renderer::PageHost {
 
 int main(int argc, char** argv) {
   const bool sandboxed = !(argc > 1 && std::string_view(argv[1]) == "--no-sandbox");
+  js::Heap::prepareForSandbox();
   if (sandboxed) sandbox::enter(sandbox::Policy::Renderer);
   RendererProcess().run();
 }

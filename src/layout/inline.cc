@@ -33,6 +33,7 @@ struct Piece {
   gfx::ShapedText shaped;
   float width = 0;
   float spaceWidth = 0;  // part of width that vanishes at the end of a line
+  uint32_t source = 0;   // Break: where it was in the text of a form control
 };
 
 struct FontMetrics {
@@ -134,6 +135,8 @@ std::vector<uint8_t> bidiLevels(const std::string& text, bool rtl) {
 struct InlineContent {
   std::string text;
   std::vector<Piece> pieces;
+  // Where each byte was in the text of a form control; empty for all else.
+  std::vector<uint32_t> sources;
 };
 
 namespace {
@@ -209,7 +212,9 @@ class Collector {
     const ComputedStyle& s = *box.style;
     const bool collapse = collapsesSpaces(s.whiteSpace);
     const bool newlines = keepsNewlines(s.whiteSpace);
-    const std::string text = transformed(box.text, s.textTransform);
+    std::string text = transformed(box.text, s.textTransform);
+    // Positions in the text have to stay the same.
+    if (box.isControlText && text.size() != box.text.size()) text = box.text;
     auto start = static_cast<uint32_t>(out_.text.size());
     const auto flush = [&] {
       const auto end = static_cast<uint32_t>(out_.text.size());
@@ -225,7 +230,7 @@ class Collector {
       if (c == '\r' && i + 1 < text.size() && text[i + 1] == '\n') continue;
       if (newlines && (c == '\n' || c == '\r')) {
         flush();
-        add(Piece::Kind::Break, box);
+        add(Piece::Kind::Break, box).source = static_cast<uint32_t>(i);
         start = static_cast<uint32_t>(out_.text.size());
         afterSpace_ = true;
         column = 0;
@@ -245,6 +250,7 @@ class Collector {
         column += U8_IS_TRAIL(c) ? 0 : 1;
         afterSpace_ = false;
       }
+      if (box.isControlText) out_.sources.resize(out_.text.size(), static_cast<uint32_t>(i));
     }
     flush();
   }
@@ -616,7 +622,8 @@ class LineBuilder {
         return around + metrics(s).descent - marginHeight;
       default: {
         float baseline = marginHeight;
-        if (box.kind == Box::Kind::Block && box.style->overflowX == Overflow::Visible) {
+        const dom::Element* e = dom::asElement(box.node);
+        if (box.kind == Box::Kind::Block && (box.style->overflowX == Overflow::Visible || (e && e->isHtml("input")))) {
           if (const auto b = lastBaseline(box)) baseline = box.margin.top + *b;
         }
         return around + ownShift(box) - baseline;
@@ -682,10 +689,27 @@ class LineBuilder {
       positions[i - begin] = x;
       x += pieces_[i].width;
     }
+    setSource(line, begin, end);
     addInlineBoxes(line, begin, end, continued, positions);
     for (size_t i = begin; i < end; ++i) addFragment(line, pieces_[i], positions[i - begin]);
     y_ += line.height;
     block_.lines.push_back(std::move(line));
+  }
+
+  // For the text of form controls.
+  void setSource(Line& line, size_t begin, size_t end) const {
+    line.startX = startX_;
+    if (content_.sources.empty()) return;
+    bool isFirst = true;
+    for (size_t i = begin; i < end; ++i) {
+      const Piece& p = pieces_[i];
+      const bool isText = p.kind == Piece::Kind::Text && p.end <= content_.sources.size() && p.end > p.begin;
+      if (!isText && p.kind != Piece::Kind::Break) continue;
+      const uint32_t from = isText ? content_.sources[p.begin] : p.source;
+      if (std::exchange(isFirst, false)) line.sourceBegin = from;
+      line.sourceEnd = isText ? content_.sources[p.end - 1] + 1 : p.source;
+      line.endsHard = !isText;
+    }
   }
 
   void align(size_t begin, size_t end) {
@@ -812,6 +836,11 @@ class LineBuilder {
       f.rect = {x, f.baseline - p.font->ascent(s.fontSize), p.width,
                 p.font->ascent(s.fontSize) + p.font->descent(s.fontSize)};
       f.shaped = std::move(p.shaped);
+      f.rtl = p.level & 1;
+      if (p.end <= content_.sources.size()) {
+        for (uint32_t i = p.begin; i < p.end; ++i) f.sources.push_back(content_.sources[i]);
+        f.sources.push_back(f.sources.back() + 1);
+      }
       line.fragments.push_back(std::move(f));
     }
   }
@@ -937,6 +966,12 @@ ContentSizes inlineContentSizes(BlockLayout& layout, Box& block) {
     if (max > 0) wordTrailing = lineTrailing = trailing;
   }
   endLine();
+  if (!block.widest.empty()) {
+    if (const gfx::Font* f = layout.fonts().fontFor(*block.style, U'x')) {
+      out.max = std::max(out.max, f->shape(block.widest, block.style->fontSize).width);
+      out.min = out.max;
+    }
+  }
   // Room for rounding, so that the text fits when it is laid out at this width.
   out.min = std::ceil(out.min * 64) / 64;
   out.max = std::ceil(out.max * 64) / 64;

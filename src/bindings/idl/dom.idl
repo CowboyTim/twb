@@ -1,0 +1,406 @@
+interface Node : EventTarget {
+  const unsigned short ELEMENT_NODE = 1;
+  const unsigned short ATTRIBUTE_NODE = 2;
+  const unsigned short TEXT_NODE = 3;
+  const unsigned short CDATA_SECTION_NODE = 4;
+  const unsigned short ENTITY_REFERENCE_NODE = 5;
+  const unsigned short ENTITY_NODE = 6;
+  const unsigned short PROCESSING_INSTRUCTION_NODE = 7;
+  const unsigned short COMMENT_NODE = 8;
+  const unsigned short DOCUMENT_NODE = 9;
+  const unsigned short DOCUMENT_TYPE_NODE = 10;
+  const unsigned short DOCUMENT_FRAGMENT_NODE = 11;
+  const unsigned short NOTATION_NODE = 12;
+  readonly attribute unsigned short nodeType;
+  readonly attribute DOMString nodeName;
+  readonly attribute USVString baseURI;
+  readonly attribute boolean isConnected;
+  readonly attribute Document? ownerDocument;
+  Node getRootNode(optional any options);
+  readonly attribute Node? parentNode;
+  readonly attribute Element? parentElement;
+  boolean hasChildNodes();
+  readonly attribute NodeList childNodes;
+  readonly attribute Node? firstChild;
+  readonly attribute Node? lastChild;
+  readonly attribute Node? previousSibling;
+  readonly attribute Node? nextSibling;
+  attribute DOMString? nodeValue;
+  attribute DOMString? textContent;
+  undefined normalize();
+  Node cloneNode(optional boolean deep = false);
+  boolean isEqualNode(Node? other);
+  boolean isSameNode(Node? other);
+  const unsigned short DOCUMENT_POSITION_DISCONNECTED = 0x01;
+  const unsigned short DOCUMENT_POSITION_PRECEDING = 0x02;
+  const unsigned short DOCUMENT_POSITION_FOLLOWING = 0x04;
+  const unsigned short DOCUMENT_POSITION_CONTAINS = 0x08;
+  const unsigned short DOCUMENT_POSITION_CONTAINED_BY = 0x10;
+  const unsigned short DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC = 0x20;
+  unsigned short compareDocumentPosition(Node other);
+  boolean contains(Node? other);
+  DOMString? lookupPrefix(DOMString? uri);
+  DOMString? lookupNamespaceURI(DOMString? prefix);
+  boolean isDefaultNamespace(DOMString? uri);
+  Node insertBefore(Node node, Node? child);
+  Node appendChild(Node node);
+  Node replaceChild(Node node, Node child);
+  Node removeChild(Node child);
+};
+
+[Cpp="dom::Node"] interface mixin ParentNode {
+  readonly attribute HTMLCollection children;
+  readonly attribute Element? firstElementChild;
+  readonly attribute Element? lastElementChild;
+  readonly attribute unsigned long childElementCount;
+  undefined prepend(any... nodes);
+  undefined append(any... nodes);
+  undefined replaceChildren(any... nodes);
+  Element? querySelector(DOMString selectors);
+  NodeList querySelectorAll(DOMString selectors);
+};
+[Cpp="dom::Node"] interface mixin ChildNode {
+  undefined before(any... nodes);
+  undefined after(any... nodes);
+  undefined replaceWith(any... nodes);
+  undefined remove();
+};
+[Cpp="dom::Node"] interface mixin NonDocumentTypeChildNode {
+  readonly attribute Element? previousElementSibling;
+  readonly attribute Element? nextElementSibling;
+};
+
+interface Document : Node {
+  constructor();
+  [SameObject] readonly attribute DOMImplementation implementation;
+  readonly attribute USVString URL;
+  readonly attribute USVString documentURI;
+  readonly attribute DOMString compatMode;
+  readonly attribute DOMString characterSet;
+  readonly attribute DOMString charset;
+  readonly attribute DOMString inputEncoding;
+  readonly attribute DOMString contentType;
+  readonly attribute DocumentType? doctype;
+  readonly attribute Element? documentElement;
+  HTMLCollection getElementsByTagName(DOMString name);
+  HTMLCollection getElementsByTagNameNS(DOMString? uri, DOMString name);
+  HTMLCollection getElementsByClassName(DOMString names);
+  Element? getElementById(DOMString id);
+  Element createElement(DOMString name, optional any options);
+  Element createElementNS(DOMString? uri, DOMString name, optional any options);
+  DocumentFragment createDocumentFragment();
+  Text createTextNode(DOMString data);
+  Comment createComment(DOMString data);
+  ProcessingInstruction createProcessingInstruction(DOMString target, DOMString data);
+  Node importNode(Node node, optional boolean deep = false);
+  Node adoptNode(Node node);
+  Attr createAttribute(DOMString name);
+  Attr createAttributeNS(DOMString? uri, DOMString name);
+  Event createEvent(DOMString type);
+  TreeWalker createTreeWalker(Node root, optional unsigned long whatToShow = 0xFFFFFFFF, optional any filter);
+  NodeIterator createNodeIterator(Node root, optional unsigned long whatToShow = 0xFFFFFFFF, optional any filter);
+
+  [Unforgeable, PutForwards=href] readonly attribute Location? location;
+  attribute USVString domain;
+  readonly attribute USVString referrer;
+  attribute USVString cookie;
+  readonly attribute DOMString lastModified;
+  readonly attribute DOMString readyState;
+  attribute DOMString title;
+  attribute DOMString dir;
+  attribute HTMLElement? body;
+  readonly attribute HTMLHeadElement? head;
+  readonly attribute HTMLCollection images;
+  readonly attribute HTMLCollection links;
+  readonly attribute HTMLCollection forms;
+  readonly attribute HTMLCollection scripts;
+  readonly attribute HTMLCollection embeds;
+  readonly attribute HTMLCollection anchors;
+  NodeList getElementsByName(DOMString name);
+  readonly attribute Element? currentScript;
+  Document open(optional any type, optional any replace);
+  undefined close();
+  undefined write(any... text);
+  undefined writeln(any... text);
+  readonly attribute any defaultView;
+  boolean hasFocus();
+  readonly attribute Element? activeElement;
+  readonly attribute Element? scrollingElement;
+  readonly attribute boolean hidden;
+  readonly attribute DOMString visibilityState;
+  Element? elementFromPoint(double x, double y);
+  boolean execCommand(DOMString command, optional boolean showUi = false, optional DOMString value = "");
+  attribute EventHandler onreadystatechange;
+  attribute EventHandler onvisibilitychange;
+};
+Document includes ParentNode;
+Document includes GlobalEventHandlers;
+[Cpp="dom::Document"] interface XMLDocument : Document {};
+[Cpp="dom::Document"] interface HTMLDocument : Document {};
+
+interface DOMImplementation {
+  DocumentType createDocumentType(DOMString name, DOMString publicId, DOMString systemId);
+  Document createDocument(DOMString? uri, [NullToEmpty] DOMString name, optional DocumentType? doctype);
+  Document createHTMLDocument(optional DOMString title);
+  boolean hasFeature();
+};
+
+interface DocumentType : Node {
+  readonly attribute DOMString name;
+  readonly attribute DOMString publicId;
+  readonly attribute DOMString systemId;
+};
+DocumentType includes ChildNode;
+
+interface DocumentFragment : Node {
+  constructor();
+  Element? getElementById(DOMString id);
+};
+DocumentFragment includes ParentNode;
+
+interface Element : Node {
+  readonly attribute DOMString? namespaceURI;
+  readonly attribute DOMString? prefix;
+  readonly attribute DOMString localName;
+  readonly attribute DOMString tagName;
+  [Reflect] attribute DOMString id;
+  [Reflect=class] attribute DOMString className;
+  [PutForwards=value] readonly attribute DOMTokenList classList;
+  [Reflect] attribute DOMString slot;
+  boolean hasAttributes();
+  readonly attribute NamedNodeMap attributes;
+  any getAttributeNames();
+  DOMString? getAttribute(DOMString name);
+  DOMString? getAttributeNS(DOMString? uri, DOMString name);
+  undefined setAttribute(DOMString name, DOMString value);
+  undefined setAttributeNS(DOMString? uri, DOMString name, DOMString value);
+  undefined removeAttribute(DOMString name);
+  undefined removeAttributeNS(DOMString? uri, DOMString name);
+  boolean toggleAttribute(DOMString name, optional boolean force);
+  boolean hasAttribute(DOMString name);
+  boolean hasAttributeNS(DOMString? uri, DOMString name);
+  Attr? getAttributeNode(DOMString name);
+  Attr? getAttributeNodeNS(DOMString? uri, DOMString name);
+  Attr? setAttributeNode(Attr attr);
+  Attr? setAttributeNodeNS(Attr attr);
+  Attr removeAttributeNode(Attr attr);
+  Element? closest(DOMString selectors);
+  boolean matches(DOMString selectors);
+  boolean webkitMatchesSelector(DOMString selectors);
+  HTMLCollection getElementsByTagName(DOMString name);
+  HTMLCollection getElementsByTagNameNS(DOMString? uri, DOMString name);
+  HTMLCollection getElementsByClassName(DOMString names);
+  Element? insertAdjacentElement(DOMString where, Element element);
+  undefined insertAdjacentText(DOMString where, DOMString data);
+  undefined insertAdjacentHTML(DOMString where, DOMString html);
+  [NullToEmpty] attribute DOMString innerHTML;
+  [NullToEmpty] attribute DOMString outerHTML;
+  any getClientRects();
+  DOMRect getBoundingClientRect();
+  undefined scrollIntoView(optional any options);
+  undefined scroll(optional any x, optional any y);
+  undefined scrollTo(optional any x, optional any y);
+  undefined scrollBy(optional any x, optional any y);
+  attribute unrestricted double scrollTop;
+  attribute unrestricted double scrollLeft;
+  readonly attribute long scrollWidth;
+  readonly attribute long scrollHeight;
+  readonly attribute long clientTop;
+  readonly attribute long clientLeft;
+  readonly attribute long clientWidth;
+  readonly attribute long clientHeight;
+  undefined setPointerCapture(long id);
+  undefined releasePointerCapture(long id);
+  boolean hasPointerCapture(long id);
+};
+Element includes ParentNode;
+Element includes ChildNode;
+Element includes NonDocumentTypeChildNode;
+
+interface CharacterData : Node {
+  [NullToEmpty] attribute DOMString data;
+  readonly attribute unsigned long length;
+  DOMString substringData(unsigned long offset, unsigned long count);
+  undefined appendData(DOMString data);
+  undefined insertData(unsigned long offset, DOMString data);
+  undefined deleteData(unsigned long offset, unsigned long count);
+  undefined replaceData(unsigned long offset, unsigned long count, DOMString data);
+};
+CharacterData includes ChildNode;
+CharacterData includes NonDocumentTypeChildNode;
+interface Text : CharacterData {
+  constructor(optional DOMString data = "");
+  Text splitText(unsigned long offset);
+  readonly attribute DOMString wholeText;
+};
+interface Comment : CharacterData {
+  constructor(optional DOMString data = "");
+};
+interface ProcessingInstruction : CharacterData {
+  readonly attribute DOMString target;
+};
+
+// Not a node here: the tree has no use for that.
+interface Attr {
+  readonly attribute DOMString? namespaceURI;
+  readonly attribute DOMString? prefix;
+  readonly attribute DOMString localName;
+  readonly attribute DOMString name;
+  readonly attribute DOMString nodeName;
+  readonly attribute unsigned short nodeType;
+  attribute DOMString value;
+  attribute DOMString nodeValue;
+  attribute DOMString textContent;
+  readonly attribute Element? ownerElement;
+  readonly attribute Document ownerDocument;
+  readonly attribute boolean specified;
+};
+interface NamedNodeMap {
+  readonly attribute unsigned long length;
+  Attr? item(unsigned long index);
+  Attr? getNamedItem(DOMString name);
+  Attr? getNamedItemNS(DOMString? uri, DOMString name);
+  Attr? setNamedItem(Attr attr);
+  Attr? setNamedItemNS(Attr attr);
+  Attr removeNamedItem(DOMString name);
+  Attr removeNamedItemNS(DOMString? uri, DOMString name);
+  [OnlyIterator] iterable<Attr>;
+};
+[Cpp=Collection] interface NodeList {
+  readonly attribute unsigned long length;
+  Node? item(unsigned long index);
+  iterable<Node>;
+};
+[Cpp=Collection] interface RadioNodeList : NodeList {
+  attribute DOMString value;
+};
+[Cpp=Collection] interface HTMLCollection {
+  readonly attribute unsigned long length;
+  Element? item(unsigned long index);
+  any namedItem(DOMString name);
+  [OnlyIterator] iterable<Element>;
+};
+[Cpp=Collection] interface HTMLFormControlsCollection : HTMLCollection {};
+[Cpp=Collection] interface HTMLOptionsCollection : HTMLCollection {
+  undefined add(HTMLElement element, optional any before);
+  undefined remove(long index);
+  attribute long selectedIndex;
+};
+interface DOMTokenList {
+  readonly attribute unsigned long length;
+  DOMString? item(unsigned long index);
+  boolean contains(DOMString token);
+  undefined add(any... tokens);
+  undefined remove(any... tokens);
+  boolean toggle(DOMString token, optional boolean force);
+  boolean replace(DOMString token, DOMString with);
+  boolean supports(DOMString token);
+  stringifier attribute DOMString value;
+  iterable<DOMString>;
+};
+
+interface MutationObserver {
+  constructor(Function callback);
+  undefined observe(Node target, optional any options);
+  undefined disconnect();
+  any takeRecords();
+};
+[Fields] interface MutationRecord {
+  readonly attribute DOMString type;
+  readonly attribute any target;
+  readonly attribute any addedNodes;
+  readonly attribute any removedNodes;
+  readonly attribute any previousSibling;
+  readonly attribute any nextSibling;
+  readonly attribute any attributeName;
+  readonly attribute any attributeNamespace;
+  readonly attribute any oldValue;
+};
+
+interface NodeFilter {
+  const unsigned short FILTER_ACCEPT = 1;
+  const unsigned short FILTER_REJECT = 2;
+  const unsigned short FILTER_SKIP = 3;
+  const unsigned long SHOW_ALL = 0xFFFFFFFF;
+  const unsigned long SHOW_ELEMENT = 0x1;
+  const unsigned long SHOW_ATTRIBUTE = 0x2;
+  const unsigned long SHOW_TEXT = 0x4;
+  const unsigned long SHOW_CDATA_SECTION = 0x8;
+  const unsigned long SHOW_PROCESSING_INSTRUCTION = 0x40;
+  const unsigned long SHOW_COMMENT = 0x80;
+  const unsigned long SHOW_DOCUMENT = 0x100;
+  const unsigned long SHOW_DOCUMENT_TYPE = 0x200;
+  const unsigned long SHOW_DOCUMENT_FRAGMENT = 0x400;
+};
+[Cpp=Walker] interface TreeWalker {
+  readonly attribute Node root;
+  readonly attribute unsigned long whatToShow;
+  readonly attribute any filter;
+  attribute Node currentNode;
+  Node? parentNode();
+  Node? firstChild();
+  Node? lastChild();
+  Node? previousSibling();
+  Node? nextSibling();
+  Node? previousNode();
+  Node? nextNode();
+};
+[Cpp=Walker] interface NodeIterator {
+  readonly attribute Node root;
+  readonly attribute unsigned long whatToShow;
+  readonly attribute any filter;
+  readonly attribute Node referenceNode;
+  readonly attribute boolean pointerBeforeReferenceNode;
+  Node? nextNode();
+  Node? previousNode();
+  undefined detach();
+};
+
+[Cpp=Plain] interface DOMParser {
+  constructor();
+  Document parseFromString(DOMString text, DOMString type);
+};
+[Cpp=Plain] interface XMLSerializer {
+  constructor();
+  DOMString serializeToString(Node root);
+};
+
+interface DOMException {
+  constructor(optional DOMString message = "", optional DOMString name = "Error");
+  readonly attribute DOMString name;
+  readonly attribute DOMString message;
+  readonly attribute unsigned short code;
+  const unsigned short INDEX_SIZE_ERR = 1;
+  const unsigned short HIERARCHY_REQUEST_ERR = 3;
+  const unsigned short WRONG_DOCUMENT_ERR = 4;
+  const unsigned short INVALID_CHARACTER_ERR = 5;
+  const unsigned short NO_MODIFICATION_ALLOWED_ERR = 7;
+  const unsigned short NOT_FOUND_ERR = 8;
+  const unsigned short NOT_SUPPORTED_ERR = 9;
+  const unsigned short INUSE_ATTRIBUTE_ERR = 10;
+  const unsigned short INVALID_STATE_ERR = 11;
+  const unsigned short SYNTAX_ERR = 12;
+  const unsigned short INVALID_MODIFICATION_ERR = 13;
+  const unsigned short NAMESPACE_ERR = 14;
+  const unsigned short INVALID_ACCESS_ERR = 15;
+  const unsigned short SECURITY_ERR = 18;
+  const unsigned short NETWORK_ERR = 19;
+  const unsigned short ABORT_ERR = 20;
+  const unsigned short URL_MISMATCH_ERR = 21;
+  const unsigned short QUOTA_EXCEEDED_ERR = 22;
+  const unsigned short TIMEOUT_ERR = 23;
+  const unsigned short DATA_CLONE_ERR = 25;
+};
+
+interface DOMRect {
+  constructor(optional unrestricted double x = 0, optional unrestricted double y = 0, optional unrestricted double width = 0, optional unrestricted double height = 0);
+  attribute unrestricted double x;
+  attribute unrestricted double y;
+  attribute unrestricted double width;
+  attribute unrestricted double height;
+  readonly attribute unrestricted double top;
+  readonly attribute unrestricted double right;
+  readonly attribute unrestricted double bottom;
+  readonly attribute unrestricted double left;
+  any toJSON();
+};

@@ -53,6 +53,22 @@ class Tokenizer {
   void write(std::string_view utf8);
   void finish();
 
+  // Called by the sink: stops after the current token. What is written waits
+  // until resume().
+  void pause() { isPaused_ = true; }
+  void resume();
+  bool isPaused() const { return isPaused_; }
+
+  // Around the script that the tokenizer has paused for. In between, insert()
+  // adds text before what is still waiting, after what it has added already, and
+  // takes it in unless that leads to another pause. resumeInserted() ends that
+  // pause and goes on with that text only. Scripts nest, so endScript() needs
+  // what beginScript() has returned.
+  size_t beginScript();
+  void insert(std::string_view utf8);
+  void resumeInserted();
+  void endScript(size_t before) { tail_ = before; }
+
   // May be called from TokenSink::token() for a start tag.
   void setContent(Content content);
   // For tests. The end tag that ends Rcdata, Rawtext and ScriptData; normally
@@ -138,7 +154,9 @@ class Tokenizer {
   };
   enum class Match { No, Yes, NeedMore };
 
+  void runInserted();
   void run();
+  void addInput(std::string_view utf8);
   bool step();  // false if more input is needed
   void copyUntil(std::string& out, std::string_view stops);
   Match lookAhead(std::string_view upperCase, bool ignoreCase) const;
@@ -159,6 +177,8 @@ class Tokenizer {
   size_t pos_ = 0;
   bool lastWasCr_ = false;
   bool eof_ = false;
+  bool isPaused_ = false;
+  size_t tail_ = 0;  // how much of input_ comes after what insert() adds
   bool done_ = false;
 
   State state_ = State::Data;

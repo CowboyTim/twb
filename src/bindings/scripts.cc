@@ -1,0 +1,497 @@
+#include "bindings/scripts.h"
+
+#include <algorithm>
+
+#include "base/strings.h"
+#include "bindings/glue.h"
+#include "html/encoding.h"
+
+namespace twb::bindings {
+
+using namespace js;
+
+bool isJavaScriptType(std::string_view type) {
+  constexpr std::string_view kTypes[] = {
+      "application/ecmascript", "application/javascript", "application/x-ecmascript", "application/x-javascript", "text/ecmascript",
+      "text/javascript", "text/javascript1.0", "text/javascript1.1", "text/javascript1.2", "text/javascript1.3", "text/javascript1.4",
+      "text/javascript1.5", "text/jscript", "text/livescript", "text/x-ecmascript", "text/x-javascript"};
+  return std::any_of(std::begin(kTypes), std::end(kTypes), [&](std::string_view t) { return equalsIgnoreAsciiCase(t, type); });
+}
+
+namespace {
+
+constexpr size_t kMaxScript = size_t{128} << 20;
+
+std::string sourceOf(const dom::Element& e) {
+  std::string out;
+  for (const dom::Node* n = e.firstChild(); n; n = n->nextSibling()) {
+    if (const dom::Text* t = dom::asText(n)) out += t->data;
+  }
+  return out;
+}
+
+std::string_view trimmed(std::string_view s) {
+  while (!s.empty() && dom::isHtmlSpace(s.front())) s.remove_prefix(1);
+  while (!s.empty() && dom::isHtmlSpace(s.back())) s.remove_suffix(1);
+  return s;
+}
+
+}  // namespace
+
+Scripts::~Scripts() = default;
+
+void Scripts::keep(std::vector<dom::Node*>& out) const {
+  if (current_) out.push_back(current_);
+  for (dom::Element* e : inserted_) out.push_back(e);
+  for (const ScriptPtr& s : all_) out.push_back(s->element);
+}
+
+void Scripts::trace(Tracer& t) {
+  for (const ScriptPtr& s : all_) t.visit(s->module);
+  for (const auto& [url, e] : modules_) {
+    t.visit(e->module);
+    t.visit(e->error);
+  }
+}
+
+void Scripts::restart() {
+  for (const ScriptPtr& s : all_) {
+    if (s->fetch) c_.cancelFetch(s->fetch);
+  }
+  all_.clear();
+  deferred_.clear();
+  inOrder_.clear();
+  inserted_.clear();
+  parserBlocking_ = nullptr;
+  pendingAsync_ = 0;
+  isParsed_ = isContentLoaded_ = false;
+}
+
+// ---- What kind of script it is ----
+
+Scripts::ScriptPtr Scripts::prepare(dom::Element& e) {
+  if (e.isAlreadyStarted) return nullptr;
+  const bool isFromParser = std::exchange(e.isParserInserted, false);
+  if (isFromParser && !e.hasAttribute("async")) e.isForceAsync = true;
+  // An SVG script has its URL in another attribute.
+  const std::string* src = e.attribute("src");
+  if (!src && e.ns() == dom::Namespace::Svg) src = e.attribute("href");
+  std::string source = sourceOf(e);
+  if ((!src && source.empty()) || !e.isConnected()) return nullptr;
+  const std::string* type = e.attribute("type");
+  const std::string& language = e.attributeOrEmpty("language");
+  const auto s = std::make_shared<Script>();
+  if ((type && type->empty()) || (!type && language.empty())) {
+  } else if (type && equalsIgnoreAsciiCase(trimmed(*type), "module")) {
+    s->isModule = true;
+  } else if (!isJavaScriptType(type ? trimmed(*type) : "text/" + language)) {
+    return nullptr;
+  }
+  if (isFromParser) {
+    e.isParserInserted = true;
+    e.isForceAsync = false;
+  }
+  e.isAlreadyStarted = true;
+  if (!s->isModule && e.hasAttribute("nomodule")) return nullptr;
+  s->element = &e;
+  s->isExternal = src != nullptr;
+  s->charset = e.attributeOrEmpty("charset");
+  s->url = c_.url().href();
+  const bool isAsync = e.hasAttribute("async") || e.isForceAsync;
+  if (src || s->isModule) {
+    s->when = isAsync                                   ? Script::When::Async
+              : !isFromParser                           ? Script::When::InOrder
+              : s->isModule || e.hasAttribute("defer") ? Script::When::Deferred
+                                                        : Script::When::Blocking;
+  } else {
+    s->when = isFromParser && c_.client().hasPendingSheets() ? Script::When::Blocking : Script::When::Now;
+  }
+  if (!src) {
+    s->source = std::move(source);
+    return s;
+  }
+  const auto u = src->empty() ? std::nullopt : c_.resolve(*src);
+  if (!u) {
+    // The error comes later, but nothing waits for it.
+    auto target = std::make_shared<Handle<NodeWrapper>>(c_.vm(), c_.wrap(e));
+    c_.post([this, target] { c_.fire(*target->get(), "error"); });
+    return nullptr;
+  }
+  s->url = u->href();
+  return s;
+}
+
+// ---- Loading ----
+
+void Scripts::load(const ScriptPtr& s) {
+  if (s->isModule) {
+    const auto graph = [this, s](Module* m) {
+      loadGraph(m, [this, s](bool ok, Value error) {
+        s->hasFailed = !ok;
+        if (!ok && !s->isExternal) c_.report(error);
+        ready(s);
+      });
+    };
+    if (!s->isExternal) {
+      const Context::Entry entry(c_);
+      s->module = Module::parse(c_.vm(), fromUtf8(s->source), c_.baseUrl().href());
+      if (!s->module) {
+        c_.reportException();
+        s->hasFailed = true;
+        c_.post([this, s] { ready(s); });
+        return;
+      }
+      return graph(s->module);
+    }
+    Entry& e = entry(s->url, "");
+    const auto done = [this, s, graph, found = &e] {
+      if (!found->hasFailed) {
+        s->module = found->module;
+        return graph(found->module);
+      }
+      if (!found->error.isUndefined()) c_.report(found->error);
+      s->hasFailed = true;
+      ready(s);
+    };
+    if (e.isLoading) {
+      e.waiting.push_back(done);
+    } else {
+      done();
+    }
+    return;
+  }
+  FetchRequest request;
+  request.kind = FetchRequest::Kind::Script;
+  request.url = s->url;
+  const auto bytes = std::make_shared<std::string>();
+  FetchHandler h;
+  h.onStart = [s](const ResponseHead& head) {
+    s->isMuted = head.isOpaque;
+    if (!head.charset.empty()) s->charset = head.charset;
+    s->hasFailed = head.status < 200 || head.status > 299;
+  };
+  h.onData = [bytes](std::span<const uint8_t> data) {
+    if (bytes->size() <= kMaxScript) bytes->append(reinterpret_cast<const char*>(data.data()), data.size());
+  };
+  h.onEnd = [this, s, bytes](const std::string& error) {
+    s->fetch = 0;
+    if (!error.empty() || bytes->size() > kMaxScript) s->hasFailed = true;
+    if (!s->hasFailed) {
+      const std::span<const uint8_t> all(reinterpret_cast<const uint8_t*>(bytes->data()), bytes->size());
+      s->source = html::decodeText(all, s->charset, html::encodingFromLabel(c_.document().encoding).value_or("UTF-8"));
+    }
+    ready(s);
+  };
+  s->fetch = c_.fetch(std::move(request), std::move(h));
+}
+
+void Scripts::ready(const ScriptPtr& s) {
+  // It may have been given up by document.open().
+  if (std::find(all_.begin(), all_.end(), s) == all_.end()) return;
+  s->isReady = true;
+  switch (s->when) {
+    case Script::When::Async:
+      --pendingAsync_;
+      execute(s);
+      break;
+    case Script::When::InOrder: runInOrder(); break;
+    case Script::When::Deferred: runDeferred(); break;
+    case Script::When::Blocking: runBlocking(); break;
+    case Script::When::Now: break;
+  }
+}
+
+// ---- Running ----
+
+bool Scripts::canRun(const Script& s) const { return s.isReady && !c_.client().hasPendingSheets(); }
+
+bool Scripts::parsed(dom::Element& script) {
+  const Context::Entry entry(c_);
+  const ScriptPtr s = prepare(script);
+  if (!s) return true;
+  all_.push_back(s);
+  switch (s->when) {
+    case Script::When::Now:
+      s->isReady = true;
+      ++parserScripts_;
+      c_.client().parserScriptStarts();
+      execute(s);
+      c_.client().parserScriptEnds();
+      --parserScripts_;
+      return parserBlocking_ == nullptr;
+    case Script::When::Blocking:
+      parserBlocking_ = s;
+      if (s->isExternal) {
+        load(s);
+      } else {
+        s->isReady = true;
+      }
+      return false;
+    case Script::When::Deferred: deferred_.push_back(s); break;
+    case Script::When::InOrder:
+      ++pendingAsync_;
+      inOrder_.push_back(s);
+      break;
+    case Script::When::Async: ++pendingAsync_; break;
+  }
+  load(s);
+  return true;
+}
+
+void Scripts::runInserted() {
+  while (!inserted_.empty()) {
+    dom::Element* const e = inserted_.front();
+    inserted_.erase(inserted_.begin());
+    if (!e->isConnected()) continue;
+    const ScriptPtr s = prepare(*e);
+    if (!s) continue;
+    all_.push_back(s);
+    if (s->when == Script::When::Now || s->when == Script::When::Blocking) {
+      s->when = Script::When::Now;
+      s->isReady = true;
+      execute(s);
+      continue;
+    }
+    ++pendingAsync_;
+    if (s->when == Script::When::InOrder) inOrder_.push_back(s);
+    load(s);
+  }
+}
+
+void Scripts::runBlocking() {
+  if (!parserBlocking_ || !canRun(*parserBlocking_)) return;
+  const ScriptPtr s = std::exchange(parserBlocking_, nullptr);
+  ++parserScripts_;
+  c_.client().parserScriptStarts();
+  execute(s);
+  c_.client().parserScriptEnds();
+  --parserScripts_;
+  // One that this script has written may have to be waited for.
+  if (!parserBlocking_) c_.client().resumeParser();
+}
+
+void Scripts::runInOrder() {
+  while (!inOrder_.empty() && inOrder_.front()->isReady) {
+    const ScriptPtr s = inOrder_.front();
+    inOrder_.pop_front();
+    --pendingAsync_;
+    execute(s);
+  }
+}
+
+void Scripts::parsingEnded() {
+  if (isParsed_) return;
+  isParsed_ = true;
+  const Context::Entry entry(c_);
+  c_.readyState = "interactive";
+  c_.fire(c_.document(), "readystatechange");
+  runDeferred();
+}
+
+void Scripts::runDeferred() {
+  if (!isParsed_ || isContentLoaded_ || isRunningDeferred_) return;
+  isRunningDeferred_ = true;
+  while (!deferred_.empty() && canRun(*deferred_.front())) {
+    const ScriptPtr s = deferred_.front();
+    deferred_.pop_front();
+    execute(s);
+  }
+  isRunningDeferred_ = false;
+  if (!deferred_.empty() || !isParsed_) return;
+  isContentLoaded_ = true;
+  c_.fire(c_.document(), "DOMContentLoaded", true);
+}
+
+void Scripts::sheetsLoaded() {
+  if (c_.client().hasPendingSheets()) return;
+  const Context::Entry entry(c_);
+  runBlocking();
+  runDeferred();
+}
+
+void Scripts::execute(const ScriptPtr& s) {
+  const Context::Entry entry(c_);
+  // Its element and module must stay until the end.
+  const auto done = [&] { std::erase(all_, s); };
+  dom::Element& e = *s->element;
+  if (&e.document() != &c_.document()) return done();
+  if (s->hasFailed) {
+    if (s->isExternal) c_.fire(e, "error");
+    return done();
+  }
+  VM& vm = c_.vm();
+  dom::Element* const before = std::exchange(current_, s->isModule ? nullptr : &e);
+  if (s->isModule) {
+    if (s->module->link(vm)) {
+      PromiseObject* p = s->module->evaluate(vm);
+      if (p) {
+        const NativeCode nothing = [](VM&, Args&) -> Value { return {}; };
+        thenNative(vm, p, nothing, [](VM& v, Args& args) -> Value {
+          Context::of(v).report(args[0]);
+          return {};
+        }, {});
+      }
+    }
+    c_.reportException();
+  } else {
+    vm.runScript(fromUtf8(s->source), s->url);
+    if (s->isMuted && vm.hasException() && !vm.isTerminating()) {
+      vm.takeException();
+      c_.report(vm.string(Chars("Script error.")));
+    }
+    c_.reportException();
+  }
+  current_ = before;
+  if (s->isExternal) c_.fire(e, "load");
+  done();
+}
+
+// ---- Modules ----
+
+std::optional<std::string> Scripts::resolveModule(const std::string& base, const std::string& specifier) const {
+  if (const auto u = url::Url::parse(specifier)) return u->href();
+  if (!specifier.starts_with("/") && !specifier.starts_with("./") && !specifier.starts_with("../")) return std::nullopt;
+  const auto b = url::Url::parse(base);
+  const auto u = b ? url::Url::parse(specifier, &*b) : std::nullopt;
+  return u ? std::optional(u->href()) : std::nullopt;
+}
+
+Scripts::Entry& Scripts::entry(const std::string& url, const std::string& type) {
+  auto& slot = modules_[type + " " + url];
+  if (slot) return *slot;
+  slot = std::make_unique<Entry>();
+  Entry& e = *slot;
+  FetchRequest request;
+  request.kind = FetchRequest::Kind::Module;
+  request.url = url;
+  const auto bytes = std::make_shared<std::string>();
+  const auto problem = std::make_shared<std::string>();
+  const auto name = std::make_shared<std::string>(url);
+  FetchHandler h;
+  h.onStart = [problem, name, type](const ResponseHead& head) {
+    const bool isJson = head.mimeType == "application/json" || head.mimeType == "text/json" || head.mimeType.ends_with("+json");
+    if (head.status < 200 || head.status > 299) *problem = "the server answered with " + std::to_string(head.status);
+    if (type == "json" ? !isJson : !isJavaScriptType(head.mimeType)) *problem = "'" + head.mimeType + "' is not the type of a module";
+    if (!head.url.empty()) *name = head.url;
+  };
+  h.onData = [bytes](std::span<const uint8_t> data) {
+    if (bytes->size() <= kMaxScript) bytes->append(reinterpret_cast<const char*>(data.data()), data.size());
+  };
+  h.onEnd = [this, &e, url, type, bytes, problem, name](const std::string& error) {
+    e.isLoading = false;
+    if (!error.empty()) *problem = error;
+    if (bytes->size() > kMaxScript) *problem = "it is too large";
+    if (type != "" && type != "json") *problem = "modules of the type '" + type + "' are not supported";
+    if (problem->empty()) {
+      const std::span<const uint8_t> all(reinterpret_cast<const uint8_t*>(bytes->data()), bytes->size());
+      parseModule(e, *name, type, html::decodeText(all, "UTF-8"));
+    } else {
+      e.hasFailed = true;
+      e.error = c_.vm().makeError(ErrorType::TypeError, "the module '" + url + "' could not be loaded: " + *problem);
+    }
+    for (const auto& then : std::exchange(e.waiting, {})) then();
+  };
+  c_.fetch(std::move(request), std::move(h));
+  return e;
+}
+
+void Scripts::parseModule(Entry& e, const std::string& url, const std::string& type, const std::string& source) {
+  VM& vm = c_.vm();
+  if (type == "json") {
+    const Value v = c_.parseJson(source);
+    if (!vm.hasException()) e.module = Module::fromValue(vm, v, url);
+  } else {
+    e.module = Module::parse(vm, fromUtf8(source), url);
+  }
+  if (!vm.hasException()) return;
+  e.hasFailed = true;
+  e.module = nullptr;
+  e.error = vm.takeException();
+}
+
+// One module with all that it needs.
+struct Scripts::Graph {
+  explicit Graph(VM& vm) : error(vm) {}
+  std::unordered_set<Module*> seen;
+  size_t pending = 0;
+  ValueList error;  // empty if nothing is wrong
+  std::function<void(bool, Value)> then;
+};
+
+void Scripts::loadGraph(Module* m, std::function<void(bool ok, Value error)> then) {
+  const auto g = std::make_shared<Graph>(c_.vm());
+  g->then = std::move(then);
+  g->pending = 1;
+  visitModule(g, m);
+  finishOne(g);
+}
+
+void Scripts::finishOne(const std::shared_ptr<Graph>& g) {
+  if (--g->pending > 0) return;
+  g->then(g->error.empty(), g->error.empty() ? Value() : g->error[0]);
+}
+
+void Scripts::visitModule(const std::shared_ptr<Graph>& g, Module* start) {
+  std::vector<Module*> todo{start};  // all of them are in `modules_` or a script
+  while (!todo.empty()) {
+    Module* const m = todo.back();
+    todo.pop_back();
+    if (!g->seen.insert(m).second) continue;
+    m->requested.resize(m->requests.size());
+    for (size_t i = 0; i < m->requests.size(); ++i) {
+      if (m->requested[i]) {
+        todo.push_back(m->requested[i]);
+        continue;
+      }
+      const std::string specifier = m->requests[i].specifier->toUtf8();
+      const auto url = resolveModule(m->name, specifier);
+      if (!url) {
+        g->error.push(c_.vm().makeError(ErrorType::TypeError, "'" + specifier + "' is no valid name of a module"));
+        continue;
+      }
+      Entry* const e = &entry(*url, m->requests[i].type);
+      const auto take = [g, m, i, e] {
+        if (e->hasFailed) {
+          g->error.push(e->error);
+          return false;
+        }
+        m->requested[i] = e->module;
+        return true;
+      };
+      if (!e->isLoading) {
+        if (take()) todo.push_back(e->module);
+        continue;
+      }
+      ++g->pending;
+      e->waiting.push_back([this, g, take, e] {
+        if (take()) visitModule(g, e->module);
+        finishOne(g);
+      });
+    }
+  }
+}
+
+void Scripts::importModule(Module* referrer, const std::string& specifier, const std::string& type, uint32_t token) {
+  VM& vm = c_.vm();
+  const auto url = resolveModule(referrer ? referrer->name : c_.baseUrl().href(), specifier);
+  const auto fail = [this, token](Value error) {
+    c_.vm().throwValue(error);
+    c_.vm().finishImport(token, nullptr);
+  };
+  if (!url) return fail(vm.makeError(ErrorType::TypeError, "'" + specifier + "' is no valid name of a module"));
+  Entry* const e = &entry(*url, type);
+  const auto done = [this, e, token, fail] {
+    if (e->hasFailed) return fail(e->error);
+    loadGraph(e->module, [this, e, token, fail](bool ok, Value error) {
+      if (!ok) return fail(error);
+      c_.vm().finishImport(token, e->module);
+    });
+  };
+  if (e->isLoading) {
+    e->waiting.push_back(done);
+  } else {
+    done();
+  }
+}
+
+}  // namespace twb::bindings

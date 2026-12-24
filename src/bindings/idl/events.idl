@@ -1,0 +1,272 @@
+interface EventTarget {
+  constructor();
+  undefined addEventListener(DOMString type, any callback, optional any options);
+  undefined removeEventListener(DOMString type, any callback, optional any options);
+  boolean dispatchEvent(Event event);
+};
+
+interface Event {
+  constructor(DOMString type, optional any init);
+  readonly attribute DOMString type;
+  readonly attribute EventTarget? target;
+  readonly attribute EventTarget? srcElement;
+  readonly attribute EventTarget? currentTarget;
+  any composedPath();
+  const unsigned short NONE = 0;
+  const unsigned short CAPTURING_PHASE = 1;
+  const unsigned short AT_TARGET = 2;
+  const unsigned short BUBBLING_PHASE = 3;
+  readonly attribute unsigned short eventPhase;
+  undefined stopPropagation();
+  attribute boolean cancelBubble;
+  undefined stopImmediatePropagation();
+  readonly attribute boolean bubbles;
+  readonly attribute boolean cancelable;
+  attribute boolean returnValue;
+  undefined preventDefault();
+  readonly attribute boolean defaultPrevented;
+  readonly attribute boolean composed;
+  [Unforgeable] readonly attribute boolean isTrusted;
+  readonly attribute double timeStamp;
+  undefined initEvent(DOMString type, optional boolean bubbles = false, optional boolean cancelable = false);
+};
+
+// All others keep what their constructor was given; see field() in events.cc.
+[Cpp=Event, Fields] interface CustomEvent : Event {
+  constructor(DOMString type, optional any init);
+  readonly attribute any detail;
+  undefined initCustomEvent(DOMString type, optional boolean bubbles = false, optional boolean cancelable = false, optional any detail);
+};
+[Cpp=Event, Fields] interface UIEvent : Event {
+  constructor(DOMString type, optional any init);
+  readonly attribute any view;
+  readonly attribute any detail;
+  readonly attribute any which;
+};
+[Cpp=Event, Fields] interface MouseEvent : UIEvent {
+  constructor(DOMString type, optional any init);
+  readonly attribute any screenX;
+  readonly attribute any screenY;
+  readonly attribute any clientX;
+  readonly attribute any clientY;
+  readonly attribute any x;
+  readonly attribute any y;
+  readonly attribute any pageX;
+  readonly attribute any pageY;
+  readonly attribute any offsetX;
+  readonly attribute any offsetY;
+  readonly attribute any movementX;
+  readonly attribute any movementY;
+  readonly attribute any ctrlKey;
+  readonly attribute any shiftKey;
+  readonly attribute any altKey;
+  readonly attribute any metaKey;
+  readonly attribute any button;
+  readonly attribute any buttons;
+  readonly attribute any relatedTarget;
+  boolean getModifierState(DOMString key);
+};
+[Cpp=Event, Fields] interface PointerEvent : MouseEvent {
+  constructor(DOMString type, optional any init);
+  readonly attribute any pointerId;
+  readonly attribute any width;
+  readonly attribute any height;
+  readonly attribute any pressure;
+  readonly attribute any pointerType;
+  readonly attribute any isPrimary;
+};
+[Cpp=Event, Fields] interface WheelEvent : MouseEvent {
+  constructor(DOMString type, optional any init);
+  const unsigned long DOM_DELTA_PIXEL = 0;
+  const unsigned long DOM_DELTA_LINE = 1;
+  const unsigned long DOM_DELTA_PAGE = 2;
+  readonly attribute any deltaX;
+  readonly attribute any deltaY;
+  readonly attribute any deltaZ;
+  readonly attribute any deltaMode;
+};
+[Cpp=Event, Fields] interface KeyboardEvent : UIEvent {
+  constructor(DOMString type, optional any init);
+  const unsigned long DOM_KEY_LOCATION_STANDARD = 0;
+  const unsigned long DOM_KEY_LOCATION_LEFT = 1;
+  const unsigned long DOM_KEY_LOCATION_RIGHT = 2;
+  const unsigned long DOM_KEY_LOCATION_NUMPAD = 3;
+  readonly attribute any key;
+  readonly attribute any code;
+  readonly attribute any location;
+  readonly attribute any ctrlKey;
+  readonly attribute any shiftKey;
+  readonly attribute any altKey;
+  readonly attribute any metaKey;
+  readonly attribute any repeat;
+  readonly attribute any isComposing;
+  readonly attribute any charCode;
+  readonly attribute any keyCode;
+  boolean getModifierState(DOMString key);
+};
+[Cpp=Event, Fields] interface InputEvent : UIEvent {
+  constructor(DOMString type, optional any init);
+  readonly attribute any data;
+  readonly attribute any isComposing;
+  readonly attribute any inputType;
+};
+[Cpp=Event, Fields] interface CompositionEvent : UIEvent {
+  constructor(DOMString type, optional any init);
+  readonly attribute any data;
+};
+[Cpp=Event, Fields] interface FocusEvent : UIEvent {
+  constructor(DOMString type, optional any init);
+  readonly attribute any relatedTarget;
+};
+[Cpp=Event, Fields] interface SubmitEvent : Event {
+  constructor(DOMString type, optional any init);
+  readonly attribute any submitter;
+};
+[Cpp=Event, Fields] interface FormDataEvent : Event {
+  constructor(DOMString type, optional any init);
+  readonly attribute any formData;
+};
+[Cpp=Event, Fields] interface StorageEvent : Event {
+  constructor(DOMString type, optional any init);
+  readonly attribute any key;
+  readonly attribute any oldValue;
+  readonly attribute any newValue;
+  readonly attribute any url;
+  readonly attribute any storageArea;
+};
+[Cpp=Event, Fields] interface MessageEvent : Event {
+  constructor(DOMString type, optional any init);
+  readonly attribute any data;
+  readonly attribute any origin;
+  readonly attribute any lastEventId;
+  readonly attribute any source;
+  readonly attribute any ports;
+};
+[Cpp=Event, Fields] interface PopStateEvent : Event {
+  constructor(DOMString type, optional any init);
+  readonly attribute any state;
+};
+[Cpp=Event, Fields] interface HashChangeEvent : Event {
+  constructor(DOMString type, optional any init);
+  readonly attribute any oldURL;
+  readonly attribute any newURL;
+};
+[Cpp=Event, Fields] interface PageTransitionEvent : Event {
+  constructor(DOMString type, optional any init);
+  readonly attribute any persisted;
+};
+[Cpp=Event, Fields] interface ProgressEvent : Event {
+  constructor(DOMString type, optional any init);
+  readonly attribute any lengthComputable;
+  readonly attribute any loaded;
+  readonly attribute any total;
+};
+[Cpp=Event, Fields] interface ErrorEvent : Event {
+  constructor(DOMString type, optional any init);
+  readonly attribute any message;
+  readonly attribute any filename;
+  readonly attribute any lineno;
+  readonly attribute any colno;
+  readonly attribute any error;
+};
+[Cpp=Event, Fields] interface PromiseRejectionEvent : Event {
+  constructor(DOMString type, any init);
+  readonly attribute any promise;
+  readonly attribute any reason;
+};
+
+interface AbortController {
+  constructor();
+  readonly attribute AbortSignal signal;
+  undefined abort(optional any reason);
+};
+interface AbortSignal : EventTarget {
+  static AbortSignal abort(optional any reason);
+  static AbortSignal timeout(unsigned long long milliseconds);
+  static AbortSignal any(any signals);
+  readonly attribute boolean aborted;
+  readonly attribute any reason;
+  undefined throwIfAborted();
+  attribute EventHandler onabort;
+};
+
+interface mixin GlobalEventHandlers {
+  attribute EventHandler onabort;
+  attribute EventHandler onauxclick;
+  attribute EventHandler onblur;
+  attribute EventHandler oncancel;
+  attribute EventHandler oncanplay;
+  attribute EventHandler oncanplaythrough;
+  attribute EventHandler onchange;
+  attribute EventHandler onclick;
+  attribute EventHandler onclose;
+  attribute EventHandler oncontextmenu;
+  attribute EventHandler oncopy;
+  attribute EventHandler oncut;
+  attribute EventHandler ondblclick;
+  attribute EventHandler ondrag;
+  attribute EventHandler ondragend;
+  attribute EventHandler ondragenter;
+  attribute EventHandler ondragleave;
+  attribute EventHandler ondragover;
+  attribute EventHandler ondragstart;
+  attribute EventHandler ondrop;
+  attribute EventHandler onended;
+  attribute EventHandler onerror;
+  attribute EventHandler onfocus;
+  attribute EventHandler onformdata;
+  attribute EventHandler oninput;
+  attribute EventHandler oninvalid;
+  attribute EventHandler onkeydown;
+  attribute EventHandler onkeypress;
+  attribute EventHandler onkeyup;
+  attribute EventHandler onload;
+  attribute EventHandler onloadeddata;
+  attribute EventHandler onloadedmetadata;
+  attribute EventHandler onloadstart;
+  attribute EventHandler onmousedown;
+  attribute EventHandler onmouseenter;
+  attribute EventHandler onmouseleave;
+  attribute EventHandler onmousemove;
+  attribute EventHandler onmouseout;
+  attribute EventHandler onmouseover;
+  attribute EventHandler onmouseup;
+  attribute EventHandler onpaste;
+  attribute EventHandler onpause;
+  attribute EventHandler onplay;
+  attribute EventHandler onplaying;
+  attribute EventHandler onpointercancel;
+  attribute EventHandler onpointerdown;
+  attribute EventHandler onpointerenter;
+  attribute EventHandler onpointerleave;
+  attribute EventHandler onpointermove;
+  attribute EventHandler onpointerout;
+  attribute EventHandler onpointerover;
+  attribute EventHandler onpointerup;
+  attribute EventHandler onprogress;
+  attribute EventHandler onreset;
+  attribute EventHandler onresize;
+  attribute EventHandler onscroll;
+  attribute EventHandler onselect;
+  attribute EventHandler onsubmit;
+  attribute EventHandler ontoggle;
+  attribute EventHandler onwheel;
+};
+interface mixin WindowEventHandlers {
+  attribute EventHandler onafterprint;
+  attribute EventHandler onbeforeprint;
+  attribute EventHandler onbeforeunload;
+  attribute EventHandler onhashchange;
+  attribute EventHandler onlanguagechange;
+  attribute EventHandler onmessage;
+  attribute EventHandler onmessageerror;
+  attribute EventHandler onoffline;
+  attribute EventHandler ononline;
+  attribute EventHandler onpagehide;
+  attribute EventHandler onpageshow;
+  attribute EventHandler onpopstate;
+  attribute EventHandler onrejectionhandled;
+  attribute EventHandler onstorage;
+  attribute EventHandler onunhandledrejection;
+  attribute EventHandler onunload;
+};

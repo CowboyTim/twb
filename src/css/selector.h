@@ -75,6 +75,7 @@ struct MatchContext {
   bool quirks = false;  // classes and ids are case-insensitive
   Interaction interaction;
   const dom::Element* anchor = nullptr;
+  const dom::Element* scope = nullptr;  // null: the root
 };
 
 // Ignores the pseudo-element.

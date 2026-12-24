@@ -1,0 +1,4 @@
+<script type=module>import './x.js'</script><script>
+fetch('/x',{method:'POST',body:new Blob(['a'])}).then(r=>r.json()).catch(e=>console.log(e.name,e.message));const x=new XMLHttpRequest;x.open('GET','/y');x.onloadend=()=>x.getAllResponseHeaders();x.send();
+let n=0;const t=setInterval(()=>{if(++n>3)clearInterval(t)},1);requestAnimationFrame(t=>document.title=t);queueMicrotask(()=>{throw 1});new Promise((a,b)=>b(2));
+localStorage.k='v';sessionStorage.setItem('a','b');onstorage=e=>e.key;history.pushState({a:[1,new Map([[1,new Date]])]},'','/p');onpopstate=e=>e.state;structuredClone({u:new Uint8Array(4)});new AbortController().abort()</script>

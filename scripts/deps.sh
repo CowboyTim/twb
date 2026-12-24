@@ -76,3 +76,19 @@ if [ "$(cat .deps/test262/commit 2>/dev/null)" != $test262 ]; then
   tar -xzf .deps/download/test262-$test262.tar.gz -C .deps/test262 --strip-components=1
   echo $test262 >.deps/test262/commit
 fi
+
+# The Web Platform Tests that tests/wpt/run.py runs in the browser. git checks
+# that the content fits the commit. After an update, also rewrite
+# tests/wpt/expected.txt with `run.py --update`.
+if [ "$(git -C .deps/wpt rev-parse HEAD 2>/dev/null)" != $wpt_html ]; then
+  rm -rf .deps/wpt
+  git init --quiet .deps/wpt
+  (cd .deps/wpt
+    git remote add origin https://github.com/web-platform-tests/wpt.git
+    git sparse-checkout set --no-cone '/resources/*.js' '/common/*.js' /dom/ /domparsing/ /webstorage/ \
+      /html/webappapis/timers/ /html/webappapis/microtask-queuing/ /html/webappapis/structured-clone/ \
+      /html/webappapis/atob/ /html/semantics/forms/ /html/browsers/history/the-history-interface/ \
+      /html/browsers/history/the-location-interface/ /url/ /fetch/api/headers/ /FileAPI/
+    git fetch --quiet --depth 1 --filter=blob:none origin $wpt_html
+    git -c advice.detachedHead=false checkout --quiet FETCH_HEAD)
+fi

@@ -16,11 +16,12 @@ import tempfile
 import threading
 import time
 import unittest
+import urllib.parse
 import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 TWB = None
-TIMEOUT = 20
+TIMEOUT = float(os.environ.get("TWB_TEST_TIMEOUT", 20))
 HEADER = (0x1F, 0x3A, 0x5F)
 BACKGROUND = (0xF4, 0xF1, 0xEA)
 PICTURE = (0xC0, 0x20, 0x20)
@@ -45,7 +46,62 @@ STYLE = """body { margin: 0; background: #f4f1ea } p { margin: 0 }
 h1 { margin: 0; height: 100px; background: #1f3a5f; color: white }
 img, a { display: block; height: 100px } .tall { height: 3000px }"""
 SECOND = "<title>Second</title><body style='background: #20c020'>"
+FORM_STYLE = """<style>body, form { margin: 0 } input, textarea, button { display: block; box-sizing: border-box; margin: 0;
+width: 300px; height: 40px }</style>"""
+LOGIN = f"""<title>Log in</title>{FORM_STYLE}<form method=post action=/login>
+<input name=user><input name=password type=password><button>Log in</button></form>"""
+# A list that is kept in localStorage, with an address for each view.
+APP = FORM_STYLE + """<title>0 things</title><form id=form><input id=text autofocus><button>Add</button></form>
+<a id=done href=/app/done style='display:block; height:40px'>Done</a><ul id=list></ul><script type=module>
+import { render } from '/render.js'
+const load = () => JSON.parse(localStorage.getItem('things') ?? '[]')
+const show = () => { render(list, load()); document.title = `${load().length} things ${location.pathname}` }
+form.addEventListener('submit', e => {
+  e.preventDefault()
+  localStorage.setItem('things', JSON.stringify([...load(), text.value]))
+  console.log('added', text.value)
+  text.value = ''
+  show()
+})
+done.addEventListener('click', e => {
+  e.preventDefault()
+  history.pushState({ view: 'done' }, '', done.href)
+  console.log('length', history.length)
+  show()
+})
+addEventListener('popstate', e => { console.log('state', JSON.stringify(e.state)); show() })
+addEventListener('storage', e => { console.log('storage', e.key, e.oldValue, e.newValue, new URL(e.url).pathname); show() })
+show()
+const answer = await (await fetch('/echo', { method: 'POST', body: JSON.stringify({ a: 1 }) })).json()
+console.log('ready', answer.body, answer.method, document.referrer)
+</script>"""
 FILES = {
+    "/login": ("text/html", LOGIN.encode()),
+    "/app": ("text/html", APP.encode()),
+    "/app/done": ("text/html", APP.encode()),
+    "/render.js": ("text/javascript", b"export function render(list, things) { list.replaceChildren(...things.map(t => {"
+                   b" const li = document.createElement('li'); li.textContent = t; return li })) }"),
+    "/keys": ("text/html", (FORM_STYLE + """<input id=a><textarea id=b></textarea><script>
+for (const t of ['keydown', 'keyup', 'paste', 'change'])
+  document.addEventListener(t, e => console.log(t, e.key ?? '', e.target.id))
+for (const i of [a, b]) i.addEventListener('input', () => console.log(i.id, JSON.stringify(i.value)))
+</script>""").encode()),
+    "/leave": ("text/html", b"<title>Leaving</title><script>location.replace('/second')</script>"),
+    "/storage": ("text/html", b"""<script>
+console.log('has', localStorage.length, localStorage.getItem('k'), sessionStorage.getItem('k'), document.cookie)
+addEventListener('storage', e => console.log('changed', e.key, localStorage.length))
+localStorage.k = 'v'; sessionStorage.k = 's'; document.cookie = 'c=d; max-age=1000'</script>"""),
+    "/hostile": ("text/html", b"""<title>Hostile</title><a href=/second>x</a><script>
+open('/second'); console.log('opened')
+let n = 0; setInterval(() => { location.href = '/hostile?' + ++n }, 50)</script>"""),
+    "/busy": ("text/html", b"""<script>let n = 0; addEventListener('storage', () => ++n)
+onclick = () => { console.log('busy'); const end = Date.now() + 2500; while (Date.now() < end); setTimeout(() =>
+  console.log('awake', n < 9000, localStorage.length, localStorage.last), 500) }</script>"""),
+    "/storm": ("text/html", b"""<script>for (let i = 0; i < 9000; ++i) localStorage['k' + i % 100] = i
+localStorage.last = 'yes'; console.log('done')</script>"""),
+    "/zone": ("text/html", b"<script>console.log(new Date().getTimezoneOffset())</script>"),
+    "/full": ("text/html", b"""<script>const big = 'x'.repeat(3 << 20)
+for (const k of ['a', 'b']) try { localStorage[k] = big; console.log(k) } catch (e) { console.log(k, e.name) }</script>"""),
     "/": ("text/html", ARTICLE.encode()),
     "/style.css": ("text/css", STYLE.encode()),
     "/picture.png": ("image/png", png(200, 100, PICTURE)),
@@ -60,7 +116,33 @@ class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     seen = {}
 
+    def answer(self, status, headers, body=b""):
+        self.send_response(status)
+        for name, value in headers.items():
+            self.send_header(name, value)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers["Content-Length"])).decode()
+        if self.path == "/echo":
+            answer = {"body": body, "method": self.command}
+            return self.answer(200, {"Content-Type": "application/json"}, json.dumps(answer).encode())
+        fields = dict(urllib.parse.parse_qsl(body))
+        assert self.headers["Content-Type"] == "application/x-www-form-urlencoded"
+        if fields.get("password") != "p&=\u00e4":
+            return self.answer(200, {"Content-Type": "text/html"}, b"<title>Wrong password</title>" + LOGIN.encode())
+        self.answer(303, {"Location": "/account", "Set-Cookie": f"user={fields['user']}; HttpOnly"})
+
     def do_GET(self):
+        if self.path == "/account":
+            cookies = self.headers.get("Cookie", "")
+            if "user=" not in cookies:
+                return self.answer(303, {"Location": "/login"})
+            name = cookies.split("user=")[1]
+            return self.answer(200, {"Content-Type": "text/html"}, f"<title>Hello {name}</title>"
+                               "<script>console.log('cookies', `[${document.cookie}]`)</script>".encode())
         if self.path.startswith("/cookie"):
             # Says which cookies came along, and sets one.
             type(self).seen[self.path] = self.headers.get("Cookie", "")
@@ -80,8 +162,9 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Location", "/second")
             self.send_header("Content-Length", "0")
             return self.end_headers()
-        found = self.path in FILES
-        kind, body = FILES.get(self.path, ("text/html", b"<title>Not found</title>"))
+        path = self.path.split("?")[0]
+        found = path in FILES
+        kind, body = FILES.get(path, ("text/html", b"<title>Not found</title>"))
         self.send_response(200 if found else 404)
         self.send_header("Content-Type", kind)
         self.send_header("Content-Length", str(len(body)))
@@ -175,6 +258,13 @@ class Browser:
                 raise AssertionError(f"browser ended before {pattern!r}, after {seen}")
             self.pending += data
 
+    def expect_all(self, *patterns):
+        """The same for events that may come in any order."""
+        left = list(patterns)
+        while left:
+            line = self.expect("|".join(f"(?:{p})" for p in left))[0]
+            left.remove(next(p for p in left if re.fullmatch(p, line)))
+
     def screenshot(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = os.path.join(tmp, "shot.png")
@@ -224,8 +314,8 @@ class BrowserTest(unittest.TestCase):
         cls.server.shutdown()
         cls.server.server_close()
 
-    def open(self, path="/"):
-        b = Browser("--headless", self.url + path)
+    def open(self, path="/", *options):
+        b = Browser("--headless", *options, self.url + path)
         b.expect(f"loaded {re.escape(self.url)}.*")
         return b
 
@@ -273,6 +363,167 @@ class BrowserTest(unittest.TestCase):
             wait_until(lambda: not os.path.exists(f"/proc/{old}"), "the old process to end")
             self.assertEqual(set(children(b.process.pid)),
                              {"twb-gpu", "twb-network", "twb-renderer", "twb-decoder"})
+
+    def log_in(self, b):
+        """Fills in the form with the keyboard."""
+        b.click(50, 20)
+        b.send("text ada")
+        b.send("key tab")
+        b.send("text p&=\u00e4")
+        b.send("key enter")
+
+    def test_logs_in_with_a_form(self):
+        for options in ((), ("--javascript",)):
+            with self.open("/login", *options) as b:
+                b.click(50, 20)
+                b.send("text ada")
+                b.click(50, 100)
+                b.expect("title Wrong password")
+                b.expect("loaded .*")
+                self.log_in(b)
+                if options:
+                    b.expect(r"console log cookies \[\]")  # as the cookie is not for scripts
+                b.expect("title Hello ada")
+                b.expect("loaded .*/account")
+                b.go(self.url + "/login")
+                b.go(self.url + "/account")
+                self.assertEqual(b.tab()["title"], "Hello ada")
+                b.send("key alt+left")
+                b.expect("loaded .*/login")
+                b.send("reload")  # of what was the answer to a form
+                b.expect("loaded .*/login")
+
+    def test_runs_scripts_only_if_asked_to(self):
+        with self.open("/leave") as b:
+            self.assertEqual(b.tab()["title"], "Leaving")
+        with Browser("--headless", "--javascript", self.url + "/leave") as b:
+            b.expect("loaded .*/second")
+            self.assertFalse(b.tab()["back"])
+
+    def test_runs_an_app_in_two_tabs(self):
+        with Browser("--headless", "--javascript", self.url + "/app") as b:
+            b.expect_all(r'console log ready \{"a":1\} POST ', "loaded .*")
+            b.send("text milk")
+            b.send("key enter")
+            b.expect("console log added milk")
+            b.expect("title 1 things /app")
+            b.send("key ctrl+t")
+            b.expect("loaded twb:newtab")
+            b.send(f"go {self.url}/app")
+            b.expect_all("console log ready .*", "loaded .*")
+            wait_until(lambda: b.tab()["title"] == "1 things /app", "the same list")
+            b.click(50, 20)
+            b.send("text tea")
+            b.click(50, 60)
+            b.expect(r'console log added tea')
+            b.expect(r'console log storage things \["milk"\] \["milk","tea"\] /app')
+            wait_until(lambda: [t["title"] for t in b.state()["tabs"]] == ["2 things /app"] * 2, "both titles")
+
+    def test_apps_have_a_history(self):
+        with Browser("--headless", "--javascript", self.url + "/app") as b:
+            b.expect_all("console log ready .*", "loaded .*")
+            old = b.renderer()
+            b.click(20, 100)
+            b.expect("console log length 2")
+            b.expect("title 0 things /app/done")
+            self.assertEqual(b.tab()["url"], self.url + "/app/done")
+            b.send("key alt+left")
+            b.expect("console log state null")
+            b.expect("title 0 things /app")
+            self.assertEqual(b.tab()["url"], self.url + "/app")
+            b.send("key alt+right")
+            b.expect(r'console log state \{"view":"done"\}')
+            self.assertEqual(b.renderer(), old)
+            b.send("reload")
+            b.expect("console log ready .*")
+            self.assertEqual(b.tab()["title"], "0 things /app/done")
+            self.assertTrue(b.tab()["back"])
+
+    def test_keys_and_clipboard_reach_the_page(self):
+        with self.open("/keys", "--javascript") as b:
+            b.click(50, 20)
+            b.send("key x")
+            b.expect("console log keydown x a")
+            b.expect("console log keyup x a")
+            b.send("text some words")
+            b.expect('console log a "some words"')
+            b.send("key ctrl+a")
+            b.send("key ctrl+c")
+            b.click(50, 60)
+            b.expect("console log change  a")
+            b.send("key ctrl+v")
+            b.expect('console log b "some words"')
+            b.send("key enter")
+            b.expect(r'console log b "some words\\n"')
+            # What is typed into the address bar does not concern the page.
+            b.send("key ctrl+l")
+            b.send("text secret")
+            b.send("key ctrl+a")
+            b.send("key ctrl+c")
+            self.assertEqual(b.state()["address"], "secret")
+            b.click(50, 60)
+            b.send("key ctrl+v")
+            b.expect(r'console log b "some words\\nsecret"')
+
+    def test_keeps_what_sites_store(self):
+        with tempfile.TemporaryDirectory() as profile:
+            options = ("--javascript", "--profile", profile)
+            nothing, all_kept = "console log has 0 null null ", "console log has 1 v null c=d"
+            with Browser("--headless", *options, self.url + "/storage") as b:
+                b.expect(nothing)
+                b.expect("loaded .*")
+                b.go("http://localhost:" + self.url.split(":")[-1] + "/storage")  # another origin
+                b.send("reload")
+                b.expect("console log has 1 v s c=d")
+                b.quit()
+            files = os.listdir(os.path.join(profile, "storage"))
+            self.assertEqual(len(files), 2)
+            with Browser("--headless", *options, self.url + "/storage") as b:
+                b.expect(all_kept)
+                b.expect("loaded .*")
+                b.send("key ctrl+shift+n")
+                b.expect("loaded twb:newtab")
+                b.send(f"go {self.url}/storage")
+                b.expect(nothing)
+                b.expect("loaded .*")
+                b.send("window 0")
+                b.send("key ctrl+t")
+                b.expect("loaded twb:newtab")
+                b.quit()
+            self.assertEqual(sorted(files), sorted(os.listdir(os.path.join(profile, "storage"))))
+
+    def test_scripts_know_the_time_zone(self):
+        with Browser("--headless", "--javascript", self.url + "/zone", env=environment() | {"TZ": "Asia/Tokyo"}) as b:
+            b.expect("console log -540")
+
+    def test_busy_pages_survive_a_storm_of_changes(self):
+        with self.open("/busy", "--javascript") as b:
+            b.send("key ctrl+t")
+            b.expect("loaded twb:newtab")
+            b.send("key ctrl+tab")
+            b.click(50, 50)
+            b.expect("console log busy")
+            for i in range(5000):
+                b.send(f"move {i % 500} 300")
+            b.send("key ctrl+tab")
+            b.send(f"go {self.url}/storm")
+            b.expect("console log done")
+            b.expect("console log awake true 101 yes")
+
+    def test_storage_is_limited(self):
+        with Browser("--headless", "--javascript", self.url + "/full") as b:
+            b.expect("console log a")
+            b.expect("console log b QuotaExceededError")
+
+    def test_pages_cannot_hold_the_user(self):
+        with Browser("--headless", "--javascript", self.url + "/hostile") as b:
+            b.expect("console log opened")
+            b.expect("title Hostile")
+            wait_until(lambda: "hostile?" in b.tab()["url"], "it to go on")
+            b.send(f"go {self.url}/second")
+            b.expect("loaded .*/second")
+            time.sleep(0.3)
+            self.assertEqual([t["title"] for t in b.state()["tabs"]], ["Second"])
 
     def test_scrolls(self):
         with self.open() as b:
@@ -654,10 +905,24 @@ class BrowserTest(unittest.TestCase):
             self.assertEqual(Handler.seen["/cookie-delete2"], "secret=crumb")
             b.send("key alt+left")
             b.expect("loaded twb:settings.ask=cookies")
-            b.click(165, 131)
+            b.click(165, 154)
             b.expect("loaded twb:settings")
             b.go(self.url + "/cookie-delete3")
             self.assertEqual(Handler.seen["/cookie-delete3"], "")
+
+    def test_deletes_storage_with_the_cookies(self):
+        with self.open("/storage", "--javascript") as b:
+            b.send("reload")
+            b.expect("console log has 1 v s c=d")
+            b.expect("loaded .*")
+            b.send("resize 1024 1000")
+            b.go("twb:settings")
+            b.click(249, 751)
+            b.expect("loaded twb:settings.ask=cookies")
+            b.click(165, 154)
+            b.expect("loaded twb:settings")
+            b.send(f"go {self.url}/storage")
+            b.expect("console log has 0 null null ")
 
     def test_incognito_leaves_no_trace(self):
         def contents(directory):

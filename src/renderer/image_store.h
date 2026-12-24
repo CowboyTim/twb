@@ -25,6 +25,8 @@ class ImageStore final : public layout::ImageProvider {
 
   layout::ImageInfo imageFor(const dom::Element& img) override;
   layout::ImageInfo backgroundFor(const std::string& url) override;
+  // What a script gets to know. Starts loading it, as layout does.
+  bindings::ImageState stateOf(const dom::Element& img);
 
   // Adds what was drawn since the last call and is not in the GPU process yet.
   void addNewImages(gfx::Frame& frame);

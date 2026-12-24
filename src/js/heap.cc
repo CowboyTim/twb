@@ -1,6 +1,7 @@
 #include "js/heap.h"
 
 #include <pthread.h>
+#include <time.h>
 
 #include <algorithm>
 #include <cstdlib>
@@ -40,20 +41,25 @@ size_t classOf(size_t size) {
   return static_cast<size_t>(std::lower_bound(std::begin(kSizes), std::end(kSizes), size) - std::begin(kSizes));
 }
 
-uintptr_t stackBase() {
-  static thread_local const uintptr_t base = [] {
+}  // namespace
+
+const Heap::Stack& Heap::stack() {
+  static thread_local const Stack bounds = [] {
     pthread_attr_t attributes;
     void* low = nullptr;
     size_t size = 0;
     TWB_CHECK(pthread_getattr_np(pthread_self(), &attributes) == 0);
     pthread_attr_getstack(&attributes, &low, &size);
     pthread_attr_destroy(&attributes);
-    return reinterpret_cast<uintptr_t>(low) + size;
+    return Stack{reinterpret_cast<uintptr_t>(low), reinterpret_cast<uintptr_t>(low) + size};
   }();
-  return base;
+  return bounds;
 }
 
-}  // namespace
+void Heap::prepareForSandbox() {
+  stack();
+  ::tzset();
+}
 
 // The first word of a cell in use is its vtable pointer, which is never null.
 struct Heap::FreeCell {
@@ -234,7 +240,7 @@ __attribute__((noinline)) TWB_NO_ASAN void Heap::markStack(Tracer& tracer) {
   // This frame itself, with the registers in it, lies below its address.
   uintptr_t marker = 0;
   const uintptr_t low = std::min(here, reinterpret_cast<uintptr_t>(&marker)) & ~uintptr_t{7};
-  scan(tracer, reinterpret_cast<const uintptr_t*>(low - 256), reinterpret_cast<const uintptr_t*>(stackBase()));
+  scan(tracer, reinterpret_cast<const uintptr_t*>(low - 256), reinterpret_cast<const uintptr_t*>(stack().high));
 }
 
 void Heap::collect() {

@@ -53,4 +53,8 @@ class Url {
 // if the host is an IP address or itself a public suffix.
 std::string registrableDomain(std::string_view host);
 
+// What a request to the target says about the page that it comes from, by the
+// policy strict-origin-when-cross-origin. Empty for nothing.
+std::string referrerFor(const Url& page, const Url& target);
+
 }  // namespace twb::url

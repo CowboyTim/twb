@@ -189,3 +189,54 @@ TEST(shared_blob_must_be_sealed) {
   SharedBlob file{UniqueFd(::open("/proc/self/exe", O_RDONLY | O_CLOEXEC)), 4};
   EXPECT(!file.map(100));
 }
+
+TEST(waiting_for_an_answer_keeps_the_other_messages) {
+  Peers p;
+  TestChannel far(p.loop, std::move(p.raw), [](Message) {}, [](std::string_view) {});
+  far.send(Ping{1});
+  far.send(Ping{2});
+  far.send(Big{"answer"});
+  far.send(Ping{3});
+  const auto answer = p.near->waitFor<Big>();
+  EXPECT(answer && answer->data == "answer");
+  EXPECT(p.got.empty());
+  far.send(Ping{4});
+  p.turn();
+  p.turn();
+  EXPECT_EQ(p.got.size(), size_t{4});
+  for (size_t i = 0; i < p.got.size(); ++i) EXPECT_EQ(std::get<Ping>(p.got[i]).n, static_cast<uint32_t>(i + 1));
+}
+
+TEST(waiting_ends_without_an_answer) {
+  Peers p;
+  EXPECT(!p.near->waitFor<Big>(std::chrono::milliseconds(20)));
+  const auto ping = encode<Message>(Ping{5});
+  EXPECT(::send(p.raw.get(), ping.data(), ping.size(), 0) > 0);
+  p.raw.reset();
+  EXPECT(!p.near->waitFor<Big>());
+  EXPECT_EQ(p.closed, "");
+  for (int i = 0; i < 4; ++i) p.turn();
+  EXPECT_EQ(p.got.size(), size_t{1});
+  EXPECT_EQ(p.closed, "closed by peer");
+}
+
+TEST(handlers_can_wait_too) {
+  Peers p;
+  std::vector<uint32_t> got;
+  std::string answer;
+  auto [a, b] = createSocketPair();
+  std::unique_ptr<TestChannel> near;
+  near = std::make_unique<TestChannel>(
+      p.loop, std::move(a),
+      [&](Message m) {
+        got.push_back(std::get<Ping>(m).n);
+        if (got.size() == 1) answer = near->waitFor<Big>().value_or(Big{}).data;
+      },
+      [](std::string_view) {});
+  TestChannel far(p.loop, std::move(b), [](Message) {}, [](std::string_view) {});
+  for (uint32_t i = 1; i <= 3; ++i) far.send(Ping{i});
+  far.send(Big{"x"});
+  for (int i = 0; i < 4; ++i) p.turn();
+  EXPECT_EQ(answer, "x");
+  EXPECT(got == (std::vector<uint32_t>{1, 2, 3}));
+}

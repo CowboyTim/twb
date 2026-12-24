@@ -1,0 +1,6 @@
+<body><div id=a><b>x</b>y<!--c--></div><ul id=l></ul><script>
+const a=document.getElementById('a'),l=document.querySelector('#l');for(let i=0;i<20;i++){const e=document.createElement('li');e.textContent=i;l.append(e)}
+new MutationObserver(r=>{l.title=r.length}).observe(document,{childList:true,subtree:true,attributes:true});
+a.addEventListener('x',e=>{a.innerHTML='<p>'+e.type;a.remove()},{once:true});a.dispatchEvent(new Event('x',{bubbles:true}));
+l.replaceChildren(...[...l.children].reverse());l.insertAdjacentHTML('beforeend','<li class=z>z');document.body.append(a.cloneNode(true));
+const w=document.createTreeWalker(document,4);while(w.nextNode())w.currentNode.data+='!';l.querySelectorAll(':nth-child(2n)').forEach(e=>e.remove())</script>

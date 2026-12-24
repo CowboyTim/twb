@@ -6,7 +6,7 @@
 #include <unistd.h>
 
 #include "base/log.h"
-#include "browser/network.h"
+#include "browser/session.h"
 #include "browser/window.h"
 
 namespace twb::browser {
@@ -35,7 +35,7 @@ std::unique_ptr<sandbox::Process> Browser::launch(const char* name, Isolation is
   o.strictness = options_.sandbox;
   o.args = std::move(args);
   if (options_.sandbox == sandbox::Strictness::Off) o.args.push_back("--no-sandbox");
-  o.environment = {"TWB_LOG", "ASAN_OPTIONS", "UBSAN_OPTIONS"};
+  o.environment = {"TWB_LOG", "ASAN_OPTIONS", "UBSAN_OPTIONS", "TZ"};
   if (isolation == Isolation::Gpu) {
     // What the display server and Vulkan drivers look at.
     if (options_.headless) o.args.push_back("--headless");
@@ -56,7 +56,8 @@ bool Browser::start() {
     return false;
   }
   fonts_ = std::make_unique<UiFonts>(fontMatcher_);
-  network_ = std::make_shared<Network>(*this, profile_->networkDirectory(), profile_->cacheDirectory());
+  session_ = std::make_shared<Session>(*this, profile_->networkDirectory(), profile_->cacheDirectory(),
+                                       profile_->storageDirectory());
   openWindow(options_.incognito, options_.url);
   return exitCode_ == 0;
 }
@@ -67,12 +68,12 @@ void Browser::quit(int code) {
 }
 
 void Browser::openWindow(bool incognito, const std::string& typedAddress) {
-  std::shared_ptr<Network> network = network_;
-  if (incognito && !(network = incognitoNetwork_.lock())) {
-    network = std::make_shared<Network>(*this, "", "");
-    incognitoNetwork_ = network;
+  std::shared_ptr<Session> session = session_;
+  if (incognito && !(session = incognitoSession_.lock())) {
+    session = std::make_shared<Session>(*this, "", "", "");
+    incognitoSession_ = session;
   }
-  windows_.push_back(std::make_shared<Window>(*this, std::move(network), incognito));
+  windows_.push_back(std::make_shared<Window>(*this, std::move(session), incognito));
   windows_.back()->open(typedAddress);
 }
 
@@ -84,14 +85,14 @@ void Browser::onWindowClosed(Window& window, int code) {
   if (windows_.empty()) quit(code);
 }
 
-std::vector<std::shared_ptr<Network>> Browser::networks() const {
-  std::vector<std::shared_ptr<Network>> out{network_};
-  if (auto incognito = incognitoNetwork_.lock()) out.push_back(std::move(incognito));
+std::vector<std::shared_ptr<Session>> Browser::sessions() const {
+  std::vector<std::shared_ptr<Session>> out{session_};
+  if (auto incognito = incognitoSession_.lock()) out.push_back(std::move(incognito));
   return out;
 }
 
 void Browser::onSettingsChanged() {
-  for (const auto& n : networks()) n->applySettings();
+  for (const auto& s : sessions()) s->network.applySettings();
   onBookmarksChanged();
 }
 
@@ -99,8 +100,25 @@ void Browser::onBookmarksChanged() {
   for (const auto& w : std::vector(windows_)) w->onBookmarksBarChanged();
 }
 
-void Browser::clearNetworkData(bool cookies, bool cache) {
-  for (const auto& n : networks()) n->clear(cookies, cache);
+void Browser::clearSiteData() {
+  for (const auto& s : sessions()) {
+    s->network.clear(true, false);
+    s->storage.clear();
+  }
+  for (const auto& w : windows_) {
+    for (const auto& t : w->tabs()) t->onSiteDataCleared();
+  }
+}
+
+void Browser::clearCache() {
+  for (const auto& s : sessions()) s->network.clear(false, true);
+}
+
+void Browser::onStorageChanged(const Session& session, const StorageChange& change) {
+  for (const auto& w : windows_) {
+    if (&w->session() != &session) continue;
+    for (const auto& t : w->tabs()) t->onStorageChanged(change);
+  }
 }
 
 void Browser::onPageMisbehaved(uint32_t page, const std::string& reason) {

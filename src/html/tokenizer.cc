@@ -1,6 +1,7 @@
 #include "html/tokenizer.h"
 
 #include <algorithm>
+#include <utility>
 
 #include "base/log.h"
 #include "base/strings.h"
@@ -48,6 +49,11 @@ void Token::reset(Type newType) {
 
 void Tokenizer::write(std::string_view utf8) {
   if (done_) return;
+  addInput(utf8);
+  run();
+}
+
+void Tokenizer::addInput(std::string_view utf8) {
   input_.reserve(input_.size() + utf8.size());
   while (!utf8.empty()) {
     if (lastWasCr_ && utf8[0] == '\n') utf8.remove_prefix(1);
@@ -58,7 +64,42 @@ void Tokenizer::write(std::string_view utf8) {
     input_ += '\n';
     utf8.remove_prefix(cr + 1);
   }
+}
+
+void Tokenizer::resume() {
+  isPaused_ = false;
   run();
+}
+
+size_t Tokenizer::beginScript() {
+  isPaused_ = false;
+  return std::exchange(tail_, input_.size());
+}
+
+void Tokenizer::insert(std::string_view utf8) {
+  if (done_) return;
+  const std::string rest = input_.substr(input_.size() - tail_);
+  input_.resize(input_.size() - tail_);
+  const bool wasCr = std::exchange(lastWasCr_, false);
+  addInput(utf8);
+  lastWasCr_ = wasCr;
+  input_ += rest;
+  runInserted();
+}
+
+void Tokenizer::resumeInserted() {
+  isPaused_ = false;
+  runInserted();
+}
+
+void Tokenizer::runInserted() {
+  if (done_ || isPaused_) return;
+  const std::string rest = input_.substr(input_.size() - tail_);
+  input_.resize(input_.size() - tail_);
+  const bool wasEof = std::exchange(eof_, false);
+  run();
+  input_ += rest;
+  eof_ = wasEof;
 }
 
 void Tokenizer::finish() {
@@ -79,7 +120,7 @@ void Tokenizer::setContent(Content content) {
 }
 
 void Tokenizer::run() {
-  while (!done_ && step()) {
+  while (!done_ && !isPaused_ && step()) {
   }
   // Only a lookahead that needs more input leaves something.
   input_.erase(0, pos_);

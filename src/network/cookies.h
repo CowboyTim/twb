@@ -38,6 +38,10 @@ struct CookieContext {
   bool isCrossSite = false;
   // It loads the page itself, so the URL's own site is about to be the top one.
   bool isNavigation = false;
+  // It may change something, as a POST does.
+  bool isUnsafe = false;
+  // For document.cookie, which does not know of cookies with "HttpOnly".
+  bool isScript = false;
 };
 
 // Keeps cookies as described in RFC 6265bis, with partitioned cookies (CHIPS).

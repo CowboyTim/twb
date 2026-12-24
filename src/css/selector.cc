@@ -5,6 +5,7 @@
 #include <iterator>
 
 #include "base/strings.h"
+#include "dom/forms.h"
 
 namespace twb::css {
 namespace {
@@ -566,20 +567,6 @@ bool isLink(const Element& e) {
          (e.hasAttribute("href") || e.hasAttribute("xlink:href"));
 }
 
-bool isInputOf(const Element& e, std::initializer_list<std::string_view> types) {
-  if (!e.isHtml("input")) return false;
-  const std::string* type = e.attribute("type");
-  return std::any_of(types.begin(), types.end(), [&](std::string_view t) {
-    return type ? equalsIgnoreAsciiCase(*type, t) : t.empty();
-  });
-}
-
-bool isTextInput(const Element& e) {
-  return e.isHtml("input") &&
-         !isInputOf(e, {"hidden", "checkbox", "radio", "button", "submit", "reset", "image", "file",
-                        "color", "range"});
-}
-
 bool canBeDisabled(const Element& e) {
   for (const std::string_view n :
        {"input", "button", "select", "textarea", "option", "optgroup", "fieldset"}) {
@@ -588,40 +575,14 @@ bool canBeDisabled(const Element& e) {
   return false;
 }
 
-bool isDisabled(const Element& e) {
-  if (!canBeDisabled(e)) return false;
-  if (e.hasAttribute("disabled")) return true;
-  if (e.isHtml("option")) {
-    const Element* p = e.parentElement();
-    return p && p->isHtml("optgroup") && p->hasAttribute("disabled");
-  }
-  if (e.isHtml("optgroup")) return false;
-  // Controls in the first <legend> of a disabled <fieldset> stay enabled.
-  const Element* child = &e;
-  for (const Element* p = e.parentElement(); p; child = p, p = p->parentElement()) {
-    if (!p->isHtml("fieldset") || !p->hasAttribute("disabled")) continue;
-    const Element* legend = p->firstElementChild();
-    while (legend && !legend->isHtml("legend")) legend = legend->nextElement();
-    if (legend != child) return true;
-  }
-  return false;
-}
-
 bool isReadWrite(const Element& e) {
-  if (isTextInput(e) || e.isHtml("textarea")) {
-    return !e.hasAttribute("readonly") && !isDisabled(e);
-  }
+  if (dom::isTextControl(e)) return dom::isEditable(e);
   for (const Element* p = &e; p; p = p->parentElement()) {
     if (const std::string* v = p->attribute("contenteditable")) {
       return !equalsIgnoreAsciiCase(*v, "false");
     }
   }
   return false;
-}
-
-bool isChecked(const Element& e) {
-  return (isInputOf(e, {"checkbox", "radio"}) && e.hasAttribute("checked")) ||
-         (e.isHtml("option") && e.hasAttribute("selected"));
 }
 
 bool matchesLanguage(const Element& e, std::string_view ranges) {
@@ -780,7 +741,7 @@ class Matcher {
       case SimpleKind::Anchor: return &e == c_.anchor;
       case SimpleKind::Never: return false;
       case SimpleKind::Nesting:
-      case SimpleKind::Scope:
+      case SimpleKind::Scope: return &e == (c_.scope ? c_.scope : c_.root);
       case SimpleKind::Root: return &e == c_.root;
       case SimpleKind::Empty: return isEmpty(e);
       case SimpleKind::FirstChild: return isFirst(e, false);
@@ -799,23 +760,30 @@ class Matcher {
       case SimpleKind::Focus: return &e == c_.interaction.focus;
       case SimpleKind::FocusWithin:
         return c_.interaction.focus && e.contains(*c_.interaction.focus);
-      case SimpleKind::Checked:
-      case SimpleKind::Default: return isChecked(e);
-      case SimpleKind::Disabled: return isDisabled(e);
-      case SimpleKind::Enabled: return canBeDisabled(e) && !isDisabled(e);
+      case SimpleKind::Checked: return dom::isChecked(e);
+      case SimpleKind::Default: {
+        if (e.isHtml("option")) return e.hasAttribute("selected");
+        if (dom::isCheckable(e)) return e.hasAttribute("checked");
+        const Element* form = dom::isSubmitButton(e) ? dom::formOwner(e) : nullptr;
+        return form && dom::defaultButton(*form) == &e;
+      }
+      case SimpleKind::Disabled: return dom::isDisabled(e);
+      case SimpleKind::Enabled: return canBeDisabled(e) && !dom::isDisabled(e);
       case SimpleKind::Required:
       case SimpleKind::Optional:
         return (e.isHtml("input") || e.isHtml("select") || e.isHtml("textarea")) &&
                e.hasAttribute("required") == (s.kind == SimpleKind::Required);
-      case SimpleKind::PlaceholderShown: {
-        if (!e.hasAttribute("placeholder")) return false;
-        if (e.isHtml("textarea")) return isEmpty(e);
-        const std::string* value = e.attribute("value");
-        return isTextInput(e) && (!value || value->empty());
-      }
+      case SimpleKind::PlaceholderShown:
+        return dom::isTextControl(e) && e.hasAttribute("placeholder") && dom::textOf(e).empty();
       case SimpleKind::ReadOnly: return !isReadWrite(e);
       case SimpleKind::ReadWrite: return isReadWrite(e);
-      case SimpleKind::Indeterminate: return e.isHtml("progress") && !e.hasAttribute("value");
+      case SimpleKind::Indeterminate:
+        if (dom::isInput(e, dom::InputType::Radio)) {
+          const auto group = dom::radioGroup(e);
+          return std::none_of(group.begin(), group.end(), [](const Element* r) { return dom::isChecked(*r); });
+        }
+        return (e.isHtml("progress") && !e.hasAttribute("value")) ||
+               (dom::isInput(e, dom::InputType::Checkbox) && e.controlState() && e.controlState()->isIndeterminate);
       case SimpleKind::Open:
         return (e.isHtml("details") || e.isHtml("dialog")) && e.hasAttribute("open");
       case SimpleKind::Lang: return matchesLanguage(e, s.value);

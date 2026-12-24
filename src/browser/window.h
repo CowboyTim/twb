@@ -9,7 +9,7 @@
 
 #include "base/event_loop.h"
 #include "browser/icons.h"
-#include "browser/network.h"
+#include "browser/session.h"
 #include "browser/tab.h"
 #include "browser/text_field.h"
 #include "browser/ui_text.h"
@@ -24,7 +24,7 @@ class Browser;
 // A window with its tabs, and the GPU process that shows it.
 class Window {
  public:
-  Window(Browser& browser, std::shared_ptr<Network> network, bool incognito);
+  Window(Browser& browser, std::shared_ptr<Session> session, bool incognito);
   ~Window();
 
   // Opens the first tab; with an empty address, that is the new tab page.
@@ -32,7 +32,7 @@ class Window {
   void close(int code = 0);
 
   bool isIncognito() const { return isIncognito_; }
-  Network& network() { return *network_; }
+  Session& session() { return *session_; }
   Tab* activeTab() const { return tabs_.empty() ? nullptr : tabs_[active_].get(); }
   const std::vector<std::shared_ptr<Tab>>& tabs() const { return tabs_; }
 
@@ -45,6 +45,8 @@ class Window {
   void openTab(Tab::Target target, bool inBackground);
   void onTabChanged(Tab& tab);
   void onCursorChanged(Tab& tab);
+  void onTextFieldChanged(Tab& tab);
+  void setClipboard(const Tab& tab, std::string text);  // if it is the active one
   // Asks the user for a line of text. Nothing is called if they cancel, or if the
   // answer is empty.
   void prompt(std::string label, std::string initial, std::function<void(const std::string&)> onAnswer);
@@ -137,6 +139,7 @@ class Window {
   void updateTitle();
   void updateCursor();
   void updateTextInput();
+  void readClipboard(std::shared_ptr<Tab> tab);
 
   // ---- Address bar, menu and prompt ----
   void focusAddress();
@@ -161,7 +164,7 @@ class Window {
   void runMenuItem(size_t index);
 
   Browser& browser_;
-  const std::shared_ptr<Network> network_;
+  const std::shared_ptr<Session> session_;
   const bool isIncognito_;
   bool isClosed_ = false;
 
@@ -187,7 +190,10 @@ class Window {
   float folderX_ = 0;
   bool hadBookmarksBar_ = false;  // when pages were last told their size
   std::optional<Prompt> prompt_;
-  size_t pastesWanted_ = 0;
+  // Where the answers of the clipboard go: a tab, or null for the browser's own field.
+  std::deque<std::shared_ptr<Tab>> pastes_;
+  // Pressed in the page, which therefore also gets to know when they are released.
+  std::vector<std::pair<ipc::Key, uint32_t>> keysInPage_;
 
   std::vector<Spot> spots_;  // later ones are on top
   Spot hovered_, pressed_;
@@ -202,7 +208,7 @@ class Window {
   FieldView addressView_, promptView_;
   std::string shownTitle_;
   ipc::Cursor shownCursor_ = ipc::Cursor::Default;
-  bool textInputIsOn_ = false;
+  std::optional<gfx::Rect> shownTextField_;  // where the user is typing, in device pixels
   std::shared_ptr<int> alive_ = std::make_shared<int>(0);
 };
 

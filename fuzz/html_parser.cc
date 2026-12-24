@@ -61,8 +61,22 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
                                         Atom(name));
     }
     html::TreeBuilder builder(document, options, element);
-    for (size_t i = 0; i < input.size(); i += pieceSize) builder.write(input.substr(i, pieceSize));
+    // Every script writes its own text.
+    const auto runScripts = [&] {
+      while (dom::Element* script = builder.takeScript()) {
+        const size_t before = builder.tokenizer().beginScript();
+        builder.tokenizer().insert(script->textContent());
+        builder.tokenizer().endScript(before);
+        if (!builder.tokenizer().isPaused()) builder.tokenizer().resume();
+      }
+    };
+    for (size_t i = 0; i < input.size(); i += pieceSize) {
+      builder.write(input.substr(i, pieceSize));
+      runScripts();
+    }
     builder.finish();
+    runScripts();
+    // What a script writes may end in the middle of a tag.
     const dom::Node& root = element ? builder.fragmentRoot() : static_cast<dom::Node&>(document);
     checkTree(root);
     TWB_CHECK(element || (document.head() && document.body()));

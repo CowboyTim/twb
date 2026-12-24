@@ -150,7 +150,7 @@ bool CookieJar::isUsable(const url::Url& url, const CookieContext& context, cons
     return false;
   }
   if (!context.isCrossSite) return true;
-  return sameSite == SameSite::None || (sameSite == SameSite::Lax && context.isNavigation);
+  return sameSite == SameSite::None || (sameSite == SameSite::Lax && context.isNavigation && !context.isUnsafe);
 }
 
 bool CookieJar::set(const url::Url& url, std::string_view header, const CookieContext& context, Time now) {
@@ -174,6 +174,7 @@ bool CookieJar::set(const url::Url& url, std::string_view header, const CookieCo
     a.domain.clear();
   }
   if (!a.domain.empty() && !domainMatches(host, a.domain)) return false;
+  if (a.httpOnly && context.isScript) return false;
   c.hostOnly = a.domain.empty();
   c.domain = c.hostOnly ? host : a.domain;
   c.path = a.path.empty() ? defaultPath(url) : a.path;
@@ -211,6 +212,7 @@ bool CookieJar::set(const url::Url& url, std::string_view header, const CookieCo
   }
   for (size_t i = 0; i < bucket.size(); ++i) {
     if (!isSame(bucket[i], c)) continue;
+    if (bucket[i].httpOnly && context.isScript) return false;
     c.created = bucket[i].created;
     if (isExpired || c.expires == 0) {
       remove(bucket, i);
@@ -239,7 +241,7 @@ std::string CookieJar::header(const url::Url& url, const CookieContext& context,
   std::vector<Cookie*> usable;
   for (Cookie& c : bucket) {
     if ((c.hostOnly ? host == c.domain : domainMatches(host, c.domain)) && pathMatches(path, c.path) &&
-        (!c.secure || trustworthy) && isUsable(url, context, c.partition, c.sameSite)) {
+        (!c.secure || trustworthy) && !(c.httpOnly && context.isScript) && isUsable(url, context, c.partition, c.sameSite)) {
       usable.push_back(&c);
     }
   }

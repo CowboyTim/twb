@@ -797,4 +797,16 @@ std::string Url::site() const {
   return scheme_ + "://" + (domain.empty() ? host() : domain);
 }
 
+std::string referrerFor(const Url& page, const Url& target) {
+  if (!page.isHttp()) return "";
+  if (page.scheme() == "https" && target.scheme() == "http") return "";
+  const std::string origin = page.origin();
+  if (origin == target.origin()) {
+    // Without user name, password and fragment.
+    std::string full = origin + page.path() + (page.query() ? "?" + *page.query() : "");
+    if (full.size() <= 4096) return full;
+  }
+  return origin + "/";
+}
+
 }  // namespace twb::url

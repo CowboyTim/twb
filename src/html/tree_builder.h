@@ -2,6 +2,7 @@
 
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "dom/dom.h"
@@ -33,6 +34,11 @@ class TreeBuilder final : private TokenSink {
 
   void write(std::string_view utf8) { tokenizer_.write(utf8); }
   void finish() { tokenizer_.finish(); }
+  Tokenizer& tokenizer() { return tokenizer_; }
+  // The script that the tokenizer has paused for; only once.
+  dom::Element* takeScript() { return std::exchange(script_, nullptr); }
+  // Every node that is still needed, whether or not it is in the tree.
+  std::vector<dom::Node*> nodes() const;
 
   // The element whose children are the parsed fragment.
   dom::Element& fragmentRoot() const { return *stackBottom_; }
@@ -199,6 +205,7 @@ class TreeBuilder final : private TokenSink {
   std::vector<Formatting> formatting_;
   dom::Element* head_ = nullptr;
   dom::Element* form_ = nullptr;
+  dom::Element* script_ = nullptr;
   bool framesetOk_ = true;
   bool fosterParenting_ = false;
   bool skipNewline_ = false;

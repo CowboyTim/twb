@@ -33,7 +33,9 @@ class CachingTransport::Exchange final : public net::TransportClient,
     request_ = std::move(request);
     net::Request actual = request_;
     if (request_.method == "GET") {
-      const CacheEntry* e = mode == ipc::CacheMode::Bypass ? nullptr : owner_.cache_.find(key_);
+      mayStore_ = mode != ipc::CacheMode::NoStore;
+      const CacheEntry* e =
+          mode == ipc::CacheMode::Bypass || !mayStore_ ? nullptr : owner_.cache_.find(key_);
       if (e && !matchesVary(*e, request_)) e = nullptr;
       if (e && (mode == ipc::CacheMode::PreferCache ||
                 (mode == ipc::CacheMode::Normal && isFresh(*e, requested_)))) {
@@ -46,7 +48,7 @@ class CachingTransport::Exchange final : public net::TransportClient,
         e = nullptr;
       }
       if (mode == ipc::CacheMode::Validate) actual.headers.push_back({"Cache-Control", "max-age=0"});
-      if (mode == ipc::CacheMode::Bypass) {
+      if (mode == ipc::CacheMode::Bypass || !mayStore_) {
         actual.headers.push_back({"Cache-Control", "no-cache"});
         actual.headers.push_back({"Pragma", "no-cache"});
       }
@@ -109,10 +111,12 @@ class CachingTransport::Exchange final : public net::TransportClient,
     }
     body_ = nullptr;
     if (request_.method == "GET") {
-      stores_ = isStorable(head);
+      stores_ = mayStore_ && isStorable(head);
       if (stores_) entry_ = makeEntry(request_, head, requested_, now);
       // The old one is out of date now, whether or not this one replaces it.
-      if (!stores_ && head.status < 400) owner_.cache_.remove(key_);
+      if (!stores_ && mayStore_ && head.status < 400) owner_.cache_.remove(key_);
+    } else if (request_.method != "HEAD" && request_.method != "OPTIONS" && head.status < 400) {
+      owner_.cache_.remove(key_);  // the request may have changed it
     }
     client_->onHead(head);
   }
@@ -189,7 +193,7 @@ class CachingTransport::Exchange final : public net::TransportClient,
   bool validates_ = false;
   CacheEntry old_;  // that is being validated
 
-  bool stores_ = false;
+  bool mayStore_ = false, stores_ = false;
   CacheEntry entry_;
   std::vector<uint8_t> collected_;
 

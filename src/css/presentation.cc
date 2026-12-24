@@ -181,8 +181,6 @@ class Hints {
     const std::string* size = e_.attribute("size");
     const int chars = size ? parseInteger(*size).value_or(20) : 20;
     add(Prop::Width, Value::numeric((chars > 0 ? chars : 20) * kCharWidth, Unit::Em));
-    // An empty field has no line box to give it a height.
-    add(Prop::Height, Value::numeric(kLine, Unit::Em));
   }
 
   void linkColor() {

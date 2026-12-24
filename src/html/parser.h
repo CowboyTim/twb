@@ -9,7 +9,8 @@
 namespace twb::html {
 
 struct ParserOptions {
-  // Whether <noscript> content is parsed as text. Off until scripts run (M5).
+  // Scripts run: <noscript> content is parsed as text, and the parser waits at
+  // the end of each <script>.
   bool scripting = false;
 };
 
@@ -25,6 +26,21 @@ class Parser {
   // the input was divided.
   void write(std::string_view utf8);
   void finish();
+
+  // With scripting, write() and finish() do nothing further once a <script> has
+  // ended. This returns it, once. After resume() parsing goes on.
+  dom::Element* takeScript();
+  void resume();
+  bool isPaused() const;
+
+  // For document.write() while that script runs; see Tokenizer.
+  size_t beginScript();
+  void insert(std::string_view utf8);
+  void resumeInserted();
+  void endScript(size_t before);
+
+  // The nodes that must not be freed while the parser is in use.
+  std::vector<dom::Node*> nodes() const;
 
  private:
   struct Impl;

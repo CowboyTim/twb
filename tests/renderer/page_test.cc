@@ -4,6 +4,7 @@
 
 #include <deque>
 
+#include "dom/forms.h"
 #include "renderer/data_url.h"
 #include "test.h"
 
@@ -13,23 +14,45 @@ using renderer::Page;
 
 namespace {
 
-class Host final : public renderer::PageHost {
+class Host : public renderer::PageHost {
  public:
-  explicit Host(Viewport viewport = {400, 300, 1}) : page(*this, viewport) {}
+  explicit Host(Viewport viewport = {400, 300, 1}, bool javascript = false)
+      : page(*this, viewport, {.javascript = javascript}) {}
 
-  FetchId fetch(FetchKind kind, const std::string& url) override {
-    fetches.push_back({static_cast<FetchId>(fetches.size() + 1), kind, url});
+  using PageHost::fetch;
+  FetchId fetch(StartFetch request) override {
+    request.fetch = static_cast<FetchId>(fetches.size() + 1);
+    fetches.push_back(std::move(request));
     return fetches.back().fetch;
   }
+  void cancelFetch(FetchId) override {}
   void decodeImage(uint32_t request, std::span<const uint8_t> file) override {
     decodes.emplace_back(request, std::string(file.begin(), file.end()));
   }
   void requestFont(RequestFont r) override { fonts.push_back(std::move(r)); }
-  void followLink(const std::string& url, LinkTarget target) override {
-    links.push_back(url);
-    lastTarget = target;
+  void followLink(FollowLink link) override {
+    links.push_back(link.url);
+    lastTarget = link.target;
+    posted.clear();
+    if (!link.post.empty()) {
+      const auto map = link.post[0].map(1000);
+      posted.assign(map->bytes().begin(), map->bytes().end());
+    }
   }
-  void wentToPart(const std::string& url) override { parts.push_back(url); }
+  std::string posted;
+  void wentToPart(WentToPart m) override { parts.push_back(m.url); }
+  void goInHistory(int offset) override { log("go " + std::to_string(offset)); }
+  void setTextInput(bool isOn, const gfx::Rect&) override { takesText = isOn; }
+  void setClipboard(const std::string& text) override { clipboard = text; }
+  void console(const std::string& level, const std::string& text) override { log(level == "log" ? text : level + ": " + text); }
+  std::string cookies(const std::string&) override { return cookie; }
+  void setCookie(const std::string&, const std::string& c) override { cookie = c; }
+  bindings::StorageArea* storage(bool) override { return nullptr; }
+  void log(const std::string& line) { console_ += (console_.empty() ? "" : "|") + line; }
+  // What the scripts have written since the last call.
+  std::string said() { return std::exchange(console_, ""); }
+  std::string console_, clipboard, cookie;
+  bool takesText = false;
   LinkTarget lastTarget = LinkTarget::Current;
   std::vector<std::string> parts;
   void setTitle(const std::string& t) override { title = t; }
@@ -59,7 +82,10 @@ class Host final : public renderer::PageHost {
         ++fontsServed;
         page.onFont(r.request, r.codepoint ? UniqueFd() : gfx::openSystemFont(), {});
       }
-      if (!std::exchange(wantsFrame, false) && fonts.empty()) return;
+      for (const auto& task : std::exchange(timers, {})) {
+        if (page.context()) task();
+      }
+      if (!std::exchange(wantsFrame, false) && fonts.empty() && timers.empty()) return;
       if (auto f = page.paint()) {
         for (const auto& n : f->newImages) uploads.push_back(n.id);
         atlasUpdates += f->atlasUpdates.size();
@@ -81,6 +107,22 @@ class Host final : public renderer::PageHost {
     page.onPointer({PointerAction::Release, PointerButton::Left, x, y});
     settle();
   }
+  void key(Key k, bool shift = false, bool ctrl = false, char character = 0) {
+    KeyPressed m{.key = k, .character = static_cast<uint32_t>(character), .ctrl = ctrl, .shift = shift};
+    page.onKey(m);
+    m.isUp = true;
+    page.onKey(m);
+    settle();
+  }
+  void type(const std::string& text) {
+    for (const char c : text) {
+      page.onKey({.character = static_cast<uint32_t>(c)});
+      page.onText(std::string(1, c));
+    }
+    settle();
+  }
+  dom::Element& element(std::string_view id) const { return *page.document().elementById(id); }
+  std::string value(std::string_view id) const { return dom::valueOf(element(id)); }
   bool shows(uint32_t rgb) const {
     const auto c = gfx::Color::rgb(rgb);
     for (const auto& item : frame ? frame->items : std::vector<gfx::DisplayItem>()) {
@@ -422,4 +464,358 @@ TEST(sends_everything_again_to_a_new_surface) {
   EXPECT(uploads > 0 && h.atlasUpdates > 0);
   EXPECT_EQ(h.glyphs(), glyphs);
   EXPECT_EQ(h.uploads.size(), uploads * 2);
+}
+
+// ---- Forms, without scripts ----
+
+namespace {
+// Places the elements with these ids below each other: the first at y = 0, the next at 40.
+std::string placed(std::initializer_list<const char*> ids) {
+  std::string css = "<!DOCTYPE html><style>body{margin:0}";
+  int y = 0;
+  for (const char* id : ids) {
+    css += "#" + std::string(id) + "{position:absolute;box-sizing:border-box;margin:0;left:0;width:200px;height:30px;top:" + std::to_string(y) + "px}";
+    y += 40;
+  }
+  return css + "</style>";
+}
+}  // namespace
+
+TEST(typing_and_sending_a_form) {
+  Host h;
+  h.load(placed({"u", "p", "b"}) + "<form action=/login method=post><input id=u name=user><input id=p name=pass type=password><button id=b name=go value=1>Go</button></form>");
+  EXPECT(!h.takesText);
+  h.click(100, 15);
+  EXPECT(h.takesText);
+  h.type("tim & co");
+  h.key(Key::Tab);
+  h.type("s\xC3\xA9");
+  EXPECT_EQ(h.value("u"), "tim & co");
+  h.click(100, 95);
+  EXPECT_EQ(h.links.size(), size_t{1});
+  EXPECT_EQ(h.links[0], "https://example.com/login");
+  EXPECT_EQ(h.posted, "user=tim+%26+co&pass=s%C3%A9&go=1");
+  EXPECT(!h.takesText);
+}
+
+TEST(enter_sends_a_form_and_get_puts_it_in_the_address) {
+  Host h;
+  h.load(placed({"q"}) + "<form action='/find?old=1#x'><input id=q name=q><input type=hidden name=h value=2></form>");
+  h.click(10, 15);
+  h.type("a b");
+  h.key(Key::Enter);
+  EXPECT_EQ(h.links.size(), size_t{1});
+  if (!h.links.empty()) EXPECT_EQ(h.links[0], "https://example.com/find?q=a+b&h=2#x");
+}
+
+TEST(invalid_forms_are_not_sent) {
+  Host h;
+  h.load(placed({"m", "b"}) + "<form><input id=m type=email required><button id=b>Go</button></form>");
+  h.click(10, 55);
+  EXPECT(h.links.empty());
+  EXPECT(h.takesText);  // the field has the focus now
+  const size_t withMessage = h.glyphs();
+  h.type("x");
+  EXPECT(h.glyphs() < withMessage);
+  h.type("@y.z");
+  h.click(10, 55);
+  EXPECT_EQ(h.links.size(), size_t{1});
+}
+
+TEST(editing_keys) {
+  Host h;
+  h.load(placed({"a"}) + "<input id=a>");
+  h.click(10, 15);
+  h.type("one two three");
+  h.key(Key::Backspace, false, true);
+  EXPECT_EQ(h.value("a"), "one two ");
+  h.key(Key::Home);
+  h.key(Key::Right, true, true);
+  h.key(Key::Character, false, true, 'c');
+  EXPECT_EQ(h.clipboard, "one ");
+  h.key(Key::Character, false, true, 'x');
+  EXPECT_EQ(h.value("a"), "two ");
+  h.key(Key::End);
+  h.page.onPaste("pasted\n");
+  EXPECT_EQ(h.value("a"), "two pasted");
+  h.key(Key::Character, false, true, 'a');
+  h.key(Key::Delete);
+  EXPECT_EQ(h.value("a"), "");
+}
+
+TEST(lines_in_a_textarea) {
+  Host h;
+  h.load("<!DOCTYPE html><style>body{margin:0}textarea{width:300px;height:100px}</style><textarea id=a></textarea>");
+  h.click(50, 50);
+  h.type("first");
+  h.key(Key::Enter);
+  h.type("x");
+  h.key(Key::Enter);
+  h.type("third");
+  EXPECT_EQ(h.value("a"), "first\nx\nthird");
+  h.key(Key::Up);
+  h.key(Key::Up);  // back to where it began, although the line between is short
+  h.type("!");
+  EXPECT_EQ(h.value("a").substr(0, 6).find('!') != std::string::npos, true);
+  h.key(Key::Home);
+  h.type("0");
+  h.key(Key::Down);
+  h.key(Key::End);
+  h.type("2");
+  EXPECT(h.value("a").starts_with("0"));
+  EXPECT(h.value("a").find("\nx2\n") != std::string::npos);
+}
+
+TEST(checkboxes_radios_and_labels) {
+  Host h;
+  h.load(placed({"c", "l", "r1", "r2", "off"}) +
+         "<input type=checkbox id=c><label id=l for=c>label</label><input type=radio name=r id=r1><input type=radio name=r id=r2>"
+         "<input type=checkbox id=off disabled>");
+  h.click(100, 15);
+  EXPECT(dom::isChecked(h.element("c")));
+  h.click(5, 50);
+  EXPECT(!dom::isChecked(h.element("c")));
+  h.key(Key::Space);
+  EXPECT(dom::isChecked(h.element("c")));
+  h.click(100, 95);
+  h.key(Key::Down);
+  EXPECT(dom::isChecked(h.element("r2")) && !dom::isChecked(h.element("r1")));
+  h.click(100, 175);
+  EXPECT(!dom::isChecked(h.element("off")));
+}
+
+TEST(choosing_from_a_list) {
+  Host h;
+  h.load(placed({"s"}) + "<select id=s><option>one<option disabled>two<option>three<option>four</select>");
+  h.click(100, 15);
+  h.key(Key::Down);  // over the one that is disabled
+  EXPECT_EQ(h.value("s"), "one");
+  h.key(Key::Enter);
+  EXPECT_EQ(h.value("s"), "three");
+  h.type("f");
+  EXPECT_EQ(h.value("s"), "four");
+  h.key(Key::Space);
+  h.key(Key::Home);
+  h.key(Key::Escape);
+  EXPECT_EQ(h.value("s"), "four");
+  h.click(100, 15);
+  h.click(20, 40);  // the first line of the list
+  EXPECT_EQ(h.value("s"), "one");
+}
+
+TEST(tab_goes_through_the_controls) {
+  Host h;
+  h.load("<!DOCTYPE html><a href=x id=a>a</a><input id=b><input type=hidden><input id=c disabled><input id=d tabindex=1>"
+         "<div style='display:none'><input id=e></div><p id=f tabindex=-1>f</p>");
+  const auto focused = [&] {
+    std::string at;
+    for (const char* id : {"a", "b", "c", "d", "e", "f"}) {
+      const dom::Element& e = h.element(id);
+      if (dom::isTextControl(e) && h.takesText && e.controlState() && e.controlState()->hasValue) at = id;
+    }
+    return at;
+  };
+  h.key(Key::Tab);
+  h.type("1");
+  EXPECT_EQ(focused(), "d");
+  h.key(Key::Tab);
+  EXPECT(!h.takesText);  // the link
+  h.key(Key::Enter);
+  EXPECT_EQ(h.links.size(), size_t{1});
+  h.key(Key::Tab);
+  h.type("2");
+  EXPECT_EQ(h.value("b"), "2");
+  h.key(Key::Tab);  // from the start again
+  h.key(Key::Tab, true);
+  h.type("3");
+  EXPECT_EQ(h.value("b"), "3");  // all of it was selected
+}
+
+TEST(details_and_ranges) {
+  Host h;
+  h.load(placed({"s", "r"}) + "<details id=d><summary id=s>more</summary>text</details><input type=range id=r>");
+  h.click(10, 15);
+  EXPECT(h.element("d").hasAttribute("open"));
+  h.click(199, 55);
+  EXPECT_EQ(h.value("r"), "100");
+  h.key(Key::Left);
+  EXPECT_EQ(h.value("r"), "99");
+}
+
+// ---- Scripts ----
+
+namespace {
+struct ScriptHost : Host {
+  ScriptHost() : Host({400, 300, 1}, true) {}
+};
+}  // namespace
+
+TEST(no_scripts_unless_they_are_allowed) {
+  Host h;
+  h.load("<script>document.title = 'x'</script><noscript>shown</noscript>");
+  EXPECT_EQ(h.title, "");
+  EXPECT_EQ(h.glyphs(), size_t{5});
+  ScriptHost internal;
+  internal.start("twb:settings");
+  internal.send("<script>console.log('no')</script>");
+  internal.end();
+  internal.settle();
+  EXPECT_EQ(internal.said(), "");
+}
+
+TEST(scripts_run_while_the_page_loads) {
+  ScriptHost h;
+  h.start();
+  h.send("<title>a</title><script src=a.js></script><p id=p>text</p><script>console.log('inline', p.textContent)</script>"
+         "<script>addEventListener('load', () => console.log('load', document.readyState))"
+         ";document.addEventListener('DOMContentLoaded', () => console.log('ready'))</script>");
+  h.end();
+  h.settle();
+  EXPECT_EQ(h.said(), "");
+  EXPECT(!h.page.isComplete());
+  EXPECT_EQ(h.fetches.size(), size_t{1});
+  EXPECT(h.fetches[0].kind == FetchKind::Script);
+  h.respond(1, "text/javascript", "console.log('external', !document.getElementById('p')); document.title = 'b'");
+  h.settle();
+  EXPECT_EQ(h.said(), "external true|inline text|ready|load complete");
+  EXPECT_EQ(h.title, "b");
+  EXPECT(h.page.isComplete());
+}
+
+TEST(scripts_wait_for_stylesheets) {
+  ScriptHost h;
+  h.start();
+  h.send("<link rel=stylesheet href=a.css><p id=p>x<script>console.log(getComputedStyle(p).color, p.offsetTop > 0)</script>");
+  h.end();
+  h.settle();
+  EXPECT_EQ(h.said(), "");
+  h.respond(1, "text/css", "p{color:#010203;margin-top:50px}");
+  h.settle();
+  EXPECT_EQ(h.said(), "rgb(1, 2, 3) true");
+}
+
+TEST(events_come_and_can_be_stopped) {
+  ScriptHost h;
+  h.load(placed({"a", "c", "b"}) + "<input id=a><input type=checkbox id=c><a id=b href=/next>link</a><script>"
+         "for (const t of ['focus','keydown','beforeinput','input','change','blur']) a.addEventListener(t, e => console.log(t, e.data ?? e.key ?? ''));"
+         "a.addEventListener('keydown', e => { if (e.key == 'x') e.preventDefault() });"
+         "c.onclick = e => { console.log('click', c.checked, e.isTrusted, e.clientX); if (c.hasAttribute('stop')) e.preventDefault() };"
+         "c.onchange = () => console.log('changed', c.checked);"
+         "b.onclick = e => e.preventDefault()</script>");
+  h.click(10, 15);
+  h.type("ax");
+  EXPECT_EQ(h.said(), "focus |keydown a|beforeinput a|input a|keydown x");
+  EXPECT_EQ(h.value("a"), "a");
+  h.click(100, 55);
+  EXPECT_EQ(h.said(), "change |blur |click true true 100|changed true");
+  h.element("c").setAttribute(Atom("stop"), "");
+  h.click(100, 55);
+  EXPECT_EQ(h.said(), "click false true 100");
+  EXPECT(dom::isChecked(h.element("c")));
+  h.click(10, 95);
+  EXPECT(h.links.empty());
+}
+
+TEST(forms_with_scripts) {
+  ScriptHost h;
+  h.load(placed({"n", "b"}) + "<form id=f action=/x><input id=n name=n required pattern='[a-c]+'><button id=b>Go</button></form>"
+         "<script>f.onsubmit = e => { console.log('submit', e.submitter.id); if (n.value == 'a') e.preventDefault() };"
+         "n.oninvalid = () => console.log('invalid')</script>");
+  h.click(10, 55);
+  EXPECT_EQ(h.said(), "invalid");
+  h.type("a");
+  h.key(Key::Enter);
+  EXPECT_EQ(h.said(), "submit b");
+  EXPECT(h.links.empty());
+  h.type("z");
+  h.key(Key::Enter);
+  EXPECT_EQ(h.said(), "invalid");
+  h.key(Key::Backspace);
+  h.type("b");
+  h.key(Key::Enter);
+  EXPECT_EQ(h.said(), "submit b");
+  EXPECT_EQ(h.links.size(), size_t{1});
+  if (!h.links.empty()) EXPECT_EQ(h.links[0], "https://example.com/x?n=ab");
+}
+
+TEST(addresses_change_without_loading) {
+  ScriptHost h;
+  h.load(placed({"l"}) + "<a id=l href='#part'>x</a><script>addEventListener('hashchange', e => console.log('hash', location.hash));"
+         "addEventListener('popstate', e => console.log('pop', JSON.stringify(e.state)));"
+         "addEventListener('load', () => history.pushState({n: 1}, '', '/other'))</script>");
+  EXPECT_EQ(h.parts.size(), size_t{1});
+  EXPECT_EQ(h.parts[0], "https://example.com/other");
+  h.click(5, 15);
+  EXPECT_EQ(h.parts.size(), size_t{2});
+  EXPECT_EQ(h.parts.back(), "https://example.com/other#part");
+  EXPECT_EQ(h.said(), "pop null|hash #part");
+  EXPECT(h.links.empty());
+}
+
+TEST(images_tell_when_they_are_there) {
+  ScriptHost h;
+  h.load("<img src=a.png onload='console.log(\"a\", this.naturalWidth)'><script>"
+         "const i = new Image; i.onload = () => console.log('b', i.width, i.complete); i.src = 'b.png'; console.log(i.complete);"
+         "new Image().src = 'c.png'; const e = new Image; e.onerror = () => console.log('no'); e.src = 'd.png';"
+         "onload = () => console.log('load')</script>");
+  EXPECT_EQ(h.said(), "false");
+  EXPECT_EQ(h.fetches.size(), size_t{4});
+  for (FetchId id = 1; id <= 4; ++id) {
+    const bool isBad = h.fetches[id - 1].url.ends_with("d.png");
+    h.respond(id, "image/png", isBad ? "" : "file");
+  }
+  h.settle();
+  for (size_t i = 0; i < h.decodes.size(); ++i) h.finishImage(h.decodes[i].first, 7, 5);
+  h.settle();
+  const std::string said = h.said();
+  EXPECT(said.find("a 7") != std::string::npos);
+  EXPECT(said.find("b 7 true") != std::string::npos);
+  EXPECT(said.find("no") != std::string::npos);
+  EXPECT(said.ends_with("load"));
+}
+
+TEST(documents_can_be_written_again) {
+  ScriptHost h;
+  h.load("<p>old<script>onload = () => { document.open(); document.write('<p id=n>new</p><script>console.log(n.textContent)<\\/script>'); document.close() }</script>");
+  EXPECT_EQ(h.said(), "new");
+  EXPECT_EQ(h.page.document().body()->textContent().substr(0, 3), "new");
+  EXPECT(h.page.isComplete());
+}
+
+std::string textOutsideScripts(const dom::Document& d) {
+  std::string out;
+  for (const dom::Node* n = d.body()->firstChild(); n; n = n->nextSibling()) {
+    const dom::Element* e = dom::asElement(n);
+    if (e && !e->isHtml("script")) out += e->textContent();
+  }
+  return out;
+}
+
+TEST(written_scripts_run_in_their_place) {
+  ScriptHost h;
+  h.load("<body><script>document.write('<!-'); document.write('-x--><i>1</i><script>document.write(\"<b>2<\\/b>\")<\\/script><i>3</i>');"
+         "document.write('<i>4</i>')</script><i>5</i>");
+  EXPECT_EQ(textOutsideScripts(h.page.document()), "12345");
+}
+
+TEST(what_is_written_waits_for_a_script_from_elsewhere) {
+  ScriptHost h;
+  h.start();
+  h.send("<body><script>document.write('<script src=a.js><\\/script><i>2</i>'); document.write('<i>3</i>')</script><i>4</i>");
+  h.settle();
+  EXPECT_EQ(textOutsideScripts(h.page.document()), "");
+  h.respond(1, "text/javascript", "document.write('<i>1</i>')");
+  h.settle();
+  EXPECT_EQ(textOutsideScripts(h.page.document()), "1234");
+}
+
+TEST(removed_nodes_are_freed) {
+  ScriptHost h;
+  h.load("<div id=d></div><script>let n = 0; function step() { d.innerHTML = '<p>x</p>'.repeat(1000); if (++n < 20) requestAnimationFrame(step); else console.log('done') } step()</script>");
+  for (int i = 0; i < 400 && h.console_.empty(); ++i) {
+    h.wantsFrame = true;
+    h.settle();
+  }
+  EXPECT_EQ(h.said(), "done");
+  EXPECT(h.page.document().nodeCount() < 15000);
 }

@@ -206,6 +206,11 @@ bool sameAttributes(const std::vector<dom::Attribute>& a, const std::vector<dom:
 
 }  // namespace
 
+namespace {
+constexpr TagSet kFormControls = {Tag::Button, Tag::Fieldset, Tag::Img,    Tag::Input,
+                                  Tag::Object, Tag::Select,   Tag::Textarea};
+}
+
 TreeBuilder::Open::Open(Element& e) : element(&e) {
   const std::string& name = e.name().str();
   switch (e.ns()) {
@@ -217,6 +222,7 @@ TreeBuilder::Open::Open(Element& e) : element(&e) {
       htmlIntegration = name == "foreignObject" || name == "desc" || name == "title";
       special = htmlIntegration;
       break;
+    case Namespace::Other: break;
     case Namespace::MathMl:
       mathTextIntegration =
           name == "mi" || name == "mo" || name == "mn" || name == "ms" || name == "mtext";
@@ -441,9 +447,25 @@ Element& TreeBuilder::create(Namespace ns, const Atom& name, const Attributes& a
 Element& TreeBuilder::insertElement(Namespace ns, const Atom& name, const Attributes& attributes) {
   if (stack_.size() >= kMaxOpenElements && !kStructural.has(current().tag)) pop();
   Element& e = create(ns, name, attributes);
+  if (e.isHtml("script")) {
+    e.isParserInserted = !isFragment_;
+    e.isForceAsync = false;
+    e.isAlreadyStarted = isFragment_;
+  }
   insertAt(place(), e);
   push(e);
+  if (form_ && kFormControls.has(current().tag) && !e.hasAttribute("form") && !isOpen(Tag::Template) &&
+      !form_->contains(e) && &form_->root() == &e.root()) {
+    e.control().parserForm = form_;
+  }
   return e;
+}
+
+std::vector<dom::Node*> TreeBuilder::nodes() const {
+  std::vector<Node*> out{head_, form_, script_, stackBottom_, context_.element};
+  for (const Open& o : stack_) out.push_back(o.element);
+  for (const Formatting& f : formatting_) out.push_back(f.element);
+  return out;
 }
 
 void TreeBuilder::insertVoid() {
@@ -1270,6 +1292,14 @@ void TreeBuilder::anyOtherEndTag() {
 
 void TreeBuilder::textMode() {
   if (type_ == Token::Type::Text) return insertText(text_);
+  if (current().tag == Tag::Script) {
+    // One that the file ends in never runs.
+    if (type_ == Token::Type::Eof) current().element->isAlreadyStarted = true;
+    if (options_.scripting && !isFragment_ && type_ == Token::Type::EndTag) {
+      script_ = current().element;
+      tokenizer_.pause();
+    }
+  }
   pop();
   mode_ = originalMode_;
   reprocess_ = type_ == Token::Type::Eof;

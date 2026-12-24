@@ -6,29 +6,65 @@
 #include "base/log.h"
 #include "renderer/page.h"
 
+#ifdef TWB_FUZZ_SCRIPTS
+#include "watchdog.h"
+constexpr bool kHasScripts = true;
+#else
+constexpr bool kHasScripts = false;
+#endif
+
 // An HTML document with its styles, as a hostile site would send it, through
-// parsing, layout, painting and some input.
+// parsing, layout, painting and some input. With scripts in another target.
 
 namespace {
 
 using namespace twb;
 
+class Storage final : public bindings::StorageArea {
+ public:
+  const std::map<std::u16string, std::u16string>& items() override { return items_; }
+  bool set(const std::u16string& key, const std::u16string& value) override { return items_[key] = value, true; }
+  void remove(const std::u16string& key) override { items_.erase(key); }
+  void clear() override { items_.clear(); }
+
+ private:
+  std::map<std::u16string, std::u16string> items_;
+};
+
 class Host final : public renderer::PageHost {
  public:
-  Host() : page(*this, {500, 400, 1}) {}
+  Host() : page(*this, {500, 400, 1}, {.javascript = kHasScripts}) {}
 
-  ipc::FetchId fetch(ipc::FetchKind, const std::string&) override {
+  using PageHost::fetch;
+  ipc::FetchId fetch(ipc::StartFetch) override {
     fetches.push_back(++lastFetch);
     return lastFetch;
   }
+  void cancelFetch(ipc::FetchId id) override { std::erase(fetches, id); }
   void decodeImage(uint32_t request, std::span<const uint8_t>) override { decodes.push_back(request); }
   void requestFont(ipc::RequestFont r) override { fonts.push_back(std::move(r)); }
-  void followLink(const std::string&, ipc::LinkTarget) override {}
-  void wentToPart(const std::string&) override {}
+  void followLink(ipc::FollowLink) override {}
+  void wentToPart(ipc::WentToPart) override {}
+  void goInHistory(int) override {}
+  void setTextInput(bool, const gfx::Rect&) override {}
+  void setClipboard(const std::string&) override {}
+  void console(const std::string&, const std::string&) override {}
+  std::string cookies(const std::string&) override { return cookie; }
+  void setCookie(const std::string&, const std::string& c) override { cookie = c; }
+  bindings::StorageArea* storage(bool isSession) override { return isSession ? &session : &local; }
   void setTitle(const std::string&) override {}
   void setCursor(ipc::Cursor) override {}
   void scheduleFrame() override {}
-  void runAfter(std::chrono::milliseconds, std::function<void()>) override {}
+  void runAfter(std::chrono::milliseconds, std::function<void()> task) override { tasks.push_back(std::move(task)); }
+
+  // As many as a page could have started, but not those that go on for ever.
+  void settle() {
+    for (int i = 0; i < 50 && !tasks.empty(); ++i) {
+      const auto task = std::move(tasks.front());
+      tasks.pop_front();
+      task();
+    }
+  }
 
   void paint() {
     page.resize({500, 400, 1});  // lifts the limit on how often it is laid out
@@ -56,6 +92,9 @@ class Host final : public renderer::PageHost {
   }
 
   uint32_t lastFetch = 0;
+  std::string cookie;
+  Storage session, local;
+  std::deque<std::function<void()>> tasks;
   std::deque<uint32_t> fetches, decodes;
   std::vector<ipc::RequestFont> fonts;
   renderer::Page page;
@@ -64,16 +103,29 @@ class Host final : public renderer::PageHost {
 }  // namespace
 
 extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
+#ifdef TWB_FUZZ_SCRIPTS
+  static auto* watchdog = new Watchdog();
+#endif
   Host h;
   h.page.onResponseStart({0, "https://example.com/", 200, "text/html", "utf-8"});
+#ifdef TWB_FUZZ_SCRIPTS
+  js::VM& vm = h.page.context()->vm();
+  vm.heap().setLimit(size_t{64} << 20);
+  if (size % 4 == 0) vm.heap().setStress(97);
+  watchdog->watch(&vm);
+  const struct Off {
+    ~Off() { watchdog->watch(nullptr); }
+  } off;
+#endif
   const size_t half = size / 2;
   h.page.onResponseData({0, {data, data + half}});
   h.paint();
   h.page.onResponseData({0, {data + half, data + size}});
   h.page.onResponseEnd({0, ""});
+  h.settle();
   h.paint();
   for (const uint32_t id : std::exchange(h.fetches, {})) {
-    h.page.onResponseStart({id, "https://example.com/x", 200, "text/css", ""});
+    h.page.onResponseStart({id, "https://example.com/x", 200, kHasScripts ? "text/javascript" : "text/css", ""});
     h.page.onResponseData({id, {data, data + half}});
     h.page.onResponseEnd({id, ""});
   }
@@ -86,6 +138,13 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
     h.page.onPointer({ipc::PointerAction::Release, ipc::PointerButton::Left, at, at});
   }
   h.page.onKey({ipc::Key::End});
+  if (kHasScripts) {
+    // What a page has kept in the history comes back to it as bytes.
+    h.page.returnTo("https://example.com/#a", 0, 0, {reinterpret_cast<const char*>(data), size});
+    h.page.onStorageChanged(u"key", std::nullopt, u"value", "https://example.com/");
+    h.page.onText("text");
+    h.settle();
+  }
   h.paint();
   return 0;
 }

@@ -1,6 +1,8 @@
 #include <cmath>
 #include <functional>
 
+#include "dom/forms.h"
+#include "layout/control_text.h"
 #include "layout/layout.h"
 #include "layout/placed.h"
 
@@ -40,14 +42,15 @@ float cornerRadius(const Box& box, const Rect& r) {
 class PagePainter {
  public:
   PagePainter(gfx::Canvas& canvas, const Viewport& viewport, float scrollX, float scrollY,
-              const Box* canvasBox, ImageProvider& images)
+              const Box* canvasBox, ImageProvider& images, const Focus& focus)
       : canvas_(canvas),
         scale_(viewport.scale),
         scrollX_(scrollX),
         scrollY_(scrollY),
         visible_{scrollX, scrollY, viewport.width, viewport.height},
         canvasBox_(canvasBox),
-        images_(images) {}
+        images_(images),
+        focus_(focus) {}
 
   void run(const Box& root) {
     canvas_.fillRect(device(visible_), {255, 255, 255, 255});
@@ -57,6 +60,28 @@ class PagePainter {
       paintBackgroundImage(s, visible_, {root.x, root.y, root.width, root.height}, 0);
     }
     paintBox({&root, root.x, root.y}, true);
+  }
+
+  // A list or message on top of everything.
+  void overlay(const Box& box, float maxScroll) {
+    const Rect r{box.x, box.y, box.width, box.height};
+    fill({r.x - 1, r.y, r.w + 2, r.h + 3}, 3, {0, 0, 0, 40});
+    const Placed placed{&box, box.x, box.y};
+    paintDecorations(placed);
+    clipped(Rect{r.x + 1, r.y + 1, r.w - 2, r.h - 2}, [&] {
+      paintBlocks(placed);
+      paintContents(placed);
+      if (maxScroll <= 0 || box.blocks.empty()) return;
+      const float length = std::max(16.f, r.h * r.h / (r.h + maxScroll));
+      const float at = std::clamp((box.borderWidth.top - box.blocks.front()->y) / maxScroll, 0.f, 1.f);
+      fill({r.right() - 8, r.y + 2 + (r.h - length - 4) * at, 5, length}, 2.5f, {0, 0, 0, 110});
+    });
+  }
+
+  // Around what has the focus, if it was reached with the keyboard.
+  void focusRing(const Rect& around) {
+    const Rect r{around.x - 2, around.y - 2, around.w + 4, around.h + 4};
+    canvas_.strokeRect(device(r), 3 * scale_, std::max(1.f, std::round(2 * scale_)), Color::rgb(0x0060DF));
   }
 
   void scrollbar(float pageHeight) {
@@ -167,10 +192,99 @@ class PagePainter {
     const Box& b = *box.box;
     if (b.kind == Box::Kind::Replaced) paintReplaced(box);
     if (b.markerFragment) paintMarker(box);
+    const dom::Element* e = b.anonymous || b.kind != Box::Kind::Block ? nullptr : dom::asElement(b.node);
+    const bool isShown = e && e->ns() == dom::Namespace::Html && b.style->visibility == Visibility::Visible;
+    const bool isEdited = isShown && e == focus_.element && dom::isTextControl(*e);
+    if (isEdited) paintSelection(box, *e);
+    if (isShown) paintControl(box, *e);
     for (const Line& line : b.lines) {
       for (const Fragment& f : line.fragments) paintFragment(box, f);
     }
+    if (isEdited) paintCaret(box, *e);
     eachBlock(box, [&](const Placed& child) { clipped(child.clip(), [&] { paintContents(child); }); });
+  }
+
+  // ---- Form controls ----
+
+  void paintSelection(const Placed& box, const dom::Element& e) {
+    const dom::ControlState* s = e.controlState();
+    if (!s || s->selectionStart >= s->selectionEnd) return;
+    eachSelected(box, s->selectionStart, s->selectionEnd, [&](const Rect& r) { fill(r, 0, {0, 117, 255, 90}); });
+  }
+
+  void paintCaret(const Placed& box, const dom::Element& e) {
+    const dom::ControlState* s = e.controlState();
+    if (!dom::isEditable(e) || (s && s->selectionStart != s->selectionEnd)) return;
+    const Rect r = caretIn(box, s ? s->selectionEnd : 0);
+    Rect d = device(r);
+    d.w = std::max(1.f, std::round(scale_));
+    fillDevice(d, 0, box.box->style->color);
+  }
+
+  // A line made of dots, in parts of the rectangle.
+  void stroke(const Rect& in, std::initializer_list<std::pair<float, float>> points, float width, Color c) {
+    auto from = points.begin();
+    for (auto to = from + 1; to != points.end(); from = to++) {
+      const float dx = (to->first - from->first) * in.w, dy = (to->second - from->second) * in.h;
+      const int steps = std::max(1, static_cast<int>(std::hypot(dx, dy) * scale_ * 2));
+      for (int i = 0; i <= steps; ++i) {
+        const float t = static_cast<float>(i) / static_cast<float>(steps), size = width * scale_;
+        const float x = (in.x + from->first * in.w + dx * t - scrollX_) * scale_;
+        const float y = (in.y + from->second * in.h + dy * t - scrollY_) * scale_;
+        fillDevice({bounded(x - size / 2), bounded(y - size / 2), size, size}, size / 2, c);
+      }
+    }
+  }
+
+  void paintControl(const Placed& box, const dom::Element& e) {
+    const Box& b = *box.box;
+    const bool hasLook = b.style->appearance != Appearance::None;
+    const Rect inner{box.x + b.contentX(), box.y + b.contentY(), b.contentWidth(), std::max(0.f, b.height - b.verticalEdges())};
+    const Color accent = Color::rgb(0x0075FF), gray = Color::rgb(0x767676);
+    if (e.isHtml("select") && hasLook && dom::isDropDown(e)) {
+      const float x = box.x + b.width - b.borderWidth.right - 14, y = box.y + b.height / 2;
+      return stroke({x, y - 2, 8, 4}, {{0, 0}, {0.5f, 1}, {1, 0}}, 1.5f, b.style->color);
+    }
+    if (e.isHtml("progress") || e.isHtml("meter")) {
+      if (!hasLook) return;
+      const auto number = [&](const char* name) { return dom::parseNumber(e.attributeOrEmpty(name)); };
+      const double low = e.isHtml("meter") ? number("min").value_or(0) : 0, high = number("max").value_or(1);
+      const auto value = number("value");
+      if (!value || !(high > low)) return;
+      Rect part = inner;
+      part.w *= static_cast<float>(std::clamp((*value - low) / (high - low), 0.0, 1.0));
+      return fill(part, 0, e.isHtml("meter") ? Color::rgb(0x107C10) : accent);
+    }
+    if (!e.isHtml("input")) return;
+    switch (dom::inputType(e)) {
+      case dom::InputType::Checkbox:
+        if (!hasLook) return;
+        if (e.controlState() && e.controlState()->isIndeterminate) {
+          return fill({inner.x + inner.w * 0.2f, inner.y + inner.h / 2 - 1, inner.w * 0.6f, 2}, 0, Color::rgb(0xFFFFFF));
+        }
+        if (dom::isChecked(e)) stroke(inner, {{0.2f, 0.52f}, {0.42f, 0.75f}, {0.82f, 0.25f}}, 1.8f, dom::isDisabled(e) ? gray : Color::rgb(0xFFFFFF));
+        return;
+      case dom::InputType::Radio:
+        if (hasLook && dom::isChecked(e)) {
+          const float size = std::min(inner.w, inner.h) * 0.45f;
+          fill({inner.x + (inner.w - size) / 2, inner.y + (inner.h - size) / 2, size, size}, size / 2, dom::isDisabled(e) ? gray : Color::rgb(0xFFFFFF));
+        }
+        return;
+      case dom::InputType::Range: {
+        if (!hasLook) return;
+        const float at = static_cast<float>(dom::rangePosition(e)) * std::max(0.f, inner.w - 14);
+        const float y = inner.y + inner.h / 2;
+        fill({inner.x, y - 2, inner.w, 4}, 2, Color::rgb(0xC9CDD2));
+        fill({inner.x, y - 2, at + 7, 4}, 2, dom::isDisabled(e) ? gray : accent);
+        return fill({inner.x + at, y - 7, 14, 14}, 7, dom::isDisabled(e) ? gray : accent);
+      }
+      case dom::InputType::Color: {
+        const std::string value = dom::valueOf(e);  // always #rrggbb
+        fill(inner, 0, Color::rgb(static_cast<uint32_t>(std::strtoul(value.c_str() + 1, nullptr, 16))));
+        return;
+      }
+      default: return;
+    }
   }
 
   void paintFragment(const Placed& box, const Fragment& f) {
@@ -242,7 +356,7 @@ class PagePainter {
     const Rect content{box.x + b.contentX(), box.y + b.contentY(), b.contentWidth(),
                        std::max(0.f, b.height - b.verticalEdges())};
     const dom::Element& e = *dom::asElement(b.node);
-    if (e.isHtml("img")) {
+    if (isImage(e)) {
       const ImageInfo info = images_.imageFor(e);
       const Rect d = device(content);
       if (info.id == 0 || d.empty()) return;
@@ -375,19 +489,29 @@ class PagePainter {
   const Rect visible_;  // in page coordinates
   const Box* const canvasBox_;
   ImageProvider& images_;
+  const Focus focus_;
   float opacity_ = 1;
 };
 
 }  // namespace
 
-void Layout::paint(gfx::Canvas& canvas, float scrollX, float scrollY, ImageProvider& images) const {
-  PagePainter painter(canvas, viewport_, scrollX, scrollY, canvasBox_, images);
+void Layout::paint(gfx::Canvas& canvas, float scrollX, float scrollY, ImageProvider& images,
+                   const Focus& focus) const {
+  PagePainter painter(canvas, viewport_, scrollX, scrollY, canvasBox_, images, focus);
   if (root_) {
     painter.run(*root_);
   } else {
     canvas.fillRect({0, 0, viewport_.width * viewport_.scale, viewport_.height * viewport_.scale},
                     {255, 255, 255, 255});
   }
+  if (focus.element && focus.showsRing) {
+    if (const Found* f = find(*focus.element)) {
+      Rect r = f->rect;
+      if (f->isFixed) r = r.translated(scrollX, scrollY);
+      painter.focusRing(r);
+    }
+  }
+  if (overlay_) painter.overlay(*overlay_, maxListScroll_);
   painter.scrollbar(height_);
 }
 

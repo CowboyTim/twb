@@ -17,6 +17,10 @@ constexpr int kMaxRedirects = 20;  // as in the Fetch standard
 // How long a navigation without a type waits for enough data to tell.
 constexpr auto kSniffTime = 500ms;
 
+// Of a response, as far as scripts get to see it. It has to fit into a message.
+constexpr size_t kMaxHeaderBytes = 24 * 1024;
+constexpr size_t kMaxStatusText = 200;
+
 bool isRedirect(int status) {
   return status == 301 || status == 302 || status == 303 || status == 307 || status == 308;
 }
@@ -28,17 +32,35 @@ url::Url upgradeToHttps(const url::Url& url) {
   return std::move(*upgraded);
 }
 
-// The policy strict-origin-when-cross-origin. Empty for no referrer.
-std::string referrer(const url::Url& page, const url::Url& target) {
-  if (!page.isHttp()) return "";
-  if (page.scheme() == "https" && target.scheme() == "http") return "";
-  const std::string origin = page.origin();
-  if (origin == target.origin()) {
-    // Without user name, password and fragment.
-    std::string full = origin + page.path() + (page.query() ? "?" + *page.query() : "");
-    if (full.size() <= 4096) return full;
+// Those that say something about the request that scripts must not lie about.
+bool isForbiddenHeader(std::string_view name) {
+  constexpr std::string_view kNames[] = {
+      "accept-charset", "accept-encoding", "access-control-request-headers", "access-control-request-method",
+      "access-control-request-private-network", "connection", "content-length", "cookie", "cookie2", "date", "dnt",
+      "expect", "host", "keep-alive", "origin", "referer", "set-cookie", "te", "trailer", "transfer-encoding",
+      "upgrade", "upgrade-insecure-requests", "user-agent", "via"};
+  const std::string n = toAsciiLower(name);
+  return std::find(std::begin(kNames), std::end(kNames), n) != std::end(kNames) || n.starts_with("proxy-") ||
+         n.starts_with("sec-");
+}
+
+bool isSafeMethod(const std::string& method) { return method == "GET" || method == "HEAD" || method == "OPTIONS"; }
+
+bool isJavaScript(const std::string& type) {
+  return type == "text/javascript" || type == "application/javascript" || type == "application/x-javascript" ||
+         type == "text/ecmascript" || type == "application/ecmascript" || type == "text/jscript" ||
+         type == "text/x-javascript" || type == "text/x-ecmascript" || type == "text/livescript";
+}
+
+// A server that answers with these did not mean to give out a script.
+bool isNoScript(const std::string& type, bool noSniff, bool isOwn) {
+  if (type.starts_with("image/") || type.starts_with("audio/") || type.starts_with("video/") || type == "text/csv") {
+    return true;
   }
-  return origin + "/";
+  if (noSniff && !isJavaScript(type)) return true;
+  // Someone else's data must not get into this page's process. Some old servers
+  // call everything plain text, though.
+  return !isOwn && type != "text/plain" && isDocumentType(type);
 }
 
 }  // namespace
@@ -49,8 +71,14 @@ Loader::Loader(Session& session, LoadRequest request, Delegate* delegate)
       url_(std::move(request.url)),
       page_(std::move(request.page)),
       cacheMode_(request.cacheMode),
+      method_(std::move(request.method)),
+      extraHeaders_(std::move(request.headers)),
+      body_(std::move(request.body)),
+      withCredentials_(request.withCredentials),
+      redirectMode_(request.redirect),
       delegate_(delegate) {
   TWB_CHECK(url_.isHttp() && (kind_ == LoadKind::Navigation || page_));
+  std::erase_if(extraHeaders_, [](const net::Header& h) { return isForbiddenHeader(h.name); });
   send();
 }
 
@@ -60,6 +88,13 @@ Loader::~Loader() {
 }
 
 void Loader::send() {
+  if (isSameOriginOnly() && url_.origin() != page_->origin()) {
+    // The delegate expects nothing yet if this is the first request.
+    session_.loop.post([this, alive = std::weak_ptr<int>(alive_)] {
+      if (!alive.expired()) fail("blocked", "another origin");
+    });
+    return;
+  }
   // Images and stylesheets of secure pages are never fetched insecurely.
   const bool isMixed = kind_ != LoadKind::Navigation && page_->scheme() == "https";
   if (url_.scheme() == "http" && (isMixed || session_.hsts.mustUpgrade(url_))) url_ = upgradeToHttps(url_);
@@ -69,9 +104,17 @@ void Loader::send() {
   }
   net::Request request;
   request.url = url_.href(false);
+  request.method = method_;
   request.headers = requestHeaders();
+  request.body = body_;
   // Every site has a cache of its own.
-  request_ = session_.http.start(std::move(request), cookieContext().topSite, cacheMode_, this);
+  auto mode = cacheMode_;
+  for (const net::Header& h : extraHeaders_) {
+    // The answer is only right for someone who asked like this.
+    const std::string n = toAsciiLower(h.name);
+    if (n == "range" || n.starts_with("if-") || n == "authorization") mode = ipc::CacheMode::NoStore;
+  }
+  request_ = session_.http.start(std::move(request), cookieContext().topSite, mode, this);
 }
 
 CookieContext Loader::cookieContext() const {
@@ -79,12 +122,13 @@ CookieContext Loader::cookieContext() const {
   c.isNavigation = kind_ == LoadKind::Navigation;
   c.topSite = c.isNavigation ? url_.site() : page_->site();
   c.isCrossSite = page_ && url_.site() != page_->site();
+  c.isUnsafe = !isSafeMethod(method_);
   return c;
 }
 
 void Loader::takeCookies(const net::ResponseHead& head) {
   for (const net::Header& h : head.headers) {
-    if (equalsIgnoreAsciiCase(h.name, "Set-Cookie")) session_.cookies.set(url_, h.value, cookieContext());
+    if (withCredentials_ && equalsIgnoreAsciiCase(h.name, "Set-Cookie")) session_.cookies.set(url_, h.value, cookieContext());
   }
   if (const std::string* sts = head.find("Strict-Transport-Security")) session_.hsts.update(url_, *sts);
 }
@@ -103,15 +147,29 @@ std::vector<net::Header> Loader::requestHeaders() const {
     case LoadKind::Stylesheet:
       headers = {{"Accept", "text/css,*/*;q=0.1"}};
       break;
+    case LoadKind::Script:
+    case LoadKind::Module:
+    case LoadKind::Fetch: break;
   }
-  headers.push_back({"Accept-Language", "en"});
+  const auto setsItself = [&](std::string_view name) {
+    return std::any_of(extraHeaders_.begin(), extraHeaders_.end(),
+                       [&](const net::Header& h) { return equalsIgnoreAsciiCase(h.name, name); });
+  };
+  if (headers.empty() && !setsItself("Accept")) headers.push_back({"Accept", "*/*"});
+  if (!setsItself("Accept-Language")) headers.push_back({"Accept-Language", "en"});
+  headers.insert(headers.end(), extraHeaders_.begin(), extraHeaders_.end());
+  if (method_ != "GET" && method_ != "HEAD") {
+    headers.push_back({"Origin", page_ && page_->isHttp() && !isTainted_ ? page_->origin() : "null"});
+  }
   if (page_) {
-    if (std::string value = referrer(*page_, url_); !value.empty()) {
+    if (std::string value = url::referrerFor(*page_, url_); !value.empty()) {
       headers.push_back({"Referer", std::move(value)});
     }
   }
-  if (std::string value = session_.cookies.header(url_, cookieContext()); !value.empty()) {
-    headers.push_back({"Cookie", std::move(value)});
+  if (withCredentials_) {
+    if (std::string value = session_.cookies.header(url_, cookieContext()); !value.empty()) {
+      headers.push_back({"Cookie", std::move(value)});
+    }
   }
   if (isTrustworthy(url_)) {
     const char* site = !page_                               ? "none"
@@ -119,17 +177,32 @@ std::vector<net::Header> Loader::requestHeaders() const {
                        : distance_ == Distance::SameSite   ? "same-site"
                                                            : "cross-site";
     headers.push_back({"Sec-Fetch-Site", site});
-    headers.push_back({"Sec-Fetch-Mode", isNavigation ? "navigate" : "no-cors"});
-    headers.push_back({"Sec-Fetch-Dest", isNavigation                ? "document"
-                                         : kind_ == LoadKind::Image ? "image"
-                                                                    : "style"});
+    headers.push_back({"Sec-Fetch-Mode", isNavigation ? "navigate" : isSameOriginOnly() ? "cors" : "no-cors"});
+    const char* destination = "empty";
+    switch (kind_) {
+      case LoadKind::Navigation: destination = "document"; break;
+      case LoadKind::Image: destination = "image"; break;
+      case LoadKind::Stylesheet: destination = "style"; break;
+      case LoadKind::Script:
+      case LoadKind::Module: destination = "script"; break;
+      case LoadKind::Fetch: break;
+    }
+    headers.push_back({"Sec-Fetch-Dest", destination});
   }
   return headers;
 }
 
-// Every request is a GET without a body so far, so the kinds of redirect, which
-// differ in what becomes of other methods, are all treated the same.
-void Loader::followRedirect(std::string_view location) {
+void Loader::followRedirect(int status, std::string_view location) {
+  if (redirectMode_ == ipc::RedirectMode::Error) return fail("redirected", "which the page does not allow");
+  if (redirectMode_ == ipc::RedirectMode::Manual) {
+    // The page only gets to know that there is one.
+    response_ = {.url = url_.href()};
+    session_.http.cancel(std::exchange(request_, 0));
+    const std::weak_ptr<int> alive = alive_;
+    delegate_->onResponse(response_);
+    if (!alive.expired()) delegate_->onEnd("", "");
+    return;
+  }
   if (++redirects_ > kMaxRedirects) return fail("too many redirects", "");
   auto target = url::Url::parse(location, &url_);
   if (!target) return fail("invalid redirect", "the target is not a valid URL");
@@ -140,6 +213,14 @@ void Loader::followRedirect(std::string_view location) {
   }
   if (target->href().size() > kMaxUrlLength) return fail("invalid redirect", "the URL is too long");
   session_.http.cancel(request_);
+  // Browsers have always asked with a GET after these, whatever the first was.
+  if ((status == 303 && method_ != "GET" && method_ != "HEAD") ||
+      ((status == 301 || status == 302) && method_ == "POST")) {
+    method_ = "GET";
+    body_.clear();
+    std::erase_if(extraHeaders_, [](const net::Header& h) { return toAsciiLower(h.name).starts_with("content-"); });
+  }
+  isTainted_ |= page_ && url_.origin() != page_->origin() && target->origin() != url_.origin();
   url_ = std::move(*target);
   send();
 }
@@ -147,10 +228,25 @@ void Loader::followRedirect(std::string_view location) {
 void Loader::onHead(const net::ResponseHead& head) {
   takeCookies(head);
   if (const std::string* location = head.find("Location"); location && isRedirect(head.status)) {
-    return followRedirect(*location);
+    return followRedirect(head.status, *location);
   }
   ContentType type = contentType(head);
-  response_ = {url_.href(), head.status, std::move(type.mimeType), std::move(type.charset)};
+  response_ = {.url = url_.href(),
+               .status = head.status,
+               .mimeType = std::move(type.mimeType),
+               .charset = std::move(type.charset),
+               .statusText = head.reason.substr(0, kMaxStatusText),
+               .isRedirected = redirects_ > 0,
+               .isOpaque = distance_ != Distance::SameOrigin};
+  if (isSameOriginOnly()) {
+    size_t size = 0;
+    for (const net::Header& h : head.headers) {
+      if (equalsIgnoreAsciiCase(h.name, "Set-Cookie") || equalsIgnoreAsciiCase(h.name, "Set-Cookie2")) continue;
+      size += h.name.size() + h.value.size() + 8;
+      if (size > kMaxHeaderBytes) break;
+      response_.headers.push_back(h);
+    }
+  }
   const std::string* options = head.find("X-Content-Type-Options");
   noSniff_ = options && equalsIgnoreAsciiCase(trimHttpSpace(*options), "nosniff");
 
@@ -163,6 +259,11 @@ void Loader::onHead(const net::ResponseHead& head) {
     case LoadKind::Stylesheet:
       if (response_.mimeType != "text/css") return fail("blocked", "not a stylesheet");
       return respond();
+    case LoadKind::Script:
+      if (isNoScript(response_.mimeType, noSniff_, !response_.isOpaque)) return fail("blocked", "not a script");
+      return respond();
+    case LoadKind::Module:
+    case LoadKind::Fetch: return respond();
     case LoadKind::Image:
       if (isDocumentType(response_.mimeType)) return fail("blocked", "not an image");
       // SVG is text, so its bytes cannot confirm that it is an image.

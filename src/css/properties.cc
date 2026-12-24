@@ -102,6 +102,8 @@ constexpr Named kNames[] = {
     {"-moz-tab-size", Prop::TabSize},
     {"-webkit-box-sizing", Prop::BoxSizing},
     {"-moz-box-sizing", Prop::BoxSizing},
+    {"-webkit-appearance", Prop::Appearance},
+    {"-moz-appearance", Prop::Appearance},
     {"-webkit-border-radius", Prop::BorderRadius},
     {"-moz-border-radius", Prop::BorderRadius},
     {"-webkit-opacity", Prop::Opacity},
@@ -228,6 +230,14 @@ constexpr Keyword kClear[] = {kw("none", Clear::None), kw("left", Clear::Left),
                               kw("right", Clear::Right), kw("both", Clear::Both)};
 constexpr Keyword kBoxSizing[] = {kw("content-box", BoxSizing::ContentBox),
                                   kw("border-box", BoxSizing::BorderBox)};
+// The names of single controls are old, and mean the same as auto.
+constexpr Keyword kAppearance[] = {kw("auto", Appearance::Auto),          kw("none", Appearance::None),
+                                   kw("button", Appearance::Auto),        kw("textfield", Appearance::Auto),
+                                   kw("textarea", Appearance::Auto),      kw("searchfield", Appearance::Auto),
+                                   kw("checkbox", Appearance::Auto),      kw("radio", Appearance::Auto),
+                                   kw("menulist", Appearance::Auto),      kw("menulist-button", Appearance::Auto),
+                                   kw("listbox", Appearance::Auto),       kw("meter", Appearance::Auto),
+                                   kw("progress-bar", Appearance::Auto)};
 constexpr Keyword kOverflow[] = {
     kw("visible", Overflow::Visible), kw("hidden", Overflow::Hidden), kw("clip", Overflow::Clip),
     kw("scroll", Overflow::Scroll), kw("auto", Overflow::Auto), kw("overlay", Overflow::Auto)};
@@ -269,6 +279,7 @@ std::span<const Keyword> keywordsOf(Prop prop) {
     case Prop::Float: return kFloat;
     case Prop::Clear: return kClear;
     case Prop::BoxSizing: return kBoxSizing;
+    case Prop::Appearance: return kAppearance;
     case Prop::OverflowX:
     case Prop::OverflowY: return kOverflow;
     case Prop::Width:
@@ -1103,6 +1114,20 @@ std::optional<Prop> propertyFromName(std::string_view name) {
   return it == map->end() ? std::nullopt : std::optional(it->second);
 }
 
+std::string_view nameOf(Prop prop) {
+  for (const Named& n : kNames) {
+    if (n.prop == prop) return n.name;
+  }
+  return {};
+}
+
+std::string_view keywordName(Prop longhand, uint8_t keyword) {
+  for (const Keyword& k : keywordsOf(representative(longhand))) {
+    if (k.value == keyword) return k.name;
+  }
+  return {};
+}
+
 std::span<const Prop> longhandsOf(Prop prop) {
   // Every property, so that a longhand can be returned as a list of itself.
   static constexpr auto kSelf = [] {
@@ -1335,6 +1360,7 @@ void applyValue(Prop prop, const Value& v, ComputeContext& c, ComputedStyle& s) 
     case Prop::Float: return set(s.floating, v);
     case Prop::Clear: return set(s.clear, v);
     case Prop::BoxSizing: return set(s.boxSizing, v);
+    case Prop::Appearance: return set(s.appearance, v);
     case Prop::OverflowX: return set(s.overflowX, v);
     case Prop::OverflowY: return set(s.overflowY, v);
     case Prop::Width: s.width = length(); return;
@@ -1437,6 +1463,7 @@ void copyProperty(Prop prop, const ComputedStyle& from, ComputedStyle& to) {
     X(Float, floating)
     X(Clear, clear)
     X(BoxSizing, boxSizing)
+    X(Appearance, appearance)
     X(OverflowX, overflowX)
     X(OverflowY, overflowY)
     X(Width, width)

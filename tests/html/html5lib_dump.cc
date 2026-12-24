@@ -52,6 +52,7 @@ std::string parseTree(const Fields& fields, const Pieces& pieces) {
     Parser parser(document, options);
     for (const std::string_view p : pieces) parser.write(p);
     parser.finish();
+    while (parser.isPaused()) parser.resume();  // after each script
     return toHex(test::dump(document));
   }
   const size_t space = context.find(' ');

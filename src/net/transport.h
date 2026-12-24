@@ -52,6 +52,7 @@ struct ResponseHead {
   int status = 0;
   HttpVersion version = HttpVersion::Unknown;
   std::vector<Header> headers;  // in order, duplicates kept
+  std::string reason = {};  // the text after the status; HTTP/2 and later have none
 
   // First header with this name (case-insensitive), or null.
   const std::string* find(std::string_view name) const;

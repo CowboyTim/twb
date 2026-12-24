@@ -7,26 +7,46 @@
 #include <string>
 #include <vector>
 
+#include "bindings/context.h"
 #include "ipc/messages.h"
 #include "ipc/network_messages.h"
 
 namespace twb::renderer {
 
 // What a page needs from other processes. Results come back through the page's
-// on...() methods, never from within these calls.
+// on...() methods, never from within these calls, unless they return something.
 class PageHost {
  public:
   virtual ~PageHost() = default;
 
-  // Returns the number that the response will carry.
-  virtual ipc::FetchId fetch(ipc::FetchKind kind, const std::string& url) = 0;
+  // Returns the number that the response will carry; the one in the request does
+  // not matter.
+  virtual ipc::FetchId fetch(ipc::StartFetch request) = 0;
+  ipc::FetchId fetch(ipc::FetchKind kind, const std::string& url) {
+    return fetch(ipc::StartFetch{.kind = kind, .url = url});
+  }
+  virtual void cancelFetch(ipc::FetchId id) = 0;
   virtual void decodeImage(uint32_t request, std::span<const uint8_t> file) = 0;
   virtual void requestFont(ipc::RequestFont request) = 0;
-  virtual void followLink(const std::string& url, ipc::LinkTarget target) = 0;
-  // The page has moved to a part of itself; see ipc::WentToPart.
-  virtual void wentToPart(const std::string& url) = 0;
+
+  virtual void followLink(ipc::FollowLink link) = 0;
+  // The document has another address now; see ipc::WentToPart.
+  virtual void wentToPart(ipc::WentToPart m) = 0;
+  virtual void goInHistory(int offset) = 0;  // 0: load again
+
   virtual void setTitle(const std::string& title) = 0;
   virtual void setCursor(ipc::Cursor cursor) = 0;
+  // Where the user types, in device pixels.
+  virtual void setTextInput(bool isOn, const gfx::Rect& field) = 0;
+  virtual void setClipboard(const std::string& text) = 0;
+  virtual void console(const std::string& level, const std::string& text) = 0;
+
+  // Of the page with this URL.
+  virtual std::string cookies(const std::string& url) = 0;
+  virtual void setCookie(const std::string& url, const std::string& cookie) = 0;
+  // Null if there is none.
+  virtual bindings::StorageArea* storage(bool isSession) = 0;
+
   // Leads to one call of Page::paint() soon.
   virtual void scheduleFrame() = 0;
   virtual void runAfter(std::chrono::milliseconds delay, std::function<void()> task) = 0;
