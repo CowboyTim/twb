@@ -120,6 +120,12 @@ profile is needed there. If a required layer is unavailable, TWB refuses to
 start unless `--no-sandbox` is given, or `--allow-partial-sandbox` when only
 namespaces are missing.
 
+**Without Landlock (M6c).** Raspberry Pi OS does not have it. There, a process gets a
+mount namespace instead, in which only the paths exist that Landlock would allow, and a
+PID namespace, so that it sees no other processes. One list of paths serves both ways.
+Where the system has both, both are used. TWB still refuses to start if neither works.
+Kernels there may also have pages of 16 KiB, so nothing may assume 4.
+
 **To investigate (M6b): a window process.** The GPU process handles what tabs send
 and also has the display connection. A small process of its own could have that
 instead, with the window, input and clipboard, and get only finished images. Tabs
@@ -350,7 +356,7 @@ M0 to M5 are done. Each one ends with something that runs.
 | **M5** | DOM bindings, events, timers, `fetch`, localStorage, forms | A login form and a small JS app work, including `storage` events between tabs |
 | **M6** | CSP, CORS, Trusted Types, SRI, sandboxed frames, ORB | The matching WPT directories pass, and an XSS test corpus is blocked as each policy demands |
 | **M6b** (investigate) | A window process that alone has the display connection; the GPU process draws off-screen | The GPU process has no connection to X11 or Wayland, and scrolling is as smooth as before |
-| **M6c** | Linux on ARM: seccomp filters, dependencies and CI for aarch64; budgets for start, memory, scrolling and disk writes, measured on a Raspberry Pi 5 | All tests pass on a Pi 5, and the numbers are in the repository |
+| **M6c** | Linux on ARM: a sandbox without Landlock, seccomp filters, dependencies and CI for aarch64; budgets for start, memory, scrolling and disk writes, measured on a Raspberry Pi 5 | All tests pass on a Pi 5, and the numbers are in the repository |
 | **M6d** | The Pi Zero (ARMv6, 32-bit, one core, 512 MB, no Vulkan): 32-bit seccomp filters, cross-compiling, a painter that works on the processor and redraws only what changed, limits that fit the memory | All tests pass on ARMv6, and an article page can be read and scrolled on a Pi Zero |
 | **M7** | Flexbox, grid, tables, transforms, animations, `<canvas>` 2D, SVG, GIF, WebP, AVIF | A chosen list of real sites renders acceptably |
 | **M7b** | What most sites expect of the DOM: shadow DOM, custom elements, `Range` and editing, observers, streams; workers and service workers, `MessageChannel`, WebSocket, IndexedDB; downloads and uploads | The web apps on the list of sites work, if slowly |
@@ -383,8 +389,9 @@ JavaScript is not enabled for web pages in released builds before M6.
   on only that descriptor, so that renderers still open nothing.
 - **Small computers.** Many of today's web apps need more than the 512 MB of a Pi Zero,
   whatever the browser does. There, the goal is that pages with mostly text work well.
-- **Landlock on the Pi.** To check first: whether the kernels of Raspberry Pi OS have it
-  switched on. Without it TWB refuses to start.
+- **No Landlock on the Pi.** The kernel of Raspberry Pi OS is built without it (seen on a
+  Pi 5 with 6.18). Tabs and decoders lose little, as seccomp keeps them from opening any
+  file. The browser, GPU and network processes need another way, see M6c.
 - **DRM.** Widevine is closed code from Google. TWB may not ship it, sites may refuse a
   browser they do not know, and there may be no version for every system. It would run
   in a sandboxed process of its own.
