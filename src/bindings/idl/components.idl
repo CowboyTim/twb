@@ -1,0 +1,51 @@
+// Shadow trees and custom elements.
+[Cpp="dom::DocumentFragment"] interface ShadowRoot : DocumentFragment {
+  readonly attribute DOMString mode;
+  readonly attribute Element host;
+  readonly attribute boolean delegatesFocus;
+  readonly attribute DOMString slotAssignment;
+  readonly attribute boolean clonable;
+  readonly attribute boolean serializable;
+  [NullToEmpty, Trusted=HTML] attribute DOMString innerHTML;
+  DOMString getHTML(optional any options);
+  undefined setHTML(DOMString html, optional any options);
+  undefined setHTMLUnsafe([Trusted=HTML] DOMString html, optional any options);
+  readonly attribute Element? activeElement;
+  [SameObject] readonly attribute StyleSheetList styleSheets;
+  attribute any adoptedStyleSheets;
+  Element? elementFromPoint(double x, double y);
+  any elementsFromPoint(double x, double y);
+  any getAnimations();
+  attribute EventHandler onslotchange;
+};
+
+[Cpp=CustomRegistry] interface CustomElementRegistry {
+  undefined define(DOMString name, any constructor, optional any options);
+  any get(DOMString name);
+  DOMString? getName(any constructor);
+  Promise<any> whenDefined(DOMString name);
+  undefined upgrade(Node root);
+};
+
+interface ElementInternals {
+  readonly attribute ShadowRoot? shadowRoot;
+  undefined setFormValue(any value, optional any state);
+  readonly attribute HTMLFormElement? form;
+  undefined setValidity(optional any flags, optional DOMString message, optional any anchor);
+  readonly attribute boolean willValidate;
+  readonly attribute ValidityState validity;
+  readonly attribute DOMString validationMessage;
+  boolean checkValidity();
+  boolean reportValidity();
+  readonly attribute NodeList labels;
+  [SameObject] readonly attribute CustomStateSet states;
+};
+
+[Cpp=ElementInternals] interface CustomStateSet {
+  readonly attribute unsigned long size;
+  CustomStateSet add(DOMString value);
+  boolean has(DOMString value);
+  boolean delete(DOMString value);
+  undefined clear();
+  [Setlike] iterable<DOMString, DOMString>;
+};

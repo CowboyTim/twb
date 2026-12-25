@@ -80,15 +80,6 @@ void setRangePosition(Element& range, double position);
 
 // ---- Checking ----
 
-struct Validity {
-  bool valueMissing = false, typeMismatch = false, patternMismatch = false, tooLong = false, tooShort = false,
-       rangeUnderflow = false, rangeOverflow = false, stepMismatch = false, badInput = false, customError = false;
-  bool isValid() const {
-    return !(valueMissing || typeMismatch || patternMismatch || tooLong || tooShort || rangeUnderflow ||
-             rangeOverflow || stepMismatch || badInput || customError);
-  }
-  std::string message;  // for the user; empty if valid
-};
 // Whether a whole text matches a `pattern` attribute. An invalid pattern matches
 // everything.
 using PatternMatcher = std::function<bool(const std::string& pattern, const std::string& text)>;
@@ -101,11 +92,6 @@ Validity validityOf(const Element& e, const PatternMatcher& matches);
 
 // ---- Sending ----
 
-struct FormEntry {
-  std::string name, value;
-  bool isFile = false;
-  std::string fileName, fileType;
-};
 // `submitter` is the button that was used, or null. The coordinates are those of
 // a click on an image button.
 std::vector<FormEntry> entriesOf(const Element& form, const Element* submitter, int x = 0, int y = 0);

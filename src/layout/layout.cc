@@ -583,7 +583,7 @@ void drawShapes(Box& box, const SvgSources& sources) {
   box.clipPicture = box.maskPicture = nullptr;
   box.svgFilters.clear();
   const dom::Node* node = box.node;
-  while (node && !dom::asElement(node)) node = node->parent();
+  if (node && !dom::asElement(node)) node = node->flatParent();
   if (!node || !box.hasOwnStyle() || !hasShape(*box.style)) return;
   const dom::Element& e = *dom::asElement(node);
   const Rect border{0, 0, box.width, box.height};
@@ -672,7 +672,7 @@ bool Layout::restyle(std::span<const Restyle> changes, const StyleOf& styleOf, c
       const Box* around = box.parent;
       while (around && !around->hasOwnStyle()) around = around->parent;
       // Something without a box may be in between.
-      const dom::Node* const parent = r.pseudo ? r.element : r.element->parentElement();
+      const dom::Node* const parent = r.pseudo ? r.element : r.element->flatParent();
       if ((around ? around->node : nullptr) != parent || box.sharedBorder) return false;
       const auto now = styleOf(r, around ? around->style.get() : nullptr);
       if (!now) return false;
@@ -954,7 +954,7 @@ std::optional<Rect> Layout::thumbOf(const Box& b, bool isVertical) {
 std::optional<Layout::Thumb> Layout::thumbAt(float x, float y, float scrollX, float scrollY) const {
   const Hit hit = nodeAt(x, y, scrollX, scrollY);
   const dom::Node* n = hit.node;
-  while (n && !dom::asElement(n)) n = n->parent();
+  if (n && !dom::asElement(n)) n = n->flatParent();
   if (!n) return std::nullopt;
   for (const dom::Element* e : scrollersAround(*dom::asElement(n))) {
     const Found* f = find(*e);
@@ -1089,7 +1089,7 @@ std::shared_ptr<const ComputedStyle> Layout::styleOf(const dom::Element& element
 std::optional<Rect> Layout::boundsOf(const dom::Element& element) const {
   index();
   // An empty element has no box; what follows shows where it is.
-  for (const dom::Node* n = &element; n; n = n->next(nullptr)) {
+  for (const dom::Node* n = &element; n; n = n->nextWithShadows(nullptr)) {
     if (const auto it = found_.find(n); it != found_.end()) return it->second.rect;
   }
   return std::nullopt;

@@ -102,6 +102,7 @@ class TreeBuilder final : private TokenSink {
   void beforeHtml();
   void beforeHead();
   void inHead();
+  bool openShadow();
   void inHeadNoscript();
   void afterHead();
   void inBody();

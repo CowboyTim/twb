@@ -211,6 +211,7 @@ interface AbortSignal : EventTarget {
 };
 
 interface mixin GlobalEventHandlers {
+  attribute EventHandler onslotchange;
   attribute EventHandler onabort;
   attribute EventHandler onanimationcancel;
   attribute EventHandler onanimationend;

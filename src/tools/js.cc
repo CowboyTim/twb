@@ -63,7 +63,7 @@ class Shell final : public Host {
     }
     return m;
   }
-  void loadModule(VM& vm, Module* referrer, String* specifier, const std::string&, uint32_t token) override {
+  void loadModule(VM& vm, Module* referrer, const std::string&, String* specifier, const std::string&, uint32_t token) override {
     vm.finishImport(token, load(vm, resolve(referrer ? referrer->name : "./", specifier->toUtf8())));
   }
 

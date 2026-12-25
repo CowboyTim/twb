@@ -62,9 +62,8 @@ constexpr PseudoName kPseudoClasses[] = {
     {"indeterminate", SimpleKind::Indeterminate},
     {"default", SimpleKind::Default},
     {"open", SimpleKind::Open},
-    // No custom element is ever defined, but pages hide those that are not
-    // until their script has run.
-    {"defined", SimpleKind::Universal},
+    {"defined", SimpleKind::Defined},
+    {"has-slotted", SimpleKind::HasSlotted},
     // States that cannot occur yet.
     {"target", SimpleKind::Never},
     {"valid", SimpleKind::Never},
@@ -80,7 +79,7 @@ constexpr PseudoName kPseudoClasses[] = {
     {"popover-open", SimpleKind::Never},
     {"playing", SimpleKind::Never},
     {"paused", SimpleKind::Never},
-    {"host", SimpleKind::Never},
+    {"host", SimpleKind::Host},
 };
 
 bool isKnownPseudoElement(std::string_view name) {
@@ -270,7 +269,9 @@ class SelectorParser {
     while (true) {
       Compound c;
       c.combinator = combinator;
-      if (s.pseudo != PseudoTarget::None || !compound(tokens, i, mode, depth, s, c)) return false;
+      // Nothing is within what ::slotted() and ::part() stand for.
+      const bool isEnd = s.pseudo != PseudoTarget::None || s.subject == SubjectKind::Slotted || s.subject == SubjectKind::Part;
+      if (isEnd || !compound(tokens, i, mode, depth, s, c)) return false;
       compounds.push_back(std::move(c));
       if (s.complexity > kMaxComplexity) return false;
       const bool space = skipSpace();
@@ -285,7 +286,23 @@ class SelectorParser {
       }
     }
     std::reverse(compounds.begin(), compounds.end());
+    if (s.subject == SubjectKind::Normal && namesHost(compounds[0])) s.subject = SubjectKind::Host;
     return true;
+  }
+
+  static bool namesHost(const Compound& c) {
+    return std::any_of(c.simples.begin(), c.simples.end(), [](const SimpleSelector& x) {
+      return x.kind == SimpleKind::Host || x.kind == SimpleKind::HostContext ||
+             (x.kind == SimpleKind::Is && std::any_of(x.list->begin(), x.list->end(), [](const Selector& s) { return s.subject == SubjectKind::Host; }));
+    });
+  }
+
+  // What stands in :host() and the like: one compound.
+  std::shared_ptr<const SelectorList> oneCompound(Tokens arguments, int depth, Selector& s) {
+    auto out = list(arguments, Mode::Inner, false, depth + 1);
+    if (!out || out->size() != 1 || out->front().compounds.size() != 1) return nullptr;
+    include(*out, true, s);
+    return out;
   }
 
   bool compound(Tokens tokens, size_t& i, Mode mode, int depth, Selector& s, Compound& out) {
@@ -323,10 +340,12 @@ class SelectorParser {
         s.specificity = addSpecificity(s.specificity, kClassUnit);
         i += t.skip;
       } else if (t.is(TokenType::Colon)) {
-        if (!pseudo(tokens, i, mode, depth, s, simple)) return false;
+        if (!pseudo(tokens, i, mode, depth, s, out, simple)) return false;
       } else {
         break;
       }
+      // After ::part() and the like only pseudo-classes and pseudo-elements can come.
+      if (s.subject != SubjectKind::Normal && !t.is(TokenType::Colon)) return false;
       ++s.complexity;
       out.simples.push_back(std::move(simple));
     }
@@ -400,7 +419,7 @@ class SelectorParser {
   }
 
   // At the colon.
-  bool pseudo(Tokens tokens, size_t& i, Mode mode, int depth, Selector& s, SimpleSelector& out) {
+  bool pseudo(Tokens tokens, size_t& i, Mode mode, int depth, Selector& s, Compound& compound, SimpleSelector& out) {
     ++i;
     bool element = i < tokens.size() && tokens[i].is(TokenType::Colon);
     if (element) ++i;
@@ -419,9 +438,30 @@ class SelectorParser {
     if (element) {
       if (mode != Mode::Rule || s.pseudo != PseudoTarget::None) return false;
       if (function) {
-        if (name != "slotted" && name != "part" && name != "highlight" && name != "cue") {
-          return false;
+        if (name == "slotted" || name == "part") {
+          if (s.subject != SubjectKind::Normal) return false;
+          const bool isPart = name == "part";
+          // What came before is for another element.
+          if (compound.simples.empty()) compound.simples.emplace_back();
+          s.compounds.push_back(std::move(compound));
+          compound = {};
+          compound.combinator = isPart ? Combinator::Part : Combinator::Slotted;
+          s.subject = isPart ? SubjectKind::Part : SubjectKind::Slotted;
+          s.specificity = addSpecificity(s.specificity, kTypeUnit);
+          if (!isPart) {
+            out.kind = SimpleKind::Is;
+            out.list = oneCompound(arguments, depth, s);
+            return out.list != nullptr;
+          }
+          out.kind = SimpleKind::Part;
+          for (const Token& part : arguments) {
+            if (part.is(TokenType::Whitespace)) continue;
+            if (!part.is(TokenType::Ident)) return false;
+            (out.value += " ") += part.text;
+          }
+          return !out.value.empty();
         }
+        if (name != "highlight" && name != "cue") return false;
         s.pseudo = PseudoTarget::Unknown;
       } else if (name == "before") {
         s.pseudo = PseudoTarget::Before;
@@ -433,8 +473,11 @@ class SelectorParser {
         return false;
       }
       s.specificity = addSpecificity(s.specificity, kTypeUnit);
-      return true;  // `out` matches anything
+      out.kind = SimpleKind::Any;
+      return true;
     }
+    // Nothing can follow ::slotted() but a pseudo-element.
+    if (s.subject == SubjectKind::Slotted && s.pseudo == PseudoTarget::None) return false;
     // States of the pseudo-element itself are not tracked.
     if (s.pseudo != PseudoTarget::None) s.pseudo = PseudoTarget::Unknown;
     if (!function) {
@@ -443,11 +486,14 @@ class SelectorParser {
       if (it == std::end(kPseudoClasses)) return false;
       out.kind = it->kind;
       if (out.kind == SimpleKind::Hover) s.usesHover = true;
+      if (s.subject == SubjectKind::Part && isStructural(out.kind)) return false;
       s.specificity = addSpecificity(s.specificity, kClassUnit);
       return true;
     }
     return functional(name, arguments, mode, depth, s, out);
   }
+
+  static bool isStructural(SimpleKind k) { return k == SimpleKind::Root || k == SimpleKind::Scope || (k >= SimpleKind::Empty && k <= SimpleKind::NthLastOfType); }
 
   bool functional(const std::string& name, Tokens arguments, Mode mode, int depth, Selector& s,
                   SimpleSelector& out) {
@@ -511,7 +557,16 @@ class SelectorParser {
       return true;
     }
     if (name == "host" || name == "host-context") {
-      out.kind = SimpleKind::Never;
+      out.kind = name == "host" ? SimpleKind::Host : SimpleKind::HostContext;
+      s.specificity = addSpecificity(s.specificity, kClassUnit);
+      out.list = oneCompound(arguments, depth, s);
+      return out.list != nullptr;
+    }
+    if (name == "state") {
+      const Tokens p = trimSpace(arguments);
+      if (p.size() != 1 || !p[0].is(TokenType::Ident)) return false;
+      out.kind = SimpleKind::State;
+      out.name = Atom(p[0].text);
       s.specificity = addSpecificity(s.specificity, kClassUnit);
       return true;
     }
@@ -568,12 +623,27 @@ bool canBeDisabled(const Element& e) {
        {"input", "button", "select", "textarea", "option", "optgroup", "fieldset"}) {
     if (e.isHtml(n)) return true;
   }
+  return e.customControl() != nullptr;
+}
+
+const Element* parentOrHost(const Element& e) {
+  const Element* const p = e.parentElement();
+  return p || !e.document().hasShadows() ? p : e.flatParent();
+}
+
+// Whether the inner one, if there is any, is shown within the outer one, or is it.
+bool isAround(const Element& outer, const Element* inner) {
+  if (!inner) return false;
+  if (!outer.document().hasShadows()) return outer.contains(*inner);
+  for (const Element* e = inner; e; e = e->flatParent()) {
+    if (e == &outer) return true;
+  }
   return false;
 }
 
 bool isReadWrite(const Element& e) {
   if (dom::isTextControl(e)) return dom::isEditable(e);
-  for (const Element* p = &e; p; p = p->parentElement()) {
+  for (const Element* p = &e; p; p = parentOrHost(*p)) {
     if (const std::string* v = p->attribute("contenteditable")) {
       return !equalsIgnoreAsciiCase(*v, "false");
     }
@@ -583,7 +653,7 @@ bool isReadWrite(const Element& e) {
 
 bool matchesLanguage(const Element& e, std::string_view ranges) {
   const std::string* language = nullptr;
-  for (const Element* p = &e; p && !language; p = p->parentElement()) {
+  for (const Element* p = &e; p && !language; p = parentOrHost(*p)) {
     language = p->attribute("lang");
     if (!language) language = p->attribute("xml:lang");
   }
@@ -625,13 +695,17 @@ class Matcher {
 
   Result match(const Selector& s, size_t i, const Element& e) const {
     const Compound& compound = s.compounds[i];
+    const bool isHost = c_.shadow && &e == c_.shadow->host();
     for (const SimpleSelector& simple : compound.simples) {
-      if (!matchSimple(simple, e)) return Result::Fails;
+      if (isHost ? !matchHost(simple, e) : !matchSimple(simple, e)) return Result::Fails;
     }
     if (i + 1 == s.compounds.size()) return Result::Match;
+    if (isHost && compound.combinator < Combinator::Slotted) return Result::FailsForAncestors;
     switch (compound.combinator) {
+      case Combinator::Slotted: return c_.slot ? match(s, i + 1, *c_.slot) : Result::Fails;
+      case Combinator::Part: return c_.partHost ? match(s, i + 1, *c_.partHost) : Result::Fails;
       case Combinator::Child: {
-        const Element* p = e.parentElement();
+        const Element* p = parentOf(e);
         return p ? match(s, i + 1, *p) : Result::FailsForAncestors;
       }
       case Combinator::NextSibling: {
@@ -644,11 +718,48 @@ class Matcher {
         }
         return Result::FailsForSiblings;
       default:
-        for (const Element* p = e.parentElement(); p; p = p->parentElement()) {
+        for (const Element* p = parentOf(e); p; p = parentOf(*p)) {
           const Result r = match(s, i + 1, *p);
           if (r == Result::Match || r == Result::FailsForAncestors) return r;
         }
         return Result::FailsForAncestors;
+    }
+  }
+
+  // From the top of a shadow tree one gets to its host, and no further.
+  const Element* parentOf(const Element& e) const {
+    const Element* const p = e.parentElement();
+    if (!c_.shadow) return p;
+    if (&e == c_.shadow->host()) return nullptr;
+    return p || e.parent() != c_.shadow ? p : c_.shadow->host();
+  }
+
+  // The host has no features for the rules in its shadow tree, other than that it is
+  // the host.
+  bool matchHost(const SimpleSelector& s, const Element& host) const {
+    switch (s.kind) {
+      case SimpleKind::Any: return true;
+      case SimpleKind::Host:
+      case SimpleKind::HostContext: {
+        if (!s.list) return true;
+        MatchContext outside = c_;
+        outside.shadow = nullptr;
+        const Matcher matcher(outside);
+        if (s.kind == SimpleKind::Host) return matcher.matchList(*s.list, host);
+        for (const dom::Node* n = &host; n; n = n->parentOrHost()) {
+          if (const Element* e = dom::asElement(n); e && matcher.matchList(*s.list, *e)) return true;
+        }
+        return false;
+      }
+      case SimpleKind::Is: return matchList(*s.list, host);
+      case SimpleKind::Not:
+        return std::all_of(s.list->begin(), s.list->end(), [&](const Selector& x) {
+          return x.subject == SubjectKind::Host && !matchesSelector(x, host);
+        });
+      case SimpleKind::Has:
+        return std::any_of(s.list->begin(), s.list->end(), [&](const Selector& r) { return matchHas(r, host); });
+      case SimpleKind::Anchor: return &host == c_.anchor;
+      default: return false;
     }
   }
 
@@ -692,13 +803,16 @@ class Matcher {
     const Matcher inner(context);
     // The compound next to the anchor tells where to look.
     const Combinator first = s.compounds[s.compounds.size() - 2].combinator;
-    const auto searchTree = [&](const Element& root, bool includeRoot) {
-      if (includeRoot && inner.matchesSelector(s, root)) return true;
+    const auto searchTree = [&](const dom::Node& root, bool includeRoot) {
+      if (const Element* own = dom::asElement(&root); includeRoot && inner.matchesSelector(s, *own)) return true;
       for (const dom::Node* n = root.firstChild(); n; n = n->next(&root)) {
         if (const Element* d = dom::asElement(n); d && inner.matchesSelector(s, *d)) return true;
       }
       return false;
     };
+    if (c_.shadow && &e == c_.shadow->host()) {
+      return (first == Combinator::Descendant || first == Combinator::Child) && searchTree(*c_.shadow, false);
+    }
     if (first == Combinator::Descendant) return searchTree(e, false);
     if (first == Combinator::Child) {
       if (s.compounds.size() > 2) return searchTree(e, false);
@@ -714,10 +828,48 @@ class Matcher {
     return false;
   }
 
+  // Whether a slot has got anything but slots that have nothing themselves.
+  static bool showsAnything(const Element& slot) {
+    std::vector<const Element*> slots{&slot};
+    while (!slots.empty()) {
+      const Element* const e = slots.back();
+      slots.pop_back();
+      for (const dom::Node* n : e->assignedNodes()) {
+        const Element* const inner = dom::asElement(n);
+        if (!inner || !inner->isHtml("slot") || !inner->shadowTree()) return true;
+        slots.push_back(inner);
+      }
+    }
+    return false;
+  }
+
+  bool isFocused(const Element& e) const {
+    const Element* const focus = c_.interaction.focus;
+    if (&e == focus) return true;
+    return focus && e.shadowRoot() && dom::containsWithShadows(*e.shadowRoot(), *focus);
+  }
+
   bool matchSimple(const SimpleSelector& s, const Element& e) const {
     const bool html = e.ns() == dom::Namespace::Html;
     switch (s.kind) {
-      case SimpleKind::Universal: return true;
+      case SimpleKind::Universal:
+      case SimpleKind::Any: return true;
+      case SimpleKind::Host:
+      case SimpleKind::HostContext: return false;
+      case SimpleKind::Part:
+        for (size_t at = 1; c_.partNames && at <= s.value.size();) {
+          const size_t end = std::min(s.value.find(' ', at), s.value.size());
+          const std::string_view name = std::string_view(s.value).substr(at, end - at);
+          if (std::find(c_.partNames->begin(), c_.partNames->end(), name) == c_.partNames->end()) return false;
+          at = end + 1;
+        }
+        return c_.partNames != nullptr;
+      case SimpleKind::Defined: return !html || e.customState == dom::CustomState::None || e.customState == dom::CustomState::Custom;
+      case SimpleKind::State: {
+        const auto states = e.states();
+        return std::find(states.begin(), states.end(), s.name) != states.end();
+      }
+      case SimpleKind::HasSlotted: return showsAnything(e);
       case SimpleKind::Type: return e.name() == (html ? s.lowerName : s.name);
       case SimpleKind::Id: return !e.id().empty() && sameName(e.id(), s.name);
       case SimpleKind::Class:
@@ -751,12 +903,11 @@ class Matcher {
       case SimpleKind::NthOfType: return matchNth(s, e, true, false);
       case SimpleKind::NthLastOfType: return matchNth(s, e, true, true);
       case SimpleKind::Link: return dom::linkAddress(e) != nullptr;
-      case SimpleKind::Hover: return c_.interaction.hover && e.contains(*c_.interaction.hover);
-      case SimpleKind::Active: return c_.interaction.active && e.contains(*c_.interaction.active);
-      case SimpleKind::Focus: return &e == c_.interaction.focus;
-      case SimpleKind::FocusVisible: return &e == c_.interaction.focus && c_.interaction.showsFocus;
-      case SimpleKind::FocusWithin:
-        return c_.interaction.focus && e.contains(*c_.interaction.focus);
+      case SimpleKind::Hover: return isAround(e, c_.interaction.hover);
+      case SimpleKind::Active: return isAround(e, c_.interaction.active);
+      case SimpleKind::Focus: return isFocused(e);
+      case SimpleKind::FocusVisible: return isFocused(e) && c_.interaction.showsFocus;
+      case SimpleKind::FocusWithin: return isAround(e, c_.interaction.focus);
       case SimpleKind::Checked: return dom::isChecked(e);
       case SimpleKind::Default: {
         if (e.isHtml("option")) return e.hasAttribute("selected");
@@ -837,7 +988,7 @@ bool matches(const Selector& selector, const Element& element, const MatchContex
 }
 
 Direction directionality(const Element& element) {
-  for (const Element* e = &element; e; e = e->parentElement()) {
+  for (const Element* e = &element; e; e = parentOrHost(*e)) {
     const std::string* dir = e->ns() == dom::Namespace::Html ? e->attribute("dir") : nullptr;
     if (dir && equalsIgnoreAsciiCase(*dir, "ltr")) return Direction::Ltr;
     if (dir && equalsIgnoreAsciiCase(*dir, "rtl")) return Direction::Rtl;
@@ -882,6 +1033,7 @@ std::array<uint32_t, 4> requiredAncestors(const Selector& selector, bool quirks)
   size_t n = 0;
   for (size_t i = 1; i < selector.compounds.size() && n < out.size(); ++i) {
     const Combinator c = selector.compounds[i - 1].combinator;
+    if (c == Combinator::Slotted || c == Combinator::Part) break;
     if (c != Combinator::Descendant && c != Combinator::Child) continue;
     for (const SimpleSelector& s : selector.compounds[i].simples) {
       if (n == out.size()) break;

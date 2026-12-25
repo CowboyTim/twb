@@ -16,6 +16,8 @@ struct ParserOptions {
   bool scripting = false;
   // XML instead, which is parsed once all of it is there. Nothing can be inserted.
   bool isXml = false;
+  // <template shadowrootmode> makes a shadow root.
+  bool hasShadows = false;
 };
 
 // Builds a document from HTML as it arrives, following the WHATWG tokenizer and

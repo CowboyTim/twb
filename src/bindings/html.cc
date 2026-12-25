@@ -14,10 +14,7 @@ using namespace js;
 using dom::Element;
 using dom::Node;
 
-Id interfaceOf(const Element& e) {
-  if (e.ns() == dom::Namespace::Svg) return svgInterfaceOf(e);
-  if (e.ns() == dom::Namespace::MathMl) return Id::MathMLElement;
-  if (e.ns() != dom::Namespace::Html) return Id::Element;
+Id interfaceOfHtml(const std::string& name) {
   static const std::unordered_map<std::string_view, Id> kTags = {
       {"html", Id::HTMLHtmlElement}, {"head", Id::HTMLHeadElement}, {"title", Id::HTMLTitleElement}, {"base", Id::HTMLBaseElement},
       {"link", Id::HTMLLinkElement}, {"meta", Id::HTMLMetaElement}, {"style", Id::HTMLStyleElement}, {"body", Id::HTMLBodyElement},
@@ -28,7 +25,7 @@ Id interfaceOf(const Element& e) {
       {"dl", Id::HTMLDListElement}, {"menu", Id::HTMLMenuElement}, {"div", Id::HTMLDivElement}, {"span", Id::HTMLSpanElement},
       {"br", Id::HTMLBRElement}, {"ins", Id::HTMLModElement}, {"del", Id::HTMLModElement}, {"time", Id::HTMLTimeElement},
       {"data", Id::HTMLDataElement}, {"picture", Id::HTMLPictureElement}, {"source", Id::HTMLSourceElement}, {"img", Id::HTMLImageElement},
-      {"a", Id::HTMLAnchorElement}, {"area", Id::HTMLAreaElement}, {"iframe", Id::HTMLIFrameElement}, {"embed", Id::HTMLEmbedElement},
+      {"a", Id::HTMLAnchorElement}, {"area", Id::HTMLAreaElement}, {"iframe", Id::HTMLIFrameElement}, {"embed", Id::HTMLEmbedElement}, {"param", Id::HTMLParamElement}, {"track", Id::HTMLTrackElement},
       {"object", Id::HTMLObjectElement}, {"map", Id::HTMLMapElement}, {"video", Id::HTMLVideoElement}, {"audio", Id::HTMLAudioElement},
       {"canvas", Id::HTMLCanvasElement}, {"table", Id::HTMLTableElement}, {"caption", Id::HTMLTableCaptionElement},
       {"col", Id::HTMLTableColElement}, {"colgroup", Id::HTMLTableColElement}, {"tbody", Id::HTMLTableSectionElement},
@@ -44,9 +41,14 @@ Id interfaceOf(const Element& e) {
       "em", "figcaption", "figure", "footer", "header", "hgroup", "i", "kbd", "main", "mark", "nav", "nobr", "noembed", "noframes",
       "noscript", "plaintext", "rb", "rp", "rt", "rtc", "ruby", "s", "samp", "search", "section", "small", "strike", "strong", "sub",
       "summary", "sup", "tt", "u", "var", "wbr"};
-  const std::string& name = e.name().str();
   if (const auto it = kTags.find(name); it != kTags.end()) return it->second;
-  return kPlain.contains(name) || name.find('-') != std::string::npos ? Id::HTMLElement : Id::HTMLUnknownElement;
+  return kPlain.contains(name) || dom::isCustomName(name) ? Id::HTMLElement : Id::HTMLUnknownElement;
+}
+Id interfaceOf(const Element& e) {
+  if (e.ns() == dom::Namespace::Svg) return svgInterfaceOf(e);
+  if (e.ns() == dom::Namespace::MathMl) return Id::MathMLElement;
+  if (e.ns() != dom::Namespace::Html) return Id::Element;
+  return e.customState == dom::CustomState::Failed && e.isValue().empty() ? Id::HTMLUnknownElement : interfaceOfHtml(e.name().str());
 }
 
 // ---- All elements ----
@@ -214,11 +216,26 @@ void HTMLElement_set_outerText(Context& c, Element& self, const std::string& val
 
 // ---- Where elements are ----
 
+namespace {
+// Whether an element with a fixed position is held by one of its ancestors instead of
+// the window.
+bool isFixedWithin(Context& c, const Element& e) {
+  for (const Element* p = e.flatParent(); p; p = p->flatParent()) {
+    if (c.client().metrics(*p).holdsFixed) return true;
+  }
+  return false;
+}
+}  // namespace
 Element* HTMLElement_offsetParent(Context& c, Element& self) {
   const auto own = c.client().style(self, std::nullopt);
-  if (!c.client().metrics(self).hasBox || !own || own->position == css::Position::Fixed || self.isHtml("body")) return nullptr;
-  for (Element* p = self.parentElement(); p; p = p->parentElement()) {
+  if (!c.client().metrics(self).hasBox || !own || (own->position == css::Position::Fixed && !isFixedWithin(c, self)) || self.isHtml("body")) return nullptr;
+  for (Element* p = self.flatParent(); p; p = p->flatParent()) {
     const auto style = c.client().style(*p, std::nullopt);
+    // One in a shadow tree that `self` is not in is passed over.
+    if (const dom::DocumentFragment* f = p->shadowTree(); f && !dom::containsWithShadows(*f, self)) {
+      if (style && style->position == css::Position::Fixed && !isFixedWithin(c, *p)) return nullptr;
+      continue;
+    }
     if (p->isHtml("body") || (style && style->position != css::Position::Static)) return p;
     if (own->position == css::Position::Static && (p->isHtml("td") || p->isHtml("th") || p->isHtml("table"))) return p;
   }
@@ -232,7 +249,7 @@ std::pair<float, float> offset(Context& c, Element& e) {
   float scrolledX = 0, scrolledY = 0;
   const auto own = c.client().style(e, std::nullopt);
   const bool isInFlow = own && own->position != css::Position::Absolute;
-  for (const Element* p = e.parentElement(); p && !p->isHtml("html"); p = p->parentElement()) {
+  for (const Element* p = e.flatParent(); p && !p->isHtml("html"); p = p->flatParent()) {
     if (isInFlow || p == parent) {
       const auto [x, y] = c.client().scrollPosition(*p);
       scrolledX += x;
@@ -359,7 +376,7 @@ void HTMLScriptElement_set_innerText(Context& c, Element& self, const std::strin
 }
 std::optional<std::string> HTMLScriptElement_textContent(Context&, Element& self) { return self.textContent(); }
 void HTMLScriptElement_set_textContent(Context& c, Element& self, const std::string& value) { HTMLScriptElement_set_text(c, self, value); }
-bool HTMLScriptElement_supports(Context&, const std::string& type) { return type == "classic" || type == "module"; }
+bool HTMLScriptElement_supports(Context&, const std::string& type) { return type == "classic" || type == "module" || type == "importmap"; }
 
 namespace {
 double numberAttribute(const Element& e, std::string_view name, double other) { return dom::parseNumber(e.attributeOrEmpty(name)).value_or(other); }
@@ -382,6 +399,21 @@ double HTMLMeterElement_max(Context& c, Element& self) { return std::max(HTMLMet
 double HTMLMeterElement_value(Context& c, Element& self) {
   return std::clamp(numberAttribute(self, "value", 0), HTMLMeterElement_min(c, self), HTMLMeterElement_max(c, self));
 }
+double HTMLMeterElement_low(Context& c, Element& self) {
+  const double min = HTMLMeterElement_min(c, self);
+  return std::clamp(numberAttribute(self, "low", min), min, HTMLMeterElement_max(c, self));
+}
+double HTMLMeterElement_high(Context& c, Element& self) {
+  const double max = HTMLMeterElement_max(c, self);
+  return std::clamp(numberAttribute(self, "high", max), HTMLMeterElement_low(c, self), max);
+}
+double HTMLMeterElement_optimum(Context& c, Element& self) {
+  const double min = HTMLMeterElement_min(c, self), max = HTMLMeterElement_max(c, self);
+  return std::clamp(numberAttribute(self, "optimum", min + (max - min) / 2), min, max);
+}
+void HTMLMeterElement_set_low(Context& c, Element& self, double value) { setNumber(c, self, "low", value); }
+void HTMLMeterElement_set_high(Context& c, Element& self, double value) { setNumber(c, self, "high", value); }
+void HTMLMeterElement_set_optimum(Context& c, Element& self, double value) { setNumber(c, self, "optimum", value); }
 void HTMLMeterElement_set_value(Context& c, Element& self, double value) { setNumber(c, self, "value", value); }
 void HTMLMeterElement_set_min(Context& c, Element& self, double value) { setNumber(c, self, "min", value); }
 void HTMLMeterElement_set_max(Context& c, Element& self, double value) { setNumber(c, self, "max", value); }
@@ -488,14 +520,46 @@ Collection* HTMLTableElement_rows(Context& c, Element& self) {
     return makeCollection(c, Id::HTMLCollection, self, [&self](std::vector<Node*>& out) { addAllRows(self, out); });
   });
 }
-Element* HTMLTableElement_createTHead(Context&, Element& self) {
-  if (Element* e = childNamed(self, "thead")) return e;
-  Element* before = self.firstElementChild();
+namespace {
+Element* afterColumns(Element& table) {
+  Element* before = table.firstElementChild();
   while (before && (before->isHtml("caption") || before->isHtml("colgroup"))) before = before->nextElement();
-  Element& e = self.document().createElement("thead");
-  self.insertBefore(e, before);
+  return before;
+}
+void removeNamed(Element& table, const char* name) {
+  if (Element* e = childNamed(table, name)) e->remove();
+}
+// Null only removes the old one.
+void setSection(Context& c, Element& table, const char* name, Element* e) {
+  if (e && !e->isHtml(name)) return domError(c, "HierarchyRequestError", std::string("this is no <") + name + ">");
+  removeNamed(table, name);
+  if (e) insert(c, table, *e, std::string_view(name) == "caption" ? table.firstChild() : std::string_view(name) == "thead" ? afterColumns(table) : nullptr);
+}
+}  // namespace
+void HTMLTableElement_set_caption(Context& c, Element& self, Element* value) { setSection(c, self, "caption", value); }
+void HTMLTableElement_set_tHead(Context& c, Element& self, Element* value) { setSection(c, self, "thead", value); }
+void HTMLTableElement_set_tFoot(Context& c, Element& self, Element* value) { setSection(c, self, "tfoot", value); }
+Element* HTMLTableElement_createCaption(Context&, Element& self) {
+  if (Element* e = childNamed(self, "caption")) return e;
+  Element& e = self.document().createElement("caption");
+  self.insertBefore(e, self.firstChild());
   return &e;
 }
+Element* HTMLTableElement_createTHead(Context&, Element& self) {
+  if (Element* e = childNamed(self, "thead")) return e;
+  Element& e = self.document().createElement("thead");
+  self.insertBefore(e, afterColumns(self));
+  return &e;
+}
+Element* HTMLTableElement_createTFoot(Context&, Element& self) {
+  if (Element* e = childNamed(self, "tfoot")) return e;
+  Element& e = self.document().createElement("tfoot");
+  self.append(e);
+  return &e;
+}
+void HTMLTableElement_deleteCaption(Context&, Element& self) { removeNamed(self, "caption"); }
+void HTMLTableElement_deleteTHead(Context&, Element& self) { removeNamed(self, "thead"); }
+void HTMLTableElement_deleteTFoot(Context&, Element& self) { removeNamed(self, "tfoot"); }
 Element* HTMLTableElement_createTBody(Context&, Element& self) {
   Element* last = nullptr;
   for (Element* ch = self.firstElementChild(); ch; ch = ch->nextElement()) last = ch->isHtml("tbody") ? ch : last;

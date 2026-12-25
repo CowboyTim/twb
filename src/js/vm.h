@@ -142,8 +142,9 @@ class Host {
   // A promise was rejected and nobody listens, or somebody does after all.
   virtual void onRejection(PromiseObject*, bool /*isHandled*/) {}
   // Called by import(), and for the imports of a module. Must call
-  // vm.finishImport() with the token, now or later.
-  virtual void loadModule(VM& vm, Module* referrer, String* specifier, const std::string& type, uint32_t token);
+  // vm.finishImport() with the token, now or later. `from` is the name of the code that asks;
+  // there is no module for it if that is an ordinary script.
+  virtual void loadModule(VM& vm, Module* referrer, const std::string& from, String* specifier, const std::string& type, uint32_t token);
   virtual void fillImportMeta(VM&, Module*, Object* /*meta*/) {}
   // The code that an object stands for. Null: it is only an object.
   virtual String* codeOf(VM&, Value) { return nullptr; }

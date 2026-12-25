@@ -445,7 +445,7 @@ class Generator:
                 if t.name == "unsigned long":
                     call = f"static_cast<uint32_t>({call})"
             else:
-                call = f"self->attributeOrEmpty({q})"
+                call = f"textOrNull(self->attribute({q}))" if t.nullable else f"self->attributeOrEmpty({q})"
         elif "Svg" in m.ext:
             kind = t.name.removeprefix("SVGAnimated")
             name = m.name if m.ext["Svg"] is True else m.ext["Svg"]
@@ -508,6 +508,11 @@ class Generator:
             self.finish(lines, f"{name}(c{own}, {value})", "void")
         return getter, setter
 
+    def is_html(self, i):
+        while i and i.name != "HTMLElement":
+            i = self.all.get(i.parent)
+        return i is not None
+
     def number(self, order):
         """Numbers the interfaces so that those derived from one follow it."""
         count = [1]
@@ -569,6 +574,8 @@ class Generator:
                 else:
                     symbol, required = self.operation(m, i)
                     rows.append(f"{{Member::Operation, {quoted(m.name)}, {symbol}, nullptr, {required}, {shown}, nullptr}}")
+            if construct[0] == "nullptr" and self.is_html(i):
+                construct = (f"elementConstructor<Id::{i.name}>", 0)
             table, consts = "nullptr", "nullptr"
             if rows:
                 table = f"members_{i.name}"
@@ -586,7 +593,7 @@ class Generator:
                   "class Context;", "class BodyObject;"] + [f"class {f};" for f in forward] + [
                   "", "enum class Id : uint16_t {", "  None,"] + [f"  {i.name}," for i in order] + ["  kCount", "};", ""]
         header += self.header + ["", "}  // namespace twb::bindings", ""]
-        code = ["// Generated from the IDL files by generate.py.", '#include "bindings/canvas.h"', '#include "bindings/glue.h"', '#include "bindings/observers.h"', '#include "bindings/svg.h"', "",
+        code = ["// Generated from the IDL files by generate.py.", '#include "bindings/canvas.h"', '#include "bindings/custom_elements.h"', '#include "bindings/glue.h"', '#include "bindings/observers.h"', '#include "bindings/svg.h"', "",
                 "namespace twb::bindings {", "namespace {", ""] + self.code + [""] + tables + ["", "}  // namespace", "",
                 "const Interface kInterfaces[] = {", '  {"", 0, 0, 0, nullptr, 0, nullptr, 0, nullptr, 0, kNoObject},',
                 "  " + ",\n  ".join(i.row for i in order) + "};", f"const size_t kInterfaceCount = {len(order) + 1};",

@@ -824,10 +824,17 @@ Value Element_getAnimations(Context& c, dom::Element& self, Value options) {
   if (!toBoolean(subtree)) std::erase_if(all, [](const auto& a) { return a->pseudo.has_value(); });
   return list(c, all);
 }
-Value Document_getAnimations(Context& c, dom::Document& self) {
-  if (&self != &c.document()) return c.vm().array();
-  css::Animator* const animator = upToDate(c, self.documentElement());
-  return animator ? list(c, animator->animations(nullptr)) : c.vm().array();
+namespace {
+Value animationsIn(Context& c, dom::Node& root) {
+  if (&root.document() != &c.document() || !root.isConnected()) return c.vm().array();
+  css::Animator* const animator = upToDate(c, c.document().documentElement());
+  if (!animator) return c.vm().array();
+  auto all = animator->animations(nullptr);
+  std::erase_if(all, [&](const auto& a) { return !a->target || &a->target->root() != &root; });
+  return list(c, all);
 }
+}  // namespace
+Value Document_getAnimations(Context& c, dom::Document& self) { return animationsIn(c, self); }
+Value ShadowRoot_getAnimations(Context& c, dom::DocumentFragment& self) { return animationsIn(c, self); }
 
 }  // namespace twb::bindings

@@ -35,6 +35,20 @@ Frame* Frame::child(std::string_view wanted) const {
   return it == children_.end() || wanted.empty() ? nullptr : *it;
 }
 
+std::vector<Frame*> Frame::visibleChildren() const {
+  std::vector<Frame*> out;
+  for (Frame* f : children_) {
+    if (!f->element_ || !f->element_->shadowTree()) out.push_back(f);
+  }
+  return out;
+}
+Frame* Frame::visibleChild(std::string_view wanted) const {
+  for (Frame* f : visibleChildren()) {
+    if (f->name == wanted && !wanted.empty()) return f;
+  }
+  return nullptr;
+}
+
 bool Frame::isWithin(const Frame& ancestor) const {
   for (const Frame* f = this; f; f = f->parent_) {
     if (f == &ancestor) return true;
@@ -91,13 +105,24 @@ void World::traceTree(Tracer& t, dom::Node& start) {
       t.visit(static_cast<NodeWrapper*>(n->wrapper));
       const dom::Element* e = dom::asElement(n);
       if (e && e->templateContents()) add(*e->templateContents());
+      if (e && e->shadowRoot()) add(*e->shadowRoot());
     }
   }
 }
 
+void World::afterOperation() {
+  if (vm_.hasException()) return;
+  for (size_t i = 0; i < live_.size(); ++i) live_[i]->afterOperation();
+}
+
 // By index, as scripts may add frames, and with them contexts.
+void World::checkpointBetweenScripts() {
+  if (!vm_.topFrame() && !isInCheckpoint_) checkpoint();
+}
+
 void World::checkpoint() {
   ++depth_;
+  const bool wasInCheckpoint = std::exchange(isInCheckpoint_, true);
   do {
     vm_.runJobs();
     if (vm_.hasException()) Context::of(vm_).reportException();
@@ -107,28 +132,51 @@ void World::checkpoint() {
       live_[i]->work();
     }
   } while (vm_.hasJobs());
+  isInCheckpoint_ = wasInCheckpoint;
   --depth_;
   for (size_t i = 0; i < live_.size(); ++i) live_[i]->reportRejections();
   if (depth_ == 0) purge();
+}
+
+void World::Gone::free(size_t i) {
+  const std::unique_ptr<Context> c = std::move((*this)[i]);
+  erase(begin() + static_cast<ptrdiff_t>(i));
+}
+World::Gone::~Gone() {
+  while (!empty()) free(size() - 1);
 }
 
 void World::purge() {
   for (auto& c : gone_) {
     if (c->isCollected_) c->release();
   }
-  std::erase_if(gone_, [](const auto& c) { return c->isCollected_; });
+  for (size_t i = gone_.size(); i-- > 0;) {
+    if (gone_[i]->isCollected_) gone_.free(i);
+  }
 }
 
 void World::onRejection(PromiseObject* p, bool isHandled) {
   if (!isHandled) return Context::of(vm_).rejections_.push_back(p);
   for (Context* c : live_) std::erase(c->rejections_, p);
 }
-void World::loadModule(VM& vm, Module* from, String* specifier, const std::string& type, uint32_t token) {
-  Context::of(vm).scripts().importModule(from, specifier->toUtf8(), type, token);
+void World::loadModule(VM& vm, Module* referrer, const std::string& from, String* specifier, const std::string& type, uint32_t token) {
+  Context::of(vm).scripts().importModule(referrer, from, specifier->toUtf8(), type, token);
 }
 String* World::codeOf(VM& vm, Value v) { return Context::of(vm).codeOf(v); }
 bool World::allowsCode(VM& vm, const TextCode& code) { return Context::of(vm).allowsCode(code); }
-void World::fillImportMeta(VM& vm, Module* m, Object* meta) { meta->setDirect(vm, vm.key("url"), vm.string(m->name)); }
+void World::fillImportMeta(VM& vm, Module* m, Object* meta) {
+  meta->setDirect(vm, vm.key("url"), vm.string(m->name));
+  NativeFunction* const resolve = makeNative(vm, [](VM& v, Args& args) -> Value {
+    const std::string name = toText(v, args[0]);
+    if (v.hasException()) return {};
+    std::string problem;
+    const auto* const from = static_cast<Module*>(static_cast<NativeFunction*>(args.callee)->data[0].asCell());
+    const auto url = Context::of(v).scripts().resolveModule(from->name, name, problem);
+    return url ? Value(v.string(*url)) : v.throwTypeError(problem);
+  }, vm.key("resolve"), 1);
+  resolve->data[0] = Value::cell(m);
+  meta->setDirect(vm, vm.key("resolve"), resolve);
+}
 
 // ---- Between windows ----
 
@@ -262,7 +310,7 @@ Object* WindowProxy::function(VM& vm, const char* name) {
 Value WindowProxy::visible(VM& vm, PropertyKey key, bool& isAccessible) {
   isAccessible = true;
   if (key.isIndex()) {
-    const auto& children = frame_->children();
+    const auto children = frame_->visibleChildren();
     if (key.index() < children.size()) return world_.proxy(*children[key.index()]);
   } else if (key.isSymbol()) {
     if (key.symbol() == vm.symbols.toStringTag || key.symbol() == vm.symbols.hasInstance || key.symbol() == vm.symbols.isConcatSpreadable) return {};
@@ -273,12 +321,12 @@ Value WindowProxy::visible(VM& vm, PropertyKey key, bool& isAccessible) {
     if (name == "top") return world_.proxy(frame_->top());
     if (name == "parent") return world_.proxy(frame_->parent() ? *frame_->parent() : *frame_);
     if (name == "closed") return frame_->isClosed();
-    if (name == "length") return Value::number(static_cast<double>(frame_->children().size()));
+    if (name == "length") return Value::number(static_cast<double>(frame_->visibleChildren().size()));
     if (name == "opener") return Value::null();
     for (const char* f : {"postMessage", "location", "focus", "blur", "close"}) {
       if (name == f) return function(vm, f);
     }
-    if (Frame* child = frame_->child(name)) return world_.proxy(*child);
+    if (Frame* child = frame_->visibleChild(name)) return world_.proxy(*child);
     if (name == "then") return {};
   }
   isAccessible = false;
@@ -329,7 +377,7 @@ bool WindowProxy::deleteProperty(VM& vm, PropertyKey key) {
 }
 void WindowProxy::ownKeys(VM& vm, ValueList& out) {
   if (const Context* c = context()) return c->realm()->global->ownKeys(vm, out);
-  for (uint32_t i = 0; i < frame_->children().size(); ++i) out.push(PropertyKey(i).toValue(vm));
+  for (uint32_t i = 0; i < frame_->visibleChildren().size(); ++i) out.push(PropertyKey(i).toValue(vm));
   for (const char* name : {"window", "self", "location", "close", "closed", "focus", "blur", "frames", "length", "top", "opener", "parent", "postMessage", "then"}) {
     out.push(vm.key(name).string());
   }

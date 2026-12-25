@@ -35,6 +35,9 @@ enum class NodeType {
 enum class Namespace { Html, Svg, MathMl, Other };  // Other: see Element::nsUri()
 
 class Node {
+  friend class Element;
+  friend class DocumentFragment;
+
  public:
   virtual ~Node();
   Node(const Node&) = delete;
@@ -52,7 +55,14 @@ class Node {
   bool contains(const Node& other) const;  // includes the node itself
   const Node& root() const;
   Node& root() { return const_cast<Node&>(static_cast<const Node*>(this)->root()); }
-  bool isConnected() const;  // to the document
+  // As parent() and root(), but going on from a shadow root to its host.
+  Node* parentOrHost() const;
+  const Node& outerRoot() const;
+  bool isConnected() const;  // to the document, perhaps through shadow roots
+  // The shadow root whose tree this node is in, or null.
+  DocumentFragment* shadowTree() const;
+  // The slot that shows this child of a shadow host, or null.
+  Element* assignedSlot() const;
   // Among the contents of a <template>, where nothing loads or runs.
   bool isInTemplate() const;
 
@@ -71,6 +81,15 @@ class Node {
   Node* next(const Node* root) const;
   Node* nextSkippingChildren(const Node* root) const;
   Node* previous(const Node* root) const;
+  // As next(), but with the tree in each shadow root, right after its host.
+  Node* nextWithShadows(const Node* root) const;
+
+  // The tree that is shown: the children of a host are those of its shadow root,
+  // those of a slot are what is assigned to it. Null: this node is not shown, or
+  // the parent is no element.
+  Element* flatParent() const;
+  Node* flatFirstChild() const;
+  Node* flatNextSibling() const;
 
   std::string textContent() const;
   // The data of text, comments and processing instructions; null for others.
@@ -98,6 +117,7 @@ class Node {
   Document* document_;
   const NodeType type_;
   bool isMarked_ = false;  // for Document::sweep()
+  bool hasManualSlot_ = false;  // see Element::assign()
   Node* parent_ = nullptr;
   Node* firstChild_ = nullptr;
   Node* lastChild_ = nullptr;
@@ -142,11 +162,56 @@ struct ControlState {
   Element* parserForm = nullptr;
 };
 
+// What is wrong with a control.
+struct Validity {
+  bool valueMissing = false, typeMismatch = false, patternMismatch = false, tooLong = false, tooShort = false,
+       rangeUnderflow = false, rangeOverflow = false, stepMismatch = false, badInput = false, customError = false;
+  bool isValid() const {
+    return !(valueMissing || typeMismatch || patternMismatch || tooLong || tooShort || rangeUnderflow ||
+             rangeOverflow || stepMismatch || badInput || customError);
+  }
+  std::string message;  // for the user; empty if valid
+};
+
+// What a control adds to the data of its form.
+struct FormEntry {
+  std::string name, value;
+  bool isFile = false;
+  std::string fileName, fileType;
+};
+
+// A custom element that is a control of a form. Its script says what it is worth.
+struct CustomControl {
+  std::optional<std::string> value;  // is sent under the name of the element
+  std::vector<FormEntry> entries;    // or these instead
+  Validity validity;
+  // What the element has been told last. The form is only to be compared with.
+  const Element* form = nullptr;
+  bool isDisabled = false;
+};
+
+struct ShadowInit {
+  bool isOpen = true;
+  bool delegatesFocus = false;
+  bool isManual = false;  // slots are only filled by a script
+  bool isClonable = false;
+  bool isSerializable = false;
+};
+
+// How far an element is on the way to being a custom one.
+enum class CustomState : uint8_t { None, Undefined, Failed, Custom };
+// Whether a script may give it a shadow root.
+bool canHaveShadow(const Element& e);
+// Whether an element with this name could be a custom one, such as "x-tabs".
+bool isCustomName(std::string_view s);
+
 class Element final : public Node {
  public:
+  ~Element() override;
   Namespace ns() const { return ns_; }
   std::string_view nsUri() const;  // empty for none
   const Atom& prefix() const { return prefix_; }
+  void setPrefix(const Atom& p) { prefix_ = p; }
   const Atom& name() const { return name_; }  // local name, lower case for HTML
   bool isHtml(std::string_view name) const { return ns_ == Namespace::Html && name_ == name; }
   bool isStyle() const { return (ns_ == Namespace::Html || ns_ == Namespace::Svg) && name_ == "style"; }
@@ -168,6 +233,28 @@ class Element final : public Node {
 
   // Only for <template>, whose children are kept apart from the tree.
   DocumentFragment* templateContents() const { return templateContents_; }
+  // For a <template> that stands for a shadow root while it is parsed.
+  void setTemplateContents(DocumentFragment& f) { templateContents_ = &f; }
+
+  DocumentFragment* shadowRoot() const { return rare_ ? rare_->shadow : nullptr; }
+  DocumentFragment& attachShadow(const ShadowInit& init);  // there must be none
+
+  // For a <slot>: what it shows instead of its own children. Empty if it is in no
+  // shadow tree.
+  std::span<Node* const> assignedNodes() const;
+  // What it may show in a shadow tree that has its slots filled by hand.
+  void assign(std::vector<Node*> nodes);
+
+  CustomState customState = CustomState::None;
+  // Null for elements that are no control.
+  CustomControl* customControl() const { return rare_ ? rare_->control.get() : nullptr; }
+  void makeCustomControl() { rare().control = std::make_unique<CustomControl>(); }
+  // The name that this element was made with if it extends another, else empty.
+  const Atom& isValue() const;
+  void setIsValue(const Atom& name) { rare().is = name; }
+  // What :state() asks for.
+  std::span<const Atom> states() const { return rare_ ? std::span<const Atom>(rare_->states) : std::span<const Atom>(); }
+  void setStates(std::vector<Atom> states);
 
   Element* previousElement() const;
   Element* nextElement() const;
@@ -205,9 +292,12 @@ class Element final : public Node {
  private:
   friend class Node;
   friend class Document;
+  friend class DocumentFragment;
   Element(Document& d, Namespace ns, const Atom& name)
       : Node(d, NodeType::Element), ns_(ns), name_(name) {}
   void attributeChanged(const Atom& name);
+  void beforeAttribute(const Atom& name);
+  void slotAttributeChanged(std::string_view name, const std::string* old);
 
   const Namespace ns_;
   Atom nsUri_;  // for Namespace::Other
@@ -221,6 +311,11 @@ class Element final : public Node {
   struct Rare {
     std::optional<std::string> nonce;
     std::string scriptText;
+    DocumentFragment* shadow = nullptr;
+    std::vector<Node*> manualNodes;  // for a <slot>
+    Atom is;
+    std::vector<Atom> states;
+    std::unique_ptr<CustomControl> control;
   };
   Rare& rare() {
     if (!rare_) rare_ = std::make_unique<Rare>();
@@ -268,13 +363,44 @@ class DocumentType final : public Node {
 
 class DocumentFragment final : public Node {
  public:
-  // The <template> whose contents these are, or null.
+  // The <template> whose contents these are, or the host of this shadow root, or null.
   Element* host() const { return host_; }
 
+  bool isShadow() const { return shadow_ != nullptr; }
+  // Only for shadow roots.
+  const ShadowInit& init() const { return shadow_->init; }
+  std::span<Element* const> slots() const { return shadow_->slots; }  // in tree order
+  // Made by the parser, and not claimed by a script yet.
+  bool isDeclarative = false;
+  bool isAvailableToInternals = false;
+
  private:
+  friend class Node;
+  friend class Element;
   friend class Document;
   explicit DocumentFragment(Document& d) : Node(d, NodeType::DocumentFragment) {}
+  struct Assigned {
+    Element* slot;
+    size_t index;
+  };
+  using Lists = std::unordered_map<const Element*, std::vector<Node*>>;
+  struct Shadow {
+    ShadowInit init;
+    std::vector<Element*> slots;
+    // Which node goes where; made when needed.
+    bool isFilled = false;
+    std::unordered_map<const Node*, Assigned> assigned;
+    Lists lists;
+  };
+  Element* slotFor(const Node& child) const;
+  Lists fill() const;
+  void ensureFilled() const;
+  void findSlots();
+  // After a change of the slots: tells which of them show something else now.
+  void slotsChanged();
+
   Element* host_ = nullptr;
+  std::unique_ptr<Shadow> shadow_;
 };
 
 // Hears about every change to the nodes of a document, right after it was made.
@@ -291,6 +417,17 @@ class Observer {
   virtual void childrenChanged(const Children& change) = 0;
   virtual void attributeChanged(Element& element, const Attribute& attribute, const std::string* oldValue) = 0;
   virtual void characterDataChanged(Node& node, const std::string& oldValue) = 0;
+  // Something else is assigned to the slot.
+  virtual void slotChanged(Element&) {}
+  // A custom element has come here from another document.
+  virtual void adopted(Element&, Document& /*from*/) {}
+  // The parser needs an element with such a name, and has put it into the tree with its
+  // attributes. These two may run scripts, which may change anything. The first returns
+  // null if nobody has defined the name.
+  virtual Element* createCustomElement(const Atom& /*name*/) { return nullptr; }
+  virtual void customElementInserted(Element&) {}
+  // What the definition of a custom element says about it.
+  virtual bool mayHaveShadow(const Element&) { return true; }
 };
 
 enum class QuirksMode { None, Limited, Full };
@@ -329,6 +466,8 @@ class Document final : public Node {
   // node with a wrapper, or one of `kept`. Calls `onFree` for each before any goes.
   void sweep(std::span<Node* const> kept, const std::function<void(Node&)>& onFree);
   size_t nodeCount() const { return nodeCount_; }
+  // Whether any element has, or had, a shadow root.
+  bool hasShadows() const { return hasShadows_; }
 
   // Grows with every change.
   uint64_t version() const { return version_; }
@@ -345,16 +484,22 @@ class Document final : public Node {
  private:
   friend class Node;
   friend class Element;
+  friend class DocumentFragment;
   template <typename T>
   T& own(T* node);
   void addOwned(Node& node);
   void removeOwned(Node& node);
   Element* findChild(std::string_view htmlName) const;
   void treeChanged(const Node& around, std::span<Node* const> added, std::span<Node* const> removed);
+  void shadowsChanged(const Node& around, std::span<Node* const> added, std::span<Node* const> removed);
+  void slotChanged(Element& slot) {
+    if (observer) observer->slotChanged(slot);
+  }
 
   Node* firstOwned_ = nullptr;
   size_t nodeCount_ = 0;
   uint64_t version_ = 0;
+  bool hasShadows_ = false;
   // The first element with each id; built when needed.
   mutable std::unordered_map<std::string_view, Element*> byId_;
   mutable bool hasIds_ = false;
@@ -374,6 +519,23 @@ inline Element* asElement(Node* n) {
 inline const Element* asElement(const Node* n) {
   return n && n->type() == NodeType::Element ? static_cast<const Element*>(n) : nullptr;
 }
+// The shadow root of this node itself, or null.
+inline DocumentFragment* asShadowRoot(Node* n) {
+  if (!n || n->type() != NodeType::DocumentFragment) return nullptr;
+  auto* const f = static_cast<DocumentFragment*>(n);
+  return f->isShadow() ? f : nullptr;
+}
+inline const DocumentFragment* asShadowRoot(const Node* n) { return asShadowRoot(const_cast<Node*>(n)); }
+// The first element with this id in the same tree as `at`: the document or a shadow tree.
+Element* elementInTree(const Node& at, std::string_view id);
+// Whether `inner` is within `outer`, or in a shadow tree within it.
+bool containsWithShadows(const Node& outer, const Node& inner);
+// `node`, or the host around it, that code which knows `seenFrom` may see.
+Node* retarget(Node* node, const Node& seenFrom);
+inline Element* retarget(Element* e, const Node& seenFrom) {
+  return static_cast<Element*>(retarget(static_cast<Node*>(e), seenFrom));
+}
+
 inline Text* asText(Node* n) {
   return n && n->type() == NodeType::Text ? static_cast<Text*>(n) : nullptr;
 }

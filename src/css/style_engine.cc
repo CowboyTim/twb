@@ -19,12 +19,19 @@ namespace {
 
 using dom::Element;
 
-// Cascade levels of normal declarations, from weak to strong. Layers follow.
+// Cascade levels of normal declarations, from weak to strong. After these two come
+// the trees that have rules for an element, the outer ones being stronger, and
+// within each its layers and the style attribute.
 constexpr uint32_t kUaLevel = 0;
 constexpr uint32_t kHintLevel = 1;
-constexpr uint32_t kFirstLayer = 2;
+constexpr uint32_t kTreeShift = 20;
+constexpr uint32_t kMaxLayer = (1u << kTreeShift) - 2;
+constexpr uint32_t kHostTree = 1;  // the shadow tree of the element itself
+constexpr uint32_t kOwnTree = 1024;  // slots are below, parts above
+constexpr uint32_t kMaxTrees = 256;
 constexpr uint32_t kAnimationLevel = std::numeric_limits<uint32_t>::max();
-constexpr uint32_t kInlineLevel = kAnimationLevel - 1;
+constexpr uint32_t kInlineLevel = (kOwnTree << kTreeShift) + kMaxLayer + 1;
+constexpr uint32_t levelOf(uint32_t tree, uint32_t layer) { return (tree << kTreeShift) + std::min(layer, kMaxLayer); }
 
 constexpr size_t kMaxInlineCacheBytes = size_t{4} << 20;
 constexpr size_t kMaxResolvedCache = 4096;
@@ -102,15 +109,83 @@ struct RuleIndex {
   }
 };
 
+enum class Target { Element, Before, After };
+
 struct Index {
   bool quirks = false;
   bool usesHover = false;
-  RuleIndex elements, before, after;
+  std::array<std::array<RuleIndex, 3>, 4> rules;  // by SubjectKind and Target
+
+  const RuleIndex& of(SubjectKind kind, Target target) const { return rules[static_cast<size_t>(kind)][static_cast<size_t>(target)]; }
+  void add(const Selector& s, const DeclarationBlock& block, uint32_t level, uint32_t order) {
+    if (s.pseudo == PseudoTarget::Unknown) return;
+    const size_t target = s.pseudo == PseudoTarget::Before ? 1 : s.pseudo == PseudoTarget::After ? 2 : 0;
+    const Entry entry{&s, &block, level, order, requiredAncestors(s, quirks)};
+    usesHover = usesHover || s.usesHover;
+    if (s.subject == SubjectKind::Host) {
+      // A host has no features to find it by.
+      rules[static_cast<size_t>(SubjectKind::Host)][target].others.push_back(entry);
+      const auto& simples = s.compounds[0].simples;
+      if (std::any_of(simples.begin(), simples.end(), [](const SimpleSelector& x) { return x.kind == SimpleKind::Host || x.kind == SimpleKind::HostContext; })) return;
+      rules[static_cast<size_t>(SubjectKind::Normal)][target].add(entry, quirks);
+    } else {
+      rules[static_cast<size_t>(s.subject)][target].add(entry, quirks);
+    }
+  }
   struct Keyframes {
     std::shared_ptr<const KeyframesRule> rule;
     uint32_t level = 0;
   };
   std::unordered_map<std::string, Keyframes> keyframes;
+};
+
+// The rules of the document or of a shadow tree.
+struct Scope {
+  struct Sheet {
+    std::shared_ptr<const Stylesheet> sheet;
+    std::string media;
+    ImportConditions conditions;
+  };
+  std::vector<Sheet> sheets;
+
+  // These are caches, which make no difference to the results. The index depends on
+  // the document's mode, which may change after our creation.
+  mutable std::unique_ptr<const Index> index;
+  mutable std::vector<bool> mediaResults;  // that the index was built with
+
+  explicit Scope(std::vector<AuthorSheet> list) {
+    for (AuthorSheet& s : list) {
+      Sheet sheet;
+      sheet.sheet = std::move(s.sheet);
+      sheet.conditions = ImportConditions::parse(tokenize(s.media).tokens);
+      sheet.media = std::move(s.media);
+      sheets.push_back(std::move(sheet));
+    }
+  }
+  bool isFrom(const std::vector<AuthorSheet>& list) const {
+    return std::equal(list.begin(), list.end(), sheets.begin(), sheets.end(),
+                      [](const AuthorSheet& a, const Sheet& b) { return a.sheet == b.sheet && a.media == b.media; });
+  }
+
+  std::vector<bool> evaluateMedia(const Viewport& viewport) const {
+    std::vector<bool> results;
+    for (const Sheet& s : sheets) {
+      results.push_back(s.conditions.supported && s.conditions.media.matches(viewport));
+      for (const auto& c : s.sheet->rules().conditions)
+        results.push_back(c.media.matches(viewport));
+    }
+    return results;
+  }
+
+  void mediaMayHaveChanged(const Viewport& viewport) {
+    if (index && evaluateMedia(viewport) != mediaResults) index.reset();
+  }
+
+  const Index& currentIndex(bool quirks, const Viewport& viewport) const {
+    if (!index || index->quirks != quirks) buildIndex(quirks, viewport);
+    return *index;
+  }
+  void buildIndex(bool quirks, const Viewport& viewport) const;
 };
 
 struct Matched {
@@ -158,6 +233,59 @@ struct LayerTree {
     nodes[node].level = next++;
   }
 };
+
+void Scope::buildIndex(bool quirks, const Viewport& viewport) const {
+  auto out = std::make_unique<Index>();
+  out->quirks = quirks;
+  mediaResults = evaluateMedia(viewport);
+  uint32_t order = 0;
+
+  // The order of layers is only known once all sheets were seen.
+  LayerTree tree;
+  std::vector<std::vector<bool>> active(sheets.size());        // by condition
+  std::vector<std::vector<size_t>> layerNodes(sheets.size());  // by layer
+  std::vector<size_t> sheetNodes(sheets.size());
+  size_t result = 0;
+  for (size_t i = 0; i < sheets.size(); ++i) {
+    const Stylesheet::Rules& rules = sheets[i].sheet->rules();
+    const bool sheetActive = mediaResults[result++];
+    for (const auto& c : rules.conditions) {
+      const bool parent = c.parent == kNoIndex ? sheetActive : active[i][static_cast<size_t>(c.parent)];
+      active[i].push_back(mediaResults[result++] && parent);
+    }
+    if (!sheetActive) continue;
+    const auto& layer = sheets[i].conditions.layer;
+    sheetNodes[i] = layer ? tree.find(0, *layer) : 0;
+    for (const auto& l : rules.layers) {
+      const bool visible = l.condition == kNoIndex || active[i][static_cast<size_t>(l.condition)];
+      const size_t parent = l.parent == kNoIndex ? sheetNodes[i] : layerNodes[i][static_cast<size_t>(l.parent)];
+      layerNodes[i].push_back(visible ? tree.find(parent, l.name) : 0);
+    }
+  }
+  uint32_t level = 0;
+  tree.assignLevels(0, level);
+
+  result = 0;
+  for (size_t i = 0; i < sheets.size(); ++i) {
+    const Stylesheet::Rules& rules = sheets[i].sheet->rules();
+    const bool sheetActive = mediaResults[result];
+    result += 1 + rules.conditions.size();
+    if (!sheetActive) continue;
+    for (const StyleRule& r : rules.styles) {
+      if (r.condition != kNoIndex && !active[i][static_cast<size_t>(r.condition)]) continue;
+      const size_t node = r.layer == kNoIndex ? sheetNodes[i] : layerNodes[i][static_cast<size_t>(r.layer)];
+      ++order;
+      for (const Selector& s : *r.selectors) out->add(s, r.block, tree.nodes[node].level, order);
+    }
+    for (const auto& k : rules.keyframes) {
+      if (k.condition != kNoIndex && !active[i][static_cast<size_t>(k.condition)]) continue;
+      const size_t node = k.layer == kNoIndex ? sheetNodes[i] : layerNodes[i][static_cast<size_t>(k.layer)];
+      Index::Keyframes& known = out->keyframes[k.rule->name];
+      if (!known.rule || tree.nodes[node].level >= known.level) known = {k.rule, tree.nodes[node].level};
+    }
+  }
+  index = std::move(out);
+}
 
 struct PairHash {
   size_t operator()(const std::pair<const void*, const void*>& p) const {
@@ -218,22 +346,17 @@ struct StyleEngine::Impl {
   std::function<bool(const Element&)> mayUseStyle;
   Animator* animator = nullptr;
 
-  struct Sheet {
-    std::shared_ptr<const Stylesheet> sheet;
-    std::string media;
-    ImportConditions conditions;
-  };
-
   const dom::Document& document;
   const UrlResolver resolve;
   Viewport viewport;
   Interaction interaction;
-  std::vector<Sheet> sheets;
+  std::shared_ptr<Scope> author = std::make_shared<Scope>(std::vector<AuthorSheet>());
+  // Trees with the same sheets share them.
+  std::unordered_map<const dom::DocumentFragment*, std::shared_ptr<Scope>> shadows;
 
-  // The rest are caches, which make no difference to the results. The index
-  // depends on the document's mode, which may change after our creation.
-  mutable std::unique_ptr<const Index> index;
-  mutable std::vector<bool> mediaResults;  // that the index was built with
+  // The rest are caches, which make no difference to the results.
+  mutable std::unique_ptr<const Index> builtIn;
+  mutable bool builtInHasScripts = false;
   mutable std::unordered_map<std::string, std::shared_ptr<const DeclarationBlock>> inlineStyles;
   mutable size_t inlineBytes = 0;
 
@@ -262,139 +385,180 @@ struct StyleEngine::Impl {
 
   // ---- Index ----
 
-  std::vector<bool> evaluateMedia() const {
-    std::vector<bool> results;
-    for (const Sheet& s : sheets) {
-      results.push_back(s.conditions.supported && s.conditions.media.matches(viewport));
-      for (const auto& c : s.sheet->rules().conditions)
-        results.push_back(c.media.matches(viewport));
-    }
-    results.push_back(viewport.hasScripts);  // for the built-in sheet
-    return results;
-  }
+  bool isQuirky() const { return document.quirksMode == dom::QuirksMode::Full; }
 
-  void mediaMayHaveChanged() {
-    if (index && evaluateMedia() != mediaResults) index.reset();
-  }
-
-  const Index& currentIndex() const {
-    const bool quirks = document.quirksMode == dom::QuirksMode::Full;
-    if (!index || index->quirks != quirks) buildIndex(quirks);
-    return *index;
-  }
-
-  void buildIndex(bool quirks) const {
+  const Index& builtInIndex() const {
+    if (builtIn && builtIn->quirks == isQuirky() && builtInHasScripts == viewport.hasScripts) return *builtIn;
     auto out = std::make_unique<Index>();
-    out->quirks = quirks;
-    mediaResults = evaluateMedia();
+    out->quirks = isQuirky();
     uint32_t order = 0;
-
-    const auto addRule = [&](const StyleRule& rule, uint32_t level) {
-      ++order;
-      for (const Selector& s : *rule.selectors) {
-        RuleIndex* target = s.pseudo == PseudoTarget::None     ? &out->elements
-                            : s.pseudo == PseudoTarget::Before ? &out->before
-                            : s.pseudo == PseudoTarget::After  ? &out->after
-                                                               : nullptr;
-        if (!target) continue;
-        target->add({&s, &rule.block, level, order, requiredAncestors(s, quirks)}, quirks);
-        out->usesHover = out->usesHover || s.usesHover;
+    const auto add = [&](const Stylesheet::Rules& rules) {
+      for (const StyleRule& r : rules.styles) {
+        ++order;
+        if (r.condition != kNoIndex && !rules.conditions[static_cast<size_t>(r.condition)].media.matches(viewport)) continue;
+        for (const Selector& s : *r.selectors) out->add(s, r.block, kUaLevel, order);
       }
     };
-    const auto addBuiltIn = [&](const Stylesheet::Rules& rules) {
-      for (const StyleRule& r : rules.styles) {
-        if (r.condition == kNoIndex || rules.conditions[static_cast<size_t>(r.condition)].media.matches(viewport)) addRule(r, kUaLevel);
-      }
-    };
-    addBuiltIn(builtInRules());
-    if (quirks) addBuiltIn(builtInQuirksRules());
+    add(builtInRules());
+    if (out->quirks) add(builtInQuirksRules());
+    builtInHasScripts = viewport.hasScripts;
+    builtIn = std::move(out);
+    return *builtIn;
+  }
 
-    // The order of layers is only known once all sheets were seen.
-    LayerTree tree;
-    std::vector<std::vector<bool>> active(sheets.size());        // by condition
-    std::vector<std::vector<size_t>> layerNodes(sheets.size());  // by layer
-    std::vector<size_t> sheetNodes(sheets.size());
-    size_t result = 0;
-    for (size_t i = 0; i < sheets.size(); ++i) {
-      const Stylesheet::Rules& rules = sheets[i].sheet->rules();
-      const bool sheetActive = mediaResults[result++];
-      for (const auto& c : rules.conditions) {
-        const bool parent =
-            c.parent == kNoIndex ? sheetActive : active[i][static_cast<size_t>(c.parent)];
-        active[i].push_back(mediaResults[result++] && parent);
-      }
-      if (!sheetActive) continue;
-      const auto& layer = sheets[i].conditions.layer;
-      sheetNodes[i] = layer ? tree.find(0, *layer) : 0;
-      for (const auto& l : rules.layers) {
-        const bool visible = l.condition == kNoIndex || active[i][static_cast<size_t>(l.condition)];
-        const size_t parent =
-            l.parent == kNoIndex ? sheetNodes[i] : layerNodes[i][static_cast<size_t>(l.parent)];
-        layerNodes[i].push_back(visible ? tree.find(parent, l.name) : 0);
-      }
+  // Null if the tree has no rules.
+  const Index* indexOf(const dom::DocumentFragment* shadow) const {
+    const Scope* scope = author.get();
+    if (shadow) {
+      const auto it = shadows.find(shadow);
+      if (it == shadows.end()) return nullptr;
+      scope = it->second.get();
     }
-    uint32_t level = kFirstLayer;
-    tree.assignLevels(0, level);
-
-    result = 0;
-    for (size_t i = 0; i < sheets.size(); ++i) {
-      const Stylesheet::Rules& rules = sheets[i].sheet->rules();
-      const bool sheetActive = mediaResults[result];
-      result += 1 + rules.conditions.size();
-      if (!sheetActive) continue;
-      for (const StyleRule& r : rules.styles) {
-        if (r.condition != kNoIndex && !active[i][static_cast<size_t>(r.condition)]) continue;
-        const size_t node =
-            r.layer == kNoIndex ? sheetNodes[i] : layerNodes[i][static_cast<size_t>(r.layer)];
-        addRule(r, tree.nodes[node].level);
-      }
-      for (const auto& k : rules.keyframes) {
-        if (k.condition != kNoIndex && !active[i][static_cast<size_t>(k.condition)]) continue;
-        const size_t node = k.layer == kNoIndex ? sheetNodes[i] : layerNodes[i][static_cast<size_t>(k.layer)];
-        Index::Keyframes& known = out->keyframes[k.rule->name];
-        if (!known.rule || tree.nodes[node].level >= known.level) known = {k.rule, tree.nodes[node].level};
-      }
-    }
-    index = std::move(out);
+    return scope->sheets.empty() ? nullptr : &scope->currentIndex(isQuirky(), viewport);
   }
 
   // ---- Matching ----
 
-  void collect(const RuleIndex& rules, const Element& e, bool quirks) const {
-    matched.clear();
-    MatchContext context;
-    context.root = document.documentElement();
-    context.quirks = quirks;
-    context.interaction = interaction;
-    AncestorFilter filter;
-    bool filterBuilt = false;
+  // Finds the rules for one element, in all trees that can have any.
+  class Collector {
+   public:
+    Collector(const Impl& impl, const Element& e, Target target) : impl_(impl), e_(e), target_(target), quirks_(impl.isQuirky()) {
+      context_.root = impl.document.documentElement();
+      context_.quirks = quirks_;
+      context_.interaction = impl.interaction;
+      type_ = e.ns() == dom::Namespace::Html ? e.name() : foldCase(e.name());
+      if (!e.id().empty()) id_ = quirks_ ? foldCase(e.id()) : e.id();
+    }
 
-    const auto tryAll = [&](const std::vector<Entry>& entries) {
-      for (const Entry& entry : entries) {
-        if (entry.ancestors[0]) {
-          if (!filterBuilt) filter.build(e, quirks);
-          filterBuilt = true;
-          if (!std::all_of(entry.ancestors.begin(), entry.ancestors.end(),
-                           [&](uint32_t h) { return h == 0 || filter.mayContain(h); })) {
-            continue;
-          }
-        }
-        if (matches(*entry.selector, e, context)) {
-          matched.push_back(
-              {entry.block, entry.level, entry.selector->specificity, entry.order});
+    void run() {
+      tryAll(impl_.builtInIndex(), SubjectKind::Normal, 0);
+      const dom::DocumentFragment* const own = e_.shadowTree();
+      context_.shadow = own;
+      tryAll(own, SubjectKind::Normal, kOwnTree);
+      if (!impl_.document.hasShadows()) return;
+      if (const dom::DocumentFragment* shadow = e_.shadowRoot()) {
+        context_.shadow = shadow;
+        tryAll(shadow, SubjectKind::Host, kHostTree);
+      }
+      if (!own || !e_.isHtml("slot")) {
+        uint32_t tree = kOwnTree - 1;
+        for (const Element* slot = e_.assignedSlot(); slot && tree > kOwnTree - kMaxTrees; slot = slot->assignedSlot(), --tree) {
+          context_.slot = slot;
+          context_.shadow = slot->shadowTree();
+          tryAll(context_.shadow, SubjectKind::Slotted, tree);
         }
       }
-    };
-    const auto tryBucket = [&](const auto& map, const Atom& name) {
-      if (map.empty()) return;
-      if (const auto it = map.find(name); it != map.end()) tryAll(it->second);
-    };
-    if (!e.id().empty()) tryBucket(rules.ids, quirks ? foldCase(e.id()) : e.id());
-    for (const Atom& c : e.classes()) tryBucket(rules.classes, quirks ? foldCase(c) : c);
-    tryBucket(rules.types, e.ns() == dom::Namespace::Html ? e.name() : foldCase(e.name()));
-    tryAll(rules.others);
+      if (own) parts(*own);
+    }
+
+   private:
+    void parts(const dom::DocumentFragment& own) {
+      const std::string* const attribute = e_.attribute("part");
+      if (!attribute) return;
+      std::vector<std::string> names;
+      for (const std::string_view name : words(*attribute)) names.emplace_back(name);
+      context_.partNames = &names;
+      // ":host::part(x)" in the tree itself.
+      context_.partHost = own.host();
+      context_.shadow = &own;
+      tryAll(&own, SubjectKind::Part, kOwnTree);
+      uint32_t tree = kOwnTree + 1;
+      for (const Element* host = own.host(); host && !names.empty() && tree < kOwnTree + kMaxTrees; ++tree) {
+        context_.partHost = host;
+        context_.shadow = host->shadowTree();
+        tryAll(context_.shadow, SubjectKind::Part, tree);
+        // Further out it goes by the names that the host has for it.
+        const std::string* const exported = context_.shadow ? host->attribute("exportparts") : nullptr;
+        if (!exported) return;
+        std::vector<std::string> outer;
+        for (size_t at = 0; at <= exported->size();) {
+          const size_t end = std::min(exported->find(',', at), exported->size());
+          const std::string_view pair = std::string_view(*exported).substr(at, end - at);
+          const size_t colon = pair.find(':');
+          const auto from = words(pair.substr(0, colon));
+          const auto to = colon == std::string_view::npos ? from : words(pair.substr(colon + 1));
+          if (from.size() == 1 && to.size() == 1 && std::find(names.begin(), names.end(), from[0]) != names.end()) outer.emplace_back(to[0]);
+          at = end + 1;
+        }
+        names = std::move(outer);
+        host = context_.shadow->host();
+      }
+    }
+    static std::vector<std::string_view> words(std::string_view s) {
+      std::vector<std::string_view> out;
+      for (size_t at = 0; at < s.size();) {
+        while (at < s.size() && dom::isHtmlSpace(s[at])) ++at;
+        size_t end = at;
+        while (end < s.size() && !dom::isHtmlSpace(s[end])) ++end;
+        if (end > at) out.push_back(s.substr(at, end - at));
+        at = end;
+      }
+      return out;
+    }
+
+    void tryAll(const dom::DocumentFragment* shadow, SubjectKind kind, uint32_t tree) {
+      if (const Index* index = impl_.indexOf(shadow)) tryAll(*index, kind, tree);
+    }
+    void tryAll(const Index& index, SubjectKind kind, uint32_t tree) {
+      const RuleIndex& rules = index.of(kind, target_);
+      const auto tryBucket = [&](const auto& map, const Atom& name) {
+        if (map.empty()) return;
+        if (const auto it = map.find(name); it != map.end()) tryEntries(it->second, tree);
+      };
+      if (!id_.empty()) tryBucket(rules.ids, id_);
+      for (const Atom& c : e_.classes()) tryBucket(rules.classes, quirks_ ? foldCase(c) : c);
+      tryBucket(rules.types, type_);
+      tryEntries(rules.others, tree);
+    }
+    void tryEntries(const std::vector<Entry>& entries, uint32_t tree) {
+      for (const Entry& entry : entries) {
+        if (entry.ancestors[0]) {
+          if (!filterBuilt_) filter_.build(e_, quirks_);
+          filterBuilt_ = true;
+          if (!std::all_of(entry.ancestors.begin(), entry.ancestors.end(), [&](uint32_t h) { return h == 0 || filter_.mayContain(h); })) continue;
+        }
+        if (matches(*entry.selector, e_, context_)) {
+          impl_.matched.push_back({entry.block, tree ? levelOf(tree, entry.level) : kUaLevel, entry.selector->specificity, entry.order});
+        }
+      }
+    }
+
+    const Impl& impl_;
+    const Element& e_;
+    const Target target_;
+    const bool quirks_;
+    MatchContext context_;
+    Atom type_, id_;
+    AncestorFilter filter_;
+    bool filterBuilt_ = false;
+  };
+
+  void collect(const Element& e, Target target) const {
+    matched.clear();
+    Collector(*this, e, target).run();
     std::sort(matched.begin(), matched.end(),
               [](const Matched& a, const Matched& b) { return a.key() < b.key(); });
+  }
+
+  // The rule with this name that an element means, looking outwards from its tree.
+  std::shared_ptr<const KeyframesRule> keyframes(const Element& e, const std::string& name) const {
+    std::shared_ptr<const KeyframesRule> found;
+    const auto lookIn = [&](const dom::DocumentFragment* shadow) {
+      const Index* const index = indexOf(shadow);
+      if (!index) return false;
+      if (const auto it = index->keyframes.find(name); it != index->keyframes.end()) found = it->second.rule;
+      return found != nullptr;
+    };
+    for (const Element* at = &e; at;) {
+      const dom::DocumentFragment* const shadow = at->shadowTree();
+      if (lookIn(shadow)) return found;
+      at = shadow ? shadow->host() : nullptr;
+    }
+    if (e.shadowRoot() && lookIn(e.shadowRoot())) return found;
+    for (const Element* slot = e.assignedSlot(); slot; slot = slot->assignedSlot()) {
+      if (lookIn(slot->shadowTree())) return found;
+    }
+    return nullptr;
   }
 
   std::shared_ptr<const DeclarationBlock> inlineStyle(const Element& e) const {
@@ -421,8 +585,8 @@ struct StyleEngine::Impl {
         (inlineBlock && inlineBlock->hasImportant) ||
         std::any_of(matched.begin(), matched.end(), [](auto& m) { return m.block->hasImportant; });
     if (anyImportant) {
-      // Among important declarations, the built-in ones and then the first
-      // layers win.
+      // Among important declarations, the built-in ones, then the inner trees and
+      // then the first layers win.
       const auto add = [&](size_t begin, size_t end) {
         for (size_t i = end; i-- > begin;) {
           if (matched[i].block->hasImportant) {
@@ -433,30 +597,41 @@ struct StyleEngine::Impl {
       size_t i = 0;
       while (i < matched.size() && matched[i].level == kUaLevel) ++i;
       add(0, i);
-      if (inlineBlock && inlineBlock->hasImportant)
-        steps.push_back({inlineBlock, kInlineLevel, true});
+      bool inlineAdded = !inlineBlock || !inlineBlock->hasImportant;
+      const auto addInline = [&] {
+        if (!inlineAdded) steps.push_back({inlineBlock, kInlineLevel, true});
+        inlineAdded = true;
+      };
       while (i < matched.size()) {
         const size_t begin = i;
+        if (matched[i].level >= levelOf(kOwnTree, 0)) addInline();
         while (i < matched.size() && matched[i].level == matched[begin].level) ++i;
         add(begin, i);
       }
+      addInline();
     }
-    if (inlineBlock && inlineBlock->hasNormal) steps.push_back({inlineBlock, kInlineLevel, false});
+    bool inlineAdded = !inlineBlock || !inlineBlock->hasNormal;
+    const auto addInline = [&] {
+      if (!inlineAdded) steps.push_back({inlineBlock, kInlineLevel, false});
+      inlineAdded = true;
+    };
     bool hintsAdded = !hints || !hints->hasNormal;
     for (size_t i = matched.size(); i-- > 0;) {
+      if (matched[i].level < kInlineLevel) addInline();
       if (!hintsAdded && matched[i].level < kHintLevel) {
         steps.push_back({hints, kHintLevel, false});
         hintsAdded = true;
       }
       if (matched[i].block->hasNormal) steps.push_back({matched[i].block, matched[i].level, false});
     }
+    addInline();
     if (!hintsAdded) steps.push_back({hints, kHintLevel, false});
   }
 
   // ---- Cascade ----
 
   bool applies(const Declaration& d, const Step& step) const {
-    return d.important == step.important && (!d.quirk || index->quirks);
+    return d.important == step.important && (!d.quirk || isQuirky());
   }
 
   // The declaration that is next in the cascade after `revert` or
@@ -708,9 +883,7 @@ struct StyleEngine::Impl {
         return impl_.cascade(e_, parent_, true, hasContent_, &given);
       }
       std::shared_ptr<const KeyframesRule> keyframes(const std::string& name) const override {
-        const Index& all = impl_.currentIndex();
-        const auto it = all.keyframes.find(name);
-        return it == all.keyframes.end() ? nullptr : it->second.rule;
+        return impl_.keyframes(e_, name);
       }
 
      private:
@@ -813,7 +986,8 @@ StyleEngine::~StyleEngine() = default;
 
 void StyleEngine::setViewport(const Viewport& viewport) {
   impl_->viewport = viewport;
-  impl_->mediaMayHaveChanged();
+  impl_->author->mediaMayHaveChanged(viewport);
+  for (const auto& [shadow, scope] : impl_->shadows) scope->mediaMayHaveChanged(viewport);
 }
 
 void StyleEngine::setStyleFilter(std::function<bool(const Element&)> mayUse) { impl_->mayUseStyle = std::move(mayUse); }
@@ -834,24 +1008,32 @@ void StyleEngine::setAuthorSheets(std::vector<AuthorSheet> sheets) {
   std::erase_if(sheets, [](const AuthorSheet& s) { return !s.sheet; });
   impl_->resolved.clear();
   impl_->recentCustom.clear();
-  if (std::equal(sheets.begin(), sheets.end(), impl_->sheets.begin(), impl_->sheets.end(),
-                 [](const AuthorSheet& a, const Impl::Sheet& b) { return a.sheet == b.sheet && a.media == b.media; })) {
-    return;
+  if (!impl_->author->isFrom(sheets)) impl_->author = std::make_shared<Scope>(std::move(sheets));
+}
+
+void StyleEngine::setShadowSheets(ShadowSheets sheets) {
+  // By the first sheet, which is nearly always enough.
+  std::unordered_multimap<const Stylesheet*, std::shared_ptr<Scope>> known;
+  for (const auto& [shadow, scope] : impl_->shadows) {
+    const auto range = known.equal_range(scope->sheets[0].sheet.get());
+    if (std::none_of(range.first, range.second, [&](const auto& k) { return k.second == scope; })) known.emplace(scope->sheets[0].sheet.get(), scope);
   }
-  impl_->index.reset();  // points into the old sheets
-  impl_->sheets.clear();
-  for (AuthorSheet& s : sheets) {
-    Impl::Sheet sheet;
-    sheet.sheet = std::move(s.sheet);
-    sheet.conditions = ImportConditions::parse(tokenize(s.media).tokens);
-    sheet.media = std::move(s.media);
-    impl_->sheets.push_back(std::move(sheet));
+  impl_->shadows.clear();
+  for (auto& [shadow, list] : sheets) {
+    std::erase_if(list, [](const AuthorSheet& s) { return !s.sheet; });
+    if (list.empty()) continue;
+    const Stylesheet* const first = list[0].sheet.get();
+    const auto range = known.equal_range(first);
+    const auto it = std::find_if(range.first, range.second, [&](const auto& k) { return k.second->isFrom(list); });
+    std::shared_ptr<Scope> scope = it != range.second ? it->second : std::make_shared<Scope>(std::move(list));
+    if (it == range.second) known.emplace(first, scope);
+    impl_->shadows.emplace(shadow, std::move(scope));
   }
 }
 
 std::vector<std::shared_ptr<const FontFaceRule>> StyleEngine::fontFaces() const {
   std::vector<std::shared_ptr<const FontFaceRule>> out;
-  for (const Impl::Sheet& s : impl_->sheets) {
+  for (const Scope::Sheet& s : impl_->author->sheets) {
     const Stylesheet::Rules& rules = s.sheet->rules();
     if (rules.fontFaces.empty() || !s.conditions.supported || !s.conditions.media.matches(impl_->viewport)) continue;
     const auto isActive = [&](int condition) {
@@ -868,8 +1050,7 @@ std::vector<std::shared_ptr<const FontFaceRule>> StyleEngine::fontFaces() const 
 }
 
 ComputedStyle StyleEngine::styleFor(const Element& element, const ComputedStyle* parent) const {
-  const Index& index = impl_->currentIndex();
-  impl_->collect(index.elements, element, index.quirks);
+  impl_->collect(element, Target::Element);
   const auto inlineBlock = impl_->inlineStyle(element);
   DeclarationBlock hints;
   addPresentationalHints(element, impl_->resolve, hints);
@@ -888,9 +1069,7 @@ ComputedStyle StyleEngine::styleFor(const Element& element, const ComputedStyle*
 std::optional<ComputedStyle> StyleEngine::styleForPseudo(const Element& element,
                                                          PseudoElement pseudo,
                                                          const ComputedStyle& style) const {
-  const Index& index = impl_->currentIndex();
-  impl_->collect(pseudo == PseudoElement::Before ? index.before : index.after, element,
-                 index.quirks);
+  impl_->collect(element, pseudo == PseudoElement::Before ? Target::Before : Target::After);
   if (impl_->matched.empty()) return std::nullopt;
   impl_->orderSteps(nullptr, nullptr);
   const bool hasDirection =
@@ -903,7 +1082,14 @@ std::optional<ComputedStyle> StyleEngine::styleForPseudo(const Element& element,
   return out;
 }
 
-bool StyleEngine::dependsOnHover() const { return impl_->currentIndex().usesHover; }
+bool StyleEngine::dependsOnHover() const {
+  const auto uses = [&](const dom::DocumentFragment* shadow) {
+    const Index* const index = impl_->indexOf(shadow);
+    return index && index->usesHover;
+  };
+  return impl_->builtInIndex().usesHover || uses(nullptr) ||
+         std::any_of(impl_->shadows.begin(), impl_->shadows.end(), [&](const auto& s) { return uses(s.first); });
+}
 
 bool StyleEngine::matchesMedia(std::string_view query) const {
   const TokenList tokens = tokenize(query);

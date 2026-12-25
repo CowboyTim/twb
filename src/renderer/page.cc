@@ -190,7 +190,7 @@ bool Page::onResponseStart(const ipc::ResponseStart& m) {
   document_.isXmlDocument = isXml;
   document_.isHtml = !isXml;
   startScripts();
-  parser_ = std::make_unique<html::Parser>(document_, html::ParserOptions{.scripting = context_ && context_->runsScripts(), .isXml = isXml});
+  parser_ = std::make_unique<html::Parser>(document_, html::ParserOptions{.scripting = context_ && context_->runsScripts(), .isXml = isXml, .hasShadows = true});
   if (kind_ == Kind::Html || kind_ == Kind::Text) {
     decoder_ = std::make_unique<html::DocumentDecoder>(m.charset, isXml);
   }
@@ -481,21 +481,34 @@ void Page::addImports(const css::Stylesheet& sheet, const css::SheetModel* model
   }
 }
 
+std::shared_ptr<const css::Stylesheet> Page::parseSharedSheet(const std::string& text) {
+  const std::string base = baseUrl_ ? baseUrl_->href() : "";
+  std::weak_ptr<const css::Stylesheet>& known = sheetsByText_[base + "\n" + text];
+  auto sheet = known.lock();
+  if (!sheet) known = sheet = parseSheet(text, base);
+  if (sheetsByText_.size() > 1000) std::erase_if(sheetsByText_, [](const auto& s) { return s.second.expired(); });
+  return sheet;
+}
+
 Page::InlineSheet& Page::inlineSheet(dom::Element& e) {
-  const std::string text = e.textContent();
   InlineSheet& s = inlineSheets_[&e];
+  const dom::Text* const only = e.firstChild() == e.lastChild() ? dom::asText(e.firstChild()) : nullptr;
+  if (s.isKnown && only && only->data == s.text) return s;
+  const std::string text = e.textContent();
   if (!s.isKnown || s.text != text) {
     const bool isAllowed = allowsInline(csp::Inline::Style, text, {.nonce = e.nonce()}, &e, false);
-    s = {.text = text, .sheet = isAllowed ? parseSheet(text, baseUrl_ ? baseUrl_->href() : "") : nullptr, .isKnown = true};
+    s = {.text = text, .sheet = isAllowed ? parseSharedSheet(text) : nullptr, .isKnown = true};
     watchSheet(e, nullptr, s.sheet.get());
   }
   return s;
 }
 
-std::vector<dom::Element*> Page::sheetOwners() {
+std::vector<dom::Element*> Page::sheetOwners(const dom::DocumentFragment* shadow) {
   if (ownersChanges_ != changes_) updateSheets();
   std::vector<dom::Element*> out;
-  for (dom::Element* e : sheetOwners_) {
+  const auto it = sheetOwners_.find(shadow);
+  if (it == sheetOwners_.end()) return out;
+  for (dom::Element* e : std::vector<dom::Element*>(it->second)) {
     if (sheetOf(*e)) out.push_back(e);
   }
   return out;
@@ -573,9 +586,17 @@ void Page::updateSheets() {
   sheetsChanges_ = ownersChanges_ = changes_;
   sheetOwners_.clear();
   for (auto& [e, link] : linkSheets_) link.file = nullptr;
-  std::vector<css::AuthorSheet> sheets;
+  css::StyleEngine::ShadowSheets shadows;
+  std::unordered_map<const dom::DocumentFragment*, size_t> shadowIndex;
+  std::vector<css::AuthorSheet> ofDocument;
+  const auto sheetsOf = [&](const dom::DocumentFragment* shadow) -> std::vector<css::AuthorSheet>& {
+    if (!shadow) return ofDocument;
+    const auto [it, isNew] = shadowIndex.try_emplace(shadow, shadows.size());
+    if (isNew) shadows.emplace_back(shadow, std::vector<css::AuthorSheet>());
+    return shadows[it->second].second;
+  };
   bool hasBase = false;
-  for (dom::Node* n = document_.firstChild(); n; n = n->next(&document_)) {
+  for (dom::Node* n = document_.firstChild(); n; n = n->nextWithShadows(&document_)) {
     dom::Element* e = dom::asElement(n);
     if (!e) continue;
     const std::string* mediaAttribute = e->attribute("media");
@@ -593,9 +614,10 @@ void Page::updateSheets() {
       metaChanged(*e, true);  // with scripts it is known already
     } else if (e->isStyle()) {
       if (!isCssType(*e)) continue;
-      sheetOwners_.push_back(e);
+      const dom::DocumentFragment* const shadow = e->shadowTree();
+      sheetOwners_[shadow].push_back(e);
       const InlineSheet& s = inlineSheet(*e);
-      addSheet(s.sheet, s.model.get(), media, 0, sheets);
+      addSheet(s.sheet, s.model.get(), media, 0, sheetsOf(shadow));
     } else if (context_ && e->isHtml("img")) {
       watchImage(*e);
     } else if (e->isHtml("link")) {
@@ -630,10 +652,11 @@ void Page::updateSheets() {
         s.file = nullptr;  // nothing of it applies yet
         continue;
       }
-      sheetOwners_.push_back(e);
+      const dom::DocumentFragment* const shadow = e->shadowTree();
+      sheetOwners_[shadow].push_back(e);
       if (s.file) s.file->isWanted = true;
       if (s.model && (!s.file || s.original != s.file->sheet)) s.model = nullptr;
-      if (s.file) addSheet(s.file->sheet, s.model.get(), media, 0, sheets);
+      if (s.file) addSheet(s.file->sheet, s.model.get(), media, 0, sheetsOf(shadow));
     }
   }
   if (!hasBase && ownBase()) {
@@ -641,11 +664,14 @@ void Page::updateSheets() {
     baseUrl_ = ownBase();
     images_.setBaseUrl(*baseUrl_);
   }
-  for (const auto& model : adopted_) {
-    if (!model->isDisabled) sheets.push_back({model->sheet(), model->media.value_or("")});
+  for (const auto& [shadow, models] : adopted_) {
+    for (const auto& model : models) {
+      if (!model->isDisabled) sheetsOf(shadow).push_back({model->sheet(), model->media.value_or("")});
+    }
   }
   if (!context_) updateFrames();
-  styles_.setAuthorSheets(std::move(sheets));
+  styles_.setAuthorSheets(std::move(ofDocument));
+  styles_.setShadowSheets(std::move(shadows));
   webFonts_.setRules(styles_.fontFaces());
 }
 
@@ -884,7 +910,7 @@ bool Page::prepare() {
     if (fonts_.isWaiting()) break;
   }
   if (wasLaidOutWhole_ && !std::exchange(isFocusChecked_, true) && !focused()) {
-    for (dom::Node* n = document_.firstChild(); n; n = n->next(&document_)) {
+    for (dom::Node* n = document_.firstChild(); n; n = n->nextWithShadows(&document_)) {
       dom::Element* e = dom::asElement(n);
       if (!e || !e->hasAttribute("autofocus") || !isFocusable(*e)) continue;
       focus(e, false);
@@ -951,7 +977,7 @@ void Page::updateFrames() {
     if (!e->isConnected()) gone.push_back(e);
   }
   for (const dom::Element* e : gone) removeFrame(*e);
-  for (dom::Node* n = document_.firstChild(); n; n = n->next(&document_)) {
+  for (dom::Node* n = document_.firstChild(); n; n = n->nextWithShadows(&document_)) {
     dom::Element* e = dom::asElement(n);
     if (e && e->isHtml("iframe") && !childOf(e)) addFrame(*e);
   }

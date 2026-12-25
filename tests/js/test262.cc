@@ -143,7 +143,7 @@ class TestHost final : public Host {
     }
     return true;
   }
-  void loadModule(VM& vm, Module* referrer, String* specifier, const std::string& type, uint32_t token) override {
+  void loadModule(VM& vm, Module* referrer, const std::string&, String* specifier, const std::string& type, uint32_t token) override {
     vm.finishImport(token, load(vm, resolve(referrer ? referrer->name : path, specifier->toUtf8()), type));
   }
   std::string path;  // of the test

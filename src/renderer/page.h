@@ -246,6 +246,7 @@ class Page final : private bindings::Client, private bindings::Frame::Owner {
   void settleSheets();
   bool hasBlockingSheets() const;
   std::shared_ptr<const css::Stylesheet> parseSheet(std::string_view text, const std::string& base);
+  std::shared_ptr<const css::Stylesheet> parseSharedSheet(const std::string& text);
   void finishSheet(LinkedSheet& sheet);
 
   // ---- Layout ----
@@ -309,6 +310,7 @@ class Page final : private bindings::Client, private bindings::Frame::Owner {
 
   // ---- Focus ----
   bool isFocusable(const dom::Element& e) const;
+  dom::Element* delegateOf(const dom::Element& host) const;
   void focus(dom::Element* e, bool byKeyboard, bool byScript = false);
   // From one end back to the other, except in a frame: false if there is no more.
   bool focusNext(bool isBackwards, bool isEntering = false);
@@ -365,7 +367,7 @@ class Page final : private bindings::Client, private bindings::Frame::Owner {
   bindings::FontBook* fonts() override { return &webFonts_; }
   css::Animator* animator() override { return &animator_; }
   std::shared_ptr<css::SheetModel> sheetOf(const dom::Element& e) override;
-  std::vector<dom::Element*> sheetOwners() override;
+  std::vector<dom::Element*> sheetOwners(const dom::DocumentFragment* shadow) override;
   std::shared_ptr<css::SheetModel> importedSheet(css::SheetModel& from, const std::string& url) override;
   void sheetChanged() override;
   bindings::ImageState imageState(const dom::Element& img) override { return images_.stateOf(img); }
@@ -449,8 +451,11 @@ class Page final : private bindings::Client, private bindings::Frame::Owner {
   std::unordered_map<ipc::FetchId, LinkedSheet*> sheetFetches_;
   std::unordered_map<const dom::Element*, InlineSheet> inlineSheets_;
   std::unordered_map<const dom::Element*, SheetOfLink> linkSheets_;
-  std::vector<dom::Element*> sheetOwners_;  // as of `ownersChanges_`
-  std::vector<std::shared_ptr<css::SheetModel>> adopted_;
+  // By shadow tree, that of the document being null; as of `ownersChanges_`.
+  std::unordered_map<const dom::DocumentFragment*, std::vector<dom::Element*>> sheetOwners_;
+  // What <style> elements with the same text share, as those in shadow trees often do.
+  std::unordered_map<std::string, std::weak_ptr<const css::Stylesheet>> sheetsByText_;
+  bindings::Adopted adopted_;
 
   std::unique_ptr<layout::Layout> layout_;
   bool needsLayout_ = true;

@@ -66,7 +66,10 @@ void Scripts::keep(std::vector<dom::Node*>& out) const {
 }
 
 void Scripts::trace(Tracer& t) {
-  for (const ScriptPtr& s : all_) t.visit(s->module);
+  for (const ScriptPtr& s : all_) {
+    t.visit(s->module);
+    t.visit(s->error);
+  }
   for (const auto& [url, e] : modules_) {
     t.visit(e->module);
     t.visit(e->error);
@@ -125,12 +128,28 @@ Scripts::ScriptPtr Scripts::prepare(dom::Element& e) {
   }
   const std::string* src = urlOf(e);
   if (!src && source.empty()) return nullptr;
+  // Nothing waits for this error.
+  const auto failLater = [&] {
+    auto target = std::make_shared<Handle<NodeWrapper>>(c_.vm(), c_.wrap(e));
+    c_.post([this, target] { c_.fire(*target->get(), "error"); });
+  };
   const std::string* type = e.attribute("type");
   const std::string& language = e.attributeOrEmpty("language");
   const auto s = std::make_shared<Script>();
   if ((type && type->empty()) || (!type && language.empty())) {
   } else if (type && equalsIgnoreAsciiCase(trimmed(*type), "module")) {
     s->isModule = true;
+  } else if (type && equalsIgnoreAsciiCase(*type, "importmap")) {
+    e.isAlreadyStarted = true;
+    e.setTrustedText("");
+    if (src) {
+      failLater();
+    } else if (c_.client().allowsInline(csp::Inline::Script, source, termsOf(e, false).policy, &e)) {
+      const Context::Entry entry(c_, Context::Entry::Then::Nothing);
+      importMap_.add(c_, source, c_.baseUrl());
+      c_.reportException();
+    }
+    return nullptr;
   } else if (!isJavaScriptType(type ? trimmed(*type) : "text/" + language)) {
     return nullptr;
   }
@@ -162,12 +181,11 @@ Scripts::ScriptPtr Scripts::prepare(dom::Element& e) {
   }
   const auto u = src->empty() ? std::nullopt : c_.resolve(*src);
   if (!u) {
-    // The error comes later, but nothing waits for it.
-    auto target = std::make_shared<Handle<NodeWrapper>>(c_.vm(), c_.wrap(e));
-    c_.post([this, target] { c_.fire(*target->get(), "error"); });
+    failLater();
     return nullptr;
   }
   s->url = u->href();
+  if (s->isModule && !e.hasAttribute("integrity")) s->terms.policy.integrity = importMap_.integrity(s->url);
   return s;
 }
 
@@ -176,9 +194,10 @@ Scripts::ScriptPtr Scripts::prepare(dom::Element& e) {
 void Scripts::load(const ScriptPtr& s) {
   if (s->isModule) {
     const auto graph = [this, s](Module* m) {
-      loadGraph(m, [this, s](bool ok, Value error) {
-        s->hasFailed = !ok;
-        if (!ok && !s->isExternal) c_.report(error);
+      loadGraph(m, [this, s](bool ok, Value error, bool isMissing) {
+        s->hasFailed = !ok && isMissing;
+        if (s->hasFailed) complain(error);
+        if (!ok && !isMissing) s->error = error;
         ready(s);
       });
     };
@@ -186,8 +205,7 @@ void Scripts::load(const ScriptPtr& s) {
       const Context::Entry entry(c_);
       s->module = Module::parse(c_.vm(), fromUtf8(s->source), c_.baseUrl().href());
       if (!s->module) {
-        c_.reportException();
-        s->hasFailed = true;
+        s->error = c_.vm().takeException();
         c_.post([this, s] { ready(s); });
         return;
       }
@@ -201,8 +219,12 @@ void Scripts::load(const ScriptPtr& s) {
         s->module = found->module;
         return graph(found->module);
       }
-      if (!found->error.isUndefined()) c_.report(found->error);
-      s->hasFailed = true;
+      s->hasFailed = found->isMissing;
+      if (found->isMissing) {
+        complain(found->error);
+      } else {
+        s->error = found->error;
+      }
       ready(s);
     };
     if (e.isLoading) {
@@ -376,12 +398,15 @@ void Scripts::execute(const ScriptPtr& s) {
   dom::Element& e = *s->element;
   if (&e.document() != &c_.document()) return done();
   if (s->hasFailed) {
-    if (s->isExternal) c_.fire(e, "error");
+    if (s->isExternal || s->isModule) c_.fire(e, "error");
     return done();
   }
+  if (!s->isModule) scriptTerms_[s->url] = s->terms;
   VM& vm = c_.vm();
   dom::Element* const before = std::exchange(current_, s->isModule ? nullptr : &e);
-  if (s->isModule) {
+  if (!s->error.isUndefined()) {
+    c_.report(s->error);
+  } else if (s->isModule) {
     if (s->module->link(vm)) {
       PromiseObject* p = s->module->evaluate(vm);
       if (p) {
@@ -402,18 +427,18 @@ void Scripts::execute(const ScriptPtr& s) {
     c_.reportException();
   }
   current_ = before;
+  c_.world().checkpointBetweenScripts();
   if (s->isExternal) c_.fire(e, "load");
+  c_.world().checkpointBetweenScripts();
   done();
 }
 
 // ---- Modules ----
 
-std::optional<std::string> Scripts::resolveModule(const std::string& base, const std::string& specifier) const {
-  if (const auto u = url::Url::parse(specifier)) return u->href();
-  if (!specifier.starts_with("/") && !specifier.starts_with("./") && !specifier.starts_with("../")) return std::nullopt;
-  const auto b = url::Url::parse(base);
-  const auto u = b ? url::Url::parse(specifier, &*b) : std::nullopt;
-  return u ? std::optional(u->href()) : std::nullopt;
+void Scripts::complain(Value error) {
+  const std::string text = toText(c_.vm(), error);
+  if (c_.vm().hasException()) return static_cast<void>(c_.vm().takeException());
+  c_.client().console("error", text);
 }
 
 Scripts::Entry& Scripts::entry(const std::string& url, const std::string& type, const Terms& terms) {
@@ -453,7 +478,7 @@ Scripts::Entry& Scripts::entry(const std::string& url, const std::string& type, 
       const std::span<const uint8_t> all(reinterpret_cast<const uint8_t*>(bytes->data()), bytes->size());
       parseModule(e, *name, type, html::decodeText(all, "UTF-8"));
     } else {
-      e.hasFailed = true;
+      e.hasFailed = e.isMissing = true;
       e.error = c_.vm().makeError(ErrorType::TypeError, "the module '" + url + "' could not be loaded: " + *problem);
     }
     for (const auto& then : std::exchange(e.waiting, {})) then();
@@ -485,10 +510,11 @@ struct Scripts::Graph {
   std::unordered_set<Module*> seen;
   size_t pending = 0;
   ValueList error;  // empty if nothing is wrong
-  std::function<void(bool, Value)> then;
+  bool isMissing = false;
+  std::function<void(bool, Value, bool)> then;
 };
 
-void Scripts::loadGraph(Module* m, std::function<void(bool ok, Value error)> then) {
+void Scripts::loadGraph(Module* m, std::function<void(bool ok, Value error, bool isMissing)> then) {
   const auto g = std::make_shared<Graph>(c_.vm());
   g->then = std::move(then);
   g->pending = 1;
@@ -498,7 +524,7 @@ void Scripts::loadGraph(Module* m, std::function<void(bool ok, Value error)> the
 
 void Scripts::finishOne(const std::shared_ptr<Graph>& g) {
   if (--g->pending > 0) return;
-  g->then(g->error.empty(), g->error.empty() ? Value() : g->error[0]);
+  g->then(g->error.empty(), g->error.empty() ? Value() : g->error[0], g->isMissing);
 }
 
 void Scripts::visitModule(const std::shared_ptr<Graph>& g, Module* start) {
@@ -514,15 +540,19 @@ void Scripts::visitModule(const std::shared_ptr<Graph>& g, Module* start) {
         continue;
       }
       const std::string specifier = m->requests[i].specifier->toUtf8();
-      const auto url = resolveModule(m->name, specifier);
+      std::string problem;
+      const auto url = resolveModule(m->name, specifier, problem);
       if (!url) {
-        g->error.push(c_.vm().makeError(ErrorType::TypeError, "'" + specifier + "' is no valid name of a module"));
+        g->error.push(c_.vm().makeError(ErrorType::TypeError, problem));
         continue;
       }
-      Entry* const e = &entry(*url, m->requests[i].type, termsOfModule(m));
+      Terms terms = termsOfModule(m);
+      terms.policy.integrity = importMap_.integrity(*url);
+      Entry* const e = &entry(*url, m->requests[i].type, terms);
       const auto take = [g, m, i, e] {
         if (e->hasFailed) {
           g->error.push(e->error);
+          g->isMissing |= e->isMissing;
           return false;
         }
         m->requested[i] = e->module;
@@ -541,21 +571,31 @@ void Scripts::visitModule(const std::shared_ptr<Graph>& g, Module* start) {
   }
 }
 
-void Scripts::importModule(Module* referrer, const std::string& specifier, const std::string& type, uint32_t token) {
+void Scripts::importModule(Module* referrer, const std::string& from, const std::string& specifier, const std::string& type, uint32_t token) {
   VM& vm = c_.vm();
-  const auto url = resolveModule(referrer ? referrer->name : c_.baseUrl().href(), specifier);
+  std::string problem;
+  const auto script = referrer ? scriptTerms_.end() : scriptTerms_.find(from);
+  const bool isKnown = script != scriptTerms_.end();
+  const auto url = resolveModule(referrer ? referrer->name : isKnown && from != c_.url().href() ? from : c_.baseUrl().href(), specifier, problem);
   const auto fail = [this, token](Value error) {
     c_.vm().throwValue(error);
     c_.vm().finishImport(token, nullptr);
   };
-  if (!url) return fail(vm.makeError(ErrorType::TypeError, "'" + specifier + "' is no valid name of a module"));
+  if (!url) return fail(vm.makeError(ErrorType::TypeError, problem));
   // Code that may run decides itself what else it needs.
   Terms terms = termsOfModule(referrer);
+  if (isKnown) {
+    // What such a script was loaded without can't be left out here.
+    if (script->second.mode == FetchRequest::Mode::Cors) terms.credentials = script->second.credentials;
+    terms.referrerPolicy = script->second.referrerPolicy;
+    terms.policy = script->second.policy;
+  }
   terms.policy.isParserInserted = false;
+  terms.policy.integrity = importMap_.integrity(*url);
   Entry* const e = &entry(*url, type, terms);
   const auto done = [this, e, token, fail] {
     if (e->hasFailed) return fail(e->error);
-    loadGraph(e->module, [this, e, token, fail](bool ok, Value error) {
+    loadGraph(e->module, [this, e, token, fail](bool ok, Value error, bool) {
       if (!ok) return fail(error);
       c_.vm().finishImport(token, e->module);
     });

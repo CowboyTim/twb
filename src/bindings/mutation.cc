@@ -43,6 +43,8 @@ void Observers::schedule(Context& c) {
     std::erase_if(self.registrations, [](const Registration& r) { return r.isTransient; });
     ValueList list(vm);
     for (MutationObserver* o : std::exchange(self.pending, {})) list.push(o);
+    ValueList shown(vm);
+    for (NodeWrapper* s : std::exchange(self.slots, {})) shown.push(s);
     for (const Value v : list) {
       auto* o = static_cast<MutationObserver*>(v.asObject());
       if (o->records.empty()) continue;
@@ -50,8 +52,18 @@ void Observers::schedule(Context& c) {
       for (MutationRecord* r : std::exchange(o->records, {})) records->push(r);
       context.callback(o->callback, o, {records, o});
     }
+    for (const Value v : shown) {
+      dom::Node& slot = *static_cast<NodeWrapper*>(v.asObject())->node;
+      Context::of(slot).fire(slot, "slotchange", true);
+    }
     return {};
   }});
+}
+
+void Observers::slotChanged(Context& c, dom::Element& slot) {
+  NodeWrapper* const w = c.wrap(slot);
+  if (std::find(slots.begin(), slots.end(), w) == slots.end()) slots.push_back(w);
+  schedule(c);
 }
 
 void Observers::childrenChanged(Context& c, const dom::Observer::Children& change) {

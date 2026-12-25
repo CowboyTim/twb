@@ -6,6 +6,7 @@
 
 #include "base/log.h"
 #include "base/strings.h"
+#include "bindings/custom_elements.h"
 #include "bindings/glue.h"
 #include "bindings/mutation.h"
 #include "bindings/objects.h"
@@ -78,13 +79,13 @@ class WindowProperties final : public Exotic {
   WindowProperties(Shape* shape, Id i, Context& c) : Exotic(shape, i), c_(c) {}
   bool areNamesEnumerable() const override { return false; }
   bool canHideNames() const override { return true; }
-  uint32_t size(Context&) override { return static_cast<uint32_t>(c_.frame().children().size()); }
-  Value at(Context&, uint32_t i) override { return c_.windowOf(*c_.frame().children()[i]); }
+  uint32_t size(Context&) override { return static_cast<uint32_t>(c_.frame().visibleChildren().size()); }
+  Value at(Context&, uint32_t i) override { return c_.windowOf(*c_.frame().visibleChildren()[i]); }
   Value named(Context&, String* name) override {
     Context& c = c_;
     if (name->empty()) return Value::empty();
     const std::string s = name->toUtf8();
-    if (Frame* f = c.frame().child(s)) return c.windowOf(*f);
+    if (Frame* f = c.frame().visibleChild(s)) return c.windowOf(*f);
     if (const dom::Element* e = c.document().elementById(s)) return toJs(c, e);
     if (names_ != c.document().version()) {
       names_ = c.document().version();
@@ -119,6 +120,9 @@ class NamedElements final : public Wrapper {
       if (key.isIndex()) return key.index() < controls->size(c) ? controls->at(c, key.index()) : Value();
       const Value v = controls->named(c, key.string());
       if (!v.isEmpty()) return v;
+    } else if (e && e->isHtml("select") && key.isIndex()) {
+      Collection* options = HTMLSelectElement_options(c, *e);
+      return key.index() < options->size(c) ? options->at(c, key.index()) : Value();
     } else if (self->type() == dom::NodeType::Document && key.isString()) {
       const std::string name = key.string()->toUtf8();
       for (dom::Node* n = self; n; n = n->next(self)) {
@@ -129,6 +133,16 @@ class NamedElements final : public Wrapper {
     return Object::get(vm, key, receiver);
   }
   using Object::get;
+  // The options of a <select> can be replaced this way too.
+  bool set(VM& vm, PropertyKey key, Value value, Value receiver) override {
+    Context& c = Context::of(vm);
+    dom::Element* e = key.isIndex() ? objectOf<dom::Element>(c, receiver, Id::HTMLSelectElement) : nullptr;
+    if (!e) return Object::set(vm, key, value, receiver);
+    HTMLSelectElement_options(c, *e)->setAt(c, key.index(), value);
+    c.world().afterOperation();
+    return !vm.hasException();
+  }
+  using Object::set;
 };
 
 }  // namespace
@@ -157,6 +171,7 @@ Context::Context(Client& client, dom::Document& document, const url::Url& url, S
       keptWorld_(settings.world ? std::move(settings.world) : std::make_shared<World>()), world_(*keptWorld_), vm_(world_.vm_) {
   timeOrigin = wallTime();
   watchers_ = std::make_unique<Watchers>();
+  customReactions_ = std::make_unique<CustomReactions>(*this);
   scripts_ = std::make_unique<Scripts>(*this);
   Realm* const before = vm_.realm();
   realm_ = vm_.createRealm();
@@ -178,6 +193,8 @@ Context::~Context() {
   alive_.reset();
   for (const auto& [id, f] : fetches_) client_->cancelFetch(f->id);
   if (!isRetired_) release();
+  forgetAll(document_);
+  for (const auto& d : documents_) forgetAll(*d);
   document_.observer = nullptr;
   for (const auto& d : documents_) d->observer = nullptr;
   if (frame_->knownContext() == this) frame_->setContext(nullptr);
@@ -240,7 +257,7 @@ void Context::install() {
       defineTag(vm_, names, "WindowProperties");
       parent = names;
     }
-    if (id == Id::Document || id == Id::HTMLFormElement) parent = vm_.heap().make<NamedElements>(vm_.rootShape(parent), Id::EventTarget);
+    if (id == Id::Document || id == Id::HTMLFormElement || id == Id::HTMLSelectElement) parent = vm_.heap().make<NamedElements>(vm_.rootShape(parent), Id::EventTarget);
     Object* const p = prototypes_[n] = vm_.objectWith(parent);
     NativeFunction* f = makeNative(vm_, i.construct ? i.construct : constructNothing, vm_.key(i.name), i.constructLength, true,
                                    i.parent ? constructors[i.parent] : nullptr);
@@ -406,6 +423,7 @@ void Context::trace(Tracer& t) {
   for (const auto& [url, v] : objectUrls) t.visit(v);
   t.visitAll(rejections_);
   watchers_->trace(t);
+  customReactions_->trace(t);
   t.visitAll(reported_);
   traceAnimations(t);
   world_.trace(t);
@@ -440,7 +458,7 @@ NodeWrapper* Context::wrap(dom::Node& node) {
   switch (node.type()) {
     case dom::NodeType::Document: id = static_cast<dom::Document&>(node).isHtml ? Id::HTMLDocument : static_cast<dom::Document&>(node).isXmlDocument ? Id::XMLDocument : Id::Document; break;
     case dom::NodeType::DocumentType: id = Id::DocumentType; break;
-    case dom::NodeType::DocumentFragment: id = Id::DocumentFragment; break;
+    case dom::NodeType::DocumentFragment: id = dom::asShadowRoot(&node) ? Id::ShadowRoot : Id::DocumentFragment; break;
     case dom::NodeType::Element: id = interfaceOf(static_cast<dom::Element&>(node)); break;
     case dom::NodeType::Text: id = static_cast<dom::Text&>(node).isCData ? Id::CDATASection : Id::Text; break;
     case dom::NodeType::Comment: id = Id::Comment; break;
@@ -479,13 +497,41 @@ dom::Document& Context::createDocument() {
 void Context::sweep(std::span<dom::Node* const> kept, const std::function<void(dom::Node&)>& onFree) {
   std::vector<dom::Node*> all(kept.begin(), kept.end());
   scripts_->keep(all);
-  document_.sweep(all, onFree);
+  document_.sweep(all, [&](dom::Node& n) {
+    forget(n);
+    onFree(n);
+  });
   // All wrappers of nodes keep that of their document.
   if (written_ && !written_->document->wrapper) written_.reset();
-  std::erase_if(documents_, [](const auto& d) { return !d->wrapper; });
+  std::erase_if(documents_, [this](const auto& d) {
+    if (!d->wrapper) forgetAll(*d);
+    return !d->wrapper;
+  });
   for (const auto& d : documents_) {
     const bool isOpen = written_ && written_->document == d.get();
-    d->sweep(isOpen ? written_->parser.nodes() : std::vector<dom::Node*>(), [](dom::Node&) {});
+    d->sweep(isOpen ? written_->parser.nodes() : std::vector<dom::Node*>(), [this](dom::Node& n) { forget(n); });
+  }
+}
+
+void Context::forget(dom::Node& n) {
+  if (n.type() != dom::NodeType::Element && !dom::asShadowRoot(&n)) return;
+  const auto from = [&](Context& c) {
+    c.customReactions_->forget(n);
+    if (auto* f = dom::asShadowRoot(&n)) c.adopting_.erase(f);
+  };
+  for (Context* c : world_.live_) from(*c);
+  for (const auto& c : world_.gone_) {
+    if (c) from(*c);
+  }
+}
+void Context::forgetAll(const dom::Document& d) {
+  const auto from = [&](Context& c) {
+    c.customReactions_->forgetAll(d);
+    std::erase_if(c.adopting_, [&](const dom::DocumentFragment* f) { return &f->document() == &d; });
+  };
+  for (Context* c : world_.live_) from(*c);
+  for (const auto& c : world_.gone_) {
+    if (c) from(*c);
   }
 }
 
@@ -659,6 +705,7 @@ void Context::reportRejections() {
 void Context::work() {
   needsWork_ = false;
   scripts_->runInserted();
+  customReactions_->run();
 }
 
 // ---- Timers ----
@@ -770,7 +817,7 @@ void Context::runUrl(const std::string& url, Frame& target) {
   }
   if (!client_->allowsInline(csp::Inline::Navigation, "javascript:" + source, {}, nullptr)) return;
   Context* const t = target.context();
-  if (!t || !isSameOrigin(*t) || !t->runsScripts_) return;
+  if (!t || !isSameOrigin(*t) || !t->runsScripts_ || t->isMakingElement_) return;
   Value result;
   {
     const Entry inner(*t);
@@ -788,11 +835,12 @@ void Context::runUrl(const std::string& url, Frame& target) {
 
 void Context::childrenChanged(const Children& change) {
   observers().childrenChanged(*this, change);
+  customReactions_->childrenChanged(change);
   if (&change.parent.document() != &document_) return;
   if (change.parent.isConnected()) {
     const bool hidesNonces = client_->hidesNonces();
     for (dom::Node* a : change.added) {
-      for (dom::Node* n = a; n; n = n->next(a)) {
+      for (dom::Node* n = a; n; n = n->nextWithShadows(a)) {
         dom::Element* e = dom::asElement(n);
         if (e && e->isScript() && !e->isParserInserted && !e->isAlreadyStarted) {
           scripts_->inserted(*e);
@@ -825,6 +873,7 @@ void Context::childrenChanged(const Children& change) {
 
 void Context::attributeChanged(dom::Element& element, const dom::Attribute& attribute, const std::string* oldValue) {
   observers().attributeChanged(*this, element, attribute, oldValue);
+  customReactions_->attributeChanged(element, attribute, oldValue);
   if (&element.document() != &document_) return;
   const std::string& name = attribute.name.str();
   if (name.starts_with("on")) {
@@ -856,6 +905,35 @@ void Context::attributeChanged(dom::Element& element, const dom::Attribute& attr
 void Context::characterDataChanged(dom::Node& node, const std::string& oldValue) {
   observers().characterDataChanged(*this, node, oldValue);
   if (&node.document() == &document_) client_->documentChanged();
+}
+
+void Context::slotChanged(dom::Element& slot) {
+  if (runsScripts_) observers().slotChanged(*this, slot);
+}
+void Context::adopted(dom::Element& e, dom::Document& from) { customReactions_->adopted(e, from); }
+
+dom::Element* Context::createCustomElement(const Atom& name) {
+  if (isRetired_ || isMakingElement_ || !customReactions_->definitionFor(name)) return nullptr;
+  isMakingElement_ = true;
+  // What earlier scripts have planned comes first, unless one is running.
+  world_.checkpointBetweenScripts();
+  dom::Element* const e = customReactions_->definitionFor(name) ? createElement(*this, document_, dom::kHtmlUri, Atom(), name, std::nullopt) : nullptr;
+  isMakingElement_ = false;
+  return e;
+}
+void Context::customElementInserted(dom::Element&) {
+  if (isRetired_ || isMakingElement_ || customReactions_->isEmpty()) return;
+  isMakingElement_ = true;
+  {
+    const Entry entry(*this);
+    work();
+  }
+  isMakingElement_ = false;
+}
+
+bool Context::mayHaveShadow(const dom::Element& e) {
+  const CustomDefinition* const d = definitionOf(e);
+  return !d || !d->disablesShadow;
 }
 
 // ---- News for the page ----

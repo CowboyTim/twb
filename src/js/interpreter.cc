@@ -1578,7 +1578,7 @@ Value Interpreter::run(VM& vm) {
         }
         NEXT(1);
       case Op::Import: {
-        const Value v = importModule(vm, frame->code->module, B, C);
+        const Value v = importModule(vm, frame->code->module, frame->code->source->name, B, C);
         CHECK();
         A = v;
         NEXT(3);

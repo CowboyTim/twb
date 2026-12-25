@@ -154,3 +154,76 @@ TEST(copies_compares_and_adopts) {
   EXPECT(&b.document() == &other && &b.firstChild()->document() == &other && !a.firstChild());
   EXPECT(copy.firstChild()->precedes(b) && !b.precedes(*copy.firstChild()) && copy.precedes(b));
 }
+
+TEST(slots_show_the_children_of_the_host) {
+  Document d;
+  Element &host = d.createElement("div"), &a = d.createElement("a"), &b = d.createElement("b");
+  d.append(host);
+  host.append(a);
+  host.append(b);
+  b.setAttribute(Atom("slot"), "s");
+  EXPECT(a.flatParent() == &host);
+  DocumentFragment& root = host.attachShadow({});
+  // Without a slot for it a child is not shown.
+  EXPECT(!a.flatParent() && !host.flatFirstChild());
+  Element &first = d.createElement("slot"), &named = d.createElement("slot"), &p = d.createElement("p");
+  root.append(p);
+  p.append(first);
+  root.append(named);
+  named.setAttribute(Atom("name"), "s");
+  named.append(d.createElement("i"));
+  EXPECT(a.flatParent() == &first && b.flatParent() == &named && first.flatParent() == &p && p.flatParent() == &host);
+  EXPECT(host.flatFirstChild() == &p && p.flatNextSibling() == &named && first.flatFirstChild() == &a && !a.flatNextSibling());
+  EXPECT(!named.firstChild()->flatParent());
+  // What the slot has itself is shown when nothing is assigned.
+  b.setAttribute(Atom("slot"), "t");
+  EXPECT(!b.flatParent() && named.flatFirstChild() == named.firstChild() && named.assignedNodes().empty());
+  b.removeAttribute("slot");
+  EXPECT_EQ(first.assignedNodes().size(), size_t{2});
+  EXPECT(a.flatNextSibling() == &b);
+  // The first of two slots with the same name counts.
+  Element& earlier = d.createElement("slot");
+  root.insertBefore(earlier, &p);
+  EXPECT(a.flatParent() == &earlier && first.assignedNodes().empty());
+  earlier.remove();
+  EXPECT(a.flatParent() == &first);
+}
+
+TEST(shadow_trees_are_trees_of_their_own) {
+  Document d;
+  Element &host = d.createElement("div"), &in = d.createElement("p"), &out = d.createElement("p");
+  d.append(host);
+  host.append(out);
+  DocumentFragment& root = host.attachShadow({.isManual = true});
+  Element& slot = d.createElement("slot");
+  root.append(in);
+  root.append(slot);
+  in.setAttribute(Atom("id"), "x");
+  EXPECT(!d.elementById("x") && elementInTree(in, "x") == &in && !elementInTree(host, "x"));
+  EXPECT(&in.root() == &root && &in.outerRoot() == &d && root.parentOrHost() == &host && !root.parent());
+  EXPECT(in.isConnected());
+  // Such slots are only filled by hand, and only with children of the host.
+  EXPECT(slot.assignedNodes().empty());
+  slot.assign({&out, &in});
+  EXPECT_EQ(slot.assignedNodes().size(), size_t{1});
+  EXPECT(out.flatParent() == &slot);
+  out.remove();
+  EXPECT(slot.assignedNodes().empty());
+  // One that can be reached keeps everything that belongs to it.
+  host.remove();
+  EXPECT(!in.isConnected());
+  int object = 0;
+  in.wrapper = &object;
+  int freed = 0;
+  std::vector<Node*> kept;
+  d.sweep(kept, [&](Node&) { ++freed; });
+  EXPECT_EQ(freed, 1);  // `out`
+  in.wrapper = nullptr;
+  d.sweep(kept, [&](Node&) { ++freed; });
+  EXPECT_EQ(d.nodeCount(), 0u);
+}
+
+TEST(names_of_custom_elements) {
+  for (const char* name : {"x-tabs", "a-", "x-\xc3\xa9", "x.y-z"}) EXPECT(isCustomName(name));
+  for (const char* name : {"x", "-x", "X-a", "x-A", "1-a", "font-face", "annotation-xml", ""}) EXPECT(!isCustomName(name));
+}

@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <functional>
+#include <span>
 
 #include "base/strings.h"
 #include "bindings/form_util.h"
@@ -20,8 +22,9 @@ using js::Value;
 
 constexpr float kLineStep = 40;
 
+// In the tree that is shown, as all that has to do with the pointer.
 bool isInside(const dom::Node& node, const dom::Node& ancestor) {
-  for (const dom::Node* n = &node; n; n = n->parent()) {
+  for (const dom::Node* n = &node; n; n = n->flatParent()) {
     if (n == &ancestor) return true;
   }
   return false;
@@ -29,7 +32,7 @@ bool isInside(const dom::Node& node, const dom::Node& ancestor) {
 
 template <typename Test>
 Element* closest(Element* e, Test test) {
-  while (e && !test(*e)) e = e->parentElement();
+  while (e && !test(*e)) e = e->flatParent();
   return e;
 }
 
@@ -194,7 +197,7 @@ void Page::sendFocus(const char* type, Element& target, bool bubbles, Element* r
 // ---- Pointer ----
 
 const Element* Page::linkAround(const dom::Node* node) {
-  for (; node; node = node->parent()) {
+  for (; node; node = node->flatParent()) {
     const Element* e = dom::asElement(node);
     if (e && isLink(*e)) return e;
   }
@@ -216,7 +219,7 @@ void Page::updateHover() {
     const float s = cssViewport().scale;
     const auto hit = layout_->nodeAt(pointer_->first / s + scrollX_, pointer_->second / s + scrollY_, scrollX_, scrollY_);
     const Element* e = dom::asElement(hit.node);
-    next.hover = e || !hit.node ? e : hit.node->parentElement();
+    next.hover = e || !hit.node ? e : hit.node->flatParent();
     switch (hit.cursor) {
       case css::Cursor::Auto:
         cursor = linkAround(hit.node)                                         ? ipc::Cursor::Pointer
@@ -246,13 +249,13 @@ void Page::movePointer(Element* to, const ipc::PointerEvent& m) {
   if (from && from->isConnected()) {
     sendMouse("pointerout", *from, m, true, to);
     sendMouse("mouseout", *from, m, true, to);
-    for (Element* e = from; e && !(to && isInside(*to, *e)); e = e->parentElement()) sendMouse("mouseleave", *e, m, false, to);
+    for (Element* e = from; e && !(to && isInside(*to, *e)); e = e->flatParent()) sendMouse("mouseleave", *e, m, false, to);
   }
   if (!to) return;
   sendMouse("pointerover", *to, m, true, from);
   sendMouse("mouseover", *to, m, true, from);
   std::vector<Element*> entered;
-  for (Element* e = to; e && !(from && isInside(*from, *e)); e = e->parentElement()) entered.push_back(e);
+  for (Element* e = to; e && !(from && isInside(*from, *e)); e = e->flatParent()) entered.push_back(e);
   for (size_t i = entered.size(); i-- > 0;) sendMouse("mouseenter", *entered[i], m, false, from);
 }
 
@@ -499,7 +502,7 @@ bool Page::onWheel(const ipc::WheelEvent& m) {
 // ---- Clicks ----
 
 void Page::click(Element& target, const ipc::PointerEvent& m, const char* type) {
-  for (const Element* e = &target; e; e = e->parentElement()) {
+  for (const Element* e = &target; e; e = e->flatParent()) {
     if (dom::isListed(*e) && !e->isHtml("fieldset") && dom::isDisabled(*e)) return;
   }
   opensTab_ = m.ctrl;
@@ -514,16 +517,15 @@ void Page::click(Element& target, const ipc::PointerEvent& m, const char* type) 
 
 Element* Page::beforeClick(dom::Node& target) {
   Element* e = dom::asElement(&target);
-  if (!e) e = target.parentElement();
-  for (; e; e = e->parentElement()) {
+  if (!e) e = target.flatParent();
+  // A click in a shadow tree that is no part of a page still does what it does.
+  for (; e; e = e->flatParent() ? e->flatParent() : e->parentElement()) {
     // A script can still tick a box that the user cannot.
     if (dom::isListed(*e) && !e->isHtml("fieldset") && dom::isDisabled(*e) && !dom::isCheckable(*e)) return nullptr;
     if (isLink(*e) || dom::isButton(*e) || dom::isCheckable(*e) || isActiveSummary(*e)) break;
     if (const Element* control = e->isHtml("label") ? dom::controlOfLabel(*e) : nullptr) {
       // A click on the control itself, such as the one that this leads to, is enough.
-      for (const dom::Node* n = &target; n; n = n->parent()) {
-        if (n == control) return nullptr;
-      }
+      if (control == &target || isInside(target, *control)) return nullptr;
       break;
     }
     if (dom::isTextControl(*e) || e->isHtml("select") || e->isHtml("input")) return nullptr;
@@ -763,12 +765,32 @@ bool Page::onSelectKey(Element& select, const ipc::KeyPressed& m) {
 
 // ---- Focus ----
 
+// The first element in the host's shadow tree that can have the focus instead of it.
+Element* Page::delegateOf(const Element& host) const {
+  const dom::DocumentFragment* const shadow = host.shadowRoot();
+  if (!shadow || !shadow->init().delegatesFocus) return nullptr;
+  Element* first = nullptr;
+  for (dom::Node* n = shadow->firstChild(); n; n = n->nextWithShadows(shadow)) {
+    Element* e = dom::asElement(n);
+    if (!e || (e->shadowRoot() && e->shadowRoot()->init().delegatesFocus) || !isFocusable(*e)) continue;
+    if (e->hasAttribute("autofocus")) return e;
+    if (!first) first = e;
+  }
+  return first;
+}
+
 bool Page::isFocusable(const Element& e) const {
   if (!e.isConnected() || dom::isDisabled(e)) return false;
   const bool isMeantTo = tabIndexOf(e) || isLink(e) || e.isHtml("button") || e.isHtml("select") || e.isHtml("textarea") ||
                          isActiveSummary(e) || childOf(&e) || (e.isHtml("input") && !dom::isInput(e, dom::InputType::Hidden));
+  if (e.shadowRoot() && e.shadowRoot()->init().delegatesFocus) return layout_ && e.isConnected() && delegateOf(e);
   if (!isMeantTo || !layout_) return false;
   if (layout_->find(e)) return true;
+  // One without any content has no box, but still is somewhere.
+  if (!e.flatFirstChild() && e.flatParent() && layout_->find(*e.flatParent())) {
+    const auto style = const_cast<Page*>(this)->style(e, std::nullopt);
+    if (style && style->display == css::Display::Inline) return true;
+  }
   // What is in a canvas is not seen, but stands for what is drawn on it.
   const Element* canvas = e.parentElement();
   while (canvas && !canvas->isHtml("canvas")) canvas = canvas->parentElement();
@@ -778,7 +800,11 @@ bool Page::isFocusable(const Element& e) const {
 void Page::focus(Element* e, bool byKeyboard, bool byScript) {
   if (e) {
     ensureLayout();
-    if (!isFocusable(*e)) return;
+    if (e->shadowRoot() && e->shadowRoot()->init().delegatesFocus) {
+      if (focused() && dom::containsWithShadows(*e->shadowRoot(), *focused())) return;
+      e = delegateOf(*e);
+    }
+    if (!e || !isFocusable(*e)) return;
   }
   Element* const before = focused();
   if (e == before) return;
@@ -836,25 +862,61 @@ bool Page::focusNext(bool isBackwards, bool isEntering) {
   ensureLayout();
   Element* const now = isEntering ? nullptr : focused();
   struct Stop {
-    int index;
     Element* element;
   };
   std::vector<Stop> stops;
-  for (dom::Node* n = document_.firstChild(); n; n = n->next(&document_)) {
-    Element* e = dom::asElement(n);
-    if (!e || !isFocusable(*e)) continue;
-    const int index = tabIndexOf(*e).value_or(0);
-    if (index < 0 && e != now) continue;
-    if (dom::isInput(*e, dom::InputType::Radio) && e != focused()) {
-      // A group counts as one: the button that is chosen, or else the first.
-      const auto group = dom::radioGroup(*e);
-      const auto chosen = std::find_if(group.begin(), group.end(), [](const Element* r) { return dom::isChecked(*r); });
-      if (chosen != group.end() ? *chosen != e : group.front() != e) continue;
-      if (focused() && std::find(group.begin(), group.end(), focused()) != group.end()) continue;
+  // What is in a shadow tree or a slot comes where the host or the slot is, in an
+  // order of its own.
+  const std::function<void(std::span<dom::Node* const>, int)> addScope = [&](std::span<dom::Node* const> tops, int depth) {
+    struct Item {
+      int index;
+      Element* element;
+      bool isStop;
+    };
+    std::vector<Item> items;
+    for (dom::Node* top : tops) {
+      for (dom::Node* n = top; n;) {
+        Element* const e = dom::asElement(n);
+        const bool isSlot = e && e->isHtml("slot") && e->shadowTree();
+        const bool isOwner = e && (e->shadowRoot() || isSlot);
+        dom::Node* const following = isOwner ? n->nextSkippingChildren(top) : n->next(top);
+        n = following;
+        if (!e) continue;
+        const int index = tabIndexOf(*e).value_or(0);
+        if (index < 0 && e != now) continue;
+        const bool isHost = e->shadowRoot() && e->shadowRoot()->init().delegatesFocus;
+        bool isStop = !isSlot && !isHost && isFocusable(*e);
+        if (isStop && dom::isInput(*e, dom::InputType::Radio) && e != now) {
+          // A group counts as one: the button that is chosen, or else the first.
+          const auto group = dom::radioGroup(*e);
+          const auto chosen = std::find_if(group.begin(), group.end(), [](const Element* r) { return dom::isChecked(*r); });
+          if (chosen != group.end() ? *chosen != e : group.front() != e) isStop = false;
+          if (now && std::find(group.begin(), group.end(), now) != group.end()) isStop = false;
+        }
+        if (isStop || isOwner) items.push_back({index > 0 ? index : INT32_MAX, e, isStop});
+      }
     }
-    stops.push_back({index > 0 ? index : INT32_MAX, e});
-  }
-  std::stable_sort(stops.begin(), stops.end(), [](const Stop& a, const Stop& b) { return a.index < b.index; });
+    std::stable_sort(items.begin(), items.end(), [](const Item& x, const Item& y) { return x.index < y.index; });
+    constexpr int kMaxDepth = 100;
+    for (const Item& item : items) {
+      if (item.isStop) stops.push_back({item.element});
+      if (depth >= kMaxDepth || (tabIndexOf(*item.element).value_or(0) < 0)) continue;
+      std::vector<dom::Node*> inner;
+      const auto addChildren = [&](const dom::Node& of) {
+        for (dom::Node* n = of.firstChild(); n; n = n->nextSibling()) inner.push_back(n);
+      };
+      if (const dom::DocumentFragment* shadow = item.element->shadowRoot()) {
+        addChildren(*shadow);
+      } else if (item.element->isHtml("slot") && item.element->shadowTree()) {
+        const auto assigned = item.element->assignedNodes();
+        inner.assign(assigned.begin(), assigned.end());
+        if (inner.empty()) addChildren(*item.element);
+      }
+      if (!inner.empty()) addScope(inner, depth + 1);
+    }
+  };
+  dom::Node* const whole[] = {&document_};
+  addScope(whole, 0);
   if (stops.empty()) return false;
   const auto at = std::find_if(stops.begin(), stops.end(), [&](const Stop& s) { return s.element == now; });
   if (!isOutermost() && at != stops.end() && at == (isBackwards ? stops.begin() : stops.end() - 1)) return false;

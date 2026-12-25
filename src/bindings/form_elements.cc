@@ -4,6 +4,7 @@
 
 #include "base/strings.h"
 #include "bindings/form_util.h"
+#include "bindings/custom_elements.h"
 #include "bindings/glue.h"
 #include "bindings/node_util.h"
 
@@ -127,7 +128,11 @@ void requestSubmit(Context& c, Element& form, Element* submitter) {
 }
 void HTMLFormElement_reset(Context& c, Element& self) {
   if (!c.fire(self, "reset", true, true)) return;
-  for (Element* e : dom::controlsOf(self)) dom::resetControl(*e);
+  for (Element* e : dom::controlsOf(self)) {
+    if (e->isHtml("output") && e->controlState() && e->controlState()->hasValue) Node_set_textContent(c, *e, e->control().value);
+    dom::resetControl(*e);
+    if (e->customControl()) c.customReactions().formReset(*e);
+  }
   c.client().documentChanged();
 }
 void resetForm(Context& c, Element& form) { HTMLFormElement_reset(c, form); }
@@ -246,7 +251,7 @@ void HTMLInputElement_set_indeterminate(Context& c, Element& self, bool value) {
 }
 Element* HTMLInputElement_list(Context&, Element& self) {
   const std::string* id = self.attribute("list");
-  Element* e = id ? self.document().elementById(*id) : nullptr;
+  Element* e = id ? dom::elementInTree(self, *id) : nullptr;
   return e && e->isHtml("datalist") ? e : nullptr;
 }
 std::string HTMLInputElement_type(Context&, Element& self) { return std::string(dom::nameOf(dom::inputType(self))); }

@@ -113,7 +113,7 @@ struct VM::PendingImport {
 };
 
 // Asks the host for it, and returns a promise for its namespace.
-Value importModule(VM& vm, Module* referrer, Value specifier, Value options);
+Value importModule(VM& vm, Module* referrer, const std::string& from, Value specifier, Value options);
 Object* importMeta(VM& vm, Module* m);
 
 }  // namespace twb::js

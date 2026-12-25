@@ -10,7 +10,21 @@ namespace twb::dom {
 // ---- Node ----
 
 Node::Node(Document& document, NodeType type) : document_(&document), type_(type) {}
-Node::~Node() = default;
+
+namespace {
+// The slot that a script has chosen for a node.
+std::unordered_map<const Node*, Element*>& manualSlots() {
+  static std::unordered_map<const Node*, Element*> slots;
+  return slots;
+}
+}  // namespace
+
+Node::~Node() {
+  if (!hasManualSlot_) return;
+  const auto it = manualSlots().find(this);
+  std::erase(it->second->rare_->manualNodes, this);
+  manualSlots().erase(it);
+}
 
 Element* Node::parentElement() const { return asElement(parent_); }
 
@@ -26,12 +40,39 @@ const Node& Node::root() const {
   while (n->parent_) n = n->parent_;
   return *n;
 }
+Node* Node::parentOrHost() const {
+  if (parent_) return parent_;
+  const DocumentFragment* const f = asShadowRoot(this);
+  return f ? f->host() : nullptr;
+}
+const Node& Node::outerRoot() const {
+  const Node* n = this;
+  while (const Node* p = n->parentOrHost()) n = p;
+  return *n;
+}
 bool Node::isInTemplate() const {
-  const Node& r = root();
+  const Node& r = outerRoot();
   return r.type() == NodeType::DocumentFragment && static_cast<const DocumentFragment&>(r).host();
 }
+bool Node::isConnected() const { return outerRoot().type_ == NodeType::Document; }
+DocumentFragment* Node::shadowTree() const {
+  return document_->hasShadows_ ? asShadowRoot(const_cast<Node*>(&root())) : nullptr;
+}
 
-bool Node::isConnected() const { return root().type_ == NodeType::Document; }
+bool containsWithShadows(const Node& outer, const Node& inner) {
+  for (const Node* n = &inner; n; n = n->parentOrHost()) {
+    if (n == &outer) return true;
+  }
+  return false;
+}
+Node* retarget(Node* node, const Node& seenFrom) {
+  while (node) {
+    const DocumentFragment* const f = node->shadowTree();
+    if (!f || containsWithShadows(*f, seenFrom)) break;
+    node = f->host();
+  }
+  return node;
+}
 
 void Node::link(Node& child, Node* before) {
   child.parent_ = this;
@@ -138,6 +179,21 @@ Node* Node::nextSkippingChildren(const Node* root) const {
   return nullptr;
 }
 
+Node* Node::nextWithShadows(const Node* root) const {
+  if (const Element* e = asElement(this); e && e->shadowRoot()) return e->shadowRoot();
+  if (firstChild_) return firstChild_;
+  for (const Node* n = this; n && n != root;) {
+    if (n->next_) return n->next_;
+    if (const DocumentFragment* f = asShadowRoot(n)) {
+      n = f->host();
+      if (n->firstChild_) return n->firstChild_;
+    } else {
+      n = n->parent_;
+    }
+  }
+  return nullptr;
+}
+
 Node* Node::previous(const Node* root) const {
   if (this == root) return nullptr;
   Node* n = previous_;
@@ -188,6 +244,7 @@ void copyState(const Element& from, Element& to) {
 }  // namespace
 
 Node& Node::clone(Document& into, bool deep) const {
+  std::vector<DocumentFragment*> shadows;
   // Not by recursion, as trees may be deep.
   const auto copyOne = [&into](const Node& n) -> Node& {
     switch (n.type_) {
@@ -199,6 +256,10 @@ Node& Node::clone(Document& into, bool deep) const {
         e.attributes_ = from.attributes_;
         e.id_ = from.id_;
         e.classes_ = from.classes_;
+        if (!from.isValue().empty()) {
+          e.setIsValue(from.isValue());
+          e.customState = CustomState::Undefined;
+        }
         copyState(from, e);
         return e;
       }
@@ -222,9 +283,19 @@ Node& Node::clone(Document& into, bool deep) const {
     return into;
   };
   Node& out = type_ == NodeType::Document ? static_cast<Node&>(into) : copyOne(*this);
-  if (!deep) return out;
   // Pairs of a node and the copy of it, whose children are still to be copied.
-  std::vector<std::pair<const Node*, Node*>> pending{{this, &out}};
+  std::vector<std::pair<const Node*, Node*>> pending;
+  const auto addShadow = [&](const Node& n, Node& to) {
+    const Element* const e = asElement(&n);
+    const DocumentFragment* const shadow = e ? e->shadowRoot() : nullptr;
+    if (!shadow || !shadow->init().isClonable) return;
+    DocumentFragment& copy = static_cast<Element&>(to).attachShadow(shadow->init());
+    copy.isDeclarative = shadow->isDeclarative;
+    shadows.push_back(&copy);
+    pending.emplace_back(shadow, &copy);
+  };
+  if (deep) pending.emplace_back(this, &out);
+  addShadow(*this, out);
   while (!pending.empty()) {
     const auto [from, to] = pending.back();
     pending.pop_back();
@@ -235,8 +306,10 @@ Node& Node::clone(Document& into, bool deep) const {
       Node& copy = copyOne(*n);
       to->link(copy, nullptr);
       pending.emplace_back(n, &copy);
+      addShadow(*n, copy);
     }
   }
+  for (DocumentFragment* f : shadows) f->findSlots();
   into.touch();
   into.hasIds_ = false;
   return out;
@@ -352,6 +425,7 @@ void Element::setAttribute(Attribute attribute) {
     return a.name == attribute.name && (attribute.nsUri.empty() || a.nsUri == attribute.nsUri);
   });
   const bool isNew = it == attributes_.end();
+  beforeAttribute(attribute.name);
   const Atom name = attribute.name;
   std::string old;
   if (isNew) {
@@ -360,16 +434,19 @@ void Element::setAttribute(Attribute attribute) {
     old = std::exchange(it->value, std::move(attribute.value));
   }
   attributeChanged(name);
+  if (document().hasShadows_) slotAttributeChanged(name.str(), isNew ? nullptr : &old);
   if (Observer* o = document().observer) o->attributeChanged(*this, isNew ? attributes_.back() : *it, isNew ? nullptr : &old);
 }
 
 void Element::removeAttribute(std::string_view name) {
   const auto it = std::find_if(attributes_.begin(), attributes_.end(), [&](const Attribute& a) { return a.name == name; });
   if (it == attributes_.end()) return;
+  beforeAttribute(it->name);
   Attribute old = std::move(*it);
   attributes_.erase(it);
   attributeChanged(old.name);
   const std::string value = std::move(old.value);
+  if (document().hasShadows_) slotAttributeChanged(old.name.str(), &value);
   if (Observer* o = document().observer) o->attributeChanged(*this, old, &value);
 }
 
@@ -427,6 +504,274 @@ Element* Element::firstElementChild() const {
   return asElement(n);
 }
 
+// ---- Shadow trees ----
+
+bool isCustomName(std::string_view s) {
+  if (s.empty() || s[0] < 'a' || s[0] > 'z' || s.find('-') == std::string_view::npos) return false;
+  if (std::any_of(s.begin(), s.end(), [](char c) { return isHtmlSpace(c) || c == '\0' || c == '/' || c == '>' || (c >= 'A' && c <= 'Z'); })) {
+    return false;
+  }
+  constexpr std::string_view kReserved[] = {"annotation-xml", "color-profile", "font-face", "font-face-src",
+                                            "font-face-uri", "font-face-format", "font-face-name", "missing-glyph"};
+  return std::find(std::begin(kReserved), std::end(kReserved), s) == std::end(kReserved);
+}
+
+bool canHaveShadow(const Element& e) {
+  if (e.ns() != Namespace::Html) return false;
+  constexpr std::string_view kNames[] = {"article", "aside", "blockquote", "body", "div", "footer", "h1", "h2", "h3",
+                                         "h4", "h5", "h6", "header", "main", "nav", "p", "section", "span"};
+  const std::string& name = e.name().str();
+  return std::find(std::begin(kNames), std::end(kNames), name) != std::end(kNames) || isCustomName(name);
+}
+
+Element::~Element() {
+  if (!rare_) return;
+  for (Node* n : rare_->manualNodes) {
+    n->hasManualSlot_ = false;
+    manualSlots().erase(n);
+  }
+}
+
+const Atom& Element::isValue() const {
+  static const Atom none;
+  return rare_ ? rare_->is : none;
+}
+
+void Element::setStates(std::vector<Atom> states) {
+  rare().states = std::move(states);
+  document().touch();
+}
+
+DocumentFragment& Element::attachShadow(const ShadowInit& init) {
+  TWB_CHECK(!shadowRoot());
+  DocumentFragment& f = document().createFragment();
+  f.host_ = this;
+  f.shadow_ = std::make_unique<DocumentFragment::Shadow>();
+  f.shadow_->init = init;
+  rare().shadow = &f;
+  document().hasShadows_ = true;
+  document().touch();
+  return f;
+}
+
+namespace {
+bool isSlottable(const Node& n) { return n.type() == NodeType::Element || n.type() == NodeType::Text; }
+const std::string& slotName(const Node& n) {
+  static const std::string none;
+  const Element* const e = asElement(&n);
+  return e ? e->attributeOrEmpty("slot") : none;
+}
+bool hasSlot(const Node* top) {
+  for (const Node* n = top; n; n = n->next(top)) {
+    if (const Element* e = asElement(n); e && e->isHtml("slot")) return true;
+  }
+  return false;
+}
+}  // namespace
+
+Element* DocumentFragment::slotFor(const Node& child) const {
+  if (!isSlottable(child)) return nullptr;
+  if (shadow_->init.isManual) {
+    if (!child.hasManualSlot_) return nullptr;
+    Element* const slot = manualSlots().find(&child)->second;
+    return &slot->root() == this ? slot : nullptr;
+  }
+  const std::string& name = slotName(child);
+  for (Element* slot : shadow_->slots) {
+    if (slot->attributeOrEmpty("name") == name) return slot;
+  }
+  return nullptr;
+}
+
+DocumentFragment::Lists DocumentFragment::fill() const {
+  Lists lists;
+  if (shadow_->slots.empty()) return lists;
+  if (shadow_->init.isManual) {
+    for (const Element* slot : shadow_->slots) {
+      if (!slot->rare_) continue;
+      for (Node* n : slot->rare_->manualNodes) {
+        if (n->parent() == host_) lists[slot].push_back(n);
+      }
+    }
+    return lists;
+  }
+  std::unordered_map<std::string_view, const Element*> byName;
+  for (const Element* slot : shadow_->slots) byName.try_emplace(slot->attributeOrEmpty("name"), slot);
+  for (Node* n = host_->firstChild(); n; n = n->nextSibling()) {
+    if (!isSlottable(*n)) continue;
+    if (const auto it = byName.find(slotName(*n)); it != byName.end()) lists[it->second].push_back(n);
+  }
+  return lists;
+}
+
+void DocumentFragment::ensureFilled() const {
+  Shadow& s = *shadow_;
+  if (s.isFilled) return;
+  s.isFilled = true;
+  s.lists = fill();
+  s.assigned.clear();
+  for (Element* slot : s.slots) {
+    const auto it = s.lists.find(slot);
+    if (it == s.lists.end()) continue;
+    for (size_t i = 0; i < it->second.size(); ++i) s.assigned[it->second[i]] = {slot, i};
+  }
+}
+
+void DocumentFragment::findSlots() {
+  shadow_->slots.clear();
+  shadow_->isFilled = false;
+  for (Node* n = firstChild(); n; n = n->next(this)) {
+    if (Element* e = asElement(n); e && e->isHtml("slot")) shadow_->slots.push_back(e);
+  }
+}
+
+void DocumentFragment::slotsChanged() {
+  ensureFilled();
+  const std::vector<Element*> old = shadow_->slots;
+  const Lists before = std::move(shadow_->lists);
+  findSlots();
+  ensureFilled();
+  const Lists& now = shadow_->lists;
+  const auto differs = [&](const Element* slot) {
+    const auto a = before.find(slot), b = now.find(slot);
+    const bool hadAny = a != before.end(), hasAny = b != now.end();
+    return hadAny != hasAny || (hadAny && a->second != b->second);
+  };
+  std::vector<Element*> changed;
+  for (Element* slot : shadow_->slots) {
+    if (differs(slot)) changed.push_back(slot);
+  }
+  for (Element* slot : old) {
+    if (before.contains(slot) && std::find(shadow_->slots.begin(), shadow_->slots.end(), slot) == shadow_->slots.end()) changed.push_back(slot);
+  }
+  for (Element* slot : changed) document().slotChanged(*slot);
+}
+
+void Document::shadowsChanged(const Node& around, std::span<Node* const> added, std::span<Node* const> removed) {
+  const Element* const e = asElement(&around);
+  if (DocumentFragment* const f = e ? e->shadowRoot() : nullptr) {
+    f->shadow_->isFilled = false;
+    std::vector<Element*> changed;
+    for (const std::span<Node* const> nodes : {added, removed}) {
+      for (const Node* n : nodes) {
+        Element* const slot = f->slotFor(*n);
+        if (slot && std::find(changed.begin(), changed.end(), slot) == changed.end()) changed.push_back(slot);
+      }
+    }
+    for (Element* slot : changed) slotChanged(*slot);
+  }
+  DocumentFragment* const f = around.shadowTree();
+  if (!f) return;
+  if (e && e->isHtml("slot") && e->assignedNodes().empty()) slotChanged(const_cast<Element&>(*e));
+  if (std::any_of(added.begin(), added.end(), hasSlot) || std::any_of(removed.begin(), removed.end(), hasSlot)) f->slotsChanged();
+}
+
+// To know what the slots showed while this one had its old name.
+void Element::beforeAttribute(const Atom& name) {
+  if (!document().hasShadows_ || !isHtml("slot") || name != "name") return;
+  if (const DocumentFragment* f = shadowTree()) f->ensureFilled();
+}
+
+void Element::slotAttributeChanged(std::string_view name, const std::string* old) {
+  if (name == "slot") {
+    const Element* const host = parentElement();
+    DocumentFragment* const f = host ? host->shadowRoot() : nullptr;
+    if (!f || f->init().isManual) return;
+    const std::string& now = attributeOrEmpty("slot");
+    const std::string before = old ? *old : std::string();
+    if (before == now) return;
+    f->shadow_->isFilled = false;
+    Element *from = nullptr, *to = nullptr;
+    for (Element* slot : f->slots()) {
+      const std::string& own = slot->attributeOrEmpty("name");
+      if (!from && own == before) from = slot;
+      if (!to && own == now) to = slot;
+    }
+    if (from) document().slotChanged(*from);
+    if (to) document().slotChanged(*to);
+  } else if (name == "name" && isHtml("slot")) {
+    DocumentFragment* const f = shadowTree();
+    if (!f || f->init().isManual) return;
+    f->slotsChanged();
+  }
+}
+
+void Element::assign(std::vector<Node*> nodes) {
+  std::vector<DocumentFragment*> touched;
+  const auto touch = [&](const Element& slot) {
+    if (DocumentFragment* f = slot.shadowTree(); f && f->init().isManual && std::find(touched.begin(), touched.end(), f) == touched.end()) {
+      f->ensureFilled();
+      touched.push_back(f);
+    }
+  };
+  touch(*this);
+  for (const Node* n : nodes) {
+    if (n->hasManualSlot_) touch(*manualSlots().find(n)->second);
+  }
+  auto& own = rare().manualNodes;
+  for (Node* n : own) {
+    n->hasManualSlot_ = false;
+    manualSlots().erase(n);
+  }
+  own.clear();
+  for (Node* n : nodes) {
+    if (n->hasManualSlot_) {
+      Element*& slot = manualSlots().find(n)->second;
+      if (slot == this) continue;  // named twice
+      std::erase(slot->rare_->manualNodes, n);
+      slot = this;
+    } else {
+      manualSlots()[n] = this;
+      n->hasManualSlot_ = true;
+    }
+    own.push_back(n);
+  }
+  document().touch();
+  for (DocumentFragment* f : touched) f->slotsChanged();
+}
+
+std::span<Node* const> Element::assignedNodes() const {
+  const DocumentFragment* const f = isHtml("slot") ? shadowTree() : nullptr;
+  if (!f) return {};
+  f->ensureFilled();
+  const auto it = f->shadow_->lists.find(this);
+  return it == f->shadow_->lists.end() ? std::span<Node* const>() : it->second;
+}
+
+Element* Node::assignedSlot() const {
+  if (!document_->hasShadows_) return nullptr;
+  const Element* const host = parentElement();
+  const DocumentFragment* const f = host ? host->shadowRoot() : nullptr;
+  if (!f) return nullptr;
+  f->ensureFilled();
+  const auto it = f->shadow_->assigned.find(this);
+  return it == f->shadow_->assigned.end() ? nullptr : it->second.slot;
+}
+
+Element* Node::flatParent() const {
+  if (!document_->hasShadows_) return parentElement();
+  if (const DocumentFragment* f = asShadowRoot(parent_)) return f->host();
+  Element* const e = parentElement();
+  if (!e) return nullptr;
+  if (e->shadowRoot()) return assignedSlot();
+  return e->isHtml("slot") && !e->assignedNodes().empty() ? nullptr : e;
+}
+Node* Node::flatFirstChild() const {
+  const Element* const e = document_->hasShadows_ ? asElement(this) : nullptr;
+  if (!e) return firstChild_;
+  if (e->shadowRoot()) return e->shadowRoot()->firstChild();
+  const auto nodes = e->assignedNodes();
+  return nodes.empty() ? firstChild_ : nodes.front();
+}
+Node* Node::flatNextSibling() const {
+  const Element* const slot = assignedSlot();
+  if (!slot) return next_;
+  const auto& s = *parentElement()->shadowRoot()->shadow_;
+  const auto& list = s.lists.at(slot);
+  const size_t next = s.assigned.at(this).index + 1;
+  return next < list.size() ? list[next] : nullptr;
+}
+
 // ---- Document ----
 
 Document::~Document() {
@@ -462,24 +807,35 @@ void Document::adopt(Node& node) {
   node.remove();
   if (node.document_ == this) return;
   std::vector<Node*> pending{&node};
+  std::vector<Element*> custom;
+  Document& from = *node.document_;
   while (!pending.empty()) {
     Node* const top = pending.back();
     pending.pop_back();
     for (Node* n = top; n; n = n->next(top)) {
+      if (Element* e = asElement(n); e && e->customState == CustomState::Custom) custom.push_back(e);
       n->document_->removeOwned(*n);
       n->document_->hasIds_ = false;
       addOwned(*n);
       if (Element* e = asElement(n)) {
         if (e->templateContents_) pending.push_back(e->templateContents_);
+        if (e->shadowRoot()) {
+          pending.push_back(e->shadowRoot());
+          hasShadows_ = true;
+        }
         if (e->control_) e->control_->parserForm = nullptr;
       }
     }
+  }
+  for (Element* e : custom) {
+    if (observer) observer->adopted(*e, from);
   }
 }
 
 // Keeps `byId_` right without looking at every node after each change.
 void Document::treeChanged(const Node& around, std::span<Node* const> added, std::span<Node* const> removed) {
   touch();
+  if (hasShadows_) shadowsChanged(around, added, removed);
   if (!hasIds_) return;
   const auto hasId = [](Node* const top) {
     for (const Node* n = top; n; n = n->next(top)) {
@@ -488,7 +844,7 @@ void Document::treeChanged(const Node& around, std::span<Node* const> added, std
     return false;
   };
   if (std::any_of(added.begin(), added.end(), hasId) || std::any_of(removed.begin(), removed.end(), hasId)) {
-    if (around.isConnected()) hasIds_ = false;
+    if (around.root().type() == NodeType::Document) hasIds_ = false;
   }
 }
 
@@ -515,7 +871,9 @@ void Document::sweep(std::span<Node* const> kept, const std::function<void(Node&
     }
     for (Node* n = top; n; n = n->next(top)) {
       n->isMarked_ = true;
-      if (Element* e = asElement(n); e && e->templateContents_) keep(*e->templateContents_);
+      const Element* const e = asElement(n);
+      if (e && e->templateContents_) keep(*e->templateContents_);
+      if (e && e->shadowRoot()) keep(*e->shadowRoot());
     }
   }
   std::vector<Node*> dead;
@@ -544,6 +902,8 @@ Element& Document::createElement(Namespace ns, const Atom& name) {
   if (e.isHtml("template")) {
     e.templateContents_ = &createFragment();
     e.templateContents_->host_ = &e;
+  } else if (ns == Namespace::Html && isCustomName(name.str())) {
+    e.customState = CustomState::Undefined;
   }
   return e;
 }
@@ -640,6 +1000,15 @@ Element* Document::elementById(std::string_view id) const {
   }
   const auto it = byId_.find(id);
   return it == byId_.end() ? nullptr : it->second;
+}
+
+Element* elementInTree(const Node& at, std::string_view id) {
+  const DocumentFragment* const shadow = at.document().hasShadows() ? at.shadowTree() : nullptr;
+  if (!shadow) return at.document().elementById(id);
+  for (Node* n = shadow->firstChild(); n && !id.empty(); n = n->next(shadow)) {
+    if (Element* e = asElement(n); e && e->id() == id) return e;
+  }
+  return nullptr;
 }
 
 }  // namespace twb::dom

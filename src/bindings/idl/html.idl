@@ -18,6 +18,7 @@ interface HTMLElement : Element {
   [Reflect] attribute boolean hidden;
   [Reflect] attribute boolean inert;
   undefined click();
+  ElementInternals attachInternals();
   [Reflect] attribute DOMString accessKey;
   attribute boolean draggable;
   attribute boolean spellcheck;
@@ -171,7 +172,10 @@ interface HTMLAreaElement : HTMLElement {
   [Reflect] attribute DOMString coords;
   [Reflect] attribute DOMString shape;
   [Reflect] attribute DOMString target;
+  [Reflect] attribute DOMString download;
+  [Reflect] attribute USVString ping;
   [Reflect] attribute DOMString rel;
+  [Reflect] attribute DOMString referrerPolicy;
 };
 HTMLAreaElement includes HTMLHyperlinkElementUtils;
 HTMLAreaElement includes LinkParts;
@@ -188,7 +192,25 @@ interface HTMLIFrameElement : HTMLElement {
   readonly attribute any contentDocument;
   readonly attribute any contentWindow;
 };
-interface HTMLEmbedElement : HTMLElement { [ReflectUrl] attribute USVString src; };
+interface HTMLEmbedElement : HTMLElement {
+  [ReflectUrl] attribute USVString src;
+  [Reflect] attribute DOMString type;
+  [Reflect] attribute DOMString width;
+  [Reflect] attribute DOMString height;
+};
+interface HTMLParamElement : HTMLElement {
+  [Reflect] attribute DOMString name;
+  [Reflect] attribute DOMString value;
+  [Reflect] attribute DOMString type;
+  [Reflect] attribute DOMString valueType;
+};
+interface HTMLTrackElement : HTMLElement {
+  [Reflect, Values="subtitles|captions|descriptions|chapters|metadata", Missing="subtitles", Invalid="metadata"] attribute DOMString kind;
+  [ReflectUrl] attribute USVString src;
+  [Reflect] attribute DOMString srclang;
+  [Reflect] attribute DOMString label;
+  [Reflect] attribute boolean default;
+};
 interface HTMLObjectElement : HTMLElement {
   [ReflectUrl] attribute USVString data;
   [Reflect] attribute DOMString type;
@@ -200,6 +222,9 @@ interface HTMLMediaElement : HTMLElement {
   [Reflect] attribute boolean autoplay;
   [Reflect] attribute boolean loop;
   [Reflect] attribute boolean controls;
+  [Reflect, Values="anonymous|use-credentials", Invalid="anonymous"] attribute DOMString? crossOrigin;
+  [Reflect, Values="none|metadata|auto", Missing="metadata"] attribute DOMString preload;
+  [Reflect=muted] attribute boolean defaultMuted;
 };
 interface HTMLVideoElement : HTMLMediaElement {
   [Reflect] attribute unsigned long width;
@@ -216,12 +241,17 @@ interface HTMLCanvasElement : HTMLElement {
   OffscreenCanvas transferControlToOffscreen();
 };
 interface HTMLTableElement : HTMLElement {
-  readonly attribute HTMLElement? caption;
-  readonly attribute HTMLElement? tHead;
-  readonly attribute HTMLElement? tFoot;
+  attribute HTMLTableCaptionElement? caption;
+  attribute HTMLTableSectionElement? tHead;
+  attribute HTMLTableSectionElement? tFoot;
   readonly attribute HTMLCollection tBodies;
   readonly attribute HTMLCollection rows;
+  HTMLElement createCaption();
+  undefined deleteCaption();
   HTMLElement createTHead();
+  undefined deleteTHead();
+  HTMLElement createTFoot();
+  undefined deleteTFoot();
   HTMLElement createTBody();
   HTMLElement insertRow(optional long index = -1);
   undefined deleteRow(long index);
@@ -247,10 +277,23 @@ interface HTMLTableCellElement : HTMLElement {
   [Reflect, Default=1] attribute unsigned long rowSpan;
   [Reflect] attribute DOMString headers;
   [Reflect] attribute DOMString scope;
+  [Reflect] attribute DOMString abbr;
   readonly attribute long cellIndex;
 };
-interface HTMLTemplateElement : HTMLElement { readonly attribute DocumentFragment content; };
-interface HTMLSlotElement : HTMLElement { [Reflect] attribute DOMString name; };
+interface HTMLTemplateElement : HTMLElement {
+  readonly attribute DocumentFragment content;
+  [Reflect, Values="open|closed"] attribute DOMString shadowRootMode;
+  [Reflect, Values="named|manual", Missing="named", Invalid="named"] attribute DOMString shadowRootSlotAssignment;
+  [Reflect] attribute boolean shadowRootDelegatesFocus;
+  [Reflect] attribute boolean shadowRootClonable;
+  [Reflect] attribute boolean shadowRootSerializable;
+};
+interface HTMLSlotElement : HTMLElement {
+  [Reflect] attribute DOMString name;
+  any assignedNodes(optional any options);
+  any assignedElements(optional any options);
+  undefined assign(any... nodes);
+};
 interface HTMLDetailsElement : HTMLElement {
   [Reflect] attribute boolean open;
   [Reflect] attribute DOMString name;
@@ -451,6 +494,9 @@ interface HTMLMeterElement : HTMLElement {
   attribute double value;
   attribute double min;
   attribute double max;
+  attribute double low;
+  attribute double high;
+  attribute double optimum;
 };
 
 interface ValidityState {

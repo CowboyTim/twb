@@ -25,7 +25,14 @@ class Event final : public Wrapper {
   EventTarget *target = nullptr, *currentTarget = nullptr;
   dom::Node* targetNode = nullptr;  // `target` is its wrapper then
   // From the target outwards, while it is being sent.
-  std::vector<dom::Node*> path;
+  struct Step {
+    dom::Node* node;
+    dom::Node* target;   // as seen from here, if this is where that is; else null
+    EventTarget* related;  // likewise, or null
+    bool isClosedRoot;   // a shadow root that hides what is in it
+    bool isInClosedSlot;
+  };
+  std::vector<Step> path;
   bool endsAtWindow = false;
   uint8_t phase = 0;
   bool bubbles = false, cancelable = false, composed = false, isTrusted = false;
@@ -34,6 +41,7 @@ class Event final : public Wrapper {
   double timeStamp;
   // What the interfaces derived from Event have, by name.
   std::vector<std::pair<std::string, js::Value>> fields;
+  void setField(const char* name, js::Value v);
 };
 Event* Event_make(Context& c, Id id, const std::string& type, js::Value init);
 js::Value field(Context& c, Event& e, std::string_view name);
@@ -360,10 +368,16 @@ class MediaListObject final : public Exotic {
 };
 class SheetList final : public Exotic {
  public:
-  SheetList(js::Shape* shape, Id i, bool e) : Exotic(shape, i), isEmpty(e) {}
+  SheetList(js::Shape* shape, Id i, bool e, NodeWrapper* s = nullptr) : Exotic(shape, i), isEmpty(e), shadow(s) {}
+  void trace(js::Tracer& t) override {
+    Exotic::trace(t);
+    t.visit(shadow);
+  }
+  std::vector<dom::Element*> owners(Context& c) const;
   uint32_t size(Context& c) override;
   js::Value at(Context& c, uint32_t i) override;
   const bool isEmpty;
+  NodeWrapper* const shadow;  // the root whose tree they are in; null: the document
 };
 class MediaQueryList final : public EventTarget {
  public:
@@ -632,6 +646,7 @@ js::ArrayBuffer* bufferFrom(Context& c, std::string_view bytes);
 
 // Lets the element handle attributes such as onclick, which it has already.
 Id interfaceOf(const dom::Element& e);
+Id interfaceOfHtml(const std::string& name);
 // Whether a handler with this name on <body> is one of the window.
 bool isForwardedToWindow(std::string_view type);
 

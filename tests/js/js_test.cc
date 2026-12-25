@@ -32,7 +32,7 @@ class TestHost final : public Host {
     }
     return m;
   }
-  void loadModule(VM&, Module* referrer, String* specifier, const std::string& type, uint32_t token) override {
+  void loadModule(VM&, Module* referrer, const std::string&, String* specifier, const std::string& type, uint32_t token) override {
     asked.push_back({referrer ? referrer->name : "", specifier->toUtf8(), type, token});
   }
   void answer(VM& vm) {

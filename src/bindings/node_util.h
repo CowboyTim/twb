@@ -23,6 +23,14 @@ dom::Node* insert(Context& c, dom::Node& parent, dom::Node& node, dom::Node* bef
 Collection* byTagName(Context& c, dom::Node& root, const std::string& name);
 Collection* byTagNameNs(Context& c, dom::Node& root, const std::optional<std::string>& uri, const std::string& name);
 Collection* byClassName(Context& c, dom::Node& root, const std::string& names);
+// The nodes that this HTML (or XML, in such documents) stands for within that element.
+// Null after an exception.
+dom::DocumentFragment* parsedIn(Context& c, dom::Element& around, const std::string& text);
+std::string textOf(const dom::Node& n, bool includesSelf);
+// As code in the tree of `root` may see them.
+dom::Element* elementFromPoint(Context& c, dom::Node& root, double x, double y);
+js::Value elementsFromPoint(Context& c, dom::Node& root, double x, double y);
+
 std::vector<std::string> splitSpaces(std::string_view s);
 
 }  // namespace twb::bindings

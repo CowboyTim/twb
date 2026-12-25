@@ -48,6 +48,9 @@ class Frame : public std::enable_shared_from_this<Frame> {
   Frame& top();
   const std::vector<Frame*>& children() const { return children_; }
   Frame* child(std::string_view name) const;
+  // Those that scripts can count: not the ones in shadow trees.
+  std::vector<Frame*> visibleChildren() const;
+  Frame* visibleChild(std::string_view name) const;
   bool isWithin(const Frame& ancestor) const;  // or the same
   dom::Element* element() const { return element_; }
 
@@ -74,6 +77,11 @@ class World final : public std::enable_shared_from_this<World>, private js::Host
   ~World() override;
 
   js::VM& vm() { return vm_; }
+  // Between two scripts of a page that is being loaded, what the first has left to do runs.
+  void checkpointBetweenScripts();
+  // What a change that no generated function has made leads to.
+  void afterOperation();
+  bool hasCustomElements = false;  // any, by now
   // The window of a frame, as scripts here see it.
   WindowProxy* proxy(Frame& frame);
 
@@ -83,7 +91,7 @@ class World final : public std::enable_shared_from_this<World>, private js::Host
 
   // js::Host
   void onRejection(js::PromiseObject* p, bool isHandled) override;
-  void loadModule(js::VM& vm, js::Module* referrer, js::String* specifier, const std::string& type, uint32_t token) override;
+  void loadModule(js::VM& vm, js::Module* referrer, const std::string& from, js::String* specifier, const std::string& type, uint32_t token) override;
   js::String* codeOf(js::VM& vm, js::Value v) override;
   bool allowsCode(js::VM& vm, const TextCode& code) override;
   void fillImportMeta(js::VM& vm, js::Module* m, js::Object* meta) override;
@@ -95,12 +103,19 @@ class World final : public std::enable_shared_from_this<World>, private js::Host
 
   // Those whose documents are not shown any more, but that scripts may still
   // hold. They come before the engine, whose wrappers point to their nodes.
-  std::vector<std::unique_ptr<Context>> gone_;
+  class Gone : public std::vector<std::unique_ptr<Context>> {
+   public:
+    // One at a time, and off the list before: each looks at all that are on it while it goes.
+    ~Gone();
+    void free(size_t i);
+  };
+  Gone gone_;
   js::VM vm_;
   std::vector<Context*> live_;
   std::unordered_map<Frame*, WindowProxy*> proxies_;
   std::unique_ptr<Observers> observers_;
   int depth_ = 0;
+  bool isInCheckpoint_ = false;
   // The trees whose wrappers the current collection has seen already.
   std::unordered_set<const dom::Node*> tracedRoots_;
   size_t tracedBy_ = SIZE_MAX;

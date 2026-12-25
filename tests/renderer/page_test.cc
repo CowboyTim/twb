@@ -1768,3 +1768,24 @@ TEST(images_that_move) {
   EXPECT_EQ(h.uploads.size(), size_t{4});
   EXPECT_EQ(h.closed.size(), size_t{1});
 }
+
+TEST(shadow_trees_are_shown) {
+  ScriptHost h;
+  const auto wait = [&] {
+    std::this_thread::sleep_for(std::chrono::milliseconds(60));
+    h.settle();
+  };
+  h.load("<style>p { height: 90px } b { display: block; height: 7px }</style><body style='margin: 0'><div id=h><template shadowrootmode=open><style>p { height: 20px; margin: 0 }"
+         ":host { display: block; width: 50px } ::slotted(b) { height: 30px !important }</style><p id=p></p><slot></slot></template><b id=b></b></div>"
+         "<script>const r = h.shadowRoot; console.log(h.offsetHeight, h.offsetWidth, r.getElementById('p').offsetHeight, b.offsetTop, getComputedStyle(b).height)</script>");
+  wait();
+  EXPECT_EQ(h.said(), "50 50 20 20 30px");
+}
+
+TEST(styles_of_a_frame_are_its_own) {
+  ScriptHost h;
+  h.load("<iframe id=f srcdoc='<style>p{width:7px}</style><p>'></iframe><script>onload = () => { const p = f.contentDocument.querySelector('p'); console.log(getComputedStyle(p).width) }</script>");
+  std::this_thread::sleep_for(std::chrono::milliseconds(60));
+  h.settle();
+  EXPECT_EQ(h.said(), "7px");
+}

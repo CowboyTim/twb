@@ -29,6 +29,10 @@ enum class SimpleKind : uint8_t {
   Link, Hover, Active, Focus, FocusVisible, FocusWithin, Checked, Disabled, Enabled, Required, Optional,
   PlaceholderShown, ReadOnly, ReadWrite, Indeterminate, Default, Open, Lang, DirLtr, DirRtl,
   Is, Not, Has,
+  Any,  // stands for a pseudo-element, which is known from elsewhere
+  Host, HostContext,  // the host of the shadow tree that the rule is in
+  Part,               // `value` has the names, with spaces around each
+  Defined, State, HasSlotted,
 };
 
 enum class AttributeMatch : uint8_t { Exists, Equals, Includes, Dash, Prefix, Suffix, Substring };
@@ -46,7 +50,9 @@ struct SimpleSelector {
   std::shared_ptr<const SelectorList> list;
 };
 
-enum class Combinator : uint8_t { None, Descendant, Child, NextSibling, SubsequentSibling };
+// Slotted: the compound to the left is for the slot that shows the element. Part:
+// it is for the host that has the element as a part.
+enum class Combinator : uint8_t { None, Descendant, Child, NextSibling, SubsequentSibling, Slotted, Part };
 
 struct Compound {
   std::vector<SimpleSelector> simples;
@@ -57,12 +63,16 @@ struct Compound {
 // Unknown: a pseudo-element that is valid but not generated.
 enum class PseudoTarget : uint8_t { None, Before, After, Unknown };
 
+// Which elements a selector in a shadow tree, or one that looks into it, is for.
+enum class SubjectKind : uint8_t { Normal, Host, Slotted, Part };
+
 struct Selector {
   std::vector<Compound> compounds;  // from right to left
   uint32_t specificity = 0;         // 10 bits each for ids, classes and types
   uint32_t complexity = 0;          // simple selectors, including nested ones
   PseudoTarget pseudo = PseudoTarget::None;
   bool usesHover = false;
+  SubjectKind subject = SubjectKind::Normal;
 };
 
 // `parent` is the selector list of the enclosing style rule, if any. Returns
@@ -79,6 +89,11 @@ struct MatchContext {
   Interaction interaction;
   const dom::Element* anchor = nullptr;
   const dom::Element* scope = nullptr;  // null: the root
+  // The shadow tree that the selector belongs to, or null.
+  const dom::DocumentFragment* shadow = nullptr;
+  const dom::Element* slot = nullptr;  // for Combinator::Slotted
+  const dom::Element* partHost = nullptr;               // for Combinator::Part
+  const std::vector<std::string>* partNames = nullptr;  // that the element has there
 };
 
 // Ignores the pseudo-element.

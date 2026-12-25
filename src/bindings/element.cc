@@ -2,6 +2,7 @@
 #include <cmath>
 
 #include "base/strings.h"
+#include "bindings/custom_elements.h"
 #include "bindings/glue.h"
 #include "bindings/node_util.h"
 #include "html/parser.h"
@@ -51,6 +52,7 @@ css::MatchContext matchContext(Context& c, const Node& scope) {
   m.interaction.focus = &d == &c.document() ? c.client().focused() : nullptr;
   m.interaction.showsFocus = m.interaction.focus && c.client().showsFocus();
   m.scope = dom::asElement(&scope);
+  m.shadow = scope.shadowTree();
   return m;
 }
 
@@ -521,8 +523,14 @@ bool placeFor(Context& c, Element& e, const std::string& where, Place& out) {
 }
 
 // Null after an exception.
+}  // namespace
+
 dom::DocumentFragment* parsedIn(Context& c, Element& around, const std::string& text) {
-  if (around.document().isHtml) return &html::parseFragment(around, text, {.scripting = true});
+  if (around.document().isHtml) {
+    dom::DocumentFragment& f = html::parseFragment(around, text, {.scripting = true});
+    if (!around.templateContents() && !around.isInTemplate()) c.customReactions().upgradeWithin(f);
+    return &f;
+  }
   dom::DocumentFragment& f = around.document().createFragment();
   html::XmlParser parser(around, f);
   parser.write(text);
@@ -533,6 +541,7 @@ std::string textOf(const Node& n, bool includesSelf) {
   return n.document().isHtml ? html::serialize(n, includesSelf) : html::serializeXml(n, includesSelf);
 }
 
+namespace {
 Node& contentsOf(Element& e) { return e.templateContents() ? static_cast<Node&>(*e.templateContents()) : e; }
 
 }  // namespace

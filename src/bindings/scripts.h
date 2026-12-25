@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "bindings/context.h"
+#include "bindings/import_map.h"
 #include "js/module.h"
 
 namespace twb::bindings {
@@ -42,7 +43,12 @@ class Scripts {
   bool isContentLoaded() const { return isContentLoaded_; }
   void restart();  // for document.open()
 
-  void importModule(js::Module* referrer, const std::string& specifier, const std::string& type, uint32_t token);
+  // `from` is what the code was loaded from. Only modules have a `referrer`.
+  void importModule(js::Module* referrer, const std::string& from, const std::string& specifier, const std::string& type, uint32_t token);
+  // The URL that a name stands for in the module at `base`, or else what is wrong.
+  std::optional<std::string> resolveModule(const std::string& base, const std::string& name, std::string& problem) {
+    return importMap_.resolve(base, name, problem);
+  }
   std::string urlOf(const js::Module* m) const { return m->name; }
   // Elements that must not be freed.
   void keep(std::vector<dom::Node*>& out) const;
@@ -64,6 +70,7 @@ class Scripts {
     uint32_t fetch = 0;
     Terms terms;
     js::Module* module = nullptr;
+    js::Value error;  // for a module that can't run, although all of it was found
     enum class When : uint8_t { Now, Blocking, Deferred, Async, InOrder } when = When::Now;
   };
   using ScriptPtr = std::shared_ptr<Script>;
@@ -72,6 +79,7 @@ class Scripts {
   struct Entry {
     js::Module* module = nullptr;
     bool isLoading = true, hasFailed = false;
+    bool isMissing = false;  // rather than wrong
     js::Value error;
     Terms terms;
     std::vector<std::function<void()>> waiting;
@@ -92,13 +100,16 @@ class Scripts {
   Terms termsOfModule(const js::Module* m) const;
   void parseModule(Entry& e, const std::string& url, const std::string& type, const std::string& source);
   // Loads all that the module needs, and calls back after that.
-  void loadGraph(js::Module* m, std::function<void(bool ok, js::Value error)> then);
+  void loadGraph(js::Module* m, std::function<void(bool ok, js::Value error, bool isMissing)> then);
   struct Graph;
   void visitModule(const std::shared_ptr<Graph>& g, js::Module* start);
   void finishOne(const std::shared_ptr<Graph>& g);
-  std::optional<std::string> resolveModule(const std::string& base, const std::string& specifier) const;
+
+  // An error that is only of interest to those who made the page.
+  void complain(js::Value error);
 
   Context& c_;
+  ImportMap importMap_;
   std::vector<dom::Element*> inserted_;
   ScriptPtr parserBlocking_;
   std::deque<ScriptPtr> deferred_, inOrder_;
@@ -109,6 +120,8 @@ class Scripts {
   dom::Element* current_ = nullptr;
   std::unordered_map<std::string, std::unique_ptr<Entry>> modules_;
   std::unordered_map<const js::Module*, Terms> terms_;
+  // Those of other scripts that have run, by their URL.
+  std::unordered_map<std::string, Terms> scriptTerms_;
 };
 
 // Whether the `type` attribute stands for JavaScript.

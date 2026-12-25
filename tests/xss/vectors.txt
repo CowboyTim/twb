@@ -88,7 +88,7 @@
 - <table background="javascript:HIT"></table>
 - <isindex action="javascript:HIT" type=image>
 - <math href="javascript:HIT">x</math>
-- <template shadowrootmode=open><img src=x onerror="HIT"></template>
++ <template shadowrootmode=open><img src=x onerror="HIT"></template>
 - <template><script>HIT</script></template>
 - <template><img src=x onerror="HIT"></template>
 - <noembed><img src=x onerror="HIT"></noembed>

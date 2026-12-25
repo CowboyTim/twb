@@ -79,6 +79,9 @@ class StyleEngine {
   void setInteraction(const Interaction& interaction);
   // In the order of the cascade. Replaces the previous list.
   void setAuthorSheets(std::vector<AuthorSheet> sheets);
+  // The same for the shadow trees; those that are not named have none.
+  using ShadowSheets = std::vector<std::pair<const dom::DocumentFragment*, std::vector<AuthorSheet>>>;
+  void setShadowSheets(ShadowSheets sheets);
 
   // Asked before a style attribute counts.
   void setStyleFilter(std::function<bool(const dom::Element&)> mayUse);
@@ -86,7 +89,7 @@ class StyleEngine {
   // Asked about the style of every element. May be null.
   void setAnimator(Animator* animator);
 
-  // `parent` is the parent element's style, or null for the root element.
+  // `parent` is the style of the parent in the flat tree, or null for the root element.
   // Reads the document as it is now, and keeps no per-element state itself.
   ComputedStyle styleFor(const dom::Element& element, const ComputedStyle* parent) const;
   // `style` is that of the element itself. Returns nullopt unless the pseudo

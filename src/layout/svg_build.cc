@@ -388,7 +388,8 @@ class Builder final : public TextTree {
     // Some write the whole address of the page.
     const std::string_view page = std::string_view(from_.document->url);
     if (hash > 0 && url.substr(0, hash) != page.substr(0, page.find('#'))) return nullptr;
-    return from_.document->elementById(url.substr(hash + 1));
+    const std::string_view id = url.substr(hash + 1);
+    return from_.document == &outer_.document() ? dom::elementInTree(outer_, id) : from_.document->elementById(id);
   }
 
   // While this is there, following the reference again leads nowhere.

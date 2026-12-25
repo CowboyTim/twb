@@ -1246,3 +1246,27 @@ TEST(svg_properties) {
   EXPECT_EQ(value("", Prop::Fill), "rgb(0, 0, 0)");
   EXPECT_EQ(value("stroke-width:3", Prop::StrokeWidth), "3px");
 }
+
+TEST(shadow_trees_have_their_own_rules) {
+  Page p("<div id='h' class='c'><b id='s' class='in'></b><u id='u'></u></div><p id='o' class='in'></p>",
+         ".in { color: red } #h { width: 1px } ::part(k) { color: blue }");
+  dom::DocumentFragment& root = p["h"].attachShadow({});
+  dom::Element &inner = p.document.createElement("i"), &slot = p.document.createElement("slot"), &style = p.document.createElement("style");
+  inner.setAttribute(Atom("class"), "in");
+  root.append(style);
+  root.append(inner);
+  root.append(slot);
+  // The parents are those of the tree that is shown.
+  const auto styleOf = [&](const dom::Element& e) {
+    std::vector<const dom::Element*> path;
+    for (const dom::Element* at = &e; at; at = at->flatParent()) path.push_back(at);
+    ComputedStyle s = p.engine.styleFor(*path.back(), nullptr);
+    for (size_t i = path.size() - 1; i-- > 0;) s = p.engine.styleFor(*path[i], &s);
+    return s;
+  };
+  EXPECT_EQ(hex(styleOf(inner).color), kBlack);
+  inner.setAttribute(Atom("part"), "j k");
+  EXPECT_EQ(hex(styleOf(inner).color), kBlue);
+  EXPECT_EQ(hex(styleOf(p["o"]).color), kRed);
+  EXPECT_EQ(styleOf(p["h"]).width.px, 1.0f);
+}

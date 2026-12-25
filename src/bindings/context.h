@@ -33,6 +33,8 @@
 namespace twb::bindings {
 
 class AnimationObject;
+class CustomReactions;
+class CustomRegistry;
 class Scripts;
 struct Watchers;
 
@@ -86,6 +88,7 @@ struct Metrics {
   // from its top left.
   gfx::Rect inset;
   std::shared_ptr<const css::GridContainer> grid;  // with the tracks as they are
+  bool holdsFixed = false;                         // what is in it and has a fixed position
 };
 // On the four sides, as in CSS.
 using Margins = std::array<css::Length, 4>;
@@ -206,7 +209,7 @@ class Client {
   // another object after the contents of the element have changed.
   virtual std::shared_ptr<css::SheetModel> sheetOf(const dom::Element& /*e*/) { return nullptr; }
   // The elements that have one, in order.
-  virtual std::vector<dom::Element*> sheetOwners() { return {}; }
+  virtual std::vector<dom::Element*> sheetOwners(const dom::DocumentFragment* /*shadow*/) { return {}; }  // null: in the document
   // What the sheet has imported from there.
   virtual std::shared_ptr<css::SheetModel> importedSheet(css::SheetModel& /*from*/, const std::string& /*url*/) { return nullptr; }
   // A script has changed one of them.
@@ -278,6 +281,8 @@ Client& nullClient();
 
 // Whole milliseconds since 1970.
 double wallTime();
+
+using Adopted = std::vector<std::pair<const dom::DocumentFragment*, std::vector<std::shared_ptr<css::SheetModel>>>>;
 
 // The scripts of one page and the objects they see.
 class Context final : private dom::Observer {
@@ -479,8 +484,19 @@ class Context final : private dom::Observer {
 
   Observers& observers() { return *world_.observers_; }
   void domChanged() { client_->documentChanged(); }
-  // Those that document.adoptedStyleSheets has at the moment.
-  std::vector<std::shared_ptr<css::SheetModel>> adoptedSheets();
+  // Those that scripts have given to the document (null) and to shadow roots.
+  Adopted adoptedSheets();
+  void setAdopted(dom::Node& root, js::Value sheets);
+  void watchAdopted(dom::DocumentFragment& shadow) { adopting_.insert(&shadow); }
+  CustomReactions& customReactions() { return *customReactions_; }
+  CustomRegistry* customElements() const;  // null if no script has asked for it
+  void wantWork() { needsWork_ = true; }
+  // What the parser has led to, if no function of a script has.
+  void settle() {
+    if (needsWork_ && !isRunning()) const Entry entry(*this);
+  }
+  // While the parser waits for the script of a custom element, nothing can be written.
+  bool isMakingElement() const { return isMakingElement_; }
   struct Mark {
     std::string name;
     double start = 0, duration = 0;
@@ -530,6 +546,14 @@ class Context final : private dom::Observer {
   void canvasResized(dom::Element& canvas);
   void attributeChanged(dom::Element& element, const dom::Attribute& attribute, const std::string* oldValue) override;
   void characterDataChanged(dom::Node& node, const std::string& oldValue) override;
+  void slotChanged(dom::Element& slot) override;
+  void adopted(dom::Element& e, dom::Document& from) override;
+  dom::Element* createCustomElement(const Atom& name) override;
+  void customElementInserted(dom::Element& e) override;
+  bool mayHaveShadow(const dom::Element& e) override;
+  // They are freed. Any context may know them.
+  void forget(dom::Node& n);
+  void forgetAll(const dom::Document& d);
 
   void install();
   void reportRejections();
@@ -569,7 +593,10 @@ class Context final : private dom::Observer {
   std::unordered_set<std::string> handlerNames_;  // such as "onclick"
   bool isCompilingHandler_ = false;
   bool needsWork_ = false;
+  std::unique_ptr<CustomReactions> customReactions_;
+  bool isMakingElement_ = false;
   std::unique_ptr<Watchers> watchers_;
+  std::unordered_set<dom::DocumentFragment*> adopting_;  // shadow roots with sheets of their own
   std::vector<js::PromiseObject*> rejections_;   // that nobody has handled yet
   std::vector<js::PromiseObject*> reported_;
   bool isReportingScheduled_ = false;

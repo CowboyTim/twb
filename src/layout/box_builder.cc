@@ -341,7 +341,7 @@ class Builder {
 
   void addChildren(Box& box, const dom::Node& node, const Style& style, int depth) {
     if (depth >= kMaxDepth) return;
-    for (const dom::Node* n = node.firstChild(); n; n = n->nextSibling()) {
+    for (const dom::Node* n = node.flatFirstChild(); n; n = n->flatNextSibling()) {
       if (const dom::Text* t = dom::asText(n)) {
         addText(box, *t, t->data, style);
       } else if (const dom::Element* e = dom::asElement(n)) {

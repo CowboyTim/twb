@@ -50,7 +50,7 @@ bool Realm::arePrototypesPlain(const Array* a) const {
   return a->prototype() == p && p->hasNoElements() && p->prototype() == o && o->hasNoElements() && !o->prototype();
 }
 
-void Host::loadModule(VM& vm, Module*, String* specifier, const std::string&, uint32_t token) {
+void Host::loadModule(VM& vm, Module*, const std::string&, String* specifier, const std::string&, uint32_t token) {
   vm.throwTypeError("cannot load the module '" + specifier->toUtf8() + "'");
   vm.finishImport(token, nullptr);
 }

@@ -318,7 +318,7 @@ TEST(scripts) {
             "2\n3");
   EXPECT_EQ(Fake("<script src=no.js onerror='console.log(\"failed\")'></script><script>console.log('on')</script>").out, "failed\non");
   EXPECT_EQ(Fake("<script type=module>import './no.js'</script><script type=text/template>nothing</script>").out,
-            "error: Uncaught TypeError: the module 'https://example.com/dir/no.js' could not be loaded: 'text/plain' is not the type of a module");
+            "error: TypeError: the module 'https://example.com/dir/no.js' could not be loaded: 'text/plain' is not the type of a module");
 }
 
 TEST(forms) {
@@ -683,4 +683,89 @@ TEST(svg_links_and_paths) {
   EXPECT_EQ(p.eval("d.getPathData().map((s) => s.type + s.values).join(' ')"), "M1,2 h3 v4 Z");
   EXPECT_EQ(p.eval("d.getPathData({normalize: true}).map((s) => s.type + s.values).join(' ')"), "M1,2 L4,2 L4,6 Z");
   EXPECT_EQ(p.eval("d.setPathData([{type: 'M', values: [0, 1]}, {type: 'L', values: [2, 3]}]); d.getAttribute('d')"), "M 0 1 L 2 3");
+}
+
+TEST(custom_elements) {
+  Fake p("<x-a id=a k=1></x-a><p is=x-p id=p></p>");
+  p.eval("const said = []; const tell = (...a) => said.push(a.join(' ')); const told = () => said.splice(0).join('|');"
+         "class A extends HTMLElement {"
+         "  static observedAttributes = ['k'];"
+         "  constructor() { super(); tell('new', this.id) }"
+         "  connectedCallback() { tell('in') } disconnectedCallback() { tell('out') }"
+         "  attributeChangedCallback(...a) { tell(a.slice(0, 3)) } }");
+  EXPECT_EQ(p.eval("a.constructor.name + a.matches(':defined')"), "HTMLElementfalse");
+  EXPECT_EQ(p.eval("customElements.whenDefined('x-a').then((f) => tell(f === A)); customElements.define('x-a', A); told()"), "new a|k,,1|in");
+  EXPECT_EQ(p.eval("told() + (a instanceof A) + a.matches(':defined') + customElements.getName(A)"), "truetruetruex-a");
+  // They are told before the function that did it returns.
+  EXPECT_EQ(p.eval("a.setAttribute('k', 2); tell('after'); a.remove(); tell('gone'); told()"), "k,1,2|after|out|gone");
+  EXPECT_EQ(p.eval("const n = new A; n.localName + told() + document.createElement('x-a').isConnected + told()"), "x-anew falsenew ");
+  EXPECT_EQ(p.eval("document.body.innerHTML = '<x-a k=3></x-a>'; told()"), "new |k,,3|in");
+  for (const char* wrong : {"customElements.define('x', class extends HTMLElement {})", "customElements.define('x-a', class extends HTMLElement {})", "customElements.define('x-b', A)"}) {
+    EXPECT(p.eval(std::string("try { ") + wrong + " } catch (e) { e.name }").ends_with("Error"));
+  }
+  EXPECT_EQ(p.eval("try { new HTMLElement } catch (e) { e.name }"), "TypeError");
+  // One that extends another.
+  EXPECT_EQ(p.eval("class P extends HTMLParagraphElement {} customElements.define('x-p', P, {extends: 'p'}); const q = document.createElement('p', {is: 'x-p'}); q.className = 'c'; (q instanceof P) + q.outerHTML"),
+            "true<p is=\"x-p\" class=\"c\"></p>");
+  // What goes wrong in a constructor makes an unknown element.
+  EXPECT_EQ(p.eval("customElements.define('x-e', class extends HTMLElement { constructor() { super(); throw 1 } }); document.createElement('x-e').constructor.name").substr(0, 5), "error");
+  p.context->vm().heap().collect();
+  EXPECT_EQ(p.eval("document.body.firstChild.setAttribute('k', 4); told()"), "k,3,4");
+}
+
+TEST(custom_elements_in_parsed_text) {
+  const char* const kDefine = "<script>customElements.define('x-a', class extends HTMLElement { constructor() { super(); console.log('new', this.attributes.length) } connectedCallback() { console.log('in', this.id, this.childNodes.length) } })</script>";
+  EXPECT_EQ(Fake(std::string(kDefine) + "<x-a id=b>text</x-a>").out, "new 0\nin b 0");
+  EXPECT_EQ(Fake("<x-a id=b>text</x-a>" + std::string(kDefine)).out, "new 1\nin b 1");
+}
+
+TEST(controls_of_the_page_itself) {
+  Fake p("<form id=f><x-c name=n id=x></x-c><fieldset id=s><x-c id=y></x-c></fieldset></form>");
+  p.eval("const said = [];"
+         "customElements.define('x-c', class extends HTMLElement { static formAssociated = true; constructor() { super(); this.i = this.attachInternals() }"
+         "  formAssociatedCallback(f) { said.push(f?.id) } formDisabledCallback(d) { said.push(d) } formResetCallback() { said.push('reset') } })");
+  EXPECT_EQ(p.eval("x.i.setFormValue('v'); said.splice(0).join() + [...new FormData(f)].join('|') + (x.i.form === f) + f.elements.length"), "f,fn,vtrue3");
+  EXPECT_EQ(p.eval("s.disabled = true; f.reset(); said.splice(0).join()"), "true,reset,reset");
+  EXPECT_EQ(p.eval("x.i.setValidity({customError: true}, 'no'); f.checkValidity() + x.i.validationMessage + x.i.validity.customError"), "falsenotrue");
+  EXPECT_EQ(p.eval("x.i.states.add('on'); x.matches(':state(on)') + '' + y.matches(':state(on)')"), "truefalse");
+  EXPECT_EQ(p.eval("try { x.attachInternals() } catch (e) { e.name }"), "NotSupportedError");
+}
+
+TEST(shadow_roots) {
+  Fake p("<div id=h><b id=b>1</b><i id=i slot=s>2</i></div>");
+  p.eval("const r = h.attachShadow({mode: 'open'}); r.innerHTML = '<p id=p><slot id=one></slot></p><slot id=two name=s>3</slot>'; const $ = (id) => r.getElementById(id)");
+  EXPECT_EQ(p.eval("(h.shadowRoot === r) + r.mode + (r.host === h) + h.childNodes.length + (document.getElementById('p') === null) + (b.assignedSlot === $('one'))"), "trueopentrue2truetrue");
+  EXPECT_EQ(p.eval("$('two').assignedNodes()[0].id + $('one').assignedElements().length + ($('p').getRootNode() === r) + ($('p').getRootNode({composed: true}) === document)"), "i1truetrue");
+  EXPECT_EQ(p.eval("i.slot = ''; $('two').assignedNodes().length + $('two').assignedNodes({flatten: true})[0].data"), "03");
+  EXPECT_EQ(p.eval("try { h.attachShadow({mode: 'open'}) } catch (e) { e.name }"), "NotSupportedError");
+  EXPECT_EQ(p.eval("const c = document.createElement('div'); c.attachShadow({mode: 'closed'}); c.shadowRoot"), "null");
+  EXPECT_EQ(p.eval("let n = 0; $('one').addEventListener('slotchange', () => ++n); b.remove(); i.remove(); Promise.resolve().then(() => console.log(n)); undefined"), "1");
+  EXPECT_EQ(p.eval("h.getHTML({shadowRoots: [r]}).startsWith('<template shadowrootmode=\"open\">')"), "true");
+}
+
+TEST(events_leave_shadow_trees) {
+  Fake p("<div id=h></div>");
+  p.eval("const r = h.attachShadow({mode: 'closed'}); r.innerHTML = '<p><b></b></p>'; const b = r.querySelector('b'); const said = [];"
+         "for (const [n, t] of [['b', b], ['r', r], ['h', h], ['d', document]]) t.addEventListener('x', (e) => said.push(n + (e.target.id || e.target.localName) + e.composedPath().length + e.eventPhase))");
+  // b, p, r, h, body, html, document and the window. From outside a closed one can't be looked into.
+  EXPECT_EQ(p.eval("b.dispatchEvent(new Event('x', {bubbles: true, composed: true})); said.splice(0).join()"), "bb82,rb83,hh52,dh53");
+  EXPECT_EQ(p.eval("b.dispatchEvent(new Event('x', {bubbles: true})); said.splice(0).join()"), "bb32,rb33");
+}
+
+TEST(options_of_a_select) {
+  EXPECT_EQ(result("const o = new Option('c'); s[1] = o; s[3] = new Option('d'); s[0].text + s[1].text + s.length + s[3].text + s[4]", "<select id=s><option>a<option>b</select>"), "ac4dundefined");
+}
+
+TEST(import_maps) {
+  const std::map<std::string, Fake::Answer> files = {{"https://example.com/m/a.js", {"import 'c'; export default 'a'"}},
+                                                     {"https://example.com/m/b.js", {"export default 'b'"}}};
+  EXPECT_EQ(Fake("<script type=importmap>{\"imports\": {\"a\": \"/m/a.js\", \"c\": \"/no.js\", \"d/\": \"/m/\", \"n\": null}, \"scopes\": {\"/m/\": {\"c\": \"/m/b.js\"}}}</script>"
+                 "<script type=module>import x from 'a'; import y from 'd/b.js'; console.log(x, y, import.meta.resolve('d/q'));"
+                 "for (const n of ['n', 'other', 'd/../x']) try { import.meta.resolve(n) } catch (e) { console.log(e.message) }</script>", files).out,
+            "warn: In an import map, 'n' does not stand for a text.\na b https://example.com/m/q\nthe import map does not allow 'n'\n'other' is no valid name of a module\n'd/../x' leads out of what the import map has for 'd/'");
+  // A second one adds to the first.
+  EXPECT_EQ(Fake("<script type=importmap>{\"imports\": {\"a\": \"/1\"}}</script><script type=importmap>{\"imports\": {\"a\": \"/2\", \"b\": \"/3\"}}</script>"
+                 "<script type=module>console.log(import.meta.resolve('a'), import.meta.resolve('b'))</script>").out,
+            "https://example.com/1 https://example.com/3");
+  EXPECT(Fake("<script type=importmap>{\"imports\": []}</script>").out.starts_with("error: "));
 }

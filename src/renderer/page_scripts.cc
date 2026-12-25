@@ -153,7 +153,7 @@ void Page::openDocument() {
   parser_ = nullptr;
   document_.replaceChildren(nullptr);
   document_.quirksMode = dom::QuirksMode::None;
-  parser_ = std::make_unique<html::Parser>(document_, html::ParserOptions{.scripting = context_->runsScripts()});
+  parser_ = std::make_unique<html::Parser>(document_, html::ParserOptions{.scripting = context_->runsScripts(), .hasShadows = true});
   context_->scripts().restart();
   // Those of the old document would hear of the new one.
   context_->window().removeAllListeners();
@@ -175,6 +175,7 @@ bool Page::hasPendingSheets() {
 
 void Page::afterTask() {
   if (context_) {
+    context_->settle();
     for (const auto& wrapper : std::exchange(changedImages_, {})) {
       dom::Element& img = *dom::asElement(wrapper->get()->node);
       if (!img.isInTemplate()) watchImage(img);
@@ -398,6 +399,7 @@ bindings::Metrics Page::metrics(const dom::Element& e) {
   m.area = f->isFixed ? f->area : f->area.translated(-scrollX_, -scrollY_);
   const layout::Box& b = *f->box;
   m.grid = b.usedGrid;
+  m.holdsFixed = b.holdsFixed;
   m.margin = b.margin;
   m.padding = b.padding;
   m.inset = b.insetArea;
@@ -421,7 +423,9 @@ std::optional<css::ComputedStyle> Page::style(const dom::Element& e, std::option
   if (options_.holder) options_.holder->measure();
   updateSheets();
   std::vector<const dom::Element*> chain;
-  for (const dom::Element* p = &e; p; p = p->parentElement()) chain.push_back(p);
+  for (const dom::Element* p = &e; p; p = p->flatParent()) chain.push_back(p);
+  // What no slot shows has no style.
+  if (document_.hasShadows() && e.isConnected() && chain.back()->parent() != &e.document()) return std::nullopt;
   // Asking for a style is what makes transitions start, so those need a layout.
   bool isUpToDate = layout_ && layoutChanges_ == changes_;
   bool isAnimated = !animator_.isEmpty();
@@ -482,7 +486,8 @@ dom::Element* Page::elementAt(float x, float y) {
   if (!layout_) return nullptr;
   auto* node = const_cast<dom::Node*>(layout_->nodeAt(x + scrollX_, y + scrollY_, scrollX_, scrollY_).node);
   dom::Element* e = dom::asElement(node);
-  return e || !node ? e : node->parentElement();
+  if (e || !node) return e;
+  return node->parentElement() ? node->parentElement() : node->flatParent();
 }
 
 std::vector<dom::Element*> Page::elementsAt(float x, float y) {
@@ -491,7 +496,7 @@ std::vector<dom::Element*> Page::elementsAt(float x, float y) {
   if (!layout_) return out;
   for (const dom::Node* n : layout_->nodesAt(x + scrollX_, y + scrollY_, scrollX_, scrollY_)) {
     auto* const node = const_cast<dom::Node*>(n);
-    dom::Element* const e = dom::asElement(node) ? dom::asElement(node) : node->parentElement();
+    dom::Element* const e = dom::asElement(node) ? dom::asElement(node) : node->parentElement() ? node->parentElement() : node->flatParent();
     if (e && std::find(out.begin(), out.end(), e) == out.end()) out.push_back(e);
   }
   return out;

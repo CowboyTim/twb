@@ -320,13 +320,19 @@ void HTMLStyleElement_set_disabled(Context& c, dom::Element& self, bool value) {
 
 // ---- Those of the document ----
 
-uint32_t SheetList::size(Context& c) { return isEmpty ? 0 : static_cast<uint32_t>(c.client().sheetOwners().size()); }
+std::vector<dom::Element*> SheetList::owners(Context& c) const {
+  return c.client().sheetOwners(shadow ? static_cast<const dom::DocumentFragment*>(shadow->node) : nullptr);
+}
+uint32_t SheetList::size(Context& c) { return isEmpty ? 0 : static_cast<uint32_t>(owners(c).size()); }
 Value SheetList::at(Context& c, uint32_t i) { return toJs(c, StyleSheetList_item(c, *this, i)); }
 uint32_t StyleSheetList_length(Context& c, SheetList& self) { return self.size(c); }
 SheetObject* StyleSheetList_item(Context& c, SheetList& self, uint32_t index) {
   if (self.isEmpty) return nullptr;
-  const auto all = c.client().sheetOwners();
+  const auto all = self.owners(c);
   return index < all.size() ? sheetOf(c, *all[index]) : nullptr;
+}
+SheetList* ShadowRoot_styleSheets(Context& c, dom::DocumentFragment& self) {
+  return c.part(self, "styleSheets", [&] { return c.make<SheetList>(Id::StyleSheetList, &self.document() != &c.document(), c.wrap(self)); });
 }
 SheetList* Document_styleSheets(Context& c, dom::Document& self) {
   // Other documents are never shown.
@@ -334,36 +340,55 @@ SheetList* Document_styleSheets(Context& c, dom::Document& self) {
   return c.single(isShown ? "styleSheets" : "noStyleSheets", [&] { return c.make<SheetList>(Id::StyleSheetList, !isShown); });
 }
 
-std::vector<std::shared_ptr<SheetModel>> Context::adoptedSheets() {
-  std::vector<std::shared_ptr<SheetModel>> out;
-  const auto* list = static_cast<const Array*>(findSingle(kAdopted));
-  if (!list) return out;
-  for (const Value& v : list->elements()) {
-    if (const auto* s = objectOf<SheetObject>(*this, v, Id::CSSStyleSheet); s && s->maker) out.push_back(s->model);
+namespace {
+// The array of those that a document or shadow root uses. Scripts may also change it
+// by themselves, which is noticed later.
+Array* adoptedOf(Context& c, dom::Node& root) {
+  const auto makeArray = [&] { return c.vm().array(); };
+  return dom::asShadowRoot(&root) ? c.part(root, kAdopted, makeArray) : c.single(kAdopted, makeArray);
+}
+}  // namespace
+
+Adopted Context::adoptedSheets() {
+  Adopted out;
+  const auto add = [&](const dom::DocumentFragment* shadow, const Array& list) {
+    if (list.length() == 0) return;
+    auto& models = out.emplace_back(shadow, std::vector<std::shared_ptr<SheetModel>>()).second;
+    for (const Value& v : list.elements()) {
+      if (const auto* s = objectOf<SheetObject>(*this, v, Id::CSSStyleSheet); s && s->maker) models.push_back(s->model);
+    }
+  };
+  if (const auto* list = static_cast<const Array*>(findSingle(kAdopted))) add(nullptr, *list);
+  for (dom::DocumentFragment* f : adopting_) {
+    if (&f->document() == &document_ && f->isConnected()) add(f, *adoptedOf(*this, *f));
   }
   return out;
 }
-Value Document_adoptedStyleSheets(Context& c, dom::Document& self) {
-  if (&self != &c.document()) return c.vm().array();
-  // Scripts may also change the list itself, which is noticed later.
-  return c.single(kAdopted, [&] { return c.vm().array(); });
-}
-void Document_set_adoptedStyleSheets(Context& c, dom::Document& self, Value value) {
-  VM& vm = c.vm();
-  ValueList sheets(vm);
-  const bool isValid = iterate(vm, value, [&](Value v) {
+void Context::setAdopted(dom::Node& root, Value value) {
+  Context& c = *this;
+  ValueList sheets(vm_);
+  const bool isValid = iterate(vm_, value, [&](Value v) {
     const auto* s = objectOf<SheetObject>(c, v, Id::CSSStyleSheet);
     if (!s) return typeError(c, "this is no CSSStyleSheet"), false;
     if (s->maker != &c) return domError(c, "NotAllowedError", "the stylesheet was not constructed for this document"), false;
     sheets.push(v);
     return true;
   });
-  if (!isValid || &self != &c.document()) return;
-  Array* const list = c.single(kAdopted, [&] { return vm.array(); });
-  list->setLength(vm, 0);
+  if (!isValid || &root.document() != &document_) return;
+  Array* const list = adoptedOf(c, root);
+  list->setLength(vm_, 0);
   for (size_t i = 0; i < sheets.size(); ++i) list->push(sheets[i]);
-  c.client().sheetChanged();
+  if (dom::DocumentFragment* shadow = dom::asShadowRoot(&root)) adopting_.insert(shadow);
+  client_->sheetChanged();
 }
+Value Document_adoptedStyleSheets(Context& c, dom::Document& self) { return &self == &c.document() ? adoptedOf(c, self) : c.vm().array(); }
+void Document_set_adoptedStyleSheets(Context& c, dom::Document& self, Value value) { c.setAdopted(self, value); }
+Value ShadowRoot_adoptedStyleSheets(Context& c, dom::DocumentFragment& self) {
+  if (&self.document() != &c.document()) return c.vm().array();
+  c.watchAdopted(self);
+  return adoptedOf(c, self);
+}
+void ShadowRoot_set_adoptedStyleSheets(Context& c, dom::DocumentFragment& self, Value value) { c.setAdopted(self, value); }
 
 // ---- Rules ----
 

@@ -237,8 +237,38 @@ EventTarget* Event_currentTarget(Context&, Event& self) { return self.currentTar
 Value Event_composedPath(Context& c, Event& self) {
   Array* out = c.vm().array();
   if (!self.isDispatching) return out;
-  for (dom::Node* n : self.path) out->push(toJs(c, n));
-  if (self.path.empty() && self.target) out->push(toJs(c, self.target));
+  if (self.path.empty()) {
+    if (self.target) out->push(toJs(c, self.target));
+    return out;
+  }
+  // What is in closed trees that the listener is not in itself is left out. The level
+  // says how many of those one is in, compared to where the listener is.
+  const dom::Node* const current = self.currentTarget && self.currentTarget->isA(Id::Node) ? static_cast<NodeWrapper*>(self.currentTarget)->node : nullptr;
+  size_t at = self.path.size();
+  int level = 0;
+  for (size_t i = self.path.size(); current && i-- > 0;) {
+    if (self.path[i].isClosedRoot) ++level;
+    if (self.path[i].node == current) {
+      at = i;
+      break;
+    }
+    if (self.path[i].isInClosedSlot) --level;
+  }
+  std::vector<dom::Node*> before;
+  int now = level, most = level;
+  for (size_t i = at; i-- > 0;) {
+    if (self.path[i].isClosedRoot) ++now;
+    if (now <= most) before.push_back(self.path[i].node);
+    if (self.path[i].isInClosedSlot) most = std::min(most, --now);
+  }
+  for (size_t i = before.size(); i-- > 0;) out->push(toJs(c, before[i]));
+  if (at < self.path.size()) out->push(toJs(c, self.path[at].node));
+  now = most = level;
+  for (size_t i = at + 1; i < self.path.size(); ++i) {
+    if (self.path[i].isInClosedSlot) ++now;
+    if (now <= most) out->push(toJs(c, self.path[i].node));
+    if (self.path[i].isClosedRoot) most = std::min(most, --now);
+  }
   if (self.endsAtWindow) out->push(c.global());
   return out;
 }
@@ -457,7 +487,9 @@ void Context::invoke(Event& event, EventTarget& target, bool isCapturing) {
   }
   event.currentTarget = &target;
   ++target.dispatching;
-  const Value outerEvent = std::exchange(currentEvent, Value(&event));
+  const Value outerEvent = currentEvent;
+  // `window.event` must not give away what is in a shadow tree.
+  if (!target.isA(Id::Node) || !static_cast<const NodeWrapper&>(target).node->shadowTree()) currentEvent = Value(&event);
   const size_t count = target.listeners.size();
   for (size_t i = 0; i < count && !event.isStoppedNow; ++i) {
     // It may move while the listener runs.
@@ -498,6 +530,73 @@ void Context::invoke(Event& event, EventTarget& target, bool isCapturing) {
 
 bool Context::dispatch(Event& event, dom::Node& target) { return dispatch(event, *wrap(target)); }
 
+namespace {
+
+EventTarget* relatedOf(const Event& event) {
+  const Value v = stored(event, "relatedTarget");
+  if (!v.isObject() || v.asObject()->objectClass() != ObjectClass::Host) return nullptr;
+  auto* const w = static_cast<Wrapper*>(v.asObject());
+  return w->isA(Id::EventTarget) ? static_cast<EventTarget*>(w) : nullptr;
+}
+
+// From the target outwards: from a node in a slot to the slot, and from a shadow root
+// to its host, unless the event is to stay in the tree it began in.
+void makePath(Event& event, EventTarget* related) {
+  dom::Node* target = event.targetNode;
+  if (!target) return;
+  const bool hasShadows = target->document().hasShadows();
+  dom::Node* const relatedNode = related && related->isA(Id::Node) ? static_cast<NodeWrapper*>(related)->node : nullptr;
+  const auto relatedFor = [&](const dom::Node& n) -> EventTarget* {
+    if (!relatedNode || !relatedNode->document().hasShadows()) return related;
+    dom::Node* const seen = dom::retarget(relatedNode, n);
+    return seen == relatedNode ? related : Context::of(*seen).wrap(*seen);
+  };
+  const auto add = [&](dom::Node& n, dom::Node* t, EventTarget* r, bool isInClosedSlot) {
+    const dom::DocumentFragment* const shadow = dom::asShadowRoot(&n);
+    event.path.push_back({&n, t, r, shadow && !shadow->init().isOpen, isInClosedSlot});
+  };
+  EventTarget* r = relatedFor(*target);
+  if (r && r == target->wrapper && r != related) return;
+  add(*target, target, r, false);
+  if (!hasShadows) {
+    for (dom::Node* n = target->parent(); n; n = n->parent()) add(*n, nullptr, r, false);
+    return;
+  }
+  const dom::Node& start = target->root();
+  for (dom::Node* n = target;;) {
+    dom::Node* parent = n->assignedSlot();
+    bool isInClosedSlot = false;
+    if (parent) {
+      isInClosedSlot = !parent->shadowTree()->init().isOpen;
+    } else if (const dom::DocumentFragment* shadow = dom::asShadowRoot(n)) {
+      if (!event.composed && n == &start) return;
+      parent = shadow->host();
+    } else {
+      parent = n->parent();
+    }
+    if (!parent) return;
+    r = relatedFor(*parent);
+    if (dom::containsWithShadows(target->root(), *parent)) {
+      add(*parent, nullptr, r, isInClosedSlot);
+    } else if (r && r == parent->wrapper) {
+      return;
+    } else {
+      target = parent;
+      add(*parent, target, r, isInClosedSlot);
+    }
+    n = parent;
+  }
+}
+
+}  // namespace
+
+void Event::setField(const char* name, Value v) {
+  for (auto& [n, old] : fields) {
+    if (n == name) return static_cast<void>(old = v);
+  }
+  fields.emplace_back(name, v);
+}
+
 bool Context::dispatch(Event& event, EventTarget& target) {
   if (target.isA(Id::Node)) {
     if (Context& owner = of(*static_cast<NodeWrapper&>(target).node); &owner != this) return owner.dispatch(event, target);
@@ -508,8 +607,20 @@ bool Context::dispatch(Event& event, EventTarget& target) {
   event.targetNode = target.isA(Id::Node) ? static_cast<NodeWrapper&>(target).node : nullptr;
   event.path.clear();
   event.endsAtWindow = false;
-  for (dom::Node* n = event.targetNode; n; n = n->parent()) event.path.push_back(n);
-  if (!event.path.empty() && event.path.back() == &document_ && event.type != "load") event.endsAtWindow = true;
+  EventTarget* const related = relatedOf(event);
+  makePath(event, related);
+  if (event.targetNode && event.path.empty()) {  // it only goes from one place to itself
+    event.isDispatching = false;
+    return !event.isCancelled;
+  }
+  if (!event.path.empty() && event.path.back().node == &document_ && event.type != "load") event.endsAtWindow = true;
+  // Afterwards nobody should learn what was in a shadow tree.
+  bool isSecret = false;
+  for (const Event::Step& s : event.path) {
+    if (!s.target) continue;
+    const auto isHidden = [](const EventTarget* t) { return t && t->isA(Id::Node) && static_cast<const NodeWrapper*>(t)->node->shadowTree(); };
+    isSecret = s.target->shadowTree() || isHidden(s.related);
+  }
 
   // Clicks do something, unless a listener objects.
   dom::Element* activated = nullptr;
@@ -520,7 +631,8 @@ bool Context::dispatch(Event& event, EventTarget& target) {
   ValueList kept(vm_);
   std::vector<EventTarget*> targets;
   const Atom handlerName("on" + event.type);
-  for (dom::Node* n : event.path) {
+  for (const Event::Step& s : event.path) {
+    dom::Node* const n = s.node;
     const dom::Element* e = dom::asElement(n);
     EventTarget* t = n->wrapper || (e && e->hasAttribute(handlerName.str())) ? wrap(*n) : nullptr;
     if (t) kept.push(t);
@@ -529,18 +641,40 @@ bool Context::dispatch(Event& event, EventTarget& target) {
   if (targets.empty()) targets.push_back(&target);
   if (event.endsAtWindow) targets.push_back(window_);
 
+  const auto isAtTarget = [&](size_t i) { return event.path.empty() ? i == 0 : i < event.path.size() && event.path[i].target; };
+  // What the target is depends on who asks, if there are shadow trees.
+  const auto prepare = [&](size_t i) {
+    if (event.path.empty() || !document_.hasShadows()) return;
+    if (related) event.setField("relatedTarget", toJs(*this, i < event.path.size() ? event.path[i].related : event.path.back().related));
+    for (size_t k = std::min(i, event.path.size() - 1) + 1; k-- > 0;) {
+      if (!event.path[k].target) continue;
+      event.targetNode = event.path[k].target;
+      event.target = wrap(*event.targetNode);
+      return;
+    }
+  };
   for (size_t i = targets.size(); i-- > 0;) {
-    event.phase = i == 0 ? 2 : 1;
-    if (targets[i]) invoke(event, *targets[i], true);
+    event.phase = isAtTarget(i) ? 2 : 1;
+    if (!targets[i]) continue;
+    prepare(i);
+    invoke(event, *targets[i], true);
   }
   for (size_t i = 0; i < targets.size(); ++i) {
-    if (i > 0 && !event.bubbles) break;
-    event.phase = i == 0 ? 2 : 3;
-    if (targets[i]) invoke(event, *targets[i], false);
+    if (!isAtTarget(i) && !event.bubbles) continue;
+    event.phase = isAtTarget(i) ? 2 : 3;
+    if (!targets[i]) continue;
+    prepare(i);
+    invoke(event, *targets[i], false);
   }
+  prepare(targets.size() - 1);
   event.phase = 0;
   event.currentTarget = nullptr;
   event.path.clear();
+  if (isSecret) {
+    event.target = nullptr;
+    event.targetNode = nullptr;
+    if (related) event.setField("relatedTarget", Value::null());
+  }
   event.isDispatching = event.isStopped = event.isStoppedNow = false;
   if (activated) {
     client_->afterClick(*activated, event.isCancelled, event.isTrusted, static_cast<float>(numberOf(*this, event, "clientX")),

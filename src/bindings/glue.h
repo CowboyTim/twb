@@ -86,6 +86,7 @@ void replaceProperty(Context& c, Args& args, const char* name);
 std::string reflectUrl(Context& c, const dom::Element& e, std::string_view name);
 std::string reflectOneOf(const dom::Element& e, std::string_view name, std::string_view values,
                          std::string_view missing, std::string_view invalid);
+inline std::optional<std::string> textOrNull(const std::string* s) { return s ? std::optional(*s) : std::nullopt; }
 int32_t reflectNumber(const dom::Element& e, std::string_view name, int32_t other, bool isSigned);
 
 // ---- For the functions behind them ----

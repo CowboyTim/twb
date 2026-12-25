@@ -447,15 +447,29 @@ Element& TreeBuilder::create(Namespace ns, const Atom& name, const Attributes& a
 // Inserts an element and opens it.
 Element& TreeBuilder::insertElement(Namespace ns, const Atom& name, const Attributes& attributes) {
   if (stack_.size() >= kMaxOpenElements && !kStructural.has(current().tag)) pop();
-  Element& e = create(ns, name, attributes);
+  // In a template nothing runs.
+  dom::Observer* const observer = ns == Namespace::Html && !isFragment_ && dom::isCustomName(name.str()) && !isOpen(Tag::Template) ? document_.observer : nullptr;
+  Element* const made = observer ? observer->createCustomElement(name) : nullptr;
+  Element& e = made ? *made : create(ns, name, attributes);
+  if (made) {
+    for (const dom::Attribute& a : attributes) e.setAttribute(a.name, a.value, a.prefix);
+  }
   if (e.isScript()) {
     e.isParserInserted = !isFragment_;
     e.isForceAsync = false;
     e.isAlreadyStarted = isFragment_;
     e.hadDuplicateAttribute = hasDuplicate_;
   }
+  // One that extends another element says so.
+  const std::string* const is = ns == Namespace::Html && !observer ? e.attribute("is") : nullptr;
+  if (is) {
+    e.setIsValue(Atom(*is));
+    if (e.customState == dom::CustomState::None) e.customState = dom::CustomState::Undefined;
+  }
   insertAt(place(), e);
   push(e);
+  if (observer) observer->customElementInserted(e);
+  if (is && !isFragment_ && document_.observer) document_.observer->customElementInserted(e);
   if (form_ && kFormControls.has(current().tag) && !e.hasAttribute("form") && !isOpen(Tag::Template) &&
       !form_->contains(e) && &form_->root() == &e.root()) {
     e.control().parserForm = form_;
@@ -829,7 +843,7 @@ void TreeBuilder::inHead() {
         mode_ = Mode::InHeadNoscript;
         return;
       case Tag::Template:
-        insertHtml();
+        if (!openShadow()) insertHtml();
         pushMarker();
         framesetOk_ = false;
         mode_ = Mode::InTemplate;
@@ -853,6 +867,36 @@ void TreeBuilder::inHead() {
   }
   pop();
   reprocess(Mode::AfterHead);
+}
+
+// A <template> that stands for the shadow root of the element it is in. It is open
+// from now on, but not in the tree.
+bool TreeBuilder::openShadow() {
+  if (!options_.hasShadows || stack_.size() < (isFragment_ ? 2u : 1u)) return false;
+  Element& host = *current().element;
+  const auto find = [&](std::string_view name) -> const std::string* {
+    for (const dom::Attribute& a : attributes_) {
+      if (a.name == name) return &a.value;
+    }
+    return nullptr;
+  };
+  const std::string* const mode = find("shadowrootmode");
+  if (!mode) return false;
+  const bool isPublic = equalsIgnoreAsciiCase(*mode, "open");
+  if (!isPublic && !equalsIgnoreAsciiCase(*mode, "closed")) return false;
+  if (!dom::canHaveShadow(host) || host.shadowRoot() || host.templateContents()) return false;
+  if (document_.observer && !document_.observer->mayHaveShadow(host)) return false;
+  const std::string* const slots = find("shadowrootslotassignment");
+  dom::DocumentFragment& shadow = host.attachShadow({.isOpen = isPublic,
+                                                     .delegatesFocus = find("shadowrootdelegatesfocus") != nullptr,
+                                                     .isManual = slots && equalsIgnoreAsciiCase(*slots, "manual"),
+                                                     .isClonable = find("shadowrootclonable") != nullptr,
+                                                     .isSerializable = find("shadowrootserializable") != nullptr});
+  shadow.isDeclarative = shadow.isAvailableToInternals = true;
+  Element& e = create(Namespace::Html, Atom("template"), attributes_);
+  e.setTemplateContents(shadow);
+  push(e);
+  return true;
 }
 
 void TreeBuilder::inHeadNoscript() {

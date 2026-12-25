@@ -452,6 +452,7 @@ void sanitize(dom::Node& root, const SanitizerConfig& c) {
       }
       if (stays) {
         if (e && e->templateContents()) roots.push_back(e->templateContents());
+        if (e && e->shadowRoot()) roots.push_back(e->shadowRoot());
         if (e) sanitizeAttributes(*e, c, rule);
         n = n->firstChild() ? n->firstChild() : after(n);
         continue;
@@ -508,7 +509,8 @@ bool change(Context& c, Value v, const char* uri, F f) {
   return readName(c.vm(), v, uri, n) && f(n);
 }
 
-void setHtml(Context& c, dom::Element& self, const std::string& html, Value options, bool isSafe) {
+// `self` is the element, or the host of the shadow root that gets it.
+void setHtml(Context& c, dom::Element& self, dom::Node& to, const std::string& html, Value options, bool isSafe) {
   SanitizerConfig config;
   if (!configFrom(c, options, isSafe, config)) return;
   if (isSafe && self.name() == "script" && (self.ns() == dom::Namespace::Html || self.ns() == dom::Namespace::Svg)) return;
@@ -516,9 +518,8 @@ void setHtml(Context& c, dom::Element& self, const std::string& html, Value opti
   dom::Document& inert = c.createDocument();
   inert.quirksMode = self.document().quirksMode;
   dom::Element& around = inert.createElement(self.nsUri(), Atom(), self.name());
-  dom::DocumentFragment& f = html::parseFragment(around, html, {.scripting = true});
+  dom::DocumentFragment& f = html::parseFragment(around, html, {.scripting = true, .hasShadows = true});
   sanitize(f, config);
-  dom::Node& to = self.templateContents() ? static_cast<dom::Node&>(*self.templateContents()) : self;
   to.document().adopt(f);
   to.replaceChildren(&f);
 }
@@ -527,7 +528,7 @@ dom::Document* parseHtml(Context& c, const std::string& html, Value options, boo
   SanitizerConfig config;
   if (!configFrom(c, options, isSafe, config)) return nullptr;
   dom::Document& d = c.createDocument();
-  html::Parser parser(d);
+  html::Parser parser(d, {.hasShadows = true});
   parser.write(html);
   parser.finish();
   for (dom::Node* n = &d; n; n = n->next(&d)) {
@@ -539,8 +540,13 @@ dom::Document* parseHtml(Context& c, const std::string& html, Value options, boo
 
 }  // namespace
 
-void Element_setHTML(Context& c, dom::Element& self, const std::string& html, Value options) { setHtml(c, self, html, options, true); }
-void Element_setHTMLUnsafe(Context& c, dom::Element& self, const std::string& html, Value options) { setHtml(c, self, html, options, false); }
+namespace {
+dom::Node& contentsOf(dom::Element& e) { return e.templateContents() ? static_cast<dom::Node&>(*e.templateContents()) : e; }
+}  // namespace
+void Element_setHTML(Context& c, dom::Element& self, const std::string& html, Value options) { setHtml(c, self, contentsOf(self), html, options, true); }
+void ShadowRoot_setHTML(Context& c, dom::DocumentFragment& self, const std::string& html, Value options) { setHtml(c, *self.host(), self, html, options, true); }
+void ShadowRoot_setHTMLUnsafe(Context& c, dom::DocumentFragment& self, const std::string& html, Value options) { setHtml(c, *self.host(), self, html, options, false); }
+void Element_setHTMLUnsafe(Context& c, dom::Element& self, const std::string& html, Value options) { setHtml(c, self, contentsOf(self), html, options, false); }
 dom::Document* Document_parseHTML(Context& c, const std::string& html, Value options) { return parseHtml(c, html, options, true); }
 dom::Document* Document_parseHTMLUnsafe(Context& c, const std::string& html, Value options) { return parseHtml(c, html, options, false); }
 

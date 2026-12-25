@@ -415,7 +415,7 @@ void ModuleNamespace::ownKeys(VM& vm, ValueList& out) {
 
 // ---- import() ----
 
-Value importModule(VM& vm, Module* referrer, Value specifier, Value options) {
+Value importModule(VM& vm, Module* referrer, const std::string& from, Value specifier, Value options) {
   PromiseObject* p = newPromise(vm);
   String* name = toString(vm, specifier);
   std::string type;
@@ -450,7 +450,7 @@ Value importModule(VM& vm, Module* referrer, Value specifier, Value options) {
   }
   const uint32_t token = vm.nextImport++;
   vm.imports.emplace(token, std::make_unique<VM::PendingImport>(vm, p));
-  vm.host().loadModule(vm, referrer, name, type, token);
+  vm.host().loadModule(vm, referrer, from, name, type, token);
   return p;
 }
 

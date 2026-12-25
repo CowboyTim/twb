@@ -42,11 +42,16 @@ bool Exotic::getOwnProperty(VM& vm, PropertyKey key, PropertyDescriptor& out) {
 
 bool Exotic::defineOwnProperty(VM& vm, PropertyKey key, const PropertyDescriptor& d) {
   Context& c = Context::of(vm);
-  if (key.isIndex() && hasIndices()) return !d.isAccessor() && setAt(c, key.index(), d.value);
+  if (key.isIndex() && hasIndices()) {
+    const bool isSet = !d.isAccessor() && setAt(c, key.index(), d.value);
+    c.world().afterOperation();
+    return isSet;
+  }
   if (!key.isSymbol()) {
     if (canSetNames()) {
       if (d.isAccessor()) return false;
       setNamed(c, js::toString(vm, key.toValue(vm)), d.value);
+      c.world().afterOperation();
       return !vm.hasException();
     }
     bool isIndex = false;
@@ -59,7 +64,11 @@ bool Exotic::defineOwnProperty(VM& vm, PropertyKey key, const PropertyDescriptor
 bool Exotic::set(VM& vm, PropertyKey key, Value value, Value receiver) {
   Context& c = Context::of(vm);
   if (receiver == Value(this) && !key.isSymbol()) {
-    if (key.isIndex() && hasIndices()) return setAt(c, key.index(), value);
+    if (key.isIndex() && hasIndices()) {
+      const bool isSet = setAt(c, key.index(), value);
+      c.world().afterOperation();
+      return isSet;
+    }
     if (canSetNames()) {
       if (!overridesBuiltIns()) {
         // Attributes such as `cssText` come first.
@@ -70,6 +79,7 @@ bool Exotic::set(VM& vm, PropertyKey key, Value value, Value receiver) {
         }
       }
       setNamed(c, js::toString(vm, key.toValue(vm)), value);
+      c.world().afterOperation();
       return !vm.hasException();
     }
   }
@@ -89,6 +99,7 @@ bool Exotic::deleteProperty(VM& vm, PropertyKey key) {
   if (v.isEmpty()) return isIndex || Object::deleteProperty(vm, key);
   if (isIndex || !canRemoveNames()) return false;
   removeNamed(c, js::toString(vm, key.toValue(vm)));
+  c.world().afterOperation();
   return !vm.hasException();
 }
 

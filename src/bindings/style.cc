@@ -146,12 +146,14 @@ std::string valueOf(Context& c, StyleDeclaration& s, const std::string& name) {
   if (!s.isComputed) return inlineStyle(c, s).get(name);
   const auto prop = css::propertyFromName(name);
   if (!prop || s.isEmpty) return "";
-  auto style = c.client().style(s.element(), s.pseudo);
+  // The element may be in the document of a frame.
+  Context& own = Context::of(s.element());
+  auto style = own.client().style(s.element(), s.pseudo);
   if (!style) return "";
   if (*prop == Prop::Custom) return css::customProperty(*style, name);
   const auto parts = css::longhandsOf(*prop);
   if (!s.pseudo && std::any_of(parts.begin(), parts.end(), [&](Prop p) { return usesBox(css::toPhysical(p, style->direction)); })) {
-    useLayout(c, s.element(), *style);
+    useLayout(own, s.element(), *style);
   }
   return css::serialize(*prop, *style);
 }
@@ -163,7 +165,7 @@ std::vector<std::string> namesOf(Context& c, const StyleDeclaration& s) {
     return out;
   }
   if (!s.isComputed) return inlineStyle(c, s).names();
-  if (s.isEmpty || !c.client().style(s.element(), s.pseudo)) return out;
+  if (s.isEmpty || !Context::of(s.element()).client().style(s.element(), s.pseudo)) return out;
   for (size_t i = 0; i < css::kPhysicalCount; ++i) out.emplace_back(css::nameOf(static_cast<Prop>(i)));
   return out;
 }

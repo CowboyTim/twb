@@ -20,6 +20,7 @@ struct Observers {
   std::vector<Registration> registrations;
   std::vector<MutationObserver*> pending;  // have records
   bool isScheduled = false;
+  std::vector<NodeWrapper*> slots;  // that show something else now
 
   void trace(js::Tracer& t) {
     for (const Registration& r : registrations) {
@@ -27,10 +28,12 @@ struct Observers {
       t.visit(r.node);
     }
     t.visitAll(pending);
+    t.visitAll(slots);
   }
   void childrenChanged(Context& c, const dom::Observer::Children& change);
   void attributeChanged(Context& c, dom::Element& e, const dom::Attribute& a, const std::string* oldValue);
   void characterDataChanged(Context& c, dom::Node& n, const std::string& oldValue);
+  void slotChanged(Context& c, dom::Element& slot);
 
  private:
   void schedule(Context& c);

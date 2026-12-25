@@ -1,4 +1,5 @@
 [Global, Cpp=EventTarget] interface Window : EventTarget {
+  readonly attribute CustomElementRegistry customElements;
   [Unforgeable] readonly attribute any window;
   [Replaceable] readonly attribute any self;
   [Unforgeable] readonly attribute Document document;

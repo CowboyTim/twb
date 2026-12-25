@@ -2,6 +2,7 @@
 #include <ctime>
 
 #include "base/strings.h"
+#include "bindings/custom_elements.h"
 #include "bindings/glue.h"
 #include "csp/sandbox.h"
 #include "bindings/node_util.h"
@@ -178,7 +179,11 @@ std::string Node_nodeName(Context& c, Node& self) {
 std::string Node_baseURI(Context& c, Node& self) { return &self.document() == &c.document() ? c.baseUrl().href() : self.document().url; }
 bool Node_isConnected(Context&, Node& self) { return self.isConnected(); }
 dom::Document* Node_ownerDocument(Context&, Node& self) { return self.type() == NodeType::Document ? nullptr : &self.document(); }
-Node* Node_getRootNode(Context&, Node& self, Value) { return &self.root(); }
+Node* Node_getRootNode(Context& c, Node& self, Value options) {
+  VM& vm = c.vm();
+  TRY(const Value composed, member(vm, options, "composed"));
+  return toBoolean(composed) ? const_cast<Node*>(&self.outerRoot()) : &self.root();
+}
 Node* Node_parentNode(Context&, Node& self) { return self.parent(); }
 Element* Node_parentElement(Context&, Node& self) { return self.parentElement(); }
 bool Node_hasChildNodes(Context&, Node& self) { return self.firstChild() != nullptr; }
@@ -230,6 +235,7 @@ void Node_normalize(Context&, Node& self) {
   }
 }
 Node* Node_cloneNode(Context& c, Node& self, bool deep) {
+  if (dom::asShadowRoot(&self)) return c.throwDom("NotSupportedError", "a shadow root cannot be copied");
   if (self.type() == NodeType::Document) {
     dom::Document& d = c.createDocument();
     const auto& from = static_cast<dom::Document&>(self);
@@ -242,7 +248,9 @@ Node* Node_cloneNode(Context& c, Node& self, bool deep) {
     for (Node* n = deep ? self.firstChild() : nullptr; n; n = n->nextSibling()) d.append(n->clone(d, true));
     return &d;
   }
-  return &self.clone(self.document(), deep);
+  Node& copy = self.clone(self.document(), deep);
+  if (!self.isInTemplate()) c.customReactions().upgradeWithin(copy);
+  return &copy;
 }
 bool Node_isEqualNode(Context&, Node& self, Node* other) { return other && self.isEqual(*other); }
 bool Node_isSameNode(Context&, Node& self, Node* other) { return &self == other; }
@@ -477,15 +485,27 @@ Collection* Document_getElementsByTagNameNS(Context& c, dom::Document& self, con
 Collection* Document_getElementsByClassName(Context& c, dom::Document& self, const std::string& names) { return byClassName(c, self, names); }
 Element* Document_getElementById(Context&, dom::Document& self, const std::string& id) { return id.empty() ? nullptr : self.elementById(id); }
 
-Element* Document_createElement(Context& c, dom::Document& self, const std::string& name, Value) {
-  if (!isValidName(name)) return c.throwDom("InvalidCharacterError", "'" + name + "' is no valid name");
-  if (self.isHtml) return &self.createElement(toAsciiLower(name));
-  return &self.createElement(self.contentType == "application/xhtml+xml" ? dom::kHtmlUri : "", Atom(), Atom(name));
+namespace {
+std::optional<std::string> extending(Context& c, Value options) {
+  VM& vm = c.vm();
+  TRY(const Value is, member(vm, options, "is"));
+  if (is.isUndefined()) return std::nullopt;
+  return toText(vm, is);
 }
-Element* Document_createElementNS(Context& c, dom::Document& self, const std::optional<std::string>& uri, const std::string& name, Value) {
+}  // namespace
+Element* Document_createElement(Context& c, dom::Document& self, const std::string& name, Value options) {
+  if (!isValidName(name)) return c.throwDom("InvalidCharacterError", "'" + name + "' is no valid name");
+  VM& vm = c.vm();
+  TRY(const std::optional<std::string> is, extending(c, options));
+  if (self.isHtml) return createElement(c, self, dom::kHtmlUri, Atom(), Atom(toAsciiLower(name)), is);
+  return createElement(c, self, self.contentType == "application/xhtml+xml" ? dom::kHtmlUri : "", Atom(), Atom(name), is);
+}
+Element* Document_createElementNS(Context& c, dom::Document& self, const std::optional<std::string>& uri, const std::string& name, Value options) {
   QualifiedName q;
   if (!splitName(c, uri, name, q)) return nullptr;
-  return &self.createElement(q.uri, Atom(q.prefix), Atom(q.local));
+  VM& vm = c.vm();
+  TRY(const std::optional<std::string> is, extending(c, options));
+  return createElement(c, self, q.uri, Atom(q.prefix), Atom(q.local), is);
 }
 dom::DocumentFragment* Document_createDocumentFragment(Context&, dom::Document& self) { return &self.createFragment(); }
 dom::Text* Document_createCDATASection(Context& c, dom::Document& self, const std::string& data) {
@@ -501,10 +521,16 @@ dom::ProcessingInstruction* Document_createProcessingInstruction(Context& c, dom
 }
 Node* Document_importNode(Context& c, dom::Document& self, Node* node, bool deep) {
   if (node->type() == NodeType::Document) return c.throwDom("NotSupportedError", "a document cannot be imported");
-  return &node->clone(self, deep);
+  if (dom::asShadowRoot(node)) return c.throwDom("NotSupportedError", "a shadow root cannot be imported");
+  Node& copy = node->clone(self, deep);
+  c.customReactions().upgradeWithin(copy);
+  return &copy;
 }
 Node* Document_adoptNode(Context& c, dom::Document& self, Node* node) {
   if (node->type() == NodeType::Document) return c.throwDom("NotSupportedError", "a document cannot be adopted");
+  if (dom::asShadowRoot(node)) return c.throwDom("HierarchyRequestError", "a shadow root cannot be adopted");
+  // The contents of a template stay with it.
+  if (node->type() == NodeType::DocumentFragment && static_cast<dom::DocumentFragment*>(node)->host()) return node;
   if (node->parent()) node->remove();
   adoptInto(*node, self);
   return node;
@@ -591,6 +617,10 @@ Collection* Document_scripts(Context& c, dom::Document& self) {
 Collection* Document_embeds(Context& c, dom::Document& self) {
   return documentList(c, self, "embeds", [](const Element& e) { return e.isHtml("embed"); });
 }
+Collection* Document_plugins(Context& c, dom::Document& self) { return Document_embeds(c, self); }
+Collection* Document_applets(Context& c, dom::Document& self) {
+  return documentList(c, self, "applets", [](const Element&) { return false; });
+}
 Collection* Document_anchors(Context& c, dom::Document& self) {
   return documentList(c, self, "anchors", [](const Element& e) { return e.isHtml("a") && e.hasAttribute("name"); });
 }
@@ -603,14 +633,19 @@ Collection* Document_getElementsByName(Context& c, dom::Document& self, const st
     }
   });
 }
-Element* Document_currentScript(Context& c, dom::Document& self) { return &self == &c.document() ? c.scripts().current() : nullptr; }
+Element* Document_currentScript(Context& c, dom::Document& self) {
+  Element* const e = &self == &c.document() ? c.scripts().current() : nullptr;
+  return e && !e->shadowTree() ? e : nullptr;
+}
 dom::Document* Document_open(Context& c, dom::Document& self, Value, Value) {
   if (!self.isHtml) return c.throwDom("InvalidStateError", "this is an XML document");
+  if (&self == &c.document() && c.isMakingElement()) return c.throwDom("InvalidStateError", "the parser is making an element");
   &self == &c.document() ? c.client().openDocument() : c.openDocument(self);
   return &self;
 }
 void Document_close(Context& c, dom::Document& self) {
   if (!self.isHtml) return domError(c, "InvalidStateError", "this is an XML document");
+  if (&self == &c.document() && c.isMakingElement()) return domError(c, "InvalidStateError", "the parser is making an element");
   &self == &c.document() ? c.client().closeDocument() : c.closeDocument(self);
 }
 namespace {
@@ -626,6 +661,7 @@ void write(Context& c, dom::Document& self, std::span<const Value> parts, const 
   if (!isTrusted) all = checkUntrusted(c, all, TrustedKind::Html, sink);
   if (c.vm().hasException()) return;
   if (!self.isHtml) return domError(c, "InvalidStateError", "this is an XML document");
+  if (&self == &c.document() && c.isMakingElement()) return domError(c, "InvalidStateError", "the parser is making an element");
   &self == &c.document() ? c.client().writeDocument(all + end) : c.writeDocument(self, all + end);
 }
 }  // namespace
@@ -635,7 +671,8 @@ Value Document_defaultView(Context& c, dom::Document& self) { return &self == &c
 bool Document_hasFocus(Context&, dom::Document&) { return true; }
 Element* Document_activeElement(Context& c, dom::Document& self) {
   if (&self != &c.document()) return nullptr;
-  Element* e = c.client().focused();
+  Element* const focused = c.client().focused();
+  Element* const e = focused ? dom::retarget(focused, self) : nullptr;
   return e ? e : self.body() ? self.body() : self.documentElement();
 }
 Element* Document_scrollingElement(Context&, dom::Document& self) {
@@ -643,25 +680,30 @@ Element* Document_scrollingElement(Context&, dom::Document& self) {
 }
 bool Document_hidden(Context&, dom::Document&) { return false; }
 std::string Document_visibilityState(Context&, dom::Document&) { return "visible"; }
-Element* Document_elementFromPoint(Context& c, dom::Document& self, double x, double y) {
+Element* elementFromPoint(Context& c, Node& root, double x, double y) {
   const css::Viewport v = c.client().viewport();
-  if (&self != &c.document() || x < 0 || y < 0 || x > static_cast<double>(v.width) || y > static_cast<double>(v.height)) return nullptr;
+  if (&root.document() != &c.document() || x < 0 || y < 0 || x > static_cast<double>(v.width) || y > static_cast<double>(v.height)) return nullptr;
   Element* e = c.client().elementAt(static_cast<float>(x), static_cast<float>(y));
-  return e ? e : self.documentElement();
+  return e ? dom::retarget(e, root) : root.document().documentElement();
 }
-Value Document_elementsFromPoint(Context& c, dom::Document& self, double x, double y) {
+Element* Document_elementFromPoint(Context& c, dom::Document& self, double x, double y) { return elementFromPoint(c, self, x, y); }
+Value elementsFromPoint(Context& c, Node& from, double x, double y) {
   Array* const out = c.vm().array();
   const css::Viewport v = c.client().viewport();
-  if (&self != &c.document() || x < 0 || y < 0 || x > static_cast<double>(v.width) || y > static_cast<double>(v.height)) return out;
-  Element* const root = self.documentElement();
+  if (&from.document() != &c.document() || x < 0 || y < 0 || x > static_cast<double>(v.width) || y > static_cast<double>(v.height)) return out;
+  Element* const root = from.document().documentElement();
+  const Element* last = nullptr;
   bool hasRoot = root == nullptr;
   for (Element* e : c.client().elementsAt(static_cast<float>(x), static_cast<float>(y))) {
+    e = dom::retarget(e, from);
+    if (e == std::exchange(last, e)) continue;
     out->push(toJs(c, e));
     hasRoot |= e == root;
   }
   if (!hasRoot) out->push(toJs(c, root));
   return out;
 }
+Value Document_elementsFromPoint(Context& c, dom::Document& self, double x, double y) { return elementsFromPoint(c, self, x, y); }
 bool Document_execCommand(Context&, dom::Document&, const std::string&, bool, const std::string&) { return false; }
 
 // ---- Other documents ----

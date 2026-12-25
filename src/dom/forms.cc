@@ -203,12 +203,12 @@ bool isButton(const Element& e) {
 
 bool isListed(const Element& e) {
   return e.isHtml("input") || e.isHtml("button") || e.isHtml("select") || e.isHtml("textarea") ||
-         e.isHtml("fieldset") || e.isHtml("output") || e.isHtml("object");
+         e.isHtml("fieldset") || e.isHtml("output") || e.isHtml("object") || e.customControl();
 }
 
 bool isDisabled(const Element& e) {
   const bool isField = e.isHtml("input") || e.isHtml("button") || e.isHtml("select") || e.isHtml("textarea") ||
-                       e.isHtml("fieldset");
+                       e.isHtml("fieldset") || e.customControl();
   if (!isField && !e.isHtml("option") && !e.isHtml("optgroup")) return false;
   if (e.hasAttribute("disabled")) return true;
   if (e.isHtml("option")) {
@@ -234,7 +234,7 @@ bool isEditable(const Element& e) { return isTextControl(e) && !e.hasAttribute("
 Element* formOwner(const Element& control) {
   if (isListed(control) || control.isHtml("label")) {
     if (const std::string* id = control.attribute("form"); id && control.isConnected()) {
-      Element* e = control.document().elementById(*id);
+      Element* e = elementInTree(control, *id);
       return e && e->isHtml("form") ? e : nullptr;
     }
   }
@@ -268,10 +268,10 @@ Element* defaultButton(const Element& form) {
 Element* controlOfLabel(const Element& label) {
   const auto isLabelable = [](const Element& e) {
     return e.isHtml("button") || e.isHtml("select") || e.isHtml("textarea") || e.isHtml("meter") ||
-           e.isHtml("output") || e.isHtml("progress") || (e.isHtml("input") && inputType(e) != InputType::Hidden);
+           e.isHtml("output") || e.isHtml("progress") || e.customControl() || (e.isHtml("input") && inputType(e) != InputType::Hidden);
   };
   if (const std::string* id = label.attribute("for")) {
-    Element* e = label.document().elementById(*id);
+    Element* e = elementInTree(label, *id);
     return e && isLabelable(*e) ? e : nullptr;
   }
   for (Node* n = label.firstChild(); n; n = n->next(&label)) {
@@ -646,13 +646,14 @@ bool willValidate(const Element& e) {
   }
   if (e.isHtml("select")) return true;
   if (e.isHtml("button")) return isSubmitButton(e);
-  if (e.isHtml("textarea")) return !e.hasAttribute("readonly");
+  if (e.isHtml("textarea") || e.customControl()) return !e.hasAttribute("readonly");
   if (!isInputLike(e)) return false;
   const InputType t = inputType(e);
   return t != InputType::Hidden && t != InputType::Reset && t != InputType::Button && !e.hasAttribute("readonly");
 }
 
 Validity validityOf(const Element& e, const PatternMatcher& matches) {
+  if (const CustomControl* c = e.customControl()) return c->validity;
   Validity v;
   const auto fail = [&](bool& flag, std::string message) {
     flag = true;
@@ -760,6 +761,11 @@ std::vector<FormEntry> entriesOf(const Element& form, const Element* submitter, 
     for (const Element* p = e->parentElement(); p; p = p->parentElement()) isInDatalist |= p->isHtml("datalist");
     if (isInDatalist) continue;
     const std::string& name = e->attributeOrEmpty("name");
+    if (const CustomControl* c = e->customControl()) {
+      out.insert(out.end(), c->entries.begin(), c->entries.end());
+      if (c->value && !name.empty()) add(name, *c->value);
+      continue;
+    }
     if (isInput(*e, InputType::Image)) {
       const std::string prefix = name.empty() ? "" : name + ".";
       add(prefix + "x", std::to_string(x));

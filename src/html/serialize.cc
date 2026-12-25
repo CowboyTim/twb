@@ -43,6 +43,11 @@ void addStart(std::string& out, const Node& n) {
     case NodeType::Element: {
       const auto& e = static_cast<const dom::Element&>(n);
       out += '<' + tagName(e);
+      if (!e.isValue().empty() && !e.hasAttribute("is")) {
+        out += " is=\"";
+        addEscaped(out, e.isValue().str(), true);
+        out += '"';
+      }
       for (const dom::Attribute& a : e.attributes()) {
         out += ' ' + a.name.str() + "=\"";
         addEscaped(out, a.value, true);
@@ -77,20 +82,39 @@ const Node* contentsOf(const Node& n) {
 
 // Templates nest at most as deep as the parser or a script made them; each level
 // costs little stack.
-void addContents(std::string& out, const Node& node, int depth);
+void addContents(std::string& out, const Node& node, const ShadowsToWrite& shadows, int depth);
 
-void addNode(std::string& out, const Node& n, int depth) {
+void addNode(std::string& out, const Node& n, const ShadowsToWrite& shadows, int depth) {
   addStart(out, n);
   const dom::Element* e = dom::asElement(&n);
   if (!e || isVoidElement(*e)) return;
-  addContents(out, n, depth + 1);
+  addContents(out, n, shadows, depth + 1);
   out += "</" + tagName(*e) + ">";
 }
 
-void addContents(std::string& out, const Node& node, int depth) {
+void addShadow(std::string& out, const Node& host, const ShadowsToWrite& shadows, int depth) {
+  const dom::Element* const e = dom::asElement(&host);
+  const dom::DocumentFragment* const shadow = e ? e->shadowRoot() : nullptr;
+  if (!shadow || !((shadows.isAnySerializable && shadow->init().isSerializable) ||
+                   std::find(shadows.those.begin(), shadows.those.end(), shadow) != shadows.those.end())) {
+    return;
+  }
+  const dom::ShadowInit& init = shadow->init();
+  out += init.isOpen ? "<template shadowrootmode=\"open\"" : "<template shadowrootmode=\"closed\"";
+  if (init.delegatesFocus) out += " shadowrootdelegatesfocus=\"\"";
+  if (init.isSerializable) out += " shadowrootserializable=\"\"";
+  if (init.isManual) out += " shadowrootslotassignment=\"manual\"";
+  if (init.isClonable) out += " shadowrootclonable=\"\"";
+  out += '>';
+  addContents(out, *shadow, shadows, depth + 1);
+  out += "</template>";
+}
+
+void addContents(std::string& out, const Node& node, const ShadowsToWrite& shadows, int depth) {
   constexpr int kMaxDepth = 2000;
   if (depth > kMaxDepth) return;
-  for (const Node* n = contentsOf(node)->firstChild(); n; n = n->nextSibling()) addNode(out, *n, depth);
+  addShadow(out, node, shadows, depth);
+  for (const Node* n = contentsOf(node)->firstChild(); n; n = n->nextSibling()) addNode(out, *n, shadows, depth);
 }
 
 }  // namespace
@@ -100,12 +124,14 @@ bool isVoidElement(const dom::Element& e) {
                      "keygen", "link", "meta", "param", "source", "track", "wbr"});
 }
 
-std::string serialize(const Node& node, bool includeSelf) {
+std::string serialize(const Node& node, bool includeSelf) { return serialize(node, includeSelf, {}); }
+
+std::string serialize(const Node& node, bool includeSelf, const ShadowsToWrite& shadows) {
   std::string out;
   if (includeSelf) {
-    addNode(out, node, 0);
+    addNode(out, node, shadows, 0);
   } else if (const dom::Element* e = dom::asElement(&node); !e || !isVoidElement(*e)) {
-    addContents(out, node, 0);
+    addContents(out, node, shadows, 0);
   }
   return out;
 }
