@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdlib>
 #include <cstring>
+#include <list>
 #include <optional>
 #include <string>
 #include <unordered_map>
@@ -30,6 +31,8 @@ constexpr uint32_t kFragmentShader[] =
 
 constexpr VkFormat kCanvasFormat = VK_FORMAT_R8G8B8A8_UNORM;
 constexpr uint32_t kMaxTextures = 16384;
+constexpr int kMaxIdleFrames = 30;
+constexpr VkShaderStageFlags kPushStages = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
 constexpr uint64_t kAcquireTimeoutNs = 100'000'000;
 constexpr VkColorComponentFlags kAllChannels = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
                                                VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
@@ -79,18 +82,7 @@ class VulkanPainter final : public Painter {
     t.width = width;
     t.height = height;
 
-    VkDescriptorSetAllocateInfo alloc{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
-    alloc.descriptorPool = descriptorPool_;
-    alloc.descriptorSetCount = 1;
-    alloc.pSetLayouts = &setLayout_;
-    VK_CHECK(vkAllocateDescriptorSets(device_, &alloc, &t.set));
-    const VkDescriptorImageInfo info{sampler_, t.image.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-    VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-    write.dstSet = t.set;
-    write.descriptorCount = 1;
-    write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-    write.pImageInfo = &info;
-    vkUpdateDescriptorSets(device_, 1, &write, 0, nullptr);
+    t.set = makeSet(t.image.view);
 
     // New memory may hold another program's data; never show it.
     runNow([&](VkCommandBuffer cmd) {
@@ -142,23 +134,24 @@ class VulkanPainter final : public Painter {
     if (width == 0 || height == 0) return;
     waitForFrame();
     if (width != width_ || height != height_) {
-      freeImage(canvas_);
-      canvas_ = makeImage(width, height, kCanvasFormat,
-                          VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+      freeSurface(canvas_);
+      canvas_ = makeSurface(width, height);
       width_ = width;
       height_ = height;
     }
+    findTargets(list);
     const size_t bytes = list.quads.size() * sizeof(Quad);
     if (bytes) {
       reserve(vertices_, bytes, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
       std::memcpy(vertices_.mapped, list.quads.data(), bytes);
     }
+    storeData(list);
 
     uint32_t swapIndex = 0;
     const bool present = surface_ && acquire(swapIndex);
 
     begin(frameCommands_);
-    recordQuads(frameCommands_, list);
+    recordPasses(frameCommands_, list);
     if (present) recordCopyToWindow(frameCommands_, swapchain_.images[swapIndex]);
     VK_CHECK(vkEndCommandBuffer(frameCommands_));
 
@@ -208,7 +201,7 @@ class VulkanPainter final : public Painter {
       VkBufferImageCopy copy{};
       copy.imageSubresource = kLayer;
       copy.imageExtent = {width_, height_, 1};
-      vkCmdCopyImageToBuffer(cmd, canvas_.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+      vkCmdCopyImageToBuffer(cmd, canvas_.image.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                              staging_.buffer, 1, &copy);
       VkMemoryBarrier2 toHost{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
       toHost.srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
@@ -240,6 +233,14 @@ class VulkanPainter final : public Painter {
     VkDescriptorSet set = VK_NULL_HANDLE;
     uint32_t bytesPerPixel = 4;
     uint32_t width = 0, height = 0;
+  };
+  // Something that is drawn into, and then used like a texture.
+  struct Surface {
+    Image image;
+    VkDescriptorSet set = VK_NULL_HANDLE;
+    VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    uint32_t width = 0, height = 0;
+    int idleFrames = 0;
   };
   struct Buffer {
     VkBuffer buffer = VK_NULL_HANDLE;
@@ -387,19 +388,25 @@ class VulkanPainter final : public Painter {
     setInfo.bindingCount = 1;
     setInfo.pBindings = &binding;
     VK_CHECK(vkCreateDescriptorSetLayout(device_, &setInfo, nullptr, &setLayout_));
+    binding.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    binding.stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
+    VK_CHECK(vkCreateDescriptorSetLayout(device_, &setInfo, nullptr, &dataLayout_));
 
-    const VkDescriptorPoolSize poolSize{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, kMaxTextures};
+    const std::array<VkDescriptorPoolSize, 2> poolSizes{{{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, kMaxTextures},
+                                                         {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1}}};
     VkDescriptorPoolCreateInfo pool{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
     pool.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
-    pool.maxSets = kMaxTextures;
-    pool.poolSizeCount = 1;
-    pool.pPoolSizes = &poolSize;
+    pool.maxSets = kMaxTextures + 1;
+    pool.poolSizeCount = static_cast<uint32_t>(poolSizes.size());
+    pool.pPoolSizes = poolSizes.data();
     VK_CHECK(vkCreateDescriptorPool(device_, &pool, nullptr, &descriptorPool_));
+    dataSet_ = allocateSet(dataLayout_);
 
-    const VkPushConstantRange push{VK_SHADER_STAGE_VERTEX_BIT, 0, 2 * sizeof(float)};
+    const std::array<VkDescriptorSetLayout, 3> sets{setLayout_, setLayout_, dataLayout_};
+    const VkPushConstantRange push{kPushStages, 0, 4 * sizeof(float)};
     VkPipelineLayoutCreateInfo layout{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
-    layout.setLayoutCount = 1;
-    layout.pSetLayouts = &setLayout_;
+    layout.setLayoutCount = static_cast<uint32_t>(sets.size());
+    layout.pSetLayouts = sets.data();
     layout.pushConstantRangeCount = 1;
     layout.pPushConstantRanges = &push;
     VK_CHECK(vkCreatePipelineLayout(device_, &layout, nullptr, &pipelineLayout_));
@@ -421,14 +428,16 @@ class VulkanPainter final : public Painter {
     stages[0].pName = stages[1].pName = "main";
 
     const VkVertexInputBindingDescription stride{0, sizeof(Quad), VK_VERTEX_INPUT_RATE_INSTANCE};
-    const std::array<VkVertexInputAttributeDescription, 7> attributes{{
+    const std::array<VkVertexInputAttributeDescription, 9> attributes{{
         {0, 0, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(Quad, rect)},
         {1, 0, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(Quad, uv)},
         {2, 0, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(Quad, clip)},
         {3, 0, VK_FORMAT_R8G8B8A8_UNORM, offsetof(Quad, color)},
-        {4, 0, VK_FORMAT_R32_SFLOAT, offsetof(Quad, radius)},
-        {5, 0, VK_FORMAT_R32_UINT, offsetof(Quad, kind)},
-        {6, 0, VK_FORMAT_R32_SFLOAT, offsetof(Quad, thickness)},
+        {4, 0, VK_FORMAT_R32_UINT, offsetof(Quad, kind)},
+        {5, 0, VK_FORMAT_R32_UINT, offsetof(Quad, transform)},
+        {6, 0, VK_FORMAT_R32_UINT, offsetof(Quad, shape)},
+        {7, 0, VK_FORMAT_R32_UINT, offsetof(Quad, paint)},
+        {8, 0, VK_FORMAT_R32_UINT, offsetof(Quad, clips)},
     }};
     VkPipelineVertexInputStateCreateInfo vertex{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
     vertex.vertexBindingDescriptionCount = 1;
@@ -473,7 +482,14 @@ class VulkanPainter final : public Painter {
     info.pColorBlendState = &blending;
     info.pDynamicState = &dynamic;
     info.layout = pipelineLayout_;
-    VK_CHECK(vkCreateGraphicsPipelines(device_, VK_NULL_HANDLE, 1, &info, nullptr, &pipeline_));
+    // In the order of Mixing.
+    VK_CHECK(vkCreateGraphicsPipelines(device_, VK_NULL_HANDLE, 1, &info, nullptr, &pipelines_[0]));
+    blend.blendEnable = VK_FALSE;
+    VK_CHECK(vkCreateGraphicsPipelines(device_, VK_NULL_HANDLE, 1, &info, nullptr, &pipelines_[1]));
+    blend.blendEnable = VK_TRUE;  // keeps as much as the source is opaque
+    blend.srcColorBlendFactor = blend.srcAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
+    blend.dstColorBlendFactor = blend.dstAlphaBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
+    VK_CHECK(vkCreateGraphicsPipelines(device_, VK_NULL_HANDLE, 1, &info, nullptr, &pipelines_[2]));
     for (const auto& stage : stages) vkDestroyShaderModule(device_, stage.module, nullptr);
   }
 
@@ -527,6 +543,84 @@ class VulkanPainter final : public Painter {
     vkDestroyImage(device_, i.image, nullptr);
     vkFreeMemory(device_, i.memory, nullptr);
     i = {};
+  }
+
+  VkDescriptorSet allocateSet(VkDescriptorSetLayout layout) {
+    VkDescriptorSetAllocateInfo alloc{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+    alloc.descriptorPool = descriptorPool_;
+    alloc.descriptorSetCount = 1;
+    alloc.pSetLayouts = &layout;
+    VkDescriptorSet set;
+    VK_CHECK(vkAllocateDescriptorSets(device_, &alloc, &set));
+    return set;
+  }
+
+  VkDescriptorSet makeSet(VkImageView view) {
+    const VkDescriptorSet set = allocateSet(setLayout_);
+    const VkDescriptorImageInfo info{sampler_, view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+    write.dstSet = set;
+    write.descriptorCount = 1;
+    write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    write.pImageInfo = &info;
+    vkUpdateDescriptorSets(device_, 1, &write, 0, nullptr);
+    return set;
+  }
+
+  Surface makeSurface(uint32_t width, uint32_t height) {
+    Surface s;
+    s.image = makeImage(width, height, kCanvasFormat,
+                        VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
+    s.set = makeSet(s.image.view);
+    s.width = width;
+    s.height = height;
+    return s;
+  }
+
+  void freeSurface(Surface& s) {
+    if (s.set) vkFreeDescriptorSets(device_, descriptorPool_, 1, &s.set);
+    freeImage(s.image);
+    s = {};
+  }
+
+  // Picks surfaces for the targets of a frame, and forgets those without use.
+  void findTargets(const DrawList& list) {
+    inUse_.clear();
+    for (Surface& s : targets_) ++s.idleFrames;
+    for (const Target& t : list.targets) {
+      auto it = std::find_if(targets_.begin(), targets_.end(), [&](const Surface& s) {
+        return s.idleFrames > 0 && s.width == t.width && s.height == t.height;
+      });
+      if (it == targets_.end()) {
+        targets_.push_back(makeSurface(t.width, t.height));
+        it = std::prev(targets_.end());
+      }
+      it->idleFrames = 0;
+      inUse_.push_back(&*it);
+    }
+    for (auto it = targets_.begin(); it != targets_.end();) {
+      if (it->idleFrames <= kMaxIdleFrames) {
+        ++it;
+        continue;
+      }
+      freeSurface(*it);
+      it = targets_.erase(it);
+    }
+  }
+
+  void storeData(const DrawList& list) {
+    const size_t bytes = std::max<size_t>(1, list.data.size()) * sizeof(Vec4);
+    const VkBuffer before = data_.buffer;
+    reserve(data_, bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+    if (!list.data.empty()) std::memcpy(data_.mapped, list.data.data(), bytes);
+    if (data_.buffer == before) return;
+    const VkDescriptorBufferInfo info{data_.buffer, 0, VK_WHOLE_SIZE};
+    VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+    write.dstSet = dataSet_;
+    write.descriptorCount = 1;
+    write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    write.pBufferInfo = &info;
+    vkUpdateDescriptorSets(device_, 1, &write, 0, nullptr);
   }
 
   // Makes the buffer large enough. Its contents are lost, and the GPU must be
@@ -621,40 +715,79 @@ class VulkanPainter final : public Painter {
     vkCmdPipelineBarrier2(cmd, &dep);
   }
 
-  void recordQuads(VkCommandBuffer cmd, const DrawList& list) {
-    barrier(cmd, canvas_.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+  Surface& surface(uint32_t target) { return target == Pass::kCanvas ? canvas_ : *inUse_.at(target); }
+
+  void change(VkCommandBuffer cmd, Surface& s, VkImageLayout to) {
+    if (s.layout == to) return;
+    barrier(cmd, s.image.image, s.layout, to);
+    s.layout = to;
+  }
+
+  VkDescriptorSet setOf(TextureId id) {
+    if (id == 0) return textures_.at(white_).set;
+    return id & kTargetBit ? surface(id == Pass::kCanvas ? id : id & ~kTargetBit).set : textures_.at(id).set;
+  }
+
+  void recordPasses(VkCommandBuffer cmd, const DrawList& list) {
+    canvas_.layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    for (const Pass& pass : list.passes) {
+      if (pass.count == 0 && !pass.clears) continue;
+      Surface& s = surface(pass.target);
+      const auto batches = std::span(list.batches).subspan(pass.first, pass.count);
+      for (const Batch& b : batches) {
+        for (const TextureId id : {b.texture, b.backdrop}) {
+          if (!(id & kTargetBit)) continue;
+          Surface& from = surface(id == Pass::kCanvas ? id : id & ~kTargetBit);
+          TWB_CHECK(&from != &s) << "a pass that reads what it draws";
+          change(cmd, from, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        }
+      }
+      if (pass.clears) s.layout = VK_IMAGE_LAYOUT_UNDEFINED;
+      if (s.layout == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL) {
+        barrier(cmd, s.image.image, s.layout, s.layout);  // after what was drawn before
+      } else {
+        change(cmd, s, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+      }
+      recordPass(cmd, pass, s, batches);
+    }
+    change(cmd, canvas_, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+  }
+
+  void recordPass(VkCommandBuffer cmd, const Pass& pass, const Surface& s, std::span<const Batch> batches) {
     VkRenderingAttachmentInfo target{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
-    target.imageView = canvas_.view;
+    target.imageView = s.image.view;
     target.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-    target.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+    target.loadOp = pass.clears ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
     target.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-    target.clearValue.color = {{1, 1, 1, 1}};
+    if (pass.target == Pass::kCanvas) target.clearValue.color = {{1, 1, 1, 1}};
     VkRenderingInfo rendering{VK_STRUCTURE_TYPE_RENDERING_INFO};
-    rendering.renderArea.extent = {width_, height_};
+    rendering.renderArea.extent = {s.width, s.height};
     rendering.layerCount = 1;
     rendering.colorAttachmentCount = 1;
     rendering.pColorAttachments = &target;
     vkCmdBeginRendering(cmd, &rendering);
-    if (!list.quads.empty()) {
-      const float size[2] = {static_cast<float>(width_), static_cast<float>(height_)};
-      const VkViewport viewport{0, 0, size[0], size[1], 0, 1};
-      const VkRect2D scissor{{0, 0}, {width_, height_}};
+    if (!batches.empty()) {
+      const float push[4] = {pass.x, pass.y, static_cast<float>(s.width), static_cast<float>(s.height)};
+      const VkViewport viewport{0, 0, push[2], push[3], 0, 1};
+      const VkRect2D scissor{{0, 0}, {s.width, s.height}};
       const VkDeviceSize offset = 0;
-      vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_);
       vkCmdSetViewport(cmd, 0, 1, &viewport);
       vkCmdSetScissor(cmd, 0, 1, &scissor);
-      vkCmdPushConstants(cmd, pipelineLayout_, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof size, size);
+      vkCmdPushConstants(cmd, pipelineLayout_, kPushStages, 0, sizeof push, push);
       vkCmdBindVertexBuffers(cmd, 0, 1, &vertices_.buffer, &offset);
-      for (const Batch& b : list.batches) {
-        const Texture& t = textures_.at(b.texture ? b.texture : white_);
-        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout_, 0, 1, &t.set,
-                                0, nullptr);
+      std::optional<Mixing> mixing;
+      for (const Batch& b : batches) {
+        if (mixing != b.mixing) {
+          mixing = b.mixing;
+          vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelines_[static_cast<size_t>(b.mixing)]);
+        }
+        const std::array<VkDescriptorSet, 3> sets{setOf(b.texture), setOf(b.backdrop), dataSet_};
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout_, 0,
+                                static_cast<uint32_t>(sets.size()), sets.data(), 0, nullptr);
         vkCmdDraw(cmd, 4, b.count, 0, b.first);
       }
     }
     vkCmdEndRendering(cmd);
-    barrier(cmd, canvas_.image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-            VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
   }
 
   // ---- Window ----
@@ -738,7 +871,7 @@ class VulkanPainter final : public Painter {
     VkImageBlit blit{};
     blit.srcSubresource = blit.dstSubresource = kLayer;
     blit.srcOffsets[1] = blit.dstOffsets[1] = {w, h, 1};
-    vkCmdBlitImage(cmd, canvas_.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, image,
+    vkCmdBlitImage(cmd, canvas_.image.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, image,
                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_NEAREST);
     barrier(cmd, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
   }
@@ -763,10 +896,14 @@ class VulkanPainter final : public Painter {
   VkDescriptorSetLayout setLayout_ = VK_NULL_HANDLE;
   VkDescriptorPool descriptorPool_ = VK_NULL_HANDLE;
   VkPipelineLayout pipelineLayout_ = VK_NULL_HANDLE;
-  VkPipeline pipeline_ = VK_NULL_HANDLE;
+  VkPipeline pipelines_[3] = {};
+  VkDescriptorSetLayout dataLayout_ = VK_NULL_HANDLE;
+  VkDescriptorSet dataSet_ = VK_NULL_HANDLE;
 
-  Buffer staging_, vertices_;
-  Image canvas_;
+  Buffer staging_, vertices_, data_;
+  Surface canvas_;
+  std::list<Surface> targets_;     // kept for later frames
+  std::vector<Surface*> inUse_;    // those of this frame, by their index
   uint32_t width_ = 0, height_ = 0;
   Swapchain swapchain_;
   VkExtent2D swapchainExtent_{};

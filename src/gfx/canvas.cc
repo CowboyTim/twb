@@ -41,21 +41,69 @@ void Canvas::drawText(const Font& font, float size, float x, float baseline, Col
   run.color = c;
   x += dx_;
   baseline += dy_;
+  const bool isExact = scales_.empty();
+  if (!isExact) run.scale = 1 / zoom_;
   for (const ShapedGlyph& g : t.glyphs) {
-    // Horizontal positions keep quarter pixels, for even spacing.
-    const float gx = std::round((x + g.x * scale) * 4) / 4;
-    const float whole = std::floor(gx);
-    const auto e = glyphs_.find(font, g.id, size * scale, static_cast<unsigned>((gx - whole) * 4));
+    float gx = x + g.x * scale, whole = gx;
+    unsigned quarter = 0;
+    if (isExact) {
+      // Horizontal positions keep quarter pixels, for even spacing.
+      gx = std::round(gx * 4) / 4;
+      whole = std::floor(gx);
+      quarter = static_cast<unsigned>((gx - whole) * 4);
+    }
+    const auto e = glyphs_.find(font, g.id, size * scale * zoom_, quarter);
     if (!e) {
       atlasFull_ = true;
       continue;
     }
     if (e->width == 0) continue;
-    run.glyphs.push_back({whole + static_cast<float>(e->left),
-                          std::round(baseline + g.y * scale) + static_cast<float>(e->top), e->x, e->y,
+    const float y = baseline + g.y * scale;
+    run.glyphs.push_back({whole + static_cast<float>(e->left) * run.scale,
+                          (isExact ? std::round(y) : y) + static_cast<float>(e->top) * run.scale, e->x, e->y,
                           e->width, e->height});
   }
   if (!run.glyphs.empty()) frame_.items.push_back(std::move(run));
+}
+
+void Canvas::fillGradient(FillGradient g) {
+  g.rect = at(g.rect);
+  if (!g.tile.empty()) g.tile = at(g.tile);
+  g.gradient.x += dx_;
+  g.gradient.y += dy_;
+  if (g.gradient.kind == Gradient::Kind::Linear) {
+    g.gradient.x2 += dx_;
+    g.gradient.y2 += dy_;
+  }
+  frame_.items.push_back(std::move(g));
+}
+
+void Canvas::drawShadow(DrawShadow s) {
+  s.shape = at(s.shape);
+  if (!s.inside.empty()) s.inside = at(s.inside);
+  frame_.items.push_back(s);
+}
+
+void Canvas::pushTransform(const Transform& t) {
+  // Everything is moved by the offset first, also within the transform.
+  begin(PushTransform{Transform::translation(dx_, dy_) * t * Transform::translation(-dx_, -dy_)}, PopTransform{});
+  scales_.push_back(zoom_);
+  // In steps, so that an animation does not need new glyphs in every frame.
+  const float wanted = zoom_ * t.scale();
+  float step = 1;
+  while (step < wanted && step < 8) step *= 1.4142135f;
+  while (step > wanted * 1.4142135f && step > 0.1f) step /= 1.4142135f;
+  zoom_ = std::abs(step - 1) < 0.01f ? 1 : step;
+}
+
+void Canvas::pop() {
+  if (open_.empty()) return;
+  if (std::holds_alternative<PopTransform>(open_.back())) {
+    zoom_ = scales_.back();
+    scales_.pop_back();
+  }
+  if (open_.size() <= kMaxOpen) frame_.items.push_back(open_.back());
+  open_.pop_back();
 }
 
 Frame Canvas::finish() {

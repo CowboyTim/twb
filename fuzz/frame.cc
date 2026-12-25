@@ -1,3 +1,6 @@
+#include <algorithm>
+#include <span>
+
 #include "../tests/gpu/fake_textures.h"
 #include "gpu/compositor.h"
 #include "ipc/serialize.h"
@@ -20,10 +23,29 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
   for (const auto part : {all.first(split), all.subspan(split)}) {
     auto frame = ipc::decode<gfx::Frame>(part);
     if (!frame || !compositor.submit(1, std::move(*frame))) continue;
-    for (const gpu::Quad& q : compositor.compose(100, 100).quads) {
-      // Nothing may escape the area given to this surface.
-      TWB_CHECK(q.clip.x >= 10 && q.clip.y >= 10 && q.clip.right() <= 90 && q.clip.bottom() <= 90);
+    const gpu::DrawList list = compositor.compose(100, 100);
+    uint32_t batches = 0, quads = 0;
+    for (const gpu::Pass& pass : list.passes) {
+      TWB_CHECK(pass.first == batches);
+      batches += pass.count;
+      const bool isCanvas = pass.target == gpu::Pass::kCanvas;
+      TWB_CHECK(isCanvas || pass.target < list.targets.size());
+      for (const gpu::Batch& b : std::span(list.batches).subspan(pass.first, pass.count)) {
+        TWB_CHECK(b.first == quads);
+        quads += b.count;
+        for (const gpu::TextureId id : {b.texture, b.backdrop}) {
+          if (!(id & gpu::kTargetBit) || id == gpu::Pass::kCanvas) continue;
+          TWB_CHECK((id & ~gpu::kTargetBit) < list.targets.size() && (id & ~gpu::kTargetBit) != pass.target);
+        }
+        for (const gpu::Quad& q : std::span(list.quads).subspan(b.first, b.count)) {
+          TWB_CHECK(std::max({q.transform, q.shape, q.paint, q.clips}) < list.data.size());
+          // Nothing may escape the area given to this surface.
+          const gfx::Rect& c = q.clip;
+          TWB_CHECK(!isCanvas || c.empty() || (c.x >= 10 && c.y >= 10 && c.right() <= 90 && c.bottom() <= 90));
+        }
+      }
     }
+    TWB_CHECK(batches == list.batches.size() && quads == list.quads.size());
   }
   return 0;
 }

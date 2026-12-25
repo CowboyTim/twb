@@ -50,8 +50,8 @@ TEST(rejects_unbalanced_or_deep_clips) {
   EXPECT(!f.items({PushClip{}}));
   EXPECT(!f.items({PopClip{}}));
   EXPECT(!f.items({PopClip{}, PushClip{}}));
-  std::vector<DisplayItem> deep(300, PushClip{});
-  deep.insert(deep.end(), 300, PopClip{});
+  std::vector<DisplayItem> deep(600, PushClip{});
+  deep.insert(deep.end(), 600, PopClip{});
   EXPECT(!f.items(deep));
 }
 
@@ -141,4 +141,49 @@ TEST(batches_by_texture) {
   EXPECT_EQ(list.batches[0].count, 4u);
   EXPECT_EQ(list.batches[1].first, 4u);
   EXPECT_EQ(list.batches[1].count, 1u);
+}
+
+TEST(rejects_what_does_not_nest) {
+  Fixture f;
+  EXPECT(f.items({PushTransform{}, PushClip{}, PopClip{}, PopTransform{}}));
+  EXPECT(!f.items({PushTransform{}, PushClip{}, PopTransform{}, PopClip{}}));
+  EXPECT(f.items({PushLayer{}, BeginMask{}, PopLayer{}}));
+  EXPECT(!f.items({BeginMask{}}));
+  EXPECT(!f.items({PushLayer{}, BeginMask{}, BeginMask{}, PopLayer{}}));
+  EXPECT(!f.items({PushLayer{}, PopClip{}}));
+}
+
+TEST(rejects_bad_paint) {
+  Fixture f;
+  const auto gradient = [](std::vector<Gradient::Stop> stops) { return FillGradient{{0, 0, 9, 9}, 0, {Gradient::Kind::Linear, false, 0, 0, 9, 9, std::move(stops)}}; };
+  EXPECT(f.items({gradient({{0, {}}, {1, {}}})}));
+  EXPECT(!f.items({gradient({})}));
+  EXPECT(!f.items({gradient({{1, {}}, {0, {}}})}));  // the wrong way round
+  EXPECT(!f.items({gradient(std::vector<Gradient::Stop>(200))}));
+  EXPECT(!f.items({DrawShadow{{0, 0, 9, 9}, 0, {}, -1}}));
+  Transform t;
+  t.g = std::numeric_limits<float>::infinity();
+  EXPECT(!f.items({PushTransform{t}, PopTransform{}}));
+  EXPECT(!f.items({PushLayer{{}, 255, {}, std::vector<Filter>(50), {}}, PopLayer{}}));
+}
+
+TEST(layers_get_passes) {
+  Fixture f;
+  const FillRect fill{{0, 0, 500, 500}, 0, {1, 0, 0, 255}};
+  EXPECT(f.items({fill, PushLayer{{10, 10, 20, 20}, 128, {}, {}, {}}, fill, PopLayer{}, fill}));
+  EXPECT(f.items({EmbedSurface{1, {100, 50, 25, 30}}}, Compositor::kRoot));
+  DrawList list = f.c.compose(200, 200);
+  EXPECT_EQ(list.passes.size(), 3u);
+  EXPECT_EQ(list.targets.size(), 1u);
+  // Ones that cannot be seen cost nothing.
+  EXPECT(f.items({fill, PushLayer{{50, 10, 20, 20}, 128, {}, {}, {}}, fill, PopLayer{}, fill}));
+  list = f.c.compose(200, 200);
+  EXPECT_EQ(list.passes.size(), 1u);
+  EXPECT(list.targets.empty());
+  // Too many within each other: the inner ones are drawn without.
+  std::vector<DisplayItem> deep(100, PushLayer{{0, 0, 20, 20}, 250, {}, {}, {}});
+  deep.push_back(fill);
+  deep.insert(deep.end(), 100, PopLayer{});
+  EXPECT(f.items(deep));
+  EXPECT(f.c.compose(200, 200).targets.size() < 20);
 }

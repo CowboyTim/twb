@@ -38,12 +38,14 @@ class Canvas {
   explicit Canvas(GlyphCache& glyphs) : glyphs_(glyphs) {}
 
   void fillRect(const Rect& r, Color c) { frame_.items.push_back(FillRect{at(r), 0, c}); }
-  void fillRoundedRect(const Rect& r, float radius, Color c) {
-    frame_.items.push_back(FillRect{at(r), radius, c});
+  void fillRoundedRect(const Rect& r, const Corners& corners, Color c) {
+    frame_.items.push_back(FillRect{at(r), corners, c});
   }
-  void strokeRect(const Rect& r, float radius, float thickness, Color c) {
-    frame_.items.push_back(FillRect{at(r), radius, c, thickness});
+  void strokeRect(const Rect& r, const Corners& corners, const Widths& border, Color c, uint8_t sides = kAllSides) {
+    frame_.items.push_back(FillRect{at(r), corners, c, border, sides});
   }
+  void fillGradient(FillGradient g);
+  void drawShadow(DrawShadow s);
   void drawImage(const Rect& r, ImageId image) { frame_.items.push_back(DrawImage{at(r), image}); }
   void drawImage(DrawImage image) {
     image.rect = at(image.rect);
@@ -51,16 +53,26 @@ class Canvas {
     frame_.items.push_back(image);
   }
   // `size` is what the text was shaped at. It is drawn `scale` times as large,
-  // with the start of its baseline at (x, baseline) in device pixels.
+  // with the start of its baseline at (x, baseline).
   void drawText(const Font& font, float size, float x, float baseline, Color c, const ShapedText& t,
                 float scale = 1);
   void embed(SurfaceId surface, const Rect& r) { frame_.items.push_back(EmbedSurface{surface, at(r)}); }
-  void pushClip(const Rect& r) {
-    if (++depth_ <= kMaxClips) frame_.items.push_back(PushClip{at(r)});
+
+  // Each of these holds until pop().
+  void pushClip(const Rect& r, const Corners& corners = {}, bool isOutside = false) {
+    begin(PushClip{at(r), corners, isOutside}, PopClip{});
   }
-  void popClip() {
-    if (depth_-- <= kMaxClips) frame_.items.push_back(PopClip{});
+  void pushTransform(const Transform& t);
+  // What is drawn until pop() becomes one picture. After beginMask() comes what
+  // says how much of it is shown.
+  void pushLayer(PushLayer layer) {
+    layer.bounds = at(layer.bounds);
+    begin(std::move(layer), PopLayer{});
   }
+  void beginMask(bool isLuminance = false) {
+    if (open_.size() <= kMaxOpen) frame_.items.push_back(BeginMask{isLuminance});
+  }
+  void pop();
 
   // Everything that follows is drawn this much further to the right and down.
   // For a page within a page.
@@ -79,13 +91,20 @@ class Canvas {
   Frame finish();
 
  private:
-  static constexpr int kMaxClips = 250;  // within each other; the GPU process takes a few more
+  static constexpr size_t kMaxOpen = 500;  // within each other; the GPU process takes a few more
+  template <typename Push>
+  void begin(Push push, DisplayItem pop) {
+    open_.push_back(std::move(pop));
+    if (open_.size() <= kMaxOpen) frame_.items.push_back(std::move(push));
+  }
   Rect at(const Rect& r) const { return r.translated(dx_, dy_); }
 
   GlyphCache& glyphs_;
   Frame frame_;
   float dx_ = 0, dy_ = 0;
-  int depth_ = 0;
+  std::vector<DisplayItem> open_;  // what ends the things that have begun
+  std::vector<float> scales_;      // of the transforms around the current one
+  float zoom_ = 1;                 // how much larger glyphs have to be, for transforms
   bool atlasFull_ = false;
 };
 

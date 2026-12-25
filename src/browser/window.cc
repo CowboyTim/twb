@@ -509,7 +509,7 @@ void Window::drawLine(gfx::Canvas& canvas, const std::string& text, float size, 
   const float x = isCentered ? std::max(r.x, r.x + (r.w - line.width) / 2) : r.x;
   canvas.pushClip(r);
   line.draw(canvas, std::round(x), std::round(r.y + r.h / 2 + size * s * 0.36f), color);
-  canvas.popClip();
+  canvas.pop();
 }
 
 void Window::drawField(gfx::Canvas& canvas, const TextField& field, bool hasFocus, const Rect& in, FieldView& view) {
@@ -547,7 +547,7 @@ void Window::drawField(gfx::Canvas& canvas, const TextField& field, bool hasFocu
     canvas.fillRect({std::round(x + view.line.xOf(field.cursor())), r.y + 5 * s, std::max(1.f, std::round(s)), r.h - 10 * s},
                     theme.text);
   }
-  canvas.popClip();
+  canvas.pop();
 }
 
 void Window::paint(gfx::Canvas& c) {

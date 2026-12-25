@@ -130,7 +130,7 @@ class PagePainter {
     if (d.empty()) return;
     canvas_.pushClip(d);
     draw();
-    canvas_.popClip();
+    canvas_.pop();
   }
 
   // ---- Boxes ----
@@ -362,7 +362,7 @@ class PagePainter {
       if (info.id == 0 || d.empty()) return;
       const float inset = std::max(b.contentX(), b.contentY());
       const float radius = std::max(0.f, cornerRadius(b, box.rect()) - inset);
-      canvas_.drawImage({d, info.id, faded({}).a, radius * scale_, {}});
+      canvas_.drawImage({d, info.id, faded({}).a, radius * scale_});
     } else if (e.isHtml("iframe")) {
       if (isVisible(content)) clipped(content, [&] { images_.paintFrame(e, canvas_, device(content)); });
     } else if (e.ns() == dom::Namespace::Html) {

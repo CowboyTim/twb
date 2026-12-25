@@ -9,6 +9,8 @@
 
 namespace twb::gpu {
 
+class Composer;
+
 // Holds the latest frame of every surface and combines them into one list of
 // quads. Frames come from untrusted processes and are checked here.
 class Compositor {
@@ -36,8 +38,7 @@ class Compositor {
   };
 
   bool isValid(gfx::SurfaceId id, const Surface& surface, const gfx::Frame& frame) const;
-  void append(const Surface& surface, float dx, float dy, const gfx::Rect& clip,
-              DrawList& out) const;
+  void append(const Surface& surface, Composer& out) const;
 
   Textures& textures_;
   std::map<gfx::SurfaceId, Surface> surfaces_;
