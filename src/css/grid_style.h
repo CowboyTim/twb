@@ -29,6 +29,7 @@ struct TrackListOf {
   std::vector<LineNames> repeatedNames;
 
   bool isNone() const { return tracks.empty() && repeat == Repeat::None; }
+  bool operator==(const TrackListOf&) const = default;
 };
 
 struct GridAreas {
@@ -44,6 +45,7 @@ struct GridLine {
   enum class Kind : uint8_t { Auto, Line, Span } kind = Kind::Auto;
   int number = 0;  // 0: none was given
   std::string name;
+  bool operator==(const GridLine&) const = default;
 };
 
 // One end of the range that the size of a track is in.
@@ -59,6 +61,7 @@ struct TrackSize {
   // fit-content(): as if both ends were auto, but no larger than this unless it has to be.
   bool hasLimit = false;
   Length limit;
+  bool operator==(const TrackSize&) const = default;
 };
 
 using TrackList = TrackListOf<TrackSize>;
@@ -68,10 +71,12 @@ struct GridContainer {
   GridAreas areas;
   std::vector<TrackSize> autoRows, autoColumns;  // empty: auto
   bool isColumnFlow = false, isDense = false;
+  bool operator==(const GridContainer&) const = default;
 };
 
 struct GridPlacement {
   GridLine rowStart, columnStart, rowEnd, columnEnd;
+  bool operator==(const GridPlacement&) const = default;
 };
 
 }  // namespace twb::css

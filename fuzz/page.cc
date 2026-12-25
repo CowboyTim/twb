@@ -3,6 +3,7 @@
 #include <cstdlib>
 #include <deque>
 
+#include "gfx/frame_check.h"
 #include "base/log.h"
 #include "renderer/page.h"
 
@@ -80,19 +81,8 @@ class Host final : public renderer::PageHost {
       }
       const auto frame = page.paint();
       if (!frame) continue;
-      for (const auto& item : frame->items) {
-        // The GPU process would refuse the frame and end the page.
-        const auto check = [](const gfx::Rect& r) {
-          for (const float v : {r.x, r.y, r.w, r.h}) TWB_CHECK(std::abs(v) < 1 << 23);
-          TWB_CHECK(r.w >= 0 && r.h >= 0);
-        };
-        if (const auto* f = std::get_if<gfx::FillRect>(&item)) check(f->rect);
-        if (const auto* d = std::get_if<gfx::DrawImage>(&item)) check(d->rect), check(d->tile);
-        if (const auto* c = std::get_if<gfx::PushClip>(&item)) check(c->rect);
-        if (const auto* g = std::get_if<gfx::DrawGlyphs>(&item)) {
-          for (const auto& glyph : g->glyphs) check({glyph.x, glyph.y, 0, 0});
-        }
-      }
+      // The GPU process would refuse the frame and end the page.
+      TWB_CHECK(gfx::areValid(frame->items, [](gfx::ImageId id) { return id != 0; }, true, false));
     }
   }
 

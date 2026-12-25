@@ -142,7 +142,7 @@ interface FormData {
   attribute DOMString responseType;
   readonly attribute any response;
   readonly attribute USVString responseText;
-  readonly attribute any responseXML;
+  readonly attribute Document? responseXML;
 };
 [Cpp=Plain] interface TextEncoder {
   constructor();

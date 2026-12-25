@@ -88,6 +88,10 @@ for (const t of ['keydown', 'keyup', 'paste', 'change'])
 for (const i of [a, b]) i.addEventListener('input', () => console.log(i.id, JSON.stringify(i.value)))
 </script>""").encode()),
     "/leave": ("text/html", b"<title>Leaving</title><script>location.replace('/second')</script>"),
+    "/early": ("text/html", b"""<title>Early</title><script>
+onpopstate = e => console.log('state', JSON.stringify(e.state), location.pathname)
+history.replaceState('first', '', '/early/1'); history.pushState('second', '', '/early/2')
+history.pushState('dropped', '', '/early/x'); history.replaceState('third', '', '/early/3'); history.back()</script>"""),
     "/storage": ("text/html", b"""<script>
 console.log('has', localStorage.length, localStorage.getItem('k'), sessionStorage.getItem('k'), document.cookie)
 addEventListener('storage', e => console.log('changed', e.key, localStorage.length))
@@ -538,6 +542,15 @@ class BrowserTest(unittest.TestCase):
             b.expect("console log ready .*")
             self.assertEqual(b.tab()["title"], "0 things /app/done")
             self.assertTrue(b.tab()["back"])
+
+    def test_history_changes_before_the_page_is_shown(self):
+        with self.open("/second") as b:
+            b.send(f"go {self.url}/early")
+            b.expect('console log state "second" /early/2')
+            b.send("key alt+left")
+            b.expect('console log state "first" /early/1')
+            b.send("key alt+left")
+            b.expect("loaded .*/second")
 
     def test_keys_and_clipboard_reach_the_page(self):
         with self.open("/keys") as b:

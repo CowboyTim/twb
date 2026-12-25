@@ -1,0 +1,6 @@
+<style>div{width:90px;height:70px}</style>
+idth:100px;height:50px;background:#eee"><div style="background:#f66;height:30px">round clip</div></div>
+<div style="opacity:0"><div style="position:fixed;inset:0;background:red">HIDDEN MODAL</div></div>
+<input value=focus autofocus>
+<script>var q=document.querySelectorAll('.b')[14].getBoundingClientRect();console.log(q.x,q.y,q.width,q.height)
+console.log(getComputedStyle(document.querySelectorAll('.b')[14]).transform)</script>

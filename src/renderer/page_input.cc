@@ -332,6 +332,7 @@ void Page::onPointer(const ipc::PointerEvent& m) {
 }
 
 void Page::press(Element& target, const ipc::PointerEvent& m) {
+  wasPointerLast_ = true;
   buttons_ |= m.button == ipc::PointerButton::Left ? 1 : m.button == ipc::PointerButton::Right ? 2 : 4;
   clicks_ = m.clicks;
   pressTarget_ = nullptr;
@@ -343,6 +344,8 @@ void Page::press(Element& target, const ipc::PointerEvent& m) {
     closeOverlay();
     if (&target == list) return;
   }
+  scrollsWith_ = &target;
+  if (m.button == ipc::PointerButton::Left && pressThumb()) return;
   if (disabledAround(target)) return;
   pressTarget_ = &target;
   css::Interaction next = interaction_;
@@ -387,11 +390,40 @@ void Page::press(Element& target, const ipc::PointerEvent& m) {
   }
 }
 
+// On a scrollbar rather than on what is below it.
+bool Page::pressThumb() {
+  ensureLayout();
+  const float s = cssViewport().scale, x = pointer_->first / s, y = pointer_->second / s;
+  if (const auto page = pageThumb(); page && x >= page->x - 2 && x < page->right() + 2 && y >= page->y && y < page->bottom()) {
+    thumb_ = {nullptr, true, (layout_->height() - cssViewport().height) / std::max(1.f, cssViewport().height - page->h - 4)};
+    thumbFrom_ = {y, scrollY_};
+    dragged_ = document_.documentElement();
+  } else if (const auto t = layout_->thumbAt(x + scrollX_, y + scrollY_, scrollX_, scrollY_)) {
+    const auto at = scrollPosition(*t->element);
+    thumb_ = *t;
+    thumbFrom_ = t->isVertical ? std::pair(y, at.second) : std::pair(x, at.first);
+    dragged_ = const_cast<Element*>(t->element);
+  } else {
+    return false;
+  }
+  drag_ = Drag::Thumb;
+  return true;
+}
+
+void Page::dragThumb(float x, float y) {
+  const float to = thumbFrom_.second + ((thumb_.isVertical ? y : x) - thumbFrom_.first) * thumb_.factor;
+  hasScrolled_ = true;
+  if (!thumb_.element) return moveTo(scrollX_, to);
+  const auto at = scrollPosition(*dragged_);
+  moveContents(*dragged_, thumb_.isVertical ? at.first : to, thumb_.isVertical ? to : at.second);
+}
+
 void Page::drag() {
-  if (drag_ == Drag::None || !pointer_ || !dragged_->isConnected()) return;
+  if (drag_ == Drag::None || !pointer_ || !dragged_ || !dragged_->isConnected()) return;
   ensureLayout();
   const float s = cssViewport().scale, x = pointer_->first / s + scrollX_, y = pointer_->second / s + scrollY_;
   if (drag_ == Drag::Range) return setRange(*dragged_, x);
+  if (drag_ == Drag::Thumb) return dragThumb(x - scrollX_, y - scrollY_);
   if (const auto at = layout_->textOffsetAt(*dragged_, x, y)) moveCursor(*dragged_, *at, true);
 }
 
@@ -456,22 +488,12 @@ bool Page::onWheel(const ipc::WheelEvent& m) {
   if (target && target->isConnected() && dom::isTextControl(*target)) {
     ensureLayout();
     dom::ControlState& c = target->control();
-    const auto to = layout_->scrollControl(*target, c.scrollX + m.dx, c.scrollY + m.dy);
-    const bool hasMoved = to.first != c.scrollX || to.second != c.scrollY;
-    std::tie(c.scrollX, c.scrollY) = to;
-    scrolledControls_.insert(target);
-    if (hasMoved) {
-      needsPaint_ = true;
-      scheduleFrame();
-      return true;
-    }
+    if (moveContents(*target, c.scrollX + m.dx, c.scrollY + m.dy)) return afterTask(), true;
   }
-  hasScrolled_ = true;
-  const float x = scrollX_, y = scrollY_;
-  scrollBy(m.dx, m.dy);
+  const bool hasMoved = scrollBy(target && target->isConnected() ? target : nullptr, m.dx, m.dy);
   updateHover();
   afterTask();
-  return x != scrollX_ || y != scrollY_;
+  return hasMoved;
 }
 
 // ---- Clicks ----
@@ -603,7 +625,7 @@ void Page::reportInvalid(Element& control) {
   ensureLayout();
   const auto bounds = layout_ ? layout_->boundsOf(control) : std::nullopt;
   if (!bounds) return;
-  if (bounds->y < scrollY_ || bounds->bottom() > scrollY_ + cssViewport().height) moveTo(scrollX_, bounds->y - kLineStep);
+  if (bounds->y < scrollY_ || bounds->bottom() > scrollY_ + cssViewport().height || !layout_->scrollersAround(control).empty()) reveal(control, Edge::Nearest, Edge::Center);
   const auto matcher = context_ ? bindings::patternMatcher(*context_) : dom::PatternMatcher();
   overlay_ = {.control = &control, .message = dom::validityOf(control, matcher).message};
   changed();
@@ -744,10 +766,15 @@ bool Page::isFocusable(const Element& e) const {
   if (!e.isConnected() || dom::isDisabled(e)) return false;
   const bool isMeantTo = tabIndexOf(e) || isLink(e) || e.isHtml("button") || e.isHtml("select") || e.isHtml("textarea") ||
                          isActiveSummary(e) || childOf(&e) || (e.isHtml("input") && !dom::isInput(e, dom::InputType::Hidden));
-  return isMeantTo && layout_ && layout_->find(e);
+  if (!isMeantTo || !layout_) return false;
+  if (layout_->find(e)) return true;
+  // What is in a canvas is not seen, but stands for what is drawn on it.
+  const Element* canvas = e.parentElement();
+  while (canvas && !canvas->isHtml("canvas")) canvas = canvas->parentElement();
+  return canvas && layout_->find(*canvas);
 }
 
-void Page::focus(Element* e, bool byKeyboard) {
+void Page::focus(Element* e, bool byKeyboard, bool byScript) {
   if (e) {
     ensureLayout();
     if (!isFocusable(*e)) return;
@@ -758,20 +785,20 @@ void Page::focus(Element* e, bool byKeyboard) {
   ChildFrame *const from = childOf(before), *const to = childOf(e);
   if (overlay_.list || overlay_.control) closeOverlay();
   focus_ = e;
-  showsRing_ = e && (byKeyboard || dom::isTextControl(*e));
   spacePressed_ = nullptr;
   cursorX_.reset();
   textAtFocus_ = e && dom::isTextControl(*e) ? dom::textOf(*e) : "";
   interaction_.focus = e;
+  // A script that moves the focus goes on with what the user has begun.
+  const bool goesOn = byScript && (before ? interaction_.showsFocus : !wasPointerLast_);
+  interaction_.showsFocus = e && (byKeyboard || goesOn || dom::isTextControl(*e));
   styles_.setInteraction(interaction_);
   if (e && byKeyboard) {
     if (e->isHtml("input") && dom::isTextControl(*e)) TextEdit(*e).selectAll();
+    hasScrolled_ = true;
     const auto bounds = layout_->boundsOf(*e);
-    const float height = cssViewport().height;
-    if (bounds && (bounds->y < scrollY_ || bounds->bottom() > scrollY_ + height)) {
-      hasScrolled_ = true;
-      moveTo(scrollX_, bounds->y - height / 3);
-    }
+    const bool isBeyond = bounds && (bounds->y < scrollY_ || bounds->bottom() > scrollY_ + cssViewport().height);
+    reveal(*e, Edge::Nearest, isBeyond ? Edge::Center : Edge::Nearest);
   }
   changed();
   if (from && from->page()) from->page()->focusChanged(false);
@@ -1091,6 +1118,7 @@ bool Page::onControlKey(Element& e, const ipc::KeyPressed& m) {
 }
 
 bool Page::onKey(const ipc::KeyPressed& m) {
+  wasPointerLast_ = false;
   if (ChildFrame* c = childOf(focused())) {
     // From the last control in there, the focus goes on out here.
     if (c->page() && !c->page()->onKey(m) && m.key == Key::Tab && !m.isUp) {
@@ -1124,9 +1152,10 @@ bool Page::onKey(const ipc::KeyPressed& m) {
   // Leaves a little of what was visible, to find one's place again.
   const float page = std::max(kLineStep, cssViewport().height - 2 * kLineStep);
   const auto scroll = [&](float dx, float dy) {
-    hasScrolled_ = true;
-    scrollBy(dx, dy);
+    const Element* const at = e && e->isConnected() ? e : scrollsWith_ && scrollsWith_->isConnected() ? scrollsWith_ : nullptr;
+    scrollBy(at, dx, dy);
   };
+  constexpr float kAll = 1e7f;
   switch (m.key) {
     case Key::Up: scroll(0, -kLineStep); break;
     case Key::Down: scroll(0, kLineStep); break;
@@ -1135,8 +1164,8 @@ bool Page::onKey(const ipc::KeyPressed& m) {
     case Key::PageUp: scroll(0, -page); break;
     case Key::PageDown: scroll(0, page); break;
     case Key::Space: scroll(0, m.shift ? -page : page); break;
-    case Key::Home: scroll(0, -scrollY_); break;
-    case Key::End: scroll(0, layout_ ? layout_->height() : 0); break;
+    case Key::Home: scroll(0, -kAll); break;
+    case Key::End: scroll(0, kAll); break;
     default: break;
   }
   afterTask();

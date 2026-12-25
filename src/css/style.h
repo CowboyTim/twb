@@ -39,6 +39,16 @@ enum class ListStyleType : uint8_t {
   UpperRoman
 };
 enum class ListStylePosition : uint8_t { Outside, Inside };
+
+// What layout has to put into the text of a pseudo element.
+struct ContentInsert {
+  enum class Kind : uint8_t { Image, Counter, Counters } kind;
+  size_t at = 0;                 // after this many bytes of the text
+  std::string name;              // the image's URL, or the counter
+  std::string separator = {};    // Counters: between those that are within each other
+  ListStyleType style = ListStyleType::Decimal;
+  bool operator==(const ContentInsert&) const = default;
+};
 enum class Direction : uint8_t { Ltr, Rtl };
 enum class Cursor : uint8_t { Auto, Default, Pointer, Text, Other };
 enum class FlexDirection : uint8_t { Row, RowReverse, Column, ColumnReverse };
@@ -61,8 +71,6 @@ struct Alignment {
   bool operator==(const Alignment&) const = default;
 };
 
-enum class BackgroundRepeat : uint8_t { Repeat, RepeatX, RepeatY, NoRepeat };
-
 struct BorderSide {
   float width = 0;  // already 0 if the style is None or Hidden
   BorderStyle style = BorderStyle::None;
@@ -83,10 +91,13 @@ struct TextDecoration {
 struct LineHeight {
   enum class Kind : uint8_t { Normal, Number, Pixels } kind = Kind::Normal;
   float value = 0;  // a multiple of the font size, or pixels
+  bool operator==(const LineHeight&) const = default;
 };
 
 constexpr bool isFlex(Display d) { return d == Display::Flex || d == Display::InlineFlex; }
 constexpr bool isGrid(Display d) { return d == Display::Grid || d == Display::InlineGrid; }
+
+struct TermSet;
 
 struct ComputedStyle {
   // ---- Inherited ----
@@ -116,6 +127,7 @@ struct ComputedStyle {
   float borderSpacingX = 0, borderSpacingY = 0;
   CaptionSide captionSide = CaptionSide::Top;
   EmptyCells emptyCells = EmptyCells::Show;
+  std::shared_ptr<const TermSet> inheritedTerms;  // see terms.h
 
   // ---- Not inherited ----
   Display display = Display::Inline;
@@ -150,10 +162,8 @@ struct ComputedStyle {
   Edges<Length> inset{Length::automatic(), Length::automatic(), Length::automatic(),
                       Length::automatic()};
   Edges<BorderSide> border;
-  Length borderRadius[4];  // from the top left, clockwise; one radius per corner
+  std::shared_ptr<const TermSet> terms;
   gfx::Color backgroundColor{0, 0, 0, 0};
-  std::string backgroundImage;  // absolute URL, or empty
-  BackgroundRepeat backgroundRepeat = BackgroundRepeat::Repeat;
   TextDecoration textDecoration;  // the element's own; propagation is up to layout
   VerticalAlign verticalAlign = VerticalAlign::Baseline;
   Length verticalAlignLength;  // percentages refer to the line height
@@ -161,6 +171,7 @@ struct ComputedStyle {
   int zIndex = 0;
   bool zIndexAuto = true;
   std::string content;  // for ::before and ::after
+  std::shared_ptr<const std::vector<ContentInsert>> contentInserts;  // between its characters
 
   // A child's style before any rule applies: inherited properties are copied,
   // the rest have their initial value.

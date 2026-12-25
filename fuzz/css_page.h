@@ -3,7 +3,9 @@
 #include <cmath>
 #include <cstdlib>
 
+#include "css/properties.h"
 #include "css/style_engine.h"
+#include "css/terms.h"
 
 namespace twb::css::fuzz {
 
@@ -53,6 +55,10 @@ struct Page {
   static void check(bool ok) {
     if (!ok) std::abort();
   }
+  static void check(const Term& t) {
+    check(std::isfinite(t.number) && std::isfinite(t.percent));
+    for (const Term& p : t.parts) check(p);
+  }
   static void check(const Length& l) { check(std::isfinite(l.px) && std::isfinite(l.percent)); }
   // What layout may rely on.
   static void check(const ComputedStyle& s) {
@@ -71,7 +77,14 @@ struct Page {
                             s.verticalAlignLength}) {
       check(l);
     }
-    for (const Length& l : s.borderRadius) check(l);
+    for (size_t i = 0; i < kPhysicalCount; ++i) {
+      const auto p = static_cast<Prop>(i);
+      if (!hasTerms(p)) continue;
+      const Terms& terms = termsOf(s, p);
+      check(!terms.empty());
+      for (const Term& t : terms) check(t);
+      for (const auto layer : layersOf(terms)) check(!layer.empty());
+    }
     for (const BorderSide& b : {s.border.top, s.border.right, s.border.bottom, s.border.left}) {
       check(std::isfinite(b.width) && b.width >= 0);
       check(b.width == 0 || (b.style != BorderStyle::None && b.style != BorderStyle::Hidden));

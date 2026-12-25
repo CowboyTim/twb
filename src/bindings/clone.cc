@@ -1,6 +1,7 @@
 #include <cstring>
 #include <unordered_map>
 
+#include "bindings/canvas.h"
 #include "bindings/glue.h"
 #include "js/bigint.h"
 
@@ -127,7 +128,24 @@ class Writer {
         return true;
       }
       case ObjectClass::Host: {
-        const auto* b = static_cast<Blob*>(o->isWindow() ? nullptr : native(c_, o, Id::Blob));
+        if (o->isWindow()) return fail(o);
+        if (const auto* image = static_cast<ImageData*>(native(c_, o, Id::ImageData))) {
+          add('I');
+          raw(image->width);
+          raw(image->height);
+          bytes(image->colorSpace);
+          return write(image->data);
+        }
+        if (const auto* image = static_cast<ImageBitmap*>(native(c_, o, Id::ImageBitmap))) {
+          if (!image->bitmap || !image->isClean) return fail(o);
+          add('G');
+          raw(static_cast<uint32_t>(image->bitmap->width()));
+          raw(static_cast<uint32_t>(image->bitmap->height()));
+          const auto pixels = image->bitmap->bytes();
+          bytes({reinterpret_cast<const char*>(pixels.data()), pixels.size()});
+          return true;
+        }
+        const auto* b = static_cast<Blob*>(native(c_, o, Id::Blob));
         if (!b) return fail(o);
         add('F');
         raw(static_cast<uint8_t>(b->isA(Id::File)));
@@ -274,6 +292,28 @@ class Reader {
         b->lastModified = raw<double>();
         return keep(b);
       }
+      case 'I': {
+        const auto width = raw<uint32_t>(), height = raw<uint32_t>();
+        const std::string space(bytes());
+        const size_t place = reserve();
+        TRY(const Value v, read());
+        auto* data = as<TypedArray>(v);
+        if (!data || data->type != ElementType::Uint8Clamped || width == 0 || height == 0 || data->length() / 4 / width != height) return bad();
+        return objects_[place] = c_.make<ImageData>(Id::ImageData, width, height, data, space);
+      }
+      case 'G': {
+        const auto width = raw<uint32_t>(), height = raw<uint32_t>();
+        const std::string_view pixels = bytes();
+        if (width == 0 || height == 0 || width > 32767 || height > 32767 || pixels.size() != size_t{width} * height * 4) return bad();
+        auto bitmap = std::make_shared<gfx::Bitmap>(static_cast<int>(width), static_cast<int>(height));
+        const char* at = pixels.data();
+        for (gfx::Pixel& p : bitmap->pixels()) {
+          std::memcpy(&p, at, sizeof p);
+          p = {std::min(p.r, p.a), std::min(p.g, p.a), std::min(p.b, p.a), p.a};
+          at += sizeof p;
+        }
+        return keep(c_.make<ImageBitmap>(Id::ImageBitmap, std::move(bitmap), true));
+      }
       case 'A': {
         const auto length = raw<uint32_t>();
         Array* a = vm.array();
@@ -329,7 +369,7 @@ class Reader {
     const std::string_view b = bytes();
     if (!isWide) return vm.string(Chars(b.data(), static_cast<uint32_t>(b.size()), false));
     std::u16string wide(b.size() / 2, 0);
-    std::memcpy(wide.data(), b.data(), wide.size() * 2);
+    if (!wide.empty()) std::memcpy(wide.data(), b.data(), wide.size() * 2);
     return vm.string(Chars(std::u16string_view(wide)));
   }
   Value properties(Object* o) {
@@ -377,6 +417,12 @@ TypedArray* bytesArray(Context& c, std::string_view bytes) {
   VM& vm = c.vm();
   TRY(ArrayBuffer* b, bufferFrom(c, bytes));
   return vm.heap().make<TypedArray>(vm.rootShape(vm.intrinsic(Intrinsic::Uint8ArrayPrototype)), ElementType::Uint8, b, size_t{0}, bytes.size(), false);
+}
+TypedArray* numberArray(Context& c, ElementType type, std::string_view bytes) {
+  VM& vm = c.vm();
+  TRY(ArrayBuffer* b, bufferFrom(c, bytes));
+  const auto prototype = static_cast<Intrinsic>(static_cast<size_t>(Intrinsic::Int8ArrayPrototype) + static_cast<size_t>(type));
+  return vm.heap().make<TypedArray>(vm.rootShape(vm.intrinsic(prototype)), type, b, size_t{0}, bytes.size() / elementSize(type), false);
 }
 
 }  // namespace twb::bindings

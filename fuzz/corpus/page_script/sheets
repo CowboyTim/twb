@@ -1,0 +1,16 @@
+<!DOCTYPE html><style id=a media="all and (min-width:10px)">p > b,a:hover:before{color:RED;margin:1px 2px} @media (min-width:1px){ i{color:blue} } @keyframes k{from{top:0}to{top:5px}} @font-face{font-family:"X";src:url(a.woff)} .x{color:red;&:hover{color:blue}width:3px} </style><p id=p>x<b>y</b></p>
+<script>
+const s=document.styleSheets[0], r=s.cssRules
+void(document.styleSheets.length, r.length, s.media.mediaText, s.ownerNode===a, a.sheet===s)
+for(const x of r) void(x.constructor.name, x.type, x.cssText)
+void(r[0]===s.cssRules[0], r[0].style.color, r[0].style.parentRule===r[0])
+void(s.insertRule('#p{color:rgb(1,2,3)}',0), getComputedStyle(p).color)
+r[0].style.color='lime'; void(getComputedStyle(p).color, r[0].cssText)
+r[0].selectorText='nope'; void(getComputedStyle(p).color)
+s.deleteRule(0); void(getComputedStyle(p).color, r.length)
+for (const t of ['a{','}','@import "x"','a{} b{}','::nope{}']) try{ s.insertRule(t,1); void('ok',t)}catch(e){void(e.name,t)}
+const c=new CSSStyleSheet(); c.replaceSync('#p{color:teal}'); document.adoptedStyleSheets=[c]; void(getComputedStyle(p).color)
+const d=new CSSStyleSheet(); d.insertRule('#p{color:navy}'); document.adoptedStyleSheets.push(d); void(getComputedStyle(p).color)
+d.disabled=true; void(getComputedStyle(p).color)
+const t=performance.now(); const e=document.createElement('style'); document.head.append(e); for(let i=0;i<50;i++) e.sheet.insertRule('.c'+i+'{color:red;padding:'+i+'px}',e.sheet.cssRules.length); const u=performance.now(); getComputedStyle(p).color; void('5000 rules', u-t, performance.now()-u)
+</script>

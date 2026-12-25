@@ -6,6 +6,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <span>
 #include <string>
 #include <tuple>
@@ -17,14 +18,20 @@
 #include "bindings/wrapper.h"
 #include "csp/policy.h"
 #include "css/font_face.h"
+#include "css/matrix.h"
+#include "css/animator.h"
+#include "css/rule_tree.h"
 #include "css/style_engine.h"
 #include "dom/dom.h"
+#include "gfx/font.h"
 #include "gfx/geometry.h"
+#include "gfx/raster.h"
 #include "html/parser.h"
 #include "url/url.h"
 
 namespace twb::bindings {
 
+class AnimationObject;
 class Scripts;
 
 struct HttpHeader {
@@ -63,18 +70,31 @@ struct FetchHandler {
 };
 
 // Where an element is, in CSS pixels from the top left of the viewport.
+enum class ScrollTo : uint8_t { Start, Center, End, Nearest };
+
 struct Metrics {
   bool hasBox = false;
   gfx::Rect border;
+  gfx::Rect area;  // the same without transforms
   float clientLeft = 0, clientTop = 0, clientWidth = 0, clientHeight = 0;
   float scrollWidth = 0, scrollHeight = 0;
   css::Edges<float> margin, padding;  // as used
+  // The size of what offsets such as `left` are from. For those out of the flow, also how far they are
+  // from its top left.
+  gfx::Rect inset;
   std::shared_ptr<const css::GridContainer> grid;  // with the tracks as they are
 };
 struct ImageState {
   bool isComplete = true, hasFailed = false;
   uint32_t width = 0, height = 0;
 };
+
+// What an <img> shows, for scripts that draw it.
+struct ImagePixels {
+  std::shared_ptr<const gfx::Bitmap> bitmap;  // null if there is none (yet)
+  bool isClean = true;  // whether scripts may read it
+};
+struct CanvasBuffer;
 
 // One storage area, as this page sees it. Strings are any UTF-16.
 class StorageArea {
@@ -138,14 +158,39 @@ class Client {
   virtual Metrics metrics(const dom::Element& e) = 0;
   virtual std::optional<css::ComputedStyle> style(const dom::Element& e, std::optional<css::PseudoElement> pseudo) = 0;
   virtual dom::Element* elementAt(float x, float y) = 0;
+  virtual std::vector<dom::Element*> elementsAt(float /*x*/, float /*y*/) { return {}; }  // from the front
   virtual void scrollTo(float x, float y) = 0;
-  virtual void scrollIntoView(const dom::Element& e) = 0;
+  virtual void scrollIntoView(const dom::Element& /*e*/, ScrollTo /*x*/, ScrollTo /*y*/) {}
   virtual std::pair<float, float> scrollPosition() = 0;
+  // The contents of an element.
+  virtual void scrollTo(const dom::Element& /*e*/, float /*x*/, float /*y*/) {}
+  virtual std::pair<float, float> scrollPosition(const dom::Element& /*e*/) { return {}; }
 
   virtual css::Viewport viewport() = 0;
   virtual bool matchesMedia(const std::string& query) = 0;
   virtual FontBook* fonts() { return nullptr; }
+  virtual css::Animator* animator() { return nullptr; }
+
+  // The stylesheet of a <style> or <link>. Null if there is none, or none yet. It is
+  // another object after the contents of the element have changed.
+  virtual std::shared_ptr<css::SheetModel> sheetOf(const dom::Element& /*e*/) { return nullptr; }
+  // The elements that have one, in order.
+  virtual std::vector<dom::Element*> sheetOwners() { return {}; }
+  // What the sheet has imported from there.
+  virtual std::shared_ptr<css::SheetModel> importedSheet(css::SheetModel& /*from*/, const std::string& /*url*/) { return nullptr; }
+  // A script has changed one of them.
+  virtual void sheetChanged() {}
   virtual ImageState imageState(const dom::Element& img) = 0;
+  virtual ImagePixels imagePixels(const dom::Element& /*img*/) { return {}; }
+  // The answer comes later: null if this is no image.
+  virtual void decodeImage(const std::string& /*file*/, std::function<void(std::shared_ptr<const gfx::Bitmap>)> /*then*/) {}
+  // A <canvas> has other pixels now.
+  virtual void canvasChanged() {}
+  // A line of text for a canvas. Waits for the fonts of the system.
+  virtual gfx::TextLine shapeText(const css::ComputedStyle& /*style*/, const std::string& /*text*/) { return {}; }
+  // What ctx.filter means; nothing if it is not valid.
+  virtual std::optional<std::vector<gfx::Filter>> filtersFrom(const std::string& /*text*/, const css::ComputedStyle& /*font*/) { return std::nullopt; }
+  virtual const gfx::Font* fontOf(const css::ComputedStyle& /*style*/) { return nullptr; }  // the first one
   // An <img>, perhaps not in the document, has another source now.
   virtual void imageChanged(dom::Element& img) = 0;
   // An <iframe> has come into the document or gone from it, or one of its
@@ -172,6 +217,7 @@ class Client {
 
   virtual void setFocus(dom::Element* e) = 0;  // null: none
   virtual dom::Element* focused() = 0;
+  virtual bool showsFocus() { return false; }  // as :focus-visible does
   // Shows the user what is wrong with a control.
   virtual void reportInvalid(dom::Element& control) = 0;
   // Around the dispatch of a click. The first returns the element whose
@@ -223,6 +269,8 @@ class Context final : private dom::Observer {
   // That of the document that the node is in.
   static Context& of(const dom::Node& node) { return *static_cast<Context*>(node.document().observer); }
 
+  // The object that stands for it in scripts.
+  js::Value animationObject(const std::shared_ptr<css::Animation>& animation);
   js::VM& vm() { return vm_; }
   World& world() const { return world_; }
   Frame& frame() const { return *frame_; }
@@ -300,18 +348,21 @@ class Context final : private dom::Observer {
   // Around everything that runs scripts, so that jobs run after the outermost.
   class Entry {
    public:
-    explicit Entry(Context& c) : world_(c.world_), before_(world_.vm_.realm()) {
+    // Where scripts must not run right away, what they wait for is left to the next entry.
+    enum class Then : uint8_t { Checkpoint, Nothing };
+    explicit Entry(Context& c, Then then = Then::Checkpoint) : world_(c.world_), before_(world_.vm_.realm()), then_(then) {
       ++world_.depth_;
       world_.vm_.enterRealm(c.realm_);
     }
     ~Entry() {
-      if (--world_.depth_ == 0) world_.checkpoint();
+      if (--world_.depth_ == 0 && then_ == Then::Checkpoint) world_.checkpoint();
       world_.vm_.enterRealm(before_);
     }
 
    private:
     World& world_;
     js::Realm* const before_;
+    const Then then_;
   };
   bool isRunning() const { return world_.depth_ > 0; }
   void reportException();  // the one that the VM has, if any
@@ -321,6 +372,10 @@ class Context final : private dom::Observer {
   const std::unordered_set<std::string>& handlerNames() const { return handlerNames_; }
   // Which script is running, and where in it.
   std::tuple<std::string, int, int> position() const;
+  // Expires with this.
+  std::weak_ptr<int> alive() const { return alive_; }
+  // The pixels of a <canvas>, once a script has used it.
+  std::shared_ptr<CanvasBuffer> canvasBuffer(const dom::Element& canvas);
   // Runs it soon, as a task of its own.
   void post(std::function<void()> task);
   // Unless this is gone by then.
@@ -360,7 +415,7 @@ class Context final : private dom::Observer {
   uint32_t requestFrame(js::Value callback);
   void cancelFrame(uint32_t id);
   bool wantsFrame() const;
-  void runFrameCallbacks();
+  void runFrameCallbacks(double time);
 
   double now() const;  // milliseconds since the page began
 
@@ -389,12 +444,16 @@ class Context final : private dom::Observer {
 
   Observers& observers() { return *world_.observers_; }
   void domChanged() { client_->documentChanged(); }
+  // Those that document.adoptedStyleSheets has at the moment.
+  std::vector<std::shared_ptr<css::SheetModel>> adoptedSheets();
   struct Mark {
     std::string name;
     double start = 0, duration = 0;
     bool isMeasure = false;
   };
   std::vector<Mark> marks;
+  // The objects for animations that there are.
+  std::shared_ptr<std::set<AnimationObject*>> animations = std::make_shared<std::set<AnimationObject*>>();
   std::string historyState;  // what clone.cc has made of it; empty for null
   std::vector<const dom::Element*> submitting;  // forms of which the handlers for this are running
   void setState(std::string state) {
@@ -421,6 +480,8 @@ class Context final : private dom::Observer {
   void trace(js::Tracer& t);
 
  private:
+  void traceAnimations(js::Tracer& t);
+
   friend class NodeWrapper;
   friend class World;
   class Roots;
@@ -431,6 +492,7 @@ class Context final : private dom::Observer {
 
   // dom::Observer
   void childrenChanged(const Children& change) override;
+  void canvasResized(dom::Element& canvas);
   void attributeChanged(dom::Element& element, const dom::Attribute& attribute, const std::string* oldValue) override;
   void characterDataChanged(dom::Node& node, const std::string& oldValue) override;
 

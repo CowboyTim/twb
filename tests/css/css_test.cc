@@ -3,8 +3,13 @@
 #include <ctime>
 #include <ostream>
 
+#include "css/animation.h"
+#include "css/matrix.h"
+#include "css/mix.h"
 #include "css/properties.h"
+#include "css/rule_tree.h"
 #include "css/serialize.h"
+#include "css/terms.h"
 #include "test.h"
 
 using namespace twb;
@@ -26,6 +31,12 @@ uint32_t hex(gfx::Color c) {
          static_cast<uint32_t>(c.b) << 8 | c.a;
 }
 constexpr uint32_t kRed = 0xff0000ff, kGreen = 0x008000ff, kBlue = 0x0000ffff, kBlack = 0xff;
+
+std::string valueOf(const ComputedStyle& s, Prop p) { return serialize(termsOf(s, p)); }
+Length radius(const ComputedStyle& s, int corner) {
+  constexpr Prop kCorners[] = {Prop::RadiusTopLeft, Prop::RadiusTopRight, Prop::RadiusBottomRight, Prop::RadiusBottomLeft};
+  return termsOf(s, kCorners[corner])[0].toLength();
+}
 
 // The color of #x in a document with this body and stylesheet.
 uint32_t color(std::string_view body, std::string_view css) {
@@ -400,7 +411,7 @@ TEST(custom_properties) {
   EXPECT(s.border.left.width == 3 && hex(s.border.left.color) == kRed);
   EXPECT(s.padding.top.px == 0 && s.padding.left.px == 4);
   EXPECT_EQ(s.width.px, 7);
-  EXPECT_EQ(s.backgroundImage, "http://t/i.png");
+  EXPECT_EQ(valueOf(s, Prop::BackgroundImage), "url(\"http://t/i.png\")");
 }
 
 TEST(custom_property_explosion) {
@@ -624,8 +635,8 @@ TEST(box_shorthands) {
   EXPECT(s.border.left.style == BorderStyle::None && hex(s.border.right.color) == kBlue);
   EXPECT_EQ(styled("border:0.2px solid").border.top.width, 1);
   s = styled("border-radius:1px 2px 3px / 9px;border-top-left-radius:50% 3px");
-  EXPECT(s.borderRadius[0].percent == 50 && s.borderRadius[1].px == 2 &&
-         s.borderRadius[2].px == 3 && s.borderRadius[3].px == 2);
+  EXPECT(radius(s, 0).percent == 50 && radius(s, 1).px == 2 &&
+         radius(s, 2).px == 3 && radius(s, 3).px == 2);
 }
 
 TEST(logical_properties) {
@@ -637,11 +648,11 @@ TEST(logical_properties) {
          s.inset.right.px == 4);
   EXPECT(s.margin.top.px == 5 && s.margin.bottom.px == 5 && s.border.left.width == 6 &&
          s.width.px == 8);
-  EXPECT(s.borderRadius[0].px == 7 && s.borderRadius[1].px == 0);
+  EXPECT(radius(s, 0).px == 7 && radius(s, 1).px == 0);
   s = styled(std::string(kCss) + ";direction:rtl");
   EXPECT(s.margin.left.px == 2 && s.margin.right.px == 1 && s.padding.right.px == 3 &&
          s.inset.left.px == 4);
-  EXPECT(s.border.right.width == 6 && s.border.left.width == 0 && s.borderRadius[1].px == 7);
+  EXPECT(s.border.right.width == 6 && s.border.left.width == 0 && radius(s, 1).px == 7);
   // Both kinds take part in one cascade.
   EXPECT_EQ(styled("margin-left:1px;margin-inline-start:2px").margin.left.px, 2);
   EXPECT_EQ(styled("margin-inline-start:2px;margin-left:1px").margin.left.px, 1);
@@ -651,21 +662,19 @@ TEST(logical_properties) {
 TEST(backgrounds) {
   auto s = styled("background:red url(a.png) no-repeat 10px center / cover fixed");
   EXPECT_EQ(hex(s.backgroundColor), kRed);
-  EXPECT_EQ(s.backgroundImage, "http://t/a.png");
-  EXPECT_EQ(s.backgroundRepeat, BackgroundRepeat::NoRepeat);
+  EXPECT_EQ(valueOf(s, Prop::BackgroundImage), "url(\"http://t/a.png\")");
+  EXPECT_EQ(valueOf(s, Prop::BackgroundRepeat), "no-repeat");
   s = styled("background:url('a.png') repeat-x;background:blue");
-  EXPECT(s.backgroundImage.empty() && s.backgroundRepeat == BackgroundRepeat::Repeat);
-  EXPECT_EQ(hex(styled("background:red;background:linear-gradient(blue,red)").backgroundColor),
-            kRed);
+  EXPECT(isInitial(s, Prop::BackgroundImage) && isInitial(s, Prop::BackgroundRepeat));
+  EXPECT_EQ(hex(styled("background:red;background:linear-gradient(blue,red)").backgroundColor), 0u);
   EXPECT_EQ(hex(styled("background:blue;background:linear-gradient(blue,red),red").backgroundColor),
             kRed);
   EXPECT_EQ(hex(styled("background:red;background:blue,red url(b)").backgroundColor), kRed);
   EXPECT_EQ(hex(styled("background:red;background:none").backgroundColor), 0u);
-  EXPECT_EQ(styled("background-image:url(a),url(b)").backgroundImage, "http://t/a");
-  EXPECT_EQ(styled("background-image:url(a);background-image:none").backgroundImage, "");
-  EXPECT_EQ(styled("background-image:url( \"a\\62\" )").backgroundImage, "http://t/ab");
-  EXPECT_EQ(styled("background-repeat:repeat no-repeat").backgroundRepeat,
-            BackgroundRepeat::RepeatX);
+  EXPECT_EQ(valueOf(styled("background-image:url(a),url(b)"), Prop::BackgroundImage), "url(\"http://t/a\"), url(\"http://t/b\")");
+  EXPECT(isInitial(styled("background-image:url(a);background-image:none"), Prop::BackgroundImage));
+  EXPECT_EQ(valueOf(styled("background-image:url( \"a\\62\" )"), Prop::BackgroundImage), "url(\"http://t/ab\")");
+  EXPECT_EQ(valueOf(styled("background-repeat:repeat no-repeat"), Prop::BackgroundRepeat), "repeat-x");
 }
 
 TEST(other_properties) {
@@ -985,7 +994,7 @@ TEST(presentational_attributes) {
   const auto d = page.style("d");
   EXPECT(d.width.px == 30 && d.padding.top.px == 5 && d.border.top.width == 1);
   EXPECT(d.whiteSpace == WhiteSpace::Nowrap && d.textAlign == TextAlign::Right);
-  EXPECT(d.verticalAlign == VerticalAlign::Top && d.backgroundImage == "http://t/b.png");
+  EXPECT(d.verticalAlign == VerticalAlign::Top && valueOf(d, Prop::BackgroundImage) == "url(\"http://t/b.png\")");
   const auto f = page.style("f");
   EXPECT(hex(f.color) == 0x00ff00ff && f.fontSize == 24 && f.fontFamilies[0] == "Arial");
   EXPECT(page.style("g").fontSize == 10 && hex(page.style("g").color) == kBlue);
@@ -1072,4 +1081,168 @@ TEST(large_page) {
   std::cerr << "styled " << items.size() << " elements in " << ms << " ms\n";
   EXPECT(items.size() > 10000);
   EXPECT(ms < 20000);
+}
+
+TEST(matrices_can_be_taken_apart) {
+  const auto near = [](const Matrix& a, const Matrix& b) {
+    for (size_t i = 0; i < 16; ++i) {
+      if (std::abs(a.m[i] - b.m[i]) > 1e-6) return false;
+    }
+    return true;
+  };
+  const Matrix all[] = {
+      Matrix(),
+      Matrix::translation(3, -4, 5) * Matrix::rotation(0, 0, 1, 30) * Matrix::scaling(2, 3),
+      Matrix::rotation(1, 2, 3, 100) * Matrix::scaling(1, 2, 3),
+      Matrix::rotation(0, 1, 0, 180),
+      Matrix::skewing(20, 0) * Matrix::rotation(1, 0, 0, -50),
+      Matrix::perspective(300) * Matrix::rotation(0, 1, 0, 40) * Matrix::translation(1, 2, 3),
+      Matrix::scaling(-1, 1) * Matrix::rotation(0, 0, 1, 10),
+  };
+  for (const Matrix& m : all) {
+    const auto parts = decompose(m);
+    Matrix same = m;  // as projections go
+    for (double& v : same.m) v /= m.m[15];
+    EXPECT(parts && near(recompose(*parts), same));
+    EXPECT(m.inverse() && near(*m.inverse() * m, Matrix()));
+  }
+  EXPECT(near(mix(Matrix(), Matrix::rotation(0, 0, 1, 80), 0.25), Matrix::rotation(0, 0, 1, 20)));
+  EXPECT(near(mix(Matrix::translation(10, 0), Matrix::translation(20, 0) * Matrix::scaling(3, 3), 0.5), Matrix::translation(15, 0) * Matrix::scaling(2, 2)));
+}
+
+TEST(values_that_are_lists) {
+  const auto value = [](std::string_view css, Prop p) { return valueOf(styled(std::string(css)), p); };
+  EXPECT_EQ(value("box-shadow:red 1px 1em", Prop::BoxShadow), "rgb(255, 0, 0) 1px 16px 0px 0px");
+  EXPECT_EQ(value("transform:translate(50%, 1em) rotate(.5turn)", Prop::Transform), "translate(50%, 16px) rotate(180deg)");
+  EXPECT_EQ(value("transform:translate(5)", Prop::Transform), "none");
+  EXPECT_EQ(value("filter:blur(2px) brightness(50%)", Prop::Filter), "blur(2px) brightness(0.5)");
+  EXPECT_EQ(value("background-image:radial-gradient(circle at left, red, blue 30%)", Prop::BackgroundImage),
+            "radial-gradient(circle at 0% 50%, rgb(255, 0, 0), rgb(0, 0, 255) 30%)");
+  EXPECT_EQ(value("transition:opacity 1s ease-in 200ms, left 2s", Prop::TransitionProperty), "opacity, left");
+  EXPECT_EQ(value("transition:opacity 1s ease-in 200ms, left 2s", Prop::TransitionDelay), "0.2s, 0s");
+  EXPECT_EQ(value("animation:1s spin infinite", Prop::AnimationName), "spin");
+  EXPECT_EQ(value("clip-path:inset(1px 2px round 3px)", Prop::ClipPath), "inset(1px 2px round 3px)");
+}
+
+TEST(values_in_between) {
+  const auto between = [](std::string from, std::string to, double at, Prop p) {
+    const ComputedStyle a = styled(from), b = styled(to);
+    ComputedStyle out = a;
+    return mix(p, a, b, at, out) ? hasTerms(p) ? valueOf(out, p) : serialize(p, out) : "nothing";
+  };
+  EXPECT_EQ(between("width:10px", "width:50%", 0.5, Prop::Width), "calc(25% + 5px)");
+  EXPECT_EQ(between("width:10px", "width:20px", -2, Prop::Width), "0px");
+  EXPECT_EQ(between("width:auto", "width:20px", 0.5, Prop::Width), "nothing");
+  EXPECT_EQ(between("z-index:-2", "z-index:-1", 0.5, Prop::ZIndex), "-1");
+  EXPECT_EQ(between("background-color:transparent", "background-color:red", 0.5, Prop::BackgroundColor), "rgba(255, 0, 0, 0.5)");
+  EXPECT_EQ(between("transform:none", "transform:translate(10px) rotate(90deg)", 0.5, Prop::Transform), "translate(5px, 0px) rotate(45deg)");
+  EXPECT_EQ(between("box-shadow:none", "box-shadow:black 2px 4px", 0.5, Prop::BoxShadow), "rgba(0, 0, 0, 0.5) 1px 2px 0px 0px");
+  EXPECT_EQ(between("float:left", "float:right", 0.5, Prop::Float), "nothing");
+}
+
+TEST(timing_functions) {
+  const auto at = [](const std::string& f, double x, bool isBefore = false) {
+    return ease(termsOf(styled("animation-timing-function:" + f), Prop::AnimationTimingFunction)[0], x, isBefore);
+  };
+  const auto isAbout = [](double a, double b) { return std::abs(a - b) < 0.001; };
+  EXPECT(isAbout(at("linear", 0.3), 0.3));
+  EXPECT(isAbout(at("ease-in-out", 0.5), 0.5));
+  EXPECT(isAbout(at("cubic-bezier(0,0,1,.5)", 2), 1));
+  EXPECT(isAbout(at("steps(2)", 0.6), 0.5));
+  EXPECT(isAbout(at("steps(2, start)", 0), 0.5));
+  EXPECT(isAbout(at("steps(2, start)", 0, true), 0));
+  EXPECT(isAbout(at("linear(0, 1 25%, 0)", 0.25), 1));
+}
+
+TEST(where_an_animation_is) {
+  Timing t;
+  t.delay = 100;
+  t.duration = 1000;
+  t.iterations = 2.5;
+  t.direction = Timing::Direction::Alternate;
+  EXPECT(momentAt(t, 50, false).phase == Phase::Before);
+  EXPECT(!momentAt(t, 50, false).progress);
+  EXPECT_EQ(*momentAt(t, 350, false).progress, 0.25);
+  EXPECT_EQ(*momentAt(t, 1350, false).progress, 0.75);
+  EXPECT_EQ(momentAt(t, 1350, false).iteration, 1);
+  EXPECT(!momentAt(t, 9999, false).progress);
+  t.fill = Timing::Fill::Both;
+  EXPECT_EQ(*momentAt(t, 50, false).progress, 0);
+  EXPECT_EQ(*momentAt(t, 9999, false).progress, 0.5);
+
+  using State = Animation::State;
+  Animation a(Animation::Kind::Script);
+  a.timing.duration = 100;
+  EXPECT(a.state(0) == State::Idle);
+  a.play(0);
+  EXPECT(a.isPending());
+  a.tick(10);
+  EXPECT_EQ(*a.time(60), 50);
+  a.reverse(60);
+  a.tick(60);
+  EXPECT_EQ(*a.time(80), 30);
+  a.pause(80);
+  a.tick(80);
+  EXPECT_EQ(*a.time(1000), 30);
+  a.finish(1000);
+  EXPECT(a.state(1000) == State::Finished);
+  EXPECT_EQ(*a.time(1000), 0);
+  a.cancel(1000);
+  EXPECT(a.state(1000) == State::Idle);
+}
+
+TEST(animations_as_one_value) {
+  const auto value = [](std::string css) { return serialize(Prop::Animation, styled("animation:" + css)); };
+  EXPECT_EQ(value("none"), "none");
+  EXPECT_EQ(value("spin 1s linear infinite, 2s b"), "1s linear infinite spin, 2s b");
+  EXPECT(value("ease ease 1s").ends_with(" ease"));
+  EXPECT_EQ(valueOf(styled("animation-name:'a b', \"none\", c"), Prop::AnimationName), "a\\ b, \"none\", c");
+}
+
+TEST(stylesheets_as_scripts_see_them) {
+  const auto text = [](const std::string& source) {
+    std::string out;
+    const auto sheet = RuleNode::parseSheet(source);
+    for (const auto& r : sheet->rules()) out += r->text() + "|";
+    return out;
+  };
+  EXPECT_EQ(text("P>b , a:HOVER:before{color:RED;margin:1px 1px;nope:1}"), "P > b, a:hover::before { color: red; margin: 1px; }|");
+  EXPECT_EQ(text("*.a *|b:nth-child( ODD of .x)[c = d i]{}"), ".a b:nth-child(2n+1 of .x)[c=\"d\" i] { }|");
+  EXPECT_EQ(text(".a{width:1px;.b{width:2px}+ i &{}height:3px}"),
+            ".a {\n  width: 1px;\n  & .b { width: 2px; }\n  & + i & { }\n  height: 3px;\n}|");
+  EXPECT_EQ(text("@media ALL and (MIN-width:3px),foo bar{a{}}"), "@media (min-width: 3px), not all {\n  a { }\n}|");
+  EXPECT_EQ(text("@keyframes 'x y'{FROM,50%{top:0}nope{}}"), "@keyframes x\\ y {\n  0%, 50% { top: 0px; }\n}|");
+  EXPECT_EQ(text("@import 'a.css' layer(b.c) supports(top:0) print;@layer a , b;@import 'd';::nope{}@nope{}a{}"),
+            "@import url(\"a.css\") layer(b.c) supports(top:0) print;|@layer a, b;|@import url(\"d\");|a { }|");
+
+  // Only what has changed is written anew.
+  SheetModel model(Stylesheet::parse("a{ color :red }\n@media print{ b{}", nullptr), nullptr);
+  const auto before = model.sheet();
+  EXPECT_EQ(model.root().rules().size(), 2);
+  EXPECT(model.sheet() == before);
+  EXPECT(!RuleNode::parseRule("a{} b{}", model.root()));
+  EXPECT(!RuleNode::parseRule("a", model.root()));
+  model.root().rules()[1]->insert(0, RuleNode::parseRule("i{top:0", model.root()));
+  EXPECT_EQ(model.root().source(), "a{ color :red }\n@media print {\n  i { top: 0px; }\n  b{}\n}\n");
+  EXPECT(model.sheet() != before);
+  EXPECT(model.root().rules()[0]->setPrelude("i, b"));
+  EXPECT(!model.root().rules()[0]->setPrelude("i,"));
+  EXPECT_EQ(model.root().rules()[0]->text(), "i, b { color: red; }");
+}
+
+TEST(every_grammar_can_be_read) {
+  // They are read when they are needed first.
+#define X(name, css, inherited) styled(css ":no-such-thing");
+  TWB_CSS_LONGHANDS(X)
+#undef X
+}
+
+TEST(svg_properties) {
+  const auto value = [](std::string_view css, Prop p) { return valueOf(styled(std::string(css)), p); };
+  EXPECT_EQ(value("stroke-dasharray:1 2px,30%", Prop::StrokeDasharray), "1px, 2px, 30%");
+  EXPECT_EQ(value("stroke-dasharray:1,-2", Prop::StrokeDasharray), "none");
+  EXPECT_EQ(value("fill:url(#a) red", Prop::Fill), "url(\"#a\") rgb(255, 0, 0)");
+  EXPECT_EQ(value("fill:none", Prop::Fill), "none");
+  EXPECT_EQ(value("", Prop::Fill), "rgb(0, 0, 0)");
+  EXPECT_EQ(value("stroke-width:3", Prop::StrokeWidth), "3px");
 }

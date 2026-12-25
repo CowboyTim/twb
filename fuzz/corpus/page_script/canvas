@@ -1,0 +1,10 @@
+<canvas id=c width=90 height=60></canvas><script>
+const x=c.getContext('2d');x.font='italic 20px serif';x.letterSpacing='.1em';x.filter='blur(2px) sepia(1) drop-shadow(1px 2px red)';
+x.fillText('ab',3,20,9);x.filter='none';x.save();x.rotate(.1);x.beginPath();x.arc(9,9,8,0,4);x.arcTo(3,4,5,6,7);x.clip('evenodd');
+const g=x.createRadialGradient(1,2,3,4,5,60);g.addColorStop(0,'red');g.addColorStop(1,'#0f08');x.fillStyle=g;x.shadowBlur=3;x.shadowColor='blue';x.roundRect(1,2,30,40,[5,{x:3,y:9}]);x.fill();
+x.fillStyle=x.createPattern(c,'repeat-x');x.globalCompositeOperation='xor';x.fillRect(0,0,50,50);x.restore();x.setLineDash([3,1]);x.strokeRect(5,5,30,20);
+const d=x.getImageData(-3,2,20,20);x.putImageData(structuredClone(d),4,4,1,1,9,9);x.drawImage(c,1,1,30,30,5,5,60,-20);
+const p=new Path2D('M1 1h9a3 4 5 0 1 9 9z');p.addPath(new Path2D(p),{a:2});x.stroke(p);x.isPointInStroke(p,3,3);
+createImageBitmap(d,1,1,9,9,{resizeWidth:20,imageOrientation:'flipY'}).then(b=>{x.drawImage(structuredClone(b),0,0);b.close()});
+const o=new OffscreenCanvas(9,9);o.getContext('2d').reset();x.drawImage(o.transferToImageBitmap(),0,0);c.toDataURL();c.toBlob(b=>createImageBitmap(b));c.width=30;x.measureText('q').width;
+</script>

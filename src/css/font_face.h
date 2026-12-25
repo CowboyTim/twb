@@ -43,5 +43,7 @@ bool setDescriptor(FontFaceRule& rule, std::string_view name, std::string_view v
 // The style with this value of the `font` property, as scripts give it to a canvas
 // or to document.fonts. Nothing if it is not valid.
 std::optional<ComputedStyle> parseFont(std::string_view font, const ComputedStyle& parent = initialStyle());
+// The same for the value of any property.
+std::optional<ComputedStyle> parseOnto(Prop prop, std::string_view text, const ComputedStyle& parent);
 
 }  // namespace twb::css

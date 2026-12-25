@@ -53,6 +53,12 @@ constexpr UnitInfo kUnits[] = {
     {"cqb", Unit::Vh, 1},
     {"cqmin", Unit::Vmin, 1},
     {"cqmax", Unit::Vmax, 1},
+    {"deg", Unit::Deg, 1},
+    {"grad", Unit::Deg, 0.9},
+    {"rad", Unit::Deg, 180 / std::numbers::pi},
+    {"turn", Unit::Deg, 360},
+    {"s", Unit::Ms, 1000},
+    {"ms", Unit::Ms, 1},
 };
 
 const UnitInfo* findUnit(std::string_view name) {
@@ -129,7 +135,26 @@ CalcValue applyBinary(CalcOp::Code code, CalcValue a, CalcValue b, const LengthC
     case Code::Max: return y > x ? b : a;
     case Code::Mod: return {y == 0 ? std::nan("") : x - std::floor(x / y) * y, 0};
     case Code::Rem: return {y == 0 ? std::nan("") : std::fmod(x, y), 0};
+    case Code::Atan2: return {std::atan2(x, y) * 180 / std::numbers::pi, 0};
+    case Code::Pow: return {std::pow(x, y), 0};
+    case Code::Hypot: return {std::hypot(x, y), 0};
+    case Code::Log: return {std::log(x) / std::log(y), 0};
     default: return {roundTo(code, x, y), 0};
+  }
+}
+
+// Angles are in degrees.
+double applyUnary(CalcOp::Code code, double x) {
+  constexpr double kDegree = std::numbers::pi / 180;
+  switch (code) {
+    case CalcOp::Code::Sin: return std::sin(x * kDegree);
+    case CalcOp::Code::Cos: return std::cos(x * kDegree);
+    case CalcOp::Code::Tan: return std::tan(x * kDegree);
+    case CalcOp::Code::Asin: return std::asin(x) / kDegree;
+    case CalcOp::Code::Acos: return std::acos(x) / kDegree;
+    case CalcOp::Code::Atan: return std::atan(x) / kDegree;
+    case CalcOp::Code::Sqrt: return std::sqrt(x);
+    default: return std::exp(x);
   }
 }
 
@@ -147,6 +172,14 @@ CalcValue evaluate(const std::vector<CalcOp>& ops, const LengthContext& c) {
         stack[n - 1] = {static_cast<double>((s > 0) - (s < 0)), 0};
         break;
       }
+      case CalcOp::Code::Sin:
+      case CalcOp::Code::Cos:
+      case CalcOp::Code::Tan:
+      case CalcOp::Code::Asin:
+      case CalcOp::Code::Acos:
+      case CalcOp::Code::Atan:
+      case CalcOp::Code::Sqrt:
+      case CalcOp::Code::Exp: stack[n - 1] = {applyUnary(op.code, stack[n - 1].v), 0}; break;
       default:
         --n;
         stack[n - 1] = applyBinary(op.code, stack[n - 1], stack[n], c);
@@ -158,7 +191,7 @@ CalcValue evaluate(const std::vector<CalcOp>& ops, const LengthContext& c) {
 // Parses a math function into postfix operations.
 class CalcParser {
  public:
-  enum class Type { Invalid, Number, Length };
+  enum class Type { Invalid, Number, Length, Angle, Time };
 
   std::vector<CalcOp> ops;
   bool relative = false;  // the result depends on the element or viewport
@@ -167,7 +200,8 @@ class CalcParser {
 
   static bool isMathFunction(const Token& t) {
     constexpr std::string_view kNames[] = {"calc",  "min", "max", "clamp",       "abs",
-                                           "sign", "mod", "rem", "-webkit-calc", "round"};
+                                           "sign", "mod", "rem", "-webkit-calc", "round", "sin", "cos",
+                                           "tan", "asin", "acos", "atan", "atan2", "pow", "sqrt", "hypot", "log", "exp"};
     return t.is(TokenType::Function) && std::any_of(std::begin(kNames), std::end(kNames),
                                                     [&](auto n) { return isFunction(t, n); });
   }
@@ -215,6 +249,37 @@ class CalcParser {
       emit(sign ? Code::Sign : Code::Abs);
       return sign ? Type::Number : type;
     }
+    constexpr std::pair<std::string_view, Code> kUnary[] = {{"sin", Code::Sin},   {"cos", Code::Cos},   {"tan", Code::Tan},
+                                                            {"asin", Code::Asin}, {"acos", Code::Acos}, {"atan", Code::Atan},
+                                                            {"sqrt", Code::Sqrt}, {"exp", Code::Exp}};
+    for (const auto& [text, unary] : kUnary) {
+      if (!isFunction(name, text)) continue;
+      const Type type = args.size() == 1 ? sum(args[0], depth) : Type::Invalid;
+      const bool takesAngle = unary == Code::Sin || unary == Code::Cos || unary == Code::Tan;
+      if (type != Type::Number && !(takesAngle && type == Type::Angle)) return Type::Invalid;
+      if (takesAngle && type == Type::Number) {  // is in radians
+        push(180 / std::numbers::pi, Unit::Number);
+        emit(Code::Multiply);
+      }
+      emit(unary);
+      return unary == Code::Asin || unary == Code::Acos || unary == Code::Atan ? Type::Angle : Type::Number;
+    }
+    if (isFunction(name, "hypot")) {
+      // One alone is only made positive.
+      if (args.size() > 1) return fold(Code::Hypot);
+      const Type type = sum(args[0], depth);
+      if (type != Type::Invalid) emit(Code::Abs);
+      return type;
+    }
+    if (isFunction(name, "atan2")) return args.size() == 2 && fold(Code::Atan2) != Type::Invalid ? Type::Angle : Type::Invalid;
+    if (isFunction(name, "pow")) return args.size() == 2 && fold(Code::Pow) == Type::Number ? Type::Number : Type::Invalid;
+    if (isFunction(name, "log")) {
+      if (args.size() == 2) return fold(Code::Log) == Type::Number ? Type::Number : Type::Invalid;
+      if (args.size() != 1 || sum(args[0], depth) != Type::Number) return Type::Invalid;
+      push(std::numbers::e, Unit::Number);
+      emit(Code::Log);
+      return Type::Number;
+    }
     Code code = Code::RoundNearest;
     if (isFunction(name, "mod")) {
       code = Code::Mod;
@@ -245,13 +310,29 @@ class CalcParser {
   }
 
  private:
+  static bool isUnary(CalcOp::Code code) {
+    using Code = CalcOp::Code;
+    switch (code) {
+      case Code::Abs:
+      case Code::Sign:
+      case Code::Sin:
+      case Code::Cos:
+      case Code::Tan:
+      case Code::Asin:
+      case Code::Acos:
+      case Code::Atan:
+      case Code::Sqrt:
+      case Code::Exp: return true;
+      default: return false;
+    }
+  }
   void push(double number, Unit unit) {
     ops.push_back({CalcOp::Code::Push, unit, number});
     maxStack_ = std::max(maxStack_, ++stack_);
   }
   void emit(CalcOp::Code code) {
     ops.push_back({code, Unit::Number, 0});
-    if (code != CalcOp::Code::Abs && code != CalcOp::Code::Sign) --stack_;
+    if (!isUnary(code)) --stack_;
   }
 
   Type sum(Tokens tokens, int depth) {
@@ -284,10 +365,10 @@ class CalcParser {
       ++j;
       if (j < tokens.size() && tokens[j].is(TokenType::Whitespace)) ++j;
       const Type right = operand(tokens, j, depth);
-      if (right == Type::Invalid || (right == Type::Length && (!times || type == Type::Length))) {
+      if (right == Type::Invalid || (right != Type::Number && (!times || type != Type::Number))) {
         return Type::Invalid;
       }
-      if (right == Type::Length) type = right;
+      if (right != Type::Number) type = right;
       emit(times ? CalcOp::Code::Multiply : CalcOp::Code::Divide);
       i = j;
     }
@@ -309,6 +390,8 @@ class CalcParser {
         const UnitInfo* unit = findUnit(t.text);
         if (!unit) return Type::Invalid;
         push(t.number * unit->factor, unit->unit);
+        if (unit->unit == Unit::Deg) return Type::Angle;
+        if (unit->unit == Unit::Ms) return Type::Time;
         hasLength = true;
         if (unit->unit != Unit::Px) relative = true;
         return Type::Length;
@@ -352,6 +435,13 @@ bool parseCalc(Tokens tokens, unsigned flags, Value& out) {
     out = Value::numeric(flags & kNonNegative ? std::max(n, 0.0) : n, Unit::Number);
     return true;
   }
+  if (type == CalcParser::Type::Angle || type == CalcParser::Type::Time) {
+    const bool isAngle = type == CalcParser::Type::Angle;
+    if (!(flags & (isAngle ? kAngle : kTime)) || p.relative || p.hasPercent) return false;
+    const double n = evaluate(p.ops, {}).v;
+    out = Value::numeric(std::isnan(n) ? 0 : flags & kNonNegative ? std::max(n, 0.0) : n, isAngle ? Unit::Deg : Unit::Ms);
+    return true;
+  }
   if ((p.hasLength && !(flags & kLength)) || (p.hasPercent && !(flags & kPercent))) return false;
   // Fold what is constant, so that it costs nothing per element.
   if (!p.relative && !(p.hasLength && p.hasPercent)) {
@@ -386,8 +476,10 @@ bool parseNumeric(Reader& c, unsigned flags, ParseContext& context, Value& out) 
     case TokenType::Number:
       if (flags & kNumber) {
         out = Value::numeric(t.number, Unit::Number);
-      } else if ((flags & kLength) && t.number == 0) {
-        out = Value::numeric(0, Unit::Px);
+      } else if ((flags & kLength) && (t.number == 0 || context.allowsUnitless)) {
+        out = Value::numeric(t.number, Unit::Px);
+      } else if ((flags & kAngle) && t.number == 0) {
+        out = Value::numeric(0, Unit::Deg);
       } else if ((flags & kQuirkyLength) && context.allowQuirks) {
         out = Value::numeric(t.number, Unit::Px);
         if ((flags & kNonNegative) && t.number < 0) return false;
@@ -401,8 +493,8 @@ bool parseNumeric(Reader& c, unsigned flags, ParseContext& context, Value& out) 
       out = Value::numeric(t.number, Unit::Percent);
       break;
     case TokenType::Dimension: {
-      const UnitInfo* unit = flags & kLength ? findUnit(t.text) : nullptr;
-      if (!unit) return false;
+      const UnitInfo* unit = findUnit(t.text);
+      if (!unit || !(flags & (unit->unit == Unit::Deg ? kAngle : unit->unit == Unit::Ms ? kTime : kLength))) return false;
       out = Value::numeric(t.number * unit->factor, unit->unit);
       break;
     }
@@ -429,7 +521,8 @@ bool parseUrl(Reader& c, const ParseContext& context, std::string& out) {
   } else {
     return false;
   }
-  out = url.empty() ? "" : context.resolve ? (*context.resolve)(url) : std::string(url);
+  // One to a part of this document stays as it is, whatever its address.
+  out = url.empty() ? "" : context.resolve && url[0] != '#'  ? (*context.resolve)(url) : std::string(url);
   c.next();
   return true;
 }
@@ -446,5 +539,10 @@ Length toLength(const Value& v, const LengthContext& context) {
 }
 
 double toNumber(const Value& v) { return v.number; }
+
+double unitFactor(std::string_view name) {
+  const UnitInfo* u = findUnit(name);
+  return u ? u->factor : 1;
+}
 
 }  // namespace twb::css

@@ -166,6 +166,11 @@ interface Event {
   readonly attribute any lineNumber;
   readonly attribute any columnNumber;
 };
+[Cpp=Event, Fields] interface MediaQueryListEvent : Event {
+  constructor(DOMString type, optional any init);
+  readonly attribute any media;
+  readonly attribute any matches;
+};
 [Cpp=Event, Fields] interface PageTransitionEvent : Event {
   constructor(DOMString type, optional any init);
   readonly attribute any persisted;
@@ -207,6 +212,10 @@ interface AbortSignal : EventTarget {
 
 interface mixin GlobalEventHandlers {
   attribute EventHandler onabort;
+  attribute EventHandler onanimationcancel;
+  attribute EventHandler onanimationend;
+  attribute EventHandler onanimationiteration;
+  attribute EventHandler onanimationstart;
   attribute EventHandler onauxclick;
   attribute EventHandler onblur;
   attribute EventHandler oncancel;
@@ -266,6 +275,14 @@ interface mixin GlobalEventHandlers {
   attribute EventHandler onselect;
   attribute EventHandler onsubmit;
   attribute EventHandler ontoggle;
+  attribute EventHandler ontransitioncancel;
+  attribute EventHandler ontransitionend;
+  attribute EventHandler ontransitionrun;
+  attribute EventHandler ontransitionstart;
+  attribute EventHandler onwebkitanimationend;
+  attribute EventHandler onwebkitanimationiteration;
+  attribute EventHandler onwebkitanimationstart;
+  attribute EventHandler onwebkittransitionend;
   attribute EventHandler onwheel;
 };
 interface mixin WindowEventHandlers {

@@ -121,6 +121,8 @@ const std::vector<WebFonts::Step>& WebFonts::stepsFor(const css::ComputedStyle& 
 }
 
 const gfx::Font* WebFonts::fontFor(const css::ComputedStyle& style, char32_t character) {
+  const bool isAny = character == kAnyCharacter;
+  if (isAny) character = U' ';
   if (faces_.empty()) return system_.fontFor(style, character);
   const std::vector<Step>& steps = stepsFor(style);
   for (size_t i = 0; i < steps.size(); ++i) {
@@ -131,7 +133,7 @@ const gfx::Font* WebFonts::fontFor(const css::ComputedStyle& style, char32_t cha
       if (f.state == State::Unloaded) start(f);
       if (f.state != State::Loaded) continue;
       const gfx::Font* font = fontOf(f, style);
-      if (font && font->hasGlyph(character)) return font;
+      if (font && (isAny || font->hasGlyph(character))) return font;
     }
     if (s.families.empty()) continue;
     if (i + 1 == steps.size()) return system_.fontFor(s.families, style.fontWeight, style.italic, character);

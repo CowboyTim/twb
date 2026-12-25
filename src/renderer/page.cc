@@ -36,30 +36,13 @@ bool isTextType(const std::string& type) {
          type == "application/xml" || type.ends_with("+json") || type.ends_with("+xml");
 }
 
+bool isXmlType(const std::string& type) { return type == "text/xml" || type == "application/xml" || type.ends_with("+xml"); }
+
 std::string lower(std::string s) {
   for (char& c : s) {
     if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + 32);
   }
   return s;
-}
-
-std::string percentDecoded(const std::string& s) {
-  const auto digit = [](char c) {
-    return c >= '0' && c <= '9'   ? c - '0'
-           : c >= 'a' && c <= 'f' ? c - 'a' + 10
-           : c >= 'A' && c <= 'F' ? c - 'A' + 10
-                                  : -1;
-  };
-  std::string out;
-  for (size_t i = 0; i < s.size(); ++i) {
-    if (s[i] == '%' && i + 2 < s.size() && digit(s[i + 1]) >= 0 && digit(s[i + 2]) >= 0) {
-      out += static_cast<char>(digit(s[i + 1]) * 16 + digit(s[i + 2]));
-      i += 2;
-    } else {
-      out += s[i];
-    }
-  }
-  return out;
 }
 
 }  // namespace
@@ -99,23 +82,30 @@ Page::Page(PageHost& host, const ipc::Viewport& viewport, PageOptions options)
                 const auto blob = context_ ? context_->blobAt(url) : std::nullopt;
                 return blob ? blob->second : nullptr;
               },
+              [this](const dom::Element& e) { return context_ ? context_->canvasBuffer(e) : nullptr; },
               [this](const dom::Element& e, gfx::Canvas& canvas, const gfx::Rect& place) {
                 ChildFrame* const child = childOf(&e);
                 if (!child || !child->page()) return;
                 canvas.move(place.x, place.y);
                 child->page()->draw(canvas);
                 canvas.move(-place.x, -place.y);
-              }),
+              },
+              fonts_),
       styles_(document_, [this](std::string_view u) {
         // For style attributes, whose URLs are relative to the document.
         const auto parsed = url::Url::parse(u, baseUrl_ ? &*baseUrl_ : nullptr);
         return parsed ? parsed->href() : std::string();
+      }),
+      animator_([this](const dom::Element& e, std::optional<css::PseudoElement> pseudo) {
+        if (const auto it = asked_.find({&e, pseudo}); it != asked_.end()) return it->second;
+        return layout_ ? layout_->styleOf(e, pseudo) : nullptr;
       }) {
   if (isOutermost()) {
     tab_->page = this;
     tab_->historyLength = options_.historyLength;
     frame_->owner = this;
   }
+  styles_.setAnimator(&animator_);
   styles_.setViewport(cssViewport());
   styles_.setStyleFilter([this](const dom::Element& e) { return allowsStyle(const_cast<dom::Element&>(e)); });
 }
@@ -181,9 +171,10 @@ bool Page::onResponseStart(const ipc::ResponseStart& m) {
   document_.contentType = m.mimeType;
   if (baseUrl_) images_.setBaseUrl(*baseUrl_);
   status_ = m.status;
-  if (m.mimeType == "text/html" || m.mimeType == "application/xhtml+xml") {
+  const bool isXml = isXmlType(m.mimeType);
+  if (m.mimeType == "text/html" || isXml) {
     kind_ = Kind::Html;
-  } else if (m.mimeType.starts_with("image/") && m.mimeType != "image/svg+xml") {
+  } else if (m.mimeType.starts_with("image/")) {
     kind_ = Kind::Image;
   } else if (isTextType(m.mimeType)) {
     kind_ = Kind::Text;
@@ -196,10 +187,12 @@ bool Page::onResponseStart(const ipc::ResponseStart& m) {
     tab_->origin = origin();
     tab_->site = url_->site();
   }
+  document_.isXmlDocument = isXml;
+  document_.isHtml = !isXml;
   startScripts();
-  parser_ = std::make_unique<html::Parser>(document_, html::ParserOptions{.scripting = context_ && context_->runsScripts()});
+  parser_ = std::make_unique<html::Parser>(document_, html::ParserOptions{.scripting = context_ && context_->runsScripts(), .isXml = isXml});
   if (kind_ == Kind::Html || kind_ == Kind::Text) {
-    decoder_ = std::make_unique<html::DocumentDecoder>(m.charset);
+    decoder_ = std::make_unique<html::DocumentDecoder>(m.charset, isXml);
   }
   if (kind_ == Kind::Text) parser_->write(kTextPage);
   if (kind_ == Kind::Unsupported) parser_->write(std::string(kUnsupportedPage) + escapedHtml(m.mimeType));
@@ -302,6 +295,41 @@ void Page::finishDocument() {
   changed();
 }
 
+void Page::finishXml(const html::XmlParser& parser) {
+  dom::Element* const root = document_.documentElement();
+  if (const auto& error = parser.error()) {
+    dom::Element& e = document_.createElement("parsererror");
+    e.append(document_.createText("This page has an error in line " + std::to_string(error->line) + ", column " + std::to_string(error->column) + ": " +
+                                  error->message + ". What comes before it is below."));
+    if (dom::Element* const body = document_.body()) {
+      body->insertBefore(e, body->firstChild());
+    } else if (root && root->isHtml("html")) {
+      root->append(e);
+    } else {
+      dom::Element& html = document_.createElement("html");
+      dom::Element& in = document_.createElement("body");
+      html.append(in);
+      in.append(e);
+      if (root) in.append(*root);
+      document_.append(html);
+    }
+    return;
+  }
+  // Data that is not meant to be looked at is shown as it was sent.
+  if (!isOutermost()) return;
+  for (const dom::Node* n = &document_; n; n = n->next(&document_)) {
+    const dom::Element* const e = dom::asElement(n);
+    if (e && (e->ns() == dom::Namespace::Html || e->ns() == dom::Namespace::Svg)) return;
+  }
+  dom::Element& html = document_.createElement("html");
+  dom::Element& body = document_.createElement("body");
+  dom::Element& pre = document_.createElement("pre");
+  html.append(body);
+  body.append(pre);
+  pre.append(document_.createText(parser.text()));
+  document_.replaceChildren(&html);
+}
+
 void Page::changed() {
   needsLayout_ = true;
   ++changes_;
@@ -352,13 +380,23 @@ void Page::fontsCame() {
 
 // ---- Stylesheets ----
 
-std::shared_ptr<const css::Stylesheet> Page::parseSheet(std::string_view text,
-                                                        const std::string& base) {
-  const auto baseUrl = url::Url::parse(base);
-  return css::Stylesheet::parse(text, [&](std::string_view u) {
+namespace {
+
+css::UrlResolver resolverFor(const std::string& base) {
+  return [baseUrl = url::Url::parse(base)](std::string_view u) {
     const auto parsed = url::Url::parse(u, baseUrl ? &*baseUrl : nullptr);
     return parsed ? parsed->href() : std::string();
-  });
+  };
+}
+bool isCssType(const dom::Element& style) {
+  const std::string type = style.attributeOrEmpty("type");
+  return type.empty() || lower(type) == "text/css";
+}
+
+}  // namespace
+
+std::shared_ptr<const css::Stylesheet> Page::parseSheet(std::string_view text, const std::string& base) {
+  return css::Stylesheet::parse(text, resolverFor(base));
 }
 
 void Page::finishSheet(LinkedSheet& s) {
@@ -369,18 +407,24 @@ void Page::finishSheet(LinkedSheet& s) {
   }
   if (s.isCss) {
     const std::span bytes(reinterpret_cast<const uint8_t*>(s.bytes.data()), s.bytes.size());
-    s.sheet = parseSheet(html::decodeText(bytes, s.charset), s.url);
+    // It may say itself what it is written in, or else is like the document.
+    std::string fallback = document_.encoding;
+    constexpr std::string_view kStart = "@charset \"";
+    if (const size_t end = s.bytes.find("\";", kStart.size()); s.bytes.starts_with(kStart) && end < 1024) {
+      const auto own = html::encodingFromLabel(s.bytes.substr(kStart.size(), end - kStart.size()));
+      if (own) fallback = own->starts_with("UTF-16") ? "UTF-8" : *own;
+    }
+    s.sheet = parseSheet(html::decodeText(bytes, s.charset, fallback), s.url);
   }
   s.bytes = {};
 }
 
-void Page::addSheet(const std::string& address, const std::string& media, const SheetTerms& terms, int depth,
-                    std::vector<css::AuthorSheet>& out) {
+Page::LinkedSheet* Page::linkedSheet(const std::string& address, const SheetTerms& terms) {
   std::string key = terms.mode == ipc::RequestMode::NoCors ? address : address + (terms.credentials == ipc::Credentials::Include ? " +" : " -");
   if (!terms.nonce.empty() || !terms.integrity.empty()) key += " " + terms.nonce + " " + terms.integrity;
   auto it = linkedSheets_.find(key);
   if (it == linkedSheets_.end()) {
-    if (linkedSheets_.size() >= kMaxSheets) return;
+    if (linkedSheets_.size() >= kMaxSheets) return nullptr;
     it = linkedSheets_.try_emplace(key).first;
     LinkedSheet& s = it->second;
     s.integrity = terms.integrity;
@@ -403,19 +447,102 @@ void Page::addSheet(const std::string& address, const std::string& media, const 
       finishSheet(s);
     }
   }
-  const auto sheet = it->second.sheet;
-  if (!sheet || !styles_.matchesMedia(media)) return;
-  addImports(*sheet, depth, out);
-  out.push_back({sheet, media});
+  return &it->second;
 }
 
-void Page::addImports(const css::Stylesheet& sheet, int depth, std::vector<css::AuthorSheet>& out) {
+void Page::addSheet(const std::shared_ptr<const css::Stylesheet>& original, css::SheetModel* model, const std::string& media, int depth,
+                    std::vector<css::AuthorSheet>& out) {
+  if (!original || (model && model->isDisabled)) return;
+  const std::string& condition = model && model->media ? *model->media : media;
+  if (!styles_.matchesMedia(condition)) return;
+  const auto sheet = model ? model->sheet() : original;
+  addImports(*sheet, model, depth, out);
+  out.push_back({sheet, condition});
+}
+
+void Page::addImports(const css::Stylesheet& sheet, const css::SheetModel* model, int depth, std::vector<css::AuthorSheet>& out) {
   // The limit also ends cycles, and the size of the list what they multiply.
   if (depth >= kMaxImportDepth) return;
   for (const auto& import : sheet.imports()) {
     if (out.size() >= kMaxSheets) return;
-    addSheet(import.url, import.media, {}, depth + 1, out);
+    LinkedSheet* const file = linkedSheet(import.url, {});
+    if (!file) continue;
+    file->isWanted = true;
+    css::SheetModel* imported = nullptr;
+    if (model) {
+      if (const auto it = model->imports.find(import.url); it != model->imports.end()) imported = it->second.get();
+    }
+    addSheet(file->sheet, imported, import.media, depth + 1, out);
   }
+}
+
+Page::InlineSheet& Page::inlineSheet(dom::Element& e) {
+  const std::string text = e.textContent();
+  InlineSheet& s = inlineSheets_[&e];
+  if (!s.isKnown || s.text != text) {
+    const bool isAllowed = allowsInline(csp::Inline::Style, text, {.nonce = e.nonce()}, &e, false);
+    s = {.text = text, .sheet = isAllowed ? parseSheet(text, baseUrl_ ? baseUrl_->href() : "") : nullptr, .isKnown = true};
+    watchSheet(e, nullptr, s.sheet.get());
+  }
+  return s;
+}
+
+std::vector<dom::Element*> Page::sheetOwners() {
+  if (ownersChanges_ != changes_) updateSheets();
+  std::vector<dom::Element*> out;
+  for (dom::Element* e : sheetOwners_) {
+    if (sheetOf(*e)) out.push_back(e);
+  }
+  return out;
+}
+
+std::shared_ptr<css::SheetModel> Page::sheetOf(const dom::Element& element) {
+  auto& e = const_cast<dom::Element&>(element);
+  if (!e.isConnected() || &e.document() != &document_) return nullptr;
+  if (e.isStyle()) {
+    if (!isCssType(e)) return nullptr;
+    InlineSheet& s = inlineSheet(e);
+    if (s.sheet && !s.model) s.model = std::make_shared<css::SheetModel>(s.sheet, resolverFor(baseUrl_ ? baseUrl_->href() : ""));
+    return s.model;
+  }
+  if (!e.isHtml("link")) return nullptr;
+  if (ownersChanges_ != changes_) updateSheets();
+  const auto it = linkSheets_.find(&e);
+  if (it == linkSheets_.end() || !it->second.file || !it->second.file->sheet) return nullptr;
+  SheetOfLink& s = it->second;
+  if (!s.model || s.original != s.file->sheet) {
+    s.original = s.file->sheet;
+    s.model = std::make_shared<css::SheetModel>(s.original, resolverFor(s.file->url));
+    s.model->href = s.file->url;
+    s.model->isReadable = !s.file->isOpaque;
+  }
+  return s.model;
+}
+
+std::shared_ptr<css::SheetModel> Page::importedSheet(css::SheetModel& from, const std::string& url) {
+  const std::string address = from.resolve(url);
+  if (const auto it = from.imports.find(address); it != from.imports.end()) return it->second;
+  const auto file = linkedSheets_.find(address);
+  if (file == linkedSheets_.end() || !file->second.sheet) return nullptr;
+  auto model = std::make_shared<css::SheetModel>(file->second.sheet, resolverFor(file->second.url));
+  model->href = file->second.url;
+  model->isReadable = !file->second.isOpaque;
+  return from.imports[address] = model;
+}
+
+void Page::sheetChanged() {
+  const bool areOwnersKnown = ownersChanges_ == changes_;
+  changed();
+  if (areOwnersKnown) ownersChanges_ = changes_;
+}
+
+// Scripts may change the list without calling anything here.
+void Page::noticeAdopted() {
+  if (!context_) return;
+  auto now = context_->adoptedSheets();
+  if (now == adopted_) return;
+  adopted_ = std::move(now);
+  sheetChanged();
 }
 
 void Page::metaChanged(dom::Element& meta, bool isNew) {
@@ -436,8 +563,11 @@ void Page::metaChanged(dom::Element& meta, bool isNew) {
 
 // Finds the document's stylesheets, loading those that are new.
 void Page::updateSheets() {
+  noticeAdopted();
   if (sheetsChanges_ == changes_) return;
-  sheetsChanges_ = changes_;
+  sheetsChanges_ = ownersChanges_ = changes_;
+  sheetOwners_.clear();
+  for (auto& [e, link] : linkSheets_) link.file = nullptr;
   std::vector<css::AuthorSheet> sheets;
   bool hasBase = false;
   for (dom::Node* n = document_.firstChild(); n; n = n->next(&document_)) {
@@ -456,23 +586,18 @@ void Page::updateSheets() {
       }
     } else if (!context_ && e->isHtml("meta") && metas_.insert(e).second) {
       metaChanged(*e, true);  // with scripts it is known already
-    } else if (e->isHtml("style")) {
-      const std::string text = e->textContent();
-      InlineSheet& s = inlineSheets_[e];
-      if (!s.isKnown || s.text != text) {
-        const bool isAllowed = allowsInline(csp::Inline::Style, text, {.nonce = e->nonce()}, e, false);
-        s = {.text = text, .sheet = isAllowed ? parseSheet(text, baseUrl_ ? baseUrl_->href() : "") : nullptr, .isKnown = true};
-      }
-      if (!s.sheet || !styles_.matchesMedia(media)) continue;
-      addImports(*s.sheet, 0, sheets);
-      sheets.push_back({s.sheet, media});
+    } else if (e->isStyle()) {
+      if (!isCssType(*e)) continue;
+      sheetOwners_.push_back(e);
+      const InlineSheet& s = inlineSheet(*e);
+      addSheet(s.sheet, s.model.get(), media, 0, sheets);
     } else if (context_ && e->isHtml("img")) {
       watchImage(*e);
     } else if (e->isHtml("link")) {
       const std::string* rel = e->attribute("rel");
       const std::string* href = e->attribute("href");
       if (!rel || !href || href->empty() || e->hasAttribute("disabled") ||
-          !hasWord(*rel, "stylesheet") || hasWord(*rel, "alternate")) {
+          !(hasWord(*rel, "stylesheet") || hasWord(*rel, "preload")) || hasWord(*rel, "alternate")) {
         continue;
       }
       const auto address = url::Url::parse(*href, baseUrl_ ? &*baseUrl_ : nullptr);
@@ -484,13 +609,35 @@ void Page::updateSheets() {
       }
       terms.nonce = e->nonce();
       terms.integrity = e->attributeOrEmpty("integrity");
-      addSheet(address->href(false), media, terms, 0, sheets);
+      SheetOfLink& s = linkSheets_[e];
+      const bool isPreload = !hasWord(*rel, "stylesheet");
+      // Anything else that is to be loaded early is loaded when it is needed.
+      if (isPreload && lower(e->attributeOrEmpty("as")) != "style") {
+        static const LinkedSheet kNone;
+        if (s.told != &kNone) watchSheet(*e, nullptr, nullptr);
+        s.told = &kNone;
+        continue;
+      }
+      s.file = linkedSheet(address->href(false), terms);
+      if (s.file && s.told != s.file) watchSheet(*e, s.file, s.file->sheet.get());
+      s.told = s.file;
+      if (isPreload) {
+        s.file = nullptr;  // nothing of it applies yet
+        continue;
+      }
+      sheetOwners_.push_back(e);
+      if (s.file) s.file->isWanted = true;
+      if (s.model && (!s.file || s.original != s.file->sheet)) s.model = nullptr;
+      if (s.file) addSheet(s.file->sheet, s.model.get(), media, 0, sheets);
     }
   }
   if (!hasBase && ownBase()) {
     // It may have gone, or a script may have changed the address.
     baseUrl_ = ownBase();
     images_.setBaseUrl(*baseUrl_);
+  }
+  for (const auto& model : adopted_) {
+    if (!model->isDisabled) sheets.push_back({model->sheet(), model->media.value_or("")});
   }
   if (!context_) updateFrames();
   styles_.setAuthorSheets(std::move(sheets));
@@ -549,7 +696,7 @@ bool Page::mayLayOut() {
   if (isShown_) return true;
   // Show nothing before there is something to see, or without its style.
   if (!document_.body() && !documentDone_) return false;
-  if (sheetFetches_.empty()) return isShown_ = true;
+  if (!hasBlockingSheets()) return isShown_ = true;
   if (!sheetDeadline_) sheetDeadline_ = now + kMaxSheetWait;
   if (now >= *sheetDeadline_) return isShown_ = true;
   retry(*sheetDeadline_);
@@ -560,7 +707,10 @@ void Page::layOut(bool isForced) {
   if (overlay_.list && !overlay_.list->isConnected()) overlay_ = {};
   if (overlay_.control && !overlay_.control->isConnected()) overlay_ = {};
   const auto start = Clock::now();
+  animator_.beginLayout();
   auto next = layout::Layout::create(document_, styles_, cssViewport(), webFonts_, images_, overlay_, scrollY_);
+  animator_.endLayout();
+  asked_.clear();
   const auto end = Clock::now();
   const bool isLoading = !documentDone_ || !sheetFetches_.empty() || images_.isWaiting();
   nextLayout_ = isLoading ? end + std::max<Clock::duration>(kMinLayoutInterval, 3 * (end - start))
@@ -574,6 +724,7 @@ void Page::layOut(bool isForced) {
   layout_ = std::move(next);
   if (isDocumentDone()) wasLaidOutWhole_ = true;
   restoreControlScroll();
+  restoreScroll();
   moveTo(scrollX_, scrollY_);
   if (!hasScrolled_ && scrollGoal_) {
     moveTo(scrollGoal_->first, scrollGoal_->second);
@@ -586,6 +737,72 @@ void Page::layOut(bool isForced) {
   } else {
     updateHover();
   }
+}
+
+// ---- Animations ----
+
+double Page::animate() {
+  frameStart_ = Clock::now();
+  const double now = context_ ? context_->now() : std::chrono::duration<double, std::milli>(frameStart_ - start_).count();
+  {
+    // Promises are told about it before there are any events.
+    std::optional<bindings::Context::Entry> entry;
+    if (context_ && !animator_.isEmpty()) entry.emplace(*context_);
+    if (animator_.tick(now) && !restyleAnimated()) {
+      needsLayout_ = true;  // in this very frame
+      ++changes_;
+    }
+  }
+  sendAnimationEvents();
+  return now;
+}
+
+// Most of what is animated leaves everything where it is.
+bool Page::restyleAnimated() {
+  if (!layout_ || needsLayout_ || layoutChanges_ != changes_) return false;
+  std::vector<layout::Layout::Restyle> changes;
+  for (const css::Animator::Touched& t : animator_.touched()) changes.push_back({t.element, t.pseudo, t.props});
+  const bool isDone = layout_->restyle(changes, [&](const layout::Layout::Restyle& r, const css::ComputedStyle* around) {
+    if (!r.pseudo) return std::optional(styles_.styleFor(*r.element, around));
+    return around ? styles_.styleForPseudo(*r.element, *r.pseudo, *around) : std::nullopt;
+  }, styles_, webFonts_, images_);
+  if (!isDone) return false;
+  needsPaint_ = true;
+  moveTo(scrollX_, scrollY_);
+  hoverIsOld_ = true;
+  return true;
+}
+
+void Page::sendAnimationEvents() {
+  auto events = animator_.takeEvents();
+  if (!context_ || events.empty()) return;
+  const bindings::Context::Entry entry(*context_);
+  for (const css::Animator::Event& e : events) {
+    const bool isTransition = e.type.starts_with("transition");
+    const js::Value name = context_->vm().string(e.name);
+    const js::Value pseudo = context_->vm().string(std::string_view(!e.pseudo ? "" : *e.pseudo == css::PseudoElement::Before ? "::before" : "::after"));
+    auto* event = context_->event(isTransition ? bindings::Id::TransitionEvent : bindings::Id::AnimationEvent, e.type.c_str(), true, false,
+                                  {{isTransition ? "propertyName" : "animationName", name}, {"elapsedTime", js::Value::number(e.elapsed)}, {"pseudoElement", pseudo},
+                                   {"animation", e.animation ? context_->animationObject(e.animation) : js::Value::null()}});
+    context_->dispatch(*event, *const_cast<dom::Element*>(e.target));
+  }
+}
+
+void Page::planNextFrame() {
+  if (animator_.hasEvents()) host_.scheduleFrame();  // from this frame's layout
+  const auto quiet = animator_.quietFor();
+  if (!quiet) return;
+  constexpr std::chrono::milliseconds kFrame = 16ms;
+  constexpr double kLongest = 1e8;
+  const auto due = frameStart_ + std::max(kFrame, std::chrono::milliseconds(static_cast<int64_t>(std::ceil(std::min(*quiet, kLongest)))));
+  if (animationTimer_ && *animationTimer_ <= due && *animationTimer_ > frameStart_) return;
+  animationTimer_ = due;
+  const auto delay = std::max(0ms, std::chrono::duration_cast<std::chrono::milliseconds>(due - Clock::now()));
+  host_.runAfter(delay, [this, due, alive = std::weak_ptr<int>(alive_)] {
+    if (alive.expired() || animationTimer_ != due) return;
+    animationTimer_.reset();
+    host_.scheduleFrame();
+  });
 }
 
 void Page::ensureLayout() {
@@ -629,7 +846,7 @@ bool Page::takeNeedsPaint() {
 void Page::draw(gfx::Canvas& canvas) {
   if (!layout_ || !isShown_) return;
   images_.setPainting(true);
-  layout_->paint(canvas, scrollX_, scrollY_, images_, {hasFocus() ? focused() : nullptr, showsRing_}, isOutermost());
+  layout_->paint(canvas, scrollX_, scrollY_, images_, {hasFocus() ? focused() : nullptr}, isOutermost());
   images_.setPainting(false);
 }
 
@@ -641,7 +858,8 @@ void Page::addNewImages(gfx::Frame& frame) {
 }
 
 bool Page::prepare() {
-  if (context_) context_->runFrameCallbacks();
+  const double time = animate();
+  if (context_) context_->runFrameCallbacks(time);
   if (std::exchange(hoverIsOld_, false)) updateHover();
   // Hovering may lead to a second layout.
   for (int i = 0; i < 2 && (needsLayout_ || !isShown_) && kind_ != Kind::None && mayLayOut(); ++i) {
@@ -657,6 +875,7 @@ bool Page::prepare() {
       break;
     }
   }
+  planNextFrame();
   if (layout_ && isShown_ && !isDraft_) tellFonts();
   sweep();
   std::string title = document_.title();
@@ -763,50 +982,6 @@ void Page::navigateFrame(const std::string& address, bool replace, bindings::Con
 }
 
 // ---- Scrolling ----
-
-void Page::moveTo(float x, float y) {
-  if (!layout_) return;
-  const css::Viewport v = cssViewport();
-  // Whole device pixels, so that text looks the same everywhere.
-  const auto snap = [&](float p) { return std::round(p * v.scale) / v.scale; };
-  x = snap(std::clamp(x, 0.f, std::max(0.f, layout_->width() - v.width)));
-  y = snap(std::clamp(y, 0.f, std::max(0.f, layout_->height() - v.height)));
-  if (x == scrollX_ && y == scrollY_) return;
-  scrollX_ = x;
-  scrollY_ = y;
-  needsPaint_ = true;
-  host_.scheduleFrame();
-  if (context_ && !std::exchange(scrollEventIsDue_, true)) {
-    context_->post([this] {
-      scrollEventIsDue_ = false;
-      send("scroll", document_, true);
-    });
-  }
-}
-
-bool Page::scrollToFragment(const std::string& fragment) {
-  if (!layout_) return false;
-  const std::string decoded = percentDecoded(fragment);
-  const dom::Element* target = document_.elementById(fragment);
-  if (!target) target = document_.elementById(decoded);
-  for (const dom::Node* n = document_.firstChild(); n && !target; n = n->next(&document_)) {
-    const dom::Element* e = dom::asElement(n);
-    const std::string* name = e && e->isHtml("a") ? e->attribute("name") : nullptr;
-    if (name && *name == decoded) target = e;
-  }
-  if (target) {
-    const auto bounds = layout_->boundsOf(*target);
-    if (bounds) moveTo(scrollX_, bounds->y);
-    return bounds.has_value();
-  }
-  if (!decoded.empty() && lower(decoded) != "top") return false;
-  moveTo(scrollX_, 0);
-  return true;
-}
-
-void Page::scrollLater(float x, float y) {
-  if (x > 0 || y > 0) scrollGoal_ = {x, y};
-}
 
 void Page::returnTo(const std::string& url, float x, float y, const std::string& state) {
   const auto parsed = url::Url::parse(url);

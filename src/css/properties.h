@@ -31,12 +31,42 @@ namespace twb::css {
   X(Visibility, "visibility", true)                     \
   X(ListStyleType, "list-style-type", true)             \
   X(ListStylePosition, "list-style-position", true)     \
+  X(ListStyleImage, "list-style-image", true)           \
   X(Cursor, "cursor", true)                             \
   X(BorderCollapse, "border-collapse", true)            \
   X(BorderSpacingX, "-webkit-border-horizontal-spacing", true) \
   X(BorderSpacingY, "-webkit-border-vertical-spacing", true)   \
   X(CaptionSide, "caption-side", true)                  \
   X(EmptyCells, "empty-cells", true)                    \
+  X(TextShadow, "text-shadow", true)                    \
+  X(TextUnderlineOffset, "text-underline-offset", true) \
+  X(ImageRendering, "image-rendering", true)            \
+  X(PointerEvents, "pointer-events", true)              \
+  X(CaretColor, "caret-color", true)                    \
+  X(TextFillColor, "-webkit-text-fill-color", true)     \
+  X(AccentColor, "accent-color", true)                  \
+  X(Fill, "fill", true) \
+  X(FillOpacity, "fill-opacity", true) \
+  X(FillRule, "fill-rule", true) \
+  X(ClipRule, "clip-rule", true) \
+  X(Stroke, "stroke", true) \
+  X(StrokeWidth, "stroke-width", true) \
+  X(StrokeLinecap, "stroke-linecap", true) \
+  X(StrokeLinejoin, "stroke-linejoin", true) \
+  X(StrokeMiterlimit, "stroke-miterlimit", true) \
+  X(StrokeDasharray, "stroke-dasharray", true) \
+  X(StrokeDashoffset, "stroke-dashoffset", true) \
+  X(StrokeOpacity, "stroke-opacity", true) \
+  X(PaintOrder, "paint-order", true) \
+  X(MarkerStart, "marker-start", true) \
+  X(MarkerMid, "marker-mid", true) \
+  X(MarkerEnd, "marker-end", true) \
+  X(TextAnchor, "text-anchor", true) \
+  X(DominantBaseline, "dominant-baseline", true) \
+  X(ShapeRendering, "shape-rendering", true) \
+  X(TextRendering, "text-rendering", true) \
+  X(ColorInterpolation, "color-interpolation", true) \
+  X(ColorInterpolationFilters, "color-interpolation-filters", true) \
   X(TableLayout, "table-layout", false)                 \
   X(Display, "display", false)                          \
   X(Position, "position", false)                        \
@@ -107,15 +137,101 @@ namespace twb::css {
   X(RadiusBottomLeft, "border-bottom-left-radius", false)   \
   X(BackgroundColor, "background-color", false)         \
   X(BackgroundImage, "background-image", false)         \
+  X(BackgroundPositionX, "background-position-x", false)\
+  X(BackgroundPositionY, "background-position-y", false)\
+  X(BackgroundSize, "background-size", false)           \
   X(BackgroundRepeat, "background-repeat", false)       \
+  X(BackgroundAttachment, "background-attachment", false)\
+  X(BackgroundOrigin, "background-origin", false)       \
+  X(BackgroundClip, "background-clip", false)           \
+  X(BackgroundBlendMode, "background-blend-mode", false)\
+  X(MaskImage, "mask-image", false)                     \
+  X(MaskPosition, "mask-position", false)               \
+  X(MaskSize, "mask-size", false)                       \
+  X(MaskRepeat, "mask-repeat", false)                   \
+  X(MaskOrigin, "mask-origin", false)                   \
+  X(MaskClip, "mask-clip", false)                       \
+  X(MaskComposite, "mask-composite", false)             \
+  X(MaskMode, "mask-mode", false)                       \
+  X(BoxShadow, "box-shadow", false)                     \
+  X(Filter, "filter", false)                            \
+  X(BackdropFilter, "backdrop-filter", false)           \
+  X(MixBlendMode, "mix-blend-mode", false)              \
+  X(Isolation, "isolation", false)                      \
+  X(Transform, "transform", false)                      \
+  X(TransformOrigin, "transform-origin", false)         \
+  X(TransformBox, "transform-box", false)               \
+  X(TransformStyle, "transform-style", false)           \
+  X(BackfaceVisibility, "backface-visibility", false)   \
+  X(Perspective, "perspective", false)                  \
+  X(PerspectiveOrigin, "perspective-origin", false)     \
+  X(Translate, "translate", false)                      \
+  X(Rotate, "rotate", false)                            \
+  X(Scale, "scale", false)                              \
+  X(ClipPath, "clip-path", false)                       \
+  X(ObjectFit, "object-fit", false)                     \
+  X(ObjectPosition, "object-position", false)           \
+  X(BorderImageSource, "border-image-source", false)    \
+  X(BorderImageSlice, "border-image-slice", false)      \
+  X(BorderImageWidth, "border-image-width", false)      \
+  X(BorderImageOutset, "border-image-outset", false)    \
+  X(BorderImageRepeat, "border-image-repeat", false)    \
+  X(OutlineWidth, "outline-width", false)               \
+  X(OutlineStyle, "outline-style", false)               \
+  X(OutlineColor, "outline-color", false)               \
+  X(OutlineOffset, "outline-offset", false)             \
+  X(TextOverflow, "text-overflow", false)               \
+  X(LineClamp, "-webkit-line-clamp", false)             \
+  X(UserSelect, "user-select", false)                   \
+  X(ScrollBehavior, "scroll-behavior", false)           \
+  X(ScrollbarWidth, "scrollbar-width", false)           \
+  X(OverscrollBehaviorX, "overscroll-behavior-x", false) \
+  X(OverscrollBehaviorY, "overscroll-behavior-y", false) \
+  X(WillChange, "will-change", false)                   \
+  X(CounterReset, "counter-reset", false)               \
+  X(CounterIncrement, "counter-increment", false)       \
+  X(CounterSet, "counter-set", false)                   \
+  X(TransitionProperty, "transition-property", false)   \
+  X(TransitionDuration, "transition-duration", false)   \
+  X(TransitionTimingFunction, "transition-timing-function", false)\
+  X(TransitionDelay, "transition-delay", false)         \
+  X(TransitionBehavior, "transition-behavior", false)   \
+  X(AnimationName, "animation-name", false)             \
+  X(AnimationDuration, "animation-duration", false)     \
+  X(AnimationTimingFunction, "animation-timing-function", false)\
+  X(AnimationDelay, "animation-delay", false)           \
+  X(AnimationIterationCount, "animation-iteration-count", false)\
+  X(AnimationDirection, "animation-direction", false)   \
+  X(AnimationFillMode, "animation-fill-mode", false)    \
+  X(AnimationPlayState, "animation-play-state", false)  \
+  X(AnimationComposition, "animation-composition", false)\
   X(TextDecorationLine, "text-decoration-line", false)  \
   X(TextDecorationColor, "text-decoration-color", false) \
+  X(TextDecorationStyle, "text-decoration-style", false) \
+  X(TextDecorationThickness, "text-decoration-thickness", false) \
+  X(VectorEffect, "vector-effect", false) \
+  X(StopColor, "stop-color", false) \
+  X(StopOpacity, "stop-opacity", false) \
+  X(FloodColor, "flood-color", false) \
+  X(FloodOpacity, "flood-opacity", false) \
+  X(LightingColor, "lighting-color", false) \
+  X(AlignmentBaseline, "alignment-baseline", false) \
+  X(BaselineShift, "baseline-shift", false) \
+  X(MaskType, "mask-type", false) \
+  X(Cx, "cx", false) \
+  X(Cy, "cy", false) \
+  X(R, "r", false) \
+  X(X, "x", false) \
+  X(Y, "y", false) \
+  X(Rx, "rx", false) \
+  X(Ry, "ry", false) \
+  X(D, "d", false) \
   X(VerticalAlign, "vertical-align", false)             \
   X(Opacity, "opacity", false)                          \
   X(ZIndex, "z-index", false)                           \
   X(Content, "content", false)
 
-enum class Prop : uint8_t {
+enum class Prop : uint16_t {
 #define X(name, css, inherited) name,
   TWB_CSS_LONGHANDS(X)
 #undef X
@@ -129,8 +245,9 @@ enum class Prop : uint8_t {
   InsetBlock, Border, BorderTop, BorderRight, BorderBottom, BorderLeft, BorderInline,
   BorderBlock, BorderInlineStart, BorderInlineEnd, BorderWidth, BorderStyle, BorderColor,
   BorderInlineWidth, BorderInlineStyle, BorderInlineColor, BorderBlockWidth, BorderBlockStyle,
-  BorderBlockColor, BorderRadius, BorderSpacing, Flex, FlexFlow, Gap, PlaceContent, PlaceItems, PlaceSelf,
-  Grid, GridTemplate, GridArea, GridRow, GridColumn, Background, Font, ListStyle, TextDecoration, Overflow,
+  BorderBlockColor, BorderRadius, BorderSpacing, Flex, FlexFlow, Gap, PlaceContent, PlaceItems, PlaceSelf, OverscrollBehavior, Marker,
+  Grid, GridTemplate, GridArea, GridRow, GridColumn, Background,
+  BackgroundPosition, Mask, BorderImage, Outline, Transition, Animation, Font, ListStyle, TextDecoration, Overflow,
   // --anything
   Custom,
 };
@@ -188,6 +305,7 @@ struct ComputeContext {
 
 const ComputedStyle& initialStyle();
 void applyValue(Prop physical, const Value& value, ComputeContext& context, ComputedStyle& style);
+Value valueOf(std::vector<Term> terms);
 void copyProperty(Prop physical, const ComputedStyle& from, ComputedStyle& to);
 
 }  // namespace twb::css

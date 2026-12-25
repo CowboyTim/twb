@@ -123,7 +123,7 @@ class Fake final : public Client {
   }
   void documentChanged() override { ++changes; }
   void scheduleFrame() override {
-    tasks.emplace(time, [this] { context->runFrameCallbacks(); });
+    tasks.emplace(time, [this] { context->runFrameCallbacks(context->now()); });
   }
   bool hasPendingSheets() override { return pendingSheets; }
   void resumeParser() override {
@@ -157,7 +157,8 @@ class Fake final : public Client {
   }
   dom::Element* elementAt(float, float) override { return nullptr; }
   void scrollTo(float x, float y) override { scroll = {x, y}; }
-  void scrollIntoView(const dom::Element&) override {}
+  using Client::scrollPosition;
+  using Client::scrollTo;
   std::pair<float, float> scrollPosition() override { return scroll; }
   css::Viewport viewport() override { return {800, 600, 1}; }
   bool matchesMedia(const std::string& query) override {

@@ -24,7 +24,12 @@ EXPECTED = os.path.join(HERE, "expected.txt")
 DIRECTORIES = ["dom", "domparsing", "webstorage", "html/webappapis", "html/semantics/forms", "html/browsers/history",
                "url", "fetch/api", "FileAPI", "trusted-types", "sanitizer-api", "content-security-policy", "subresource-integrity", "cors",
                "referrer-policy", "x-frame-options", "html/semantics/embedded-content/the-iframe-element", "css/css-flexbox", "css/css-grid",
-               "css/css-align", "css/css-font-loading", "css/css-fonts", "css/css-conditional", "css/css-sizing", "css/css-display", "css/css-tables"]
+               "css/css-align", "css/css-font-loading", "css/css-fonts", "css/css-conditional", "css/css-sizing", "css/css-display", "css/css-tables",
+               "css/css-backgrounds", "css/css-masking", "css/filter-effects", "css/compositing", "css/css-images", "css/css-transforms",
+               "css/geometry", "html/canvas/element", "html/canvas/offscreen/manual",
+               "css/css-text-decor", "css/css-ui", "css/css-overflow", "css/css-position", "css/css-values", "css/css-color", "css/css-easing",
+               "css/css-variables", "css/css-cascade", "css/selectors", "css/mediaqueries", "css/cssom-view", "css/geometry",
+               "css/css-transitions", "css/css-animations", "css/cssom", "css/css-nesting", "css/css-syntax", "svg"]
 # Tests that need workers, certificates, a remote control, or a person; and
 # suggestions that are not in a standard.
 LEFT_OUT = re.compile(r"\.(https|tentative|serviceworker|sharedworker|worker)\.|-manual\.|/(resources|support|tools|crashtests)/|"
@@ -38,7 +43,8 @@ NEEDS = re.compile(r"testdriver\.js|importScripts|META: global=(?!.*window)")
 REPORT = """
 const here = location.pathname + location.search  // tests may change it
 setup({ output: false, explicit_timeout: true })
-setTimeout(() => timeout(), LIMIT)
+const stop = timeout  // which tests may call something else
+setTimeout(() => stop(), LIMIT)
 add_completion_callback((tests, harness) => {
   const send = (...a) => console.log('WPT', JSON.stringify([here, ...a]))
   for (const t of tests) send(t.status, t.name.slice(0, 500), String(t.message).slice(0, 300))
@@ -149,13 +155,14 @@ def main():
     p.add_argument("--jobs", type=int, default=1)
     p.add_argument("--update", action="store_true")
     p.add_argument("--verbose", action="store_true")
+    p.add_argument("--all", action="store_true", help="show all that fails, whatever expected.txt says")
     args = p.parse_args()
     if not os.path.isdir(WPT):
         print("the Web Platform Tests are missing; run scripts/deps.sh")
         return 77
     shard, shards = map(int, args.shard.split("/"))
     tests = [t for t in find_tests() if not args.paths or any(path in t for path in args.paths)][::args.step][shard::shards]
-    expected = read_expected()
+    expected = {} if args.all else read_expected()
     if not args.update and not args.paths:
         tests = [t for t in tests if expected.get(t, ()) is not None]
 
@@ -172,6 +179,7 @@ def main():
         return *result, list(local.browser.errors) if result[1] in ("crash", "hang") else []
 
     is_whole = not args.paths and shards == args.step == 1
+    first = {}
     passed, bad, again, new = 0, 0, [], {} if is_whole else {t: e for t, e in expected.items() if t not in tests}
 
     def judge(test, results, status, errors):
@@ -179,6 +187,8 @@ def main():
         failed = {n for n, message in results.items() if message is not None}
         if status.startswith("error") or status == "ok" and not results:
             failed.add("")  # the page as a whole
+        if status == "ok" and first.get(test) is not None:
+            failed &= first[test]  # what failed only once is not recorded
         was = expected.get(test, set())
         gone = status in ("crash", "hang")
         problems = [f"{status} {b''.join(errors).decode(errors='replace')}"] if gone else []
@@ -189,8 +199,10 @@ def main():
             if not gone and status != "timeout":
                 problems += [f"passed, but is in expected.txt: {n!r}" for n in sorted(was - failed)]
         # Some tests measure time, and do not expect to share the computer.
-        if problems and not (gone or args.verbose or args.update or test in again):
+        if problems and not (gone or args.verbose or test in again):
             again.append(test)
+            if args.update and status == "ok":
+                first[test] = failed
             return
         passed += sum(m is None for m in results.values())
         if status in ("timeout", "hang"):
@@ -209,8 +221,10 @@ def main():
     with concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:
         for test, result in zip(tests, pool.map(run, tests)):
             judge(test, *result)
-    for test in list(again):
-        judge(test, *run(test))
+    # After an update there may be many.
+    with concurrent.futures.ThreadPoolExecutor(1 if len(again) < 50 else max(1, args.jobs // 2)) as pool:
+        for test, result in zip(list(again), pool.map(run, list(again))):
+            judge(test, *result)
     for b in browsers:
         b.stop()
     servers.stop()

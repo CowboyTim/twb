@@ -49,7 +49,7 @@ constexpr PseudoName kPseudoClasses[] = {
     {"hover", SimpleKind::Hover},
     {"active", SimpleKind::Active},
     {"focus", SimpleKind::Focus},
-    {"focus-visible", SimpleKind::Focus},
+    {"focus-visible", SimpleKind::FocusVisible},
     {"focus-within", SimpleKind::FocusWithin},
     {"checked", SimpleKind::Checked},
     {"disabled", SimpleKind::Disabled},
@@ -108,6 +108,8 @@ bool hasCaselessValue(std::string_view name) {
 }
 
 // ---- Parsing ----
+
+}  // namespace
 
 bool parseNth(Tokens tokens, int32_t& a, int32_t& b) {
   // The tokenizer splits "2n-1" in many ways. Put it together again.
@@ -172,6 +174,8 @@ bool parseNth(Tokens tokens, int32_t& a, int32_t& b) {
   b = sign * n;
   return in.empty();
 }
+
+namespace {
 
 class SelectorParser {
  public:
@@ -758,6 +762,7 @@ class Matcher {
       case SimpleKind::Hover: return c_.interaction.hover && e.contains(*c_.interaction.hover);
       case SimpleKind::Active: return c_.interaction.active && e.contains(*c_.interaction.active);
       case SimpleKind::Focus: return &e == c_.interaction.focus;
+      case SimpleKind::FocusVisible: return &e == c_.interaction.focus && c_.interaction.showsFocus;
       case SimpleKind::FocusWithin:
         return c_.interaction.focus && e.contains(*c_.interaction.focus);
       case SimpleKind::Checked: return dom::isChecked(e);

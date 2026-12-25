@@ -2,6 +2,8 @@ twb_test(html_parser_test twb_html parser_test.cc)
 add_test(NAME html_parser COMMAND html_parser_test)
 twb_test(html_encoding_test twb_html encoding_test.cc)
 add_test(NAME html_encoding COMMAND html_encoding_test)
+twb_test(html_xml_test twb_html xml_test.cc)
+add_test(NAME html_xml COMMAND html_xml_test)
 
 # The html5lib tests. The Python script reads them, html5lib_dump parses, and the
 # script compares.

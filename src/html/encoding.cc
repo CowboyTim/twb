@@ -883,18 +883,20 @@ struct DocumentDecoder::Impl {
     if (!complete && couldBecomeBom(held)) return {};
     if (!http.empty()) return start(http, 0);
     const Bytes scanned = Bytes(held).first(std::min(held.size(), kPrescanBytes));
-    if (const auto found = Prescan(scanned).run()) return start(*found, 0);
+    if (const auto found = isXml ? std::nullopt : Prescan(scanned).run()) return start(*found, 0);
     if (!complete && held.size() < kPrescanBytes) return {};
-    return start(xmlEncoding(scanned).value_or("windows-1252"), 0);
+    return start(xmlEncoding(scanned).value_or(isXml ? "UTF-8" : "windows-1252"), 0);
   }
 
+  bool isXml = false;
   std::string http;  // empty if unknown
   std::string encoding;
   std::vector<uint8_t> held;  // until the encoding is known
   std::unique_ptr<Decoder> decoder;
 };
 
-DocumentDecoder::DocumentDecoder(std::string_view httpCharset) : impl_(new Impl) {
+DocumentDecoder::DocumentDecoder(std::string_view httpCharset, bool isXml) : impl_(new Impl) {
+  impl_->isXml = isXml;
   impl_->http = encodingFromLabel(httpCharset).value_or("");
 }
 DocumentDecoder::~DocumentDecoder() = default;

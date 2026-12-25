@@ -315,12 +315,14 @@ bool setDescriptor(FontFaceRule& rule, std::string_view name, std::string_view v
   return setDescriptor(rule, name, list.tokens, context);
 }
 
-std::optional<ComputedStyle> parseFont(std::string_view font, const ComputedStyle& parent) {
-  const TokenList list = tokenize(font);
+std::optional<ComputedStyle> parseFont(std::string_view font, const ComputedStyle& parent) { return parseOnto(Prop::Font, font, parent); }
+
+std::optional<ComputedStyle> parseOnto(Prop prop, std::string_view text, const ComputedStyle& parent) {
+  const TokenList list = tokenize(text);
   ParseContext context;
   context.text = list.texts[0];
   std::vector<Declaration> parsed;
-  if (wideKeyword(list.tokens) != Wide::None || !parseValue(Prop::Font, trimSpace(list.tokens), context, parsed)) return std::nullopt;
+  if (wideKeyword(list.tokens) != Wide::None || !parseValue(prop, trimSpace(list.tokens), context, parsed)) return std::nullopt;
   ComputedStyle out = parent;
   ComputeContext compute;
   compute.parent = &parent;

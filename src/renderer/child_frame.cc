@@ -307,8 +307,10 @@ gfx::Rect ChildFrame::area() const {
   const layout::Layout::Found* f = parent_.layout_ ? parent_.layout_->find(element_) : nullptr;
   if (!f || f->box->kind != layout::Box::Kind::Replaced) return {};
   const float s = parent_.cssViewport().scale;
-  const float x = f->x + f->box->contentX() - (f->isFixed ? 0 : parent_.scrollX_);
-  const float y = f->y + f->box->contentY() - (f->isFixed ? 0 : parent_.scrollY_);
+  float x = f->x + f->box->contentX(), y = f->y + f->box->contentY();
+  if (f->transform) f->transform->map(x, y, x, y);
+  x -= f->isFixed ? 0 : parent_.scrollX_;
+  y -= f->isFixed ? 0 : parent_.scrollY_;
   const float w = f->box->contentWidth(), h = std::max(0.f, f->box->height - f->box->verticalEdges());
   const gfx::Rect r{std::round(x * s), std::round(y * s), 0, 0};
   constexpr float kMost = 1 << 16;

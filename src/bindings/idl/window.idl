@@ -33,6 +33,7 @@
   long setInterval(any handler, optional any timeout, any... arguments);
   undefined clearInterval(optional long id = 0);
   undefined queueMicrotask(Function callback);
+  any createImageBitmap(any image, any... more);
   any structuredClone(any value, optional any options);
   undefined reportError(any error);
   DOMString btoa(any data);

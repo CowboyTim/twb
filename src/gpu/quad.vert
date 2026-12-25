@@ -22,7 +22,7 @@ layout(location = 4) flat out vec4 outClip;
 layout(location = 5) flat out uvec4 outMore;
 layout(location = 6) flat out uint outClips;
 
-const uint kSolid = 0u, kLinear = 5u, kConic = 7u;
+const uint kSolid = 0u, kCoverage = 2u, kLinear = 5u, kConic = 7u;
 
 void main() {
   vec2 corner = vec2(gl_VertexIndex & 1, gl_VertexIndex >> 1);
@@ -36,7 +36,8 @@ void main() {
     p = mix(lo, max(lo, hi), corner);
     gl_Position = vec4((p - origin) / viewport * 2.0 - 1.0, 0.0, 1.0);
   } else {
-    float grow = data[transform + 3u].x;
+    // Next to a glyph in the atlas are others. It has its own room to fade out.
+    float grow = kind == kCoverage ? 0.0 : data[transform + 3u].x;
     p = mix(rect.xy - grow, rect.xy + rect.zw + grow, corner);
     vec3 at = vec3(p, 1.0);
     vec3 d = vec3(dot(data[transform].xyz, at), dot(data[transform + 1u].xyz, at), dot(data[transform + 2u].xyz, at));

@@ -245,7 +245,10 @@ void Context::install() {
     f->setDirect(vm_, vm_.names.prototype, p, kNone);
     p->setDirect(vm_, vm_.names.constructor, f, kHidden);
     defineTag(vm_, p, i.name);
-    if (!(i.flags & kNoObject)) global->setDirect(vm_, vm_.key(i.name), f, kHidden);
+    // A namespace has only functions, and is no function itself.
+    Object* const statics = i.flags & kNamespace ? vm_.objectWith(vm_.intrinsic(Intrinsic::ObjectPrototype)) : f;
+    if (i.flags & kNamespace) defineTag(vm_, statics, i.name);
+    if (!(i.flags & kNoObject)) global->setDirect(vm_, vm_.key(i.name), statics, kHidden);
     for (size_t k = 0; k < i.constantCount; ++k) {
       for (Object* o : {static_cast<Object*>(f), p}) {
         o->setDirect(vm_, vm_.key(i.constants[k].name), Value::number(i.constants[k].value), kEnumerable);
@@ -255,7 +258,7 @@ void Context::install() {
       const Member& m = i.members[k];
       // What cannot be changed would have to be on each object. Only those of the
       // window, of which there is one, are.
-      Object* const o = m.flags & kStatic ? f : i.flags & kGlobal ? global : p;
+      Object* const o = m.flags & kStatic ? statics : i.flags & kGlobal ? global : p;
       const uint8_t configurable = m.flags & kUnforgeable ? 0 : kConfigurable;
       switch (m.kind) {
         case Member::Attribute: {
@@ -274,7 +277,7 @@ void Context::install() {
           handlerNames_.insert(m.name);
           auto& [get, set] = handlers[m.name];
           if (!get) {
-            String* type = vm_.string(Chars(std::string_view(m.name).substr(2)));
+            String* type = vm_.string(handlerEvent(m.name));
             get = makeClosure(vm_, [](VM& vm, Args& args) -> Value {
               Context& c = Context::of(vm);
               const Atom type_ = handlerType(args);
@@ -377,6 +380,7 @@ void Context::install() {
     }
     return c.wrap(e);
   }, 0, Id::HTMLOptionElement);
+  global->setDirect(vm_, vm_.key("WebKitCSSMatrix"), constructors[static_cast<size_t>(Id::DOMMatrix)], kHidden);
   global->setDirect(vm_, vm_.key("webkitURL"), constructors[static_cast<size_t>(Id::URL)], kHidden);
   installConsole(*this);
 }
@@ -396,6 +400,7 @@ void Context::trace(Tracer& t) {
   for (const auto& [url, v] : objectUrls) t.visit(v);
   t.visitAll(rejections_);
   t.visitAll(reported_);
+  traceAnimations(t);
   world_.trace(t);
   scripts_->trace(t);
 }
@@ -426,11 +431,11 @@ NodeWrapper* Context::wrap(dom::Node& node) {
   if (Context& owner = of(node); &owner != this) return owner.wrap(node);
   Id id = Id::Node;
   switch (node.type()) {
-    case dom::NodeType::Document: id = static_cast<dom::Document&>(node).isHtml ? Id::HTMLDocument : Id::XMLDocument; break;
+    case dom::NodeType::Document: id = static_cast<dom::Document&>(node).isHtml ? Id::HTMLDocument : static_cast<dom::Document&>(node).isXmlDocument ? Id::XMLDocument : Id::Document; break;
     case dom::NodeType::DocumentType: id = Id::DocumentType; break;
     case dom::NodeType::DocumentFragment: id = Id::DocumentFragment; break;
     case dom::NodeType::Element: id = interfaceOf(static_cast<dom::Element&>(node)); break;
-    case dom::NodeType::Text: id = Id::Text; break;
+    case dom::NodeType::Text: id = static_cast<dom::Text&>(node).isCData ? Id::CDATASection : Id::Text; break;
     case dom::NodeType::Comment: id = Id::Comment; break;
     case dom::NodeType::ProcessingInstruction: id = Id::ProcessingInstruction; break;
   }
@@ -442,7 +447,7 @@ NodeWrapper* Context::wrap(dom::Node& node) {
       const std::string& name = a.name.str();
       if (!name.starts_with("on")) continue;
       EventTarget& t = id == Id::HTMLBodyElement && isForwardedToWindow(name.substr(2)) ? static_cast<EventTarget&>(*window_) : *w;
-      if (&t == w) t.setHandler(Atom(name.substr(2)), {}, a.value);
+      if (&t == w) t.setHandler(Atom(handlerEvent(name)), {}, a.value);
     }
   }
   return w;
@@ -707,12 +712,12 @@ uint32_t Context::requestFrame(Value f) {
 void Context::cancelFrame(uint32_t id) { frames_.erase(id); }
 bool Context::wantsFrame() const { return !frames_.empty() && !isFrameTimerRunning_; }
 
-void Context::runFrameCallbacks() {
+void Context::runFrameCallbacks(double at) {
   if (!wantsFrame()) return;
   const Entry entry(*this);
   lastFrameTime_ = std::chrono::steady_clock::now();
   const uint32_t last = lastFrame_;
-  const Value time = Value::number(now());
+  const Value time = Value::number(at);
   while (!frames_.empty() && frames_.begin()->first <= last) {
     const Value f = frames_.begin()->second;
     frames_.erase(frames_.begin());
@@ -799,6 +804,9 @@ void Context::childrenChanged(const Children& change) {
   }
   // Frames in what has gone are found from here, as there are few.
   if (!change.removed.empty()) {
+    if (css::Animator* animator = client_->animator()) {
+      for (const dom::Node* n : change.removed) animator->removed(*n);
+    }
     for (size_t i = frame_->children().size(); i-- > 0;) {
       if (i >= frame_->children().size()) continue;
       dom::Element* e = frame_->children()[i]->element();
@@ -814,7 +822,7 @@ void Context::attributeChanged(dom::Element& element, const dom::Attribute& attr
   const std::string& name = attribute.name.str();
   if (name.starts_with("on")) {
     // In the contents of a template it is looked at once it is to run.
-    const std::string type = name.substr(2);
+    const std::string type = handlerEvent(name);
     const std::string* value = element.attribute(name);
     if (value && handlerNames_.contains(name) && !element.isInTemplate() && !client_->allowsInline(csp::Inline::ScriptAttribute, *value, {}, &element)) value = nullptr;
     EventTarget* t = static_cast<NodeWrapper*>(element.wrapper);
@@ -825,6 +833,8 @@ void Context::attributeChanged(dom::Element& element, const dom::Attribute& attr
     needsWork_ = true;
   } else if ((name == "src" || name == "srcset") && element.isHtml("img") && !element.isInTemplate()) {
     client_->imageChanged(element);
+  } else if ((name == "width" || name == "height") && element.isHtml("canvas")) {
+    canvasResized(element);
   } else if (element.isHtml("iframe") && element.isConnected()) {
     client_->frameChanged(element, name);
     if (name == "style") client_->allowsStyle(element);
@@ -877,9 +887,7 @@ void Context::viewportChanged() {
       auto* q = static_cast<MediaQueryList*>(list->elements()[i].asObject());
       const bool now_ = client_->matchesMedia(q->query);
       if (now_ == std::exchange(q->matches, now_)) continue;
-      Event* e = event(Id::Event, "change", false, false, {{"matches", now_}, {"media", vm_.string(q->query)}});
-      put(*this, e, "matches", now_);
-      put(*this, e, "media", vm_.string(q->query));
+      Event* e = event(Id::MediaQueryListEvent, "change", false, false, {{"matches", now_}, {"media", vm_.string(q->query)}});
       dispatch(*e, *q);
     }
   }

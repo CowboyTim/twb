@@ -8,6 +8,7 @@
 #include "bindings/scripts.h"
 #include "html/parser.h"
 #include "html/serialize.h"
+#include "html/xml_parser.h"
 
 namespace twb::bindings {
 
@@ -153,7 +154,7 @@ Node* insert(Context& c, Node& parent, Node& node, Node* child) {
 uint32_t Node_nodeType(Context&, Node& self) {
   switch (self.type()) {
     case NodeType::Element: return 1;
-    case NodeType::Text: return 3;
+    case NodeType::Text: return static_cast<dom::Text&>(self).isCData ? 4 : 3;
     case NodeType::ProcessingInstruction: return 7;
     case NodeType::Comment: return 8;
     case NodeType::Document: return 9;
@@ -165,7 +166,7 @@ uint32_t Node_nodeType(Context&, Node& self) {
 std::string Node_nodeName(Context& c, Node& self) {
   switch (self.type()) {
     case NodeType::Element: return Element_tagName(c, static_cast<Element&>(self));
-    case NodeType::Text: return "#text";
+    case NodeType::Text: return static_cast<dom::Text&>(self).isCData ? "#cdata-section" : "#text";
     case NodeType::ProcessingInstruction: return static_cast<dom::ProcessingInstruction&>(self).target;
     case NodeType::Comment: return "#comment";
     case NodeType::Document: return "#document";
@@ -212,9 +213,9 @@ void Node_set_textContent(Context& c, Node& self, const std::optional<std::strin
 void Node_normalize(Context&, Node& self) {
   for (Node* n = self.next(&self); n;) {
     Node* following = n->next(&self);
-    if (dom::Text* t = dom::asText(n)) {
+    if (dom::Text* t = dom::asText(n); t && !t->isCData) {
       std::string all = t->data;
-      while (dom::Text* more = dom::asText(t->nextSibling())) {
+      for (dom::Text* more; (more = dom::asText(t->nextSibling())) && !more->isCData;) {
         all += more->data;
         following = more->next(&self);
         more->remove();
@@ -234,6 +235,7 @@ Node* Node_cloneNode(Context& c, Node& self, bool deep) {
     const auto& from = static_cast<dom::Document&>(self);
     d.url = from.url;
     d.isHtml = from.isHtml;
+    d.isXmlDocument = from.isXmlDocument;
     d.contentType = from.contentType;
     d.encoding = from.encoding;
     d.quirksMode = from.quirksMode;
@@ -486,6 +488,11 @@ Element* Document_createElementNS(Context& c, dom::Document& self, const std::op
   return &self.createElement(q.uri, Atom(q.prefix), Atom(q.local));
 }
 dom::DocumentFragment* Document_createDocumentFragment(Context&, dom::Document& self) { return &self.createFragment(); }
+dom::Text* Document_createCDATASection(Context& c, dom::Document& self, const std::string& data) {
+  if (self.isHtml) return c.throwDom("NotSupportedError", "this is no XML document");
+  if (data.find("]]>") != std::string::npos) return c.throwDom("InvalidCharacterError", "']]>' must not be in it");
+  return &self.createCData(data);
+}
 dom::Text* Document_createTextNode(Context&, dom::Document& self, const std::string& data) { return &self.createText(data); }
 dom::Comment* Document_createComment(Context&, dom::Document& self, const std::string& data) { return &self.createComment(data); }
 dom::ProcessingInstruction* Document_createProcessingInstruction(Context& c, dom::Document& self, const std::string& target, const std::string& data) {
@@ -598,10 +605,12 @@ Collection* Document_getElementsByName(Context& c, dom::Document& self, const st
 }
 Element* Document_currentScript(Context& c, dom::Document& self) { return &self == &c.document() ? c.scripts().current() : nullptr; }
 dom::Document* Document_open(Context& c, dom::Document& self, Value, Value) {
+  if (!self.isHtml) return c.throwDom("InvalidStateError", "this is an XML document");
   &self == &c.document() ? c.client().openDocument() : c.openDocument(self);
   return &self;
 }
 void Document_close(Context& c, dom::Document& self) {
+  if (!self.isHtml) return domError(c, "InvalidStateError", "this is an XML document");
   &self == &c.document() ? c.client().closeDocument() : c.closeDocument(self);
 }
 namespace {
@@ -616,6 +625,7 @@ void write(Context& c, dom::Document& self, std::span<const Value> parts, const 
   }
   if (!isTrusted) all = checkUntrusted(c, all, TrustedKind::Html, sink);
   if (c.vm().hasException()) return;
+  if (!self.isHtml) return domError(c, "InvalidStateError", "this is an XML document");
   &self == &c.document() ? c.client().writeDocument(all + end) : c.writeDocument(self, all + end);
 }
 }  // namespace
@@ -639,6 +649,19 @@ Element* Document_elementFromPoint(Context& c, dom::Document& self, double x, do
   Element* e = c.client().elementAt(static_cast<float>(x), static_cast<float>(y));
   return e ? e : self.documentElement();
 }
+Value Document_elementsFromPoint(Context& c, dom::Document& self, double x, double y) {
+  Array* const out = c.vm().array();
+  const css::Viewport v = c.client().viewport();
+  if (&self != &c.document() || x < 0 || y < 0 || x > static_cast<double>(v.width) || y > static_cast<double>(v.height)) return out;
+  Element* const root = self.documentElement();
+  bool hasRoot = root == nullptr;
+  for (Element* e : c.client().elementsAt(static_cast<float>(x), static_cast<float>(y))) {
+    out->push(toJs(c, e));
+    hasRoot |= e == root;
+  }
+  if (!hasRoot) out->push(toJs(c, root));
+  return out;
+}
 bool Document_execCommand(Context&, dom::Document&, const std::string&, bool, const std::string&) { return false; }
 
 // ---- Other documents ----
@@ -652,6 +675,7 @@ dom::Document* DOMImplementation_createDocument(Context& c, DOMImplementation&, 
   QualifiedName q;
   if (!name.empty() && !splitName(c, uri, name, q)) return nullptr;
   dom::Document& d = *Document_new(c);
+  d.isXmlDocument = true;
   d.contentType = uri == std::string(dom::kHtmlUri) ? "application/xhtml+xml" : uri == std::string(dom::kSvgUri) ? "image/svg+xml" : "application/xml";
   if (doctype) {
     adoptInto(*doctype, d);
@@ -682,10 +706,13 @@ dom::Document* DOMParser_parseFromString(Context& c, Plain&, const std::string& 
   if (type != "text/html" && type != "text/xml" && type != "application/xml" && type != "application/xhtml+xml" && type != "image/svg+xml") {
     return c.vm().throwTypeError("'" + type + "' is no type that can be parsed");
   }
-  // There is no XML parser, so that text is read as HTML too.
   dom::Document& d = c.createDocument();
   d.url = c.url().href();
   d.contentType = type;
+  if (type != "text/html") {
+    if (const auto error = html::parseXml(d, text)) html::replaceWithError(d, *error);
+    return &d;
+  }
   html::Parser parser(d);
   parser.write(text);
   parser.finish();
@@ -695,9 +722,9 @@ dom::Document* DOMParser_parseFromString(Context& c, Plain&, const std::string& 
   return &d;
 }
 Plain* XMLSerializer_new(Context& c) { return c.make<Plain>(Id::XMLSerializer); }
-std::string XMLSerializer_serializeToString(Context&, Plain&, Node* root) { return html::serialize(*root, true); }
+std::string XMLSerializer_serializeToString(Context&, Plain&, Node* root) { return html::serializeXml(*root, true); }
 
-// ---- DOMException and DOMRect ----
+// ---- DOMException ----
 
 DOMException* DOMException_new(Context& c, const std::string& message, const std::string& name) {
   return static_cast<DOMException*>(c.domException(name.c_str(), message));
@@ -715,35 +742,6 @@ uint32_t DOMException_code(Context&, DOMException& self) {
     if (self.name == name) return code;
   }
   return 0;
-}
-
-DOMRect* makeRect(Context& c, const gfx::Rect& r) {
-  return c.make<DOMRect>(Id::DOMRect, static_cast<double>(r.x), static_cast<double>(r.y), static_cast<double>(r.w), static_cast<double>(r.h));
-}
-DOMRect* DOMRect_new(Context& c, double x, double y, double width, double height) { return c.make<DOMRect>(Id::DOMRect, x, y, width, height); }
-double DOMRect_x(Context&, DOMRect& self) { return self.x; }
-double DOMRect_y(Context&, DOMRect& self) { return self.y; }
-double DOMRect_width(Context&, DOMRect& self) { return self.width; }
-double DOMRect_height(Context&, DOMRect& self) { return self.height; }
-void DOMRect_set_x(Context&, DOMRect& self, double value) { self.x = value; }
-void DOMRect_set_y(Context&, DOMRect& self, double value) { self.y = value; }
-void DOMRect_set_width(Context&, DOMRect& self, double value) { self.width = value; }
-void DOMRect_set_height(Context&, DOMRect& self, double value) { self.height = value; }
-double DOMRect_top(Context&, DOMRect& self) { return std::min(self.y, self.y + self.height); }
-double DOMRect_right(Context&, DOMRect& self) { return std::max(self.x, self.x + self.width); }
-double DOMRect_bottom(Context&, DOMRect& self) { return std::max(self.y, self.y + self.height); }
-double DOMRect_left(Context&, DOMRect& self) { return std::min(self.x, self.x + self.width); }
-Value DOMRect_toJSON(Context& c, DOMRect& self) {
-  Object* o = c.vm().object();
-  put(c, o, "x", Value::number(self.x));
-  put(c, o, "y", Value::number(self.y));
-  put(c, o, "width", Value::number(self.width));
-  put(c, o, "height", Value::number(self.height));
-  put(c, o, "top", Value::number(DOMRect_top(c, self)));
-  put(c, o, "right", Value::number(DOMRect_right(c, self)));
-  put(c, o, "bottom", Value::number(DOMRect_bottom(c, self)));
-  put(c, o, "left", Value::number(DOMRect_left(c, self)));
-  return o;
 }
 
 }  // namespace twb::bindings

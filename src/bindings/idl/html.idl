@@ -79,6 +79,7 @@ interface HTMLMetaElement : HTMLElement {
 interface HTMLStyleElement : HTMLElement {
   [Reflect] attribute DOMString media;
   [Reflect] attribute DOMString type;
+  attribute boolean disabled;
 };
 interface HTMLBodyElement : HTMLElement {
   [Reflect] attribute DOMString text;
@@ -133,6 +134,8 @@ interface HTMLImageElement : HTMLElement {
   attribute unsigned long height;
   readonly attribute unsigned long naturalWidth;
   readonly attribute unsigned long naturalHeight;
+  readonly attribute long x;
+  readonly attribute long y;
   readonly attribute boolean complete;
   readonly attribute USVString currentSrc;
   [Reflect] attribute DOMString referrerPolicy;
@@ -208,9 +211,12 @@ interface HTMLVideoElement : HTMLMediaElement {
 };
 interface HTMLAudioElement : HTMLMediaElement {};
 interface HTMLCanvasElement : HTMLElement {
-  [Reflect, Default=300] attribute unsigned long width;
-  [Reflect, Default=150] attribute unsigned long height;
+  attribute unsigned long width;
+  attribute unsigned long height;
   any getContext(DOMString id, optional any options);
+  USVString toDataURL(optional any type, optional any quality);
+  undefined toBlob(Function callback, optional any type, optional any quality);
+  OffscreenCanvas transferControlToOffscreen();
 };
 interface HTMLTableElement : HTMLElement {
   readonly attribute HTMLElement? caption;

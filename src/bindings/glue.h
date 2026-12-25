@@ -20,7 +20,11 @@ using js::VM;
 // ---- From JavaScript; all but native() may throw ----
 
 inline bool toBool(VM&, Value v) { return js::toBoolean(v); }
+// The event that a handler such as "onclick" is for.
+std::string handlerEvent(std::string_view name);
+
 int32_t toLong(VM& vm, Value v);
+int32_t toLongInRange(VM& vm, Value v);  // throws for what is none
 inline uint32_t toUnsignedLong(VM& vm, Value v) { return static_cast<uint32_t>(toLong(vm, v)); }
 int32_t toShort(VM& vm, Value v);
 uint32_t toUnsignedShort(VM& vm, Value v);
@@ -28,6 +32,7 @@ uint32_t toOctet(VM& vm, Value v);
 double toDouble(VM& vm, Value v);
 double toFinite(VM& vm, Value v);
 double toLongLong(VM& vm, Value v);
+void scroll(Context& c, const dom::Element* e, Value x, Value y, bool isRelative);  // null: the page
 std::string toText(VM& vm, Value v);
 std::string toByteText(VM& vm, Value v);
 

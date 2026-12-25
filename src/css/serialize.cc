@@ -1,11 +1,14 @@
 #include "css/serialize.h"
 
 #include <algorithm>
+#include <charconv>
 #include <cmath>
 #include <cstdio>
 
 #include "base/strings.h"
 #include "css/grid_values.h"
+#include "css/parser.h"
+#include "css/terms.h"
 
 namespace twb::css {
 
@@ -47,16 +50,6 @@ std::string decorationLines(unsigned lines) {
 
 template <typename E>
 std::string keyword(Prop p, E e) { return std::string(keywordName(p, static_cast<uint8_t>(e))); }
-
-std::string_view repeatName(BackgroundRepeat r) {
-  switch (r) {
-    case BackgroundRepeat::Repeat: return "repeat";
-    case BackgroundRepeat::RepeatX: return "repeat-x";
-    case BackgroundRepeat::RepeatY: return "repeat-y";
-    case BackgroundRepeat::NoRepeat: return "no-repeat";
-  }
-  return "";
-}
 
 std::string longhand(Prop p, const ComputedStyle& s) {
   const auto side = [&](const BorderSide& b, int what) {
@@ -160,13 +153,7 @@ std::string longhand(Prop p, const ComputedStyle& s) {
     case Prop::BorderRightColor: return side(s.border.right, 2);
     case Prop::BorderBottomColor: return side(s.border.bottom, 2);
     case Prop::BorderLeftColor: return side(s.border.left, 2);
-    case Prop::RadiusTopLeft: return serialize(s.borderRadius[0], "0px");
-    case Prop::RadiusTopRight: return serialize(s.borderRadius[1], "0px");
-    case Prop::RadiusBottomRight: return serialize(s.borderRadius[2], "0px");
-    case Prop::RadiusBottomLeft: return serialize(s.borderRadius[3], "0px");
     case Prop::BackgroundColor: return serialize(s.backgroundColor);
-    case Prop::BackgroundImage: return s.backgroundImage.empty() ? "none" : "url(" + quoted(s.backgroundImage) + ")";
-    case Prop::BackgroundRepeat: return std::string(repeatName(s.backgroundRepeat));
     case Prop::TextDecorationLine:
       return decorationLines((s.textDecoration.underline ? 1u : 0u) | (s.textDecoration.overline ? 2u : 0u) |
                              (s.textDecoration.lineThrough ? 4u : 0u));
@@ -175,8 +162,25 @@ std::string longhand(Prop p, const ComputedStyle& s) {
       return s.verticalAlign == VerticalAlign::Length ? serialize(s.verticalAlignLength, "0px") : keyword(p, s.verticalAlign);
     case Prop::Opacity: return serialize(static_cast<double>(s.opacity));
     case Prop::ZIndex: return s.zIndexAuto ? "auto" : std::to_string(s.zIndex);
-    case Prop::Content: return s.content.empty() ? "normal" : quoted(s.content);
+    case Prop::Content: {
+      if (!s.contentInserts) return s.content.empty() ? "normal" : quoted(s.content);
+      std::string out;
+      const auto add = [&](const std::string& part) { out += (out.empty() ? "" : " ") + part; };
+      size_t at = 0;
+      for (const ContentInsert& i : *s.contentInserts) {
+        if (i.at > at) add(quoted(std::string_view(s.content).substr(at, i.at - at)));
+        at = i.at;
+        const std::string style = i.style == ListStyleType::Decimal ? "" : ", " + keyword(Prop::ListStyleType, i.style);
+        add(i.kind == ContentInsert::Kind::Image     ? "url(" + quoted(i.name) + ")"
+            : i.kind == ContentInsert::Kind::Counter ? "counter(" + escapeIdentifier(i.name) + style + ")"
+                                                     : "counters(" + escapeIdentifier(i.name) + ", " + quoted(i.separator) + style + ")");
+      }
+      if (at < s.content.size()) add(quoted(std::string_view(s.content).substr(at)));
+      return out;
+    }
     default: {
+      if (p == Prop::CaretColor && isInitial(s, p)) return serialize(s.color);
+      if (hasTerms(p)) return serialize(termsOf(s, p), s.color);
       const Prop physical = toPhysical(p, s.direction);
       return physical == p ? "" : longhand(physical, s);
     }
@@ -188,6 +192,105 @@ std::string opposite(const std::string& line) {
   const bool isName = line != "auto" && line.find(' ') == std::string::npos && !isAsciiDigit(line[0]) &&
                       !(line[0] == '-' && line.size() > 1 && isAsciiDigit(line[1]));
   return isName ? line : "auto";
+}
+
+// The parts of a list, as text.
+std::vector<std::string> layersOf(const std::string& list) {
+  std::vector<std::string> out(1);
+  int depth = 0;
+  bool isQuoted = false;
+  for (size_t i = 0; i < list.size(); ++i) {
+    const char c = list[i];
+    if (c == '\\' && i + 1 < list.size()) {
+      out.back() += c;
+      out.back() += list[++i];
+      continue;
+    }
+    if (c == '"') isQuoted = !isQuoted;
+    if (!isQuoted) depth += c == '(' ? 1 : c == ')' ? -1 : 0;
+    if (c == ',' && depth == 0 && !isQuoted) {
+      out.emplace_back();
+      ++i;  // the space
+      continue;
+    }
+    out.back() += c;
+  }
+  return out;
+}
+
+// Whether something that means an animation could be taken for a value of this property.
+bool isWordOf(Prop p, const std::string& name) {
+  if (name == "none") return false;
+  const TokenList tokens = tokenize(name);
+  Reader r(tokens.tokens);
+  ParseContext context;
+  Terms unused;
+  return parseLayer(p, r, context, unused);
+}
+
+// Of a shorthand with layers, in which all but the first of these may be left out if
+// they have their initial value.
+std::string layered(Prop prop, std::span<const Prop> props, const std::vector<std::string>& values) {
+  std::vector<std::vector<std::string>> all;
+  for (const std::string& v : values) all.push_back(layersOf(v));
+  std::string out;
+  const auto indexOf = [&](Prop p) { return static_cast<size_t>(std::find(props.begin(), props.end(), p) - props.begin()); };
+  const bool isBackground = prop == Prop::Background;
+  const size_t first = isBackground ? 1 : 0;  // the colour is not a layer
+  const size_t count = all[first].size();
+  for (size_t i = first; i < all.size(); ++i) {
+    if (all[i].size() != count && props[i] != Prop::AnimationComposition) return "";
+  }
+  for (size_t n = 0; n < count; ++n) {
+    std::string one;
+    const auto add = [&](const std::string& s) { one += (one.empty() ? "" : " ") + s; };
+    const auto isPlain = [&](size_t i) { return all[i][n] == serialize(initialTerms(props[i])); };
+    for (size_t i = first; i < props.size(); ++i) {
+      const Prop p = props[i];
+      if (p == Prop::AnimationComposition) continue;  // may have another number of them
+      const std::string& v = all[i][n];
+      switch (p) {
+        case Prop::BackgroundPositionX:
+        case Prop::MaskPosition: {
+          const size_t size = indexOf(isBackground ? Prop::BackgroundSize : Prop::MaskSize);
+          const bool hasPlace = !isPlain(i) || (isBackground && !isPlain(i + 1));
+          if (hasPlace || !isPlain(size)) add(isBackground ? v + " " + all[i + 1][n] : v);
+          if (!isPlain(size)) one += " / " + all[size][n];
+          break;
+        }
+        case Prop::BackgroundPositionY:
+        case Prop::BackgroundSize:
+        case Prop::MaskSize:
+        case Prop::BackgroundClip:
+        case Prop::MaskClip: break;
+        case Prop::BackgroundOrigin:
+        case Prop::MaskOrigin: {
+          const std::string& clip = all[i + 1][n];
+          if (v == clip) {
+            if (!isPlain(i) || !isPlain(i + 1)) add(v);
+          } else if (clip == "no-clip" || clip == "text") {
+            if (!isPlain(i)) add(v);
+            add(clip);
+          } else if (!isPlain(i) || !isPlain(i + 1)) {
+            add(v + " " + clip);
+          }
+          break;
+        }
+        case Prop::TransitionDuration:
+        case Prop::AnimationDuration:
+          if (!isPlain(i) || !isPlain(indexOf(p == Prop::TransitionDuration ? Prop::TransitionDelay : Prop::AnimationDelay))) add(v);
+          break;
+        case Prop::AnimationName: break;
+        default:
+          if (!isPlain(i) || (prop == Prop::Animation && isWordOf(p, all[first][n]))) add(v);
+      }
+    }
+    if (prop == Prop::Animation && (one.empty() || !isPlain(first))) add(all[first][n]);
+    if (isBackground && n + 1 == count && all[0][0] != "rgba(0, 0, 0, 0)") add(all[0][0]);
+    if (one.empty()) one = all[first][n];
+    out += (n ? ", " : "") + one;
+  }
+  return out;
 }
 
 // Puts the values of longhands together, or returns "" if that is not possible.
@@ -204,8 +307,7 @@ std::string shorthand(Prop prop, std::span<const Prop> parts, Get get) {
     case Prop::Inset:
     case Prop::BorderWidth:
     case Prop::BorderStyle:
-    case Prop::BorderColor:
-    case Prop::BorderRadius: {
+    case Prop::BorderColor: {
       if (v[3] != v[1]) return v[0] + " " + v[1] + " " + v[2] + " " + v[3];
       if (v[2] != v[0]) return v[0] + " " + v[1] + " " + v[2];
       return v[1] != v[0] ? v[0] + " " + v[1] : v[0];
@@ -227,7 +329,9 @@ std::string shorthand(Prop prop, std::span<const Prop> parts, Get get) {
     case Prop::PlaceContent:
     case Prop::PlaceItems:
     case Prop::PlaceSelf:
+    case Prop::OverscrollBehavior:
     case Prop::Overflow: return v[0] == v[1] ? v[0] : v[0] + " " + v[1];
+    case Prop::Marker: return v[0] == v[1] && v[1] == v[2] ? v[0] : "";
     case Prop::BorderTop:
     case Prop::BorderRight:
     case Prop::BorderBottom:
@@ -239,6 +343,53 @@ std::string shorthand(Prop prop, std::span<const Prop> parts, Get get) {
         if (v[i] != v[i + 1] || v[i] != v[i + 2] || v[i] != v[i + 3]) return "";
       }
       return v[0] + " " + v[4] + " " + v[8];
+    case Prop::BorderRadius: {
+      // Each may have one radius for across and one for down.
+      std::string text[2];
+      bool isRound = true;
+      for (size_t k = 0; k < 2; ++k) {
+        std::string x[4];
+        for (size_t i = 0; i < 4; ++i) {
+          size_t at = 0;
+          for (int depth = 0; at < v[i].size() && (v[i][at] != ' ' || depth > 0); ++at) depth += v[i][at] == '(' ? 1 : v[i][at] == ')' ? -1 : 0;
+          x[i] = at == v[i].size() || k == 0 ? v[i].substr(0, at) : v[i].substr(at + 1);
+          isRound &= at == v[i].size();
+        }
+        text[k] = x[3] != x[1]   ? x[0] + " " + x[1] + " " + x[2] + " " + x[3]
+                  : x[2] != x[0] ? x[0] + " " + x[1] + " " + x[2]
+                  : x[1] != x[0] ? x[0] + " " + x[1]
+                                 : x[0];
+      }
+      return isRound ? text[0] : text[0] + " / " + text[1];
+    }
+    case Prop::BackgroundPosition: {
+      const auto x = layersOf(v[0]), y = layersOf(v[1]);
+      if (x.size() != y.size()) return "";
+      std::string out;
+      for (size_t i = 0; i < x.size(); ++i) out += (i ? ", " : "") + x[i] + " " + y[i];
+      return out;
+    }
+    case Prop::Background:
+    case Prop::Mask:
+    case Prop::Transition:
+    case Prop::Animation: return layered(prop, parts, v);
+    case Prop::BorderImage: {
+      std::string out = v[0];
+      const auto isPlain = [&](size_t i) { return v[i] == serialize(initialTerms(parts[i])); };
+      if (!isPlain(1) || !isPlain(2) || !isPlain(3)) {
+        out += " " + v[1];
+        if (!isPlain(2) || !isPlain(3)) out += " / " + v[2];
+        if (!isPlain(3)) out += " / " + v[3];
+      }
+      return isPlain(4) ? out : out + " " + v[4];
+    }
+    case Prop::Outline: {  // width, style, colour
+      std::string out;
+      if (v[0] != "medium" && v[0] != "3px") out = v[0];
+      if (v[1] != "none") out += (out.empty() ? "" : " ") + v[1];
+      if (v[2] != "auto") out += (out.empty() ? "" : " ") + v[2];
+      return out.empty() ? "none" : out;
+    }
     case Prop::Font:  // family, size, weight, style, line height
       return (v[3] == "normal" ? "" : v[3] + " ") + (v[2] == "400" || v[2] == "normal" ? "" : v[2] + " ") + v[1] +
              (v[4] == "normal" ? "" : " / " + v[4]) + " " + v[0];
@@ -265,10 +416,14 @@ std::string shorthand(Prop prop, std::span<const Prop> parts, Get get) {
     }
     case Prop::Flex: return v[0] + " " + v[1] + " " + v[2];
     case Prop::FlexFlow: return v[1] == "nowrap" ? v[0] : v[0] == "row" ? v[1] : v[0] + " " + v[1];
-    case Prop::ListStyle: return v[1] + " " + v[0];
-    case Prop::TextDecoration: return v[0] == "none" ? v[0] : v[0] + " " + v[1];
-    case Prop::Background: return v[0] + " " + v[1] + " " + v[2];
-    default: return "";
+    case Prop::ListStyle: return v[1] + (v[2] == "none" ? "" : " " + v[2]) + " " + v[0];
+    case Prop::TextDecoration: {  // lines, colour, style, thickness
+      std::string out = v[0];
+      if (v[3] != "auto") out += " " + v[3];
+      if (v[2] != "solid") out += " " + v[2];
+      return v[1] == "currentcolor" ? out : out + " " + v[1];
+    }
+    default: return hasTerms(prop) ? v[0] : "";
   }
 }
 
@@ -283,6 +438,8 @@ std::string_view unitName(Unit u) {
     case Unit::Vh: return "vh";
     case Unit::Vmin: return "vmin";
     case Unit::Vmax: return "vmax";
+    case Unit::Deg: return "deg";
+    case Unit::Ms: return "ms";
   }
   return "";
 }
@@ -294,8 +451,9 @@ std::string specified(const Declaration& d) {
   if (d.raw) return "";  // only known when it is used
   switch (d.value.kind) {
     case Value::Kind::Numeric: return serialize(d.value.number) + std::string(unitName(d.value.unit));
-    case Value::Kind::Color: return serialize(d.value.color);
+    case Value::Kind::Color: return d.value.keyword ? std::string(colorName(d.value.keyword)) : serialize(d.value.color);
     case Value::Kind::CurrentColor: return "currentcolor";
+    case Value::Kind::Terms: return serialize(*d.value.data->terms);
     default: break;
   }
   const std::string_view name = keywordName(d.prop, d.value.keyword);
@@ -316,11 +474,24 @@ std::string_view sourceOf(const TokenList& list, Tokens tokens) {
   return s;
 }
 
+// Whether nothing is missing where the text ends: a bracket, a quote, or what comes after a backslash.
+bool isWhole(const TokenList& list, Tokens tokens) {
+  const std::string& source = list.texts[0]->source;
+  const Token& last = tokens.back();
+  const Token* const next = &last + 1;
+  if (next != list.tokens.data() + list.tokens.size() && next->start < source.size()) return true;
+  if (last.isClose() && last.start >= source.size()) return false;
+  const std::string_view text = sourceOf(list, tokens);
+  if (text.ends_with('\\') || text.find("/*") != std::string_view::npos) return false;
+  if (last.is(TokenType::String)) return source.size() > last.start + 1 && text.back() == source[last.start];
+  return !(last.is(TokenType::Url) || last.is(TokenType::BadUrl)) || text.back() == ')';
+}
+
 // The value as it was written, but always in the same way.
 std::string normalized(const TokenList& list, Tokens tokens, Prop prop, const std::vector<Declaration>& parsed) {
   if (tokens.empty()) return "";
   if (prop == Prop::Custom || std::any_of(parsed.begin(), parsed.end(), [](const Declaration& d) { return d.raw != nullptr; })) {
-    return std::string(sourceOf(list, tokens));
+    return sourceText(list, tokens);
   }
   const bool hasLengths = std::any_of(parsed.begin(), parsed.end(), [](const Declaration& d) {
     return d.value.kind == Value::Kind::Numeric && d.value.unit == Unit::Px && d.value.number == 0;
@@ -360,12 +531,25 @@ std::string normalized(const TokenList& list, Tokens tokens, Prop prop, const st
 
 // Names that mean exactly the same as a newer one, which is then the one that is written.
 bool isOldName(std::string_view name) {
-  return (name.starts_with("-webkit-") && name != "-webkit-box-orient" && !name.ends_with("-spacing")) || (name.starts_with("grid-") && name.ends_with("gap")) || name == "word-wrap";
+  return (name.starts_with("-webkit-") && name != "-webkit-box-orient" && !name.ends_with("-spacing") && name != "-webkit-line-clamp" && name != "-webkit-text-fill-color") || name.starts_with("-moz-") || name.starts_with("-ms-") || (name.starts_with("grid-") && name.ends_with("gap")) || name == "word-wrap";
 }
 
 // Whether a shorthand is put together from its parts again, rather than kept as it was written.
 bool isRewritten(Prop p) {
   switch (p) {
+    case Prop::Margin:
+    case Prop::Padding:
+    case Prop::Inset:
+    case Prop::BorderWidth:
+    case Prop::BorderStyle:
+    case Prop::MarginInline:
+    case Prop::MarginBlock:
+    case Prop::PaddingInline:
+    case Prop::PaddingBlock:
+    case Prop::InsetInline:
+    case Prop::InsetBlock:
+    case Prop::OverscrollBehavior:
+    case Prop::Overflow:
     case Prop::Display:
     case Prop::AspectRatio:
     case Prop::BorderSpacing:
@@ -383,8 +567,18 @@ bool isRewritten(Prop p) {
     case Prop::GridColumn:
     case Prop::PlaceContent:
     case Prop::PlaceItems:
-    case Prop::PlaceSelf: return true;
-    default: return false;
+    case Prop::PlaceSelf:
+    case Prop::Background:
+    case Prop::BackgroundPosition:
+    case Prop::Mask:
+    case Prop::BorderImage:
+    case Prop::BorderRadius:
+    case Prop::Outline:
+    case Prop::Transition:
+    case Prop::Animation:
+    case Prop::TextDecorationLine:
+    case Prop::TextDecoration: return true;
+    default: return hasTerms(p);
   }
 }
 
@@ -430,9 +624,12 @@ bool sets(const InlineStyle::Entry& e, Prop longhand) {
 std::string serialize(double number) {
   if (!std::isfinite(number)) return "0";
   char out[64];
-  std::snprintf(out, sizeof out, "%.*f", std::abs(number) >= 1000 ? 3 : 5, number);
+  // Six digits, of which none are left out before the point.
+  int places = 6;
+  for (double n = std::abs(number); n >= 1 && places > 0; n /= 10) --places;
+  std::snprintf(out, sizeof out, "%.*f", places, number);
   std::string s = out;
-  while (s.ends_with('0')) s.pop_back();
+  while (places > 0 && s.ends_with('0')) s.pop_back();
   if (s.ends_with('.')) s.pop_back();
   return s == "-0" ? "0" : s;
 }
@@ -459,6 +656,78 @@ std::string serialize(Prop prop, const ComputedStyle& style) {
   if (parts.size() == 1) return longhand(parts[0], style);
   if (prop == Prop::Grid || prop == Prop::GridTemplate) return gridText(prop, style);
   return shorthand(prop, parts, [&](Prop p) { return longhand(p, style); });
+}
+
+std::string serialize(const Declaration& d) { return specified(d); }
+
+std::string sourceText(const TokenList& list, Tokens tokens) {
+  if (tokens.empty()) return "";
+  return isWhole(list, tokens) ? std::string(sourceOf(list, tokens)) : serializeTokens(trimSpace(tokens));
+}
+
+std::string serializeTokens(Tokens tokens) {
+  // Whether these would become something else without a comment between them.
+  const auto merges = [](const Token& a, const Token& b) {
+    using T = TokenType;
+    const bool isNumeric = b.is(T::Number) || b.is(T::Percentage) || b.is(T::Dimension);
+    const bool isWord = b.is(T::Ident) || b.is(T::Function) || b.is(T::Url) || b.is(T::BadUrl);
+    switch (a.type) {
+      case T::Ident: return isWord || isNumeric || b.isDelim('-') || b.is(T::Cdc) || b.is(T::OpenParen);
+      case T::AtKeyword:
+      case T::Hash:
+      case T::Dimension: return isWord || isNumeric || b.isDelim('-') || b.is(T::Cdc);
+      case T::Number: return isWord || isNumeric || b.isDelim('%');
+      case T::Delim:
+        switch (a.delim) {
+          case '#':
+          case '-': return isWord || isNumeric || b.isDelim('-');
+          case '@': return isWord || b.isDelim('-');
+          case '.':
+          case '+': return isNumeric;
+          case '/': return b.isDelim('*');
+          default: return false;
+        }
+      default: return false;
+    }
+  };
+  const auto number = [](const Token& t) {
+    char text[40];
+    const auto end = std::to_chars(std::begin(text), std::end(text), t.number).ptr;
+    return (t.hasSign && t.number >= 0 ? "+" : "") + std::string(text, end);
+  };
+  std::string out;
+  for (size_t i = 0; i < tokens.size(); ++i) {
+    const Token& t = tokens[i];
+    if (i > 0 && merges(tokens[i - 1], t)) out += "/**/";
+    const std::string text(t.text);
+    switch (t.type) {
+      case TokenType::Ident: out += escapeIdentifier(text); break;
+      case TokenType::Function: out += escapeIdentifier(text) + "("; break;
+      case TokenType::AtKeyword: out += "@" + escapeIdentifier(text); break;
+      case TokenType::Hash: out += "#" + (t.isId ? escapeIdentifier(text) : text); break;
+      case TokenType::BadString:
+      case TokenType::String: out += quoted(text); break;
+      case TokenType::BadUrl:
+      case TokenType::Url: out += "url(" + quoted(text) + ")"; break;
+      case TokenType::Delim: out += t.delim; break;
+      case TokenType::Number: out += number(t); break;
+      case TokenType::Percentage: out += number(t) + "%"; break;
+      case TokenType::Dimension: out += number(t) + escapeIdentifier(text); break;
+      case TokenType::Whitespace: out += ' '; break;
+      case TokenType::Cdo: out += "<!--"; break;
+      case TokenType::Cdc: out += "-->"; break;
+      case TokenType::Colon: out += ':'; break;
+      case TokenType::Semicolon: out += ';'; break;
+      case TokenType::Comma: out += ','; break;
+      case TokenType::OpenSquare: out += '['; break;
+      case TokenType::CloseSquare: out += ']'; break;
+      case TokenType::OpenParen: out += '('; break;
+      case TokenType::CloseParen: out += ')'; break;
+      case TokenType::OpenCurly: out += '{'; break;
+      case TokenType::CloseCurly: out += '}'; break;
+    }
+  }
+  return out;
 }
 
 InlineStyle InlineStyle::parse(std::string_view source) {
@@ -597,6 +866,28 @@ std::vector<std::string> InlineStyle::names() const {
     for (const Prop p : longhandsOf(e.prop)) {
       const std::string name(nameOf(p));
       if (std::find(out.begin(), out.end(), name) == out.end()) out.push_back(name);
+    }
+  }
+  return out;
+}
+
+std::string escapeIdentifier(const std::string& text) {
+  std::string out;
+  for (size_t i = 0; i < text.size(); ++i) {
+    const char ch = text[i];
+    const auto byte = static_cast<unsigned char>(ch);
+    const bool isDigit = isAsciiDigit(ch);
+    if (ch == 0) {
+      out += "\xEF\xBF\xBD";
+    } else if (byte < 0x20 || byte == 0x7F || (isDigit && (i == 0 || (i == 1 && text[0] == '-')))) {
+      char buffer[8];
+      std::snprintf(buffer, sizeof buffer, "\\%x ", byte);
+      out += buffer;
+    } else if (byte >= 0x80 || isDigit || ch == '_' || (ch == '-' && !(i == 0 && text.size() == 1)) || isAsciiAlnum(ch)) {
+      out += ch;
+    } else {
+      out += '\\';
+      out += ch;
     }
   }
   return out;

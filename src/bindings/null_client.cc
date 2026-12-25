@@ -22,7 +22,8 @@ class NullClient final : public Client {
   std::optional<css::ComputedStyle> style(const dom::Element&, std::optional<css::PseudoElement>) override { return std::nullopt; }
   dom::Element* elementAt(float, float) override { return nullptr; }
   void scrollTo(float, float) override {}
-  void scrollIntoView(const dom::Element&) override {}
+  using Client::scrollPosition;
+  using Client::scrollTo;
   std::pair<float, float> scrollPosition() override { return {}; }
   css::Viewport viewport() override { return {0, 0, 1}; }
   bool matchesMedia(const std::string&) override { return false; }

@@ -85,17 +85,20 @@ target_link_libraries(twb_net PUBLIC twb_base PRIVATE curl)
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 find_package(Vulkan REQUIRED COMPONENTS glslc)
 
-add_library(twb_gfx STATIC src/gfx/canvas.cc src/gfx/display_list.cc src/gfx/font.cc src/gfx/png.cc)
-target_link_libraries(twb_gfx PUBLIC twb_ipc)
+add_library(twb_path STATIC src/gfx/path.cc src/gfx/path_data.cc)
+target_link_libraries(twb_path PUBLIC twb_base)
+add_library(twb_gfx STATIC src/gfx/canvas.cc src/gfx/display_list.cc src/gfx/font.cc src/gfx/frame_check.cc src/gfx/png.cc src/gfx/raster.cc)
+target_link_libraries(twb_gfx PUBLIC twb_ipc twb_path)
 target_include_directories(twb_gfx SYSTEM PRIVATE "${TWB_DEPS}/include"
   "${TWB_DEPS}/include/freetype2" "${TWB_DEPS}/include/harfbuzz")
 target_link_libraries(twb_gfx PRIVATE "${TWB_DEPS}/lib/libharfbuzz.a"
   "${TWB_DEPS}/lib/libfreetype.a" "${TWB_DEPS}/lib/libz.a"
   "${TWB_DEPS}/lib/libbrotlidec.a" "${TWB_DEPS}/lib/libbrotlicommon.a")
 
-add_library(twb_layout STATIC src/layout/block.cc src/layout/box_builder.cc
-  src/layout/control_text.cc src/layout/flex.cc src/layout/grid.cc src/layout/inline.cc src/layout/layout.cc src/layout/paint.cc src/layout/table.cc)
-target_link_libraries(twb_layout PUBLIC twb_dom twb_gfx PRIVATE icu)
+add_library(twb_layout STATIC src/layout/svg_build.cc src/layout/svg_paint.cc src/layout/svg_text.cc src/layout/block.cc src/layout/box_builder.cc
+  src/layout/control_text.cc src/layout/flex.cc src/layout/grid.cc src/layout/inline.cc src/layout/layout.cc src/layout/paint.cc
+  src/layout/decorate.cc src/layout/paint_values.cc src/layout/placed.cc src/layout/table.cc)
+target_link_libraries(twb_layout PUBLIC twb_css twb_dom twb_gfx PRIVATE icu)
 
 # Shaders become C initialiser lists.
 set(shaders)
@@ -146,7 +149,7 @@ if(TWB_ALL_MODULES)
     src/browser/window.cc)
   target_link_libraries(twb PRIVATE twb_browser twb_sandbox)
   add_library(twb_page STATIC src/renderer/child_frame.cc src/renderer/data_url.cc src/renderer/font_set.cc
-    src/renderer/image_store.cc src/renderer/page.cc src/renderer/page_input.cc src/renderer/page_policy.cc src/renderer/page_scripts.cc
+    src/renderer/image_store.cc src/renderer/svg_file.cc src/renderer/page.cc src/renderer/page_input.cc src/renderer/page_policy.cc src/renderer/page_scroll.cc src/renderer/page_scripts.cc
     src/renderer/storage_copy.cc src/renderer/text_edit.cc src/renderer/web_fonts.cc)
   target_link_libraries(twb_page PUBLIC twb_bindings twb_css twb_html twb_layout twb_url PRIVATE icu)
   add_executable(twb-renderer src/renderer/main.cc)

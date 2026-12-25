@@ -2,15 +2,15 @@
 # makes the tables and the code that converts arguments.
 set(generated "${CMAKE_CURRENT_BINARY_DIR}/generated")
 set(idl)
-foreach(name events dom cssom html window fetch trusted)
+foreach(name events animations dom cssom geometry canvas stylesheets html window fetch trusted)
   list(APPEND idl "${CMAKE_CURRENT_SOURCE_DIR}/idl/${name}.idl")
 endforeach()
 add_custom_command(OUTPUT "${generated}/bindings/interfaces.h" "${generated}/bindings/interfaces.cc"
   DEPENDS generate.py ${idl} VERBATIM
   COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/generate.py" "${generated}/bindings" ${idl})
 
-add_library(twb_bindings STATIC clone.cc collection.cc console.cc context.cc element.cc events.cc fetch.cc fonts.cc
-  form_elements.cc frames.cc glue.cc html.cc mutation.cc node.cc null_client.cc sanitizer.cc scripts.cc style.cc trusted.cc url.cc window.cc wrapper.cc
+add_library(twb_bindings STATIC animations.cc canvas.cc canvas_path.cc canvas_text.cc clone.cc collection.cc console.cc context.cc element.cc events.cc fetch.cc fonts.cc
+  form_elements.cc frames.cc geometry.cc glue.cc html.cc image_data.cc mutation.cc node.cc null_client.cc sanitizer.cc scripts.cc style.cc stylesheets.cc trusted.cc url.cc window.cc wrapper.cc
   "${generated}/bindings/interfaces.h" "${generated}/bindings/interfaces.cc")
 target_include_directories(twb_bindings PUBLIC "${generated}")
 target_link_libraries(twb_bindings PUBLIC twb_csp twb_css twb_dom twb_gfx twb_html twb_js twb_url)

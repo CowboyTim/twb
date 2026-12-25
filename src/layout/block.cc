@@ -4,7 +4,10 @@
 
 #include "dom/forms.h"
 #include "layout/control_text.h"
+#include "css/properties.h"
+#include "css/terms.h"
 #include "layout/layout.h"
+#include "layout/svg.h"
 
 namespace twb::layout {
 
@@ -13,7 +16,7 @@ using namespace css;
 namespace {
 
 // What browsers use for replaced elements without a size of their own.
-constexpr float kDefaultWidth = 300, kDefaultHeight = 150;
+constexpr float kDefaultWidth = kUsualWidth, kDefaultHeight = kUsualHeight;
 
 // Controls with one line have it in the middle.
 bool centersContents(const dom::Element& e) {
@@ -22,8 +25,12 @@ bool centersContents(const dom::Element& e) {
 
 float numberAttribute(const dom::Element& e, std::string_view name, float fallback) {
   const std::string* text = e.attribute(name);
+  if (!text) return fallback;
+  std::string_view s = *text;
+  s.remove_prefix(std::min(s.find_first_not_of(" \t\n\f\r"), s.size()));
+  if (s.starts_with('+')) s.remove_prefix(1);
   unsigned n = 0;
-  if (!text || std::from_chars(text->data(), text->data() + text->size(), n).ec != std::errc()) return fallback;
+  if (std::from_chars(s.data(), s.data() + s.size(), n).ec != std::errc()) return fallback;
   return std::min(static_cast<float>(n), 32767.f);
 }
 
@@ -296,15 +303,23 @@ void BlockLayout::sizeReplaced(Box& box, float containerWidth, float containerHe
   const ComputedStyle& s = *box.style;
   const dom::Element& e = *dom::asElement(box.node);
   float naturalWidth = kDefaultWidth, naturalHeight = kDefaultHeight, ratio = 0;
-  if (isImage(e)) {
-    const ImageInfo info = images_.imageFor(e);
+  // Without a size of its own, a picture is as wide as it can be, if that says how high.
+  const auto asWideAsPossible = [&](float otherwise) {
+    return containerWidth >= 0 ? std::max(0.f, containerWidth - box.margin.left - box.margin.right - box.horizontalEdges()) : otherwise;
+  };
+  if (isImage(e) || !box.image.empty()) {
+    const ImageInfo info = box.image.empty() ? images_.imageFor(e) : images_.backgroundFor(box.image);
     naturalWidth = info.width;
     naturalHeight = info.height;
-    ratio = naturalHeight > 0 ? naturalWidth / naturalHeight : 0;
+    ratio = info.proportions();
+    if (ratio > 0 && !info.hasWidth && !info.hasHeight) naturalWidth = asWideAsPossible(naturalWidth);
   } else if (e.isHtml("canvas")) {
     naturalWidth = numberAttribute(e, "width", kDefaultWidth);
     naturalHeight = numberAttribute(e, "height", kDefaultHeight);
     ratio = naturalHeight > 0 ? naturalWidth / naturalHeight : 0;
+  } else if (e.ns() == dom::Namespace::Svg) {
+    ratio = sizeOfSvg(e).ratio;
+    if (ratio > 0) naturalWidth = asWideAsPossible(naturalWidth);
   } else if (e.isHtml("video")) {
     ratio = kDefaultWidth / kDefaultHeight;
   }
@@ -487,7 +502,7 @@ BlockLayout::Margins BlockLayout::layoutContents(Box& box, float containerHeight
 
   if (box.inside == Box::Inside::Table) {
     layoutTable(*this, box, containerHeight);
-    if (box.isPositioned()) layoutPositioned(box, firstPending);
+    if (box.holdsPositioned()) layoutPositioned(box, firstPending);
     return {};
   }
 
@@ -499,6 +514,16 @@ BlockLayout::Margins BlockLayout::layoutContents(Box& box, float containerHeight
     bottom = layoutGrid(*this, box, containerHeight, innerHeight);
   } else if (hasInlineContent(box)) {
     bottom = layoutLines(*this, box, innerHeight, floats, originX, originY);
+    const ComputedStyle& limiting = box.anonymous && box.parent ? *box.parent->style : *box.style;
+    if (!isInitial(limiting, Prop::LineClamp)) {
+      const double most = termsOf(limiting, Prop::LineClamp)[0].number;
+      if (most >= 1 && static_cast<double>(box.lines.size()) > most) {
+        box.lines.resize(static_cast<size_t>(most));
+        Line& last = box.lines.back();
+        last.hasMore = true;
+        bottom = last.top + last.height;
+      }
+    }
   } else {
     below = layoutBlockChildren(box, innerHeight, floats, originX, originY, bottom);
   }
@@ -532,7 +557,7 @@ BlockLayout::Margins BlockLayout::layoutContents(Box& box, float containerHeight
     usesHeight_ = true;
   }
 
-  if (box.isPositioned()) layoutPositioned(box, firstPending);
+  if (box.holdsPositioned()) layoutPositioned(box, firstPending);
   return below;
 }
 
@@ -614,6 +639,8 @@ BlockLayout::Margins BlockLayout::layoutBlockChildren(Box& box, float innerHeigh
                                             !s.margin.right.isAuto)) {
           child.x += free;
         }
+      } else if (free < 0 && box.style->direction == Direction::Rtl) {
+        child.x += free;  // sticks out where lines end
       }
     }
     child.y = top;
@@ -690,7 +717,7 @@ void BlockLayout::layoutPositioned(Box& container, size_t firstPending) {
     const OutOfFlow item = pending_[i];
     Box& box = *item.box;
     const bool fixed = box.style->position == Position::Fixed;
-    if (fixed && !isRoot) {
+    if (fixed && !isRoot && !container.holdsFixed) {
       ++i;
       continue;
     }
@@ -709,7 +736,7 @@ void BlockLayout::layoutPositioned(Box& container, size_t firstPending) {
     gfx::Rect area{container.borderWidth.left, container.borderWidth.top,
                    container.width - container.borderWidth.left - container.borderWidth.right,
                    container.height - container.borderWidth.top - container.borderWidth.bottom};
-    if (isRoot && (fixed || !container.isPositioned())) {
+    if (isRoot && (fixed || !container.holdsPositioned())) {
       area = {-container.x, -container.y, viewport_.width, viewport_.height};
     } else if (item.area) {
       area = *item.area;
@@ -765,6 +792,7 @@ void BlockLayout::layoutPositioned(Box& container, size_t firstPending) {
     box.y = area.y + box.margin.top +
             position(top, bottom, freeY, s.margin.top.isAuto, s.margin.bottom.isAuto,
                      staticY - area.y - item.alignY * (box.height + marginsY));
+    box.insetArea = {box.x - area.x - box.margin.left, box.y - area.y - box.margin.top, area.w, area.h};
     container.positioned.push_back(&box);
   }
 }

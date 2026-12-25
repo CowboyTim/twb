@@ -21,7 +21,21 @@ struct StyleRule {
   int layer = kNoIndex;
 };
 
+struct Keyframe {
+  std::vector<double> offsets;  // from 0 to 1
+  DeclarationBlock block;       // without what cannot be animated
+};
+struct KeyframesRule {
+  std::string name;
+  std::vector<Keyframe> frames;  // as they were written
+};
+
 struct Stylesheet::Rules {
+  struct Keyframes {
+    std::shared_ptr<const KeyframesRule> rule;
+    int condition = kNoIndex;
+    int layer = kNoIndex;
+  };
   struct FontFace {
     std::shared_ptr<const FontFaceRule> rule;
     int condition = kNoIndex;
@@ -44,6 +58,7 @@ struct Stylesheet::Rules {
   std::vector<Layer> layers;
   std::vector<Import> imports;
   std::vector<FontFace> fontFaces;
+  std::vector<Keyframes> keyframes;
 };
 
 // Parses the built-in stylesheet, which has a few keywords of its own.

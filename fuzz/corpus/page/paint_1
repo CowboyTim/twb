@@ -1,0 +1,26 @@
+<style>div{width:90px;height:70px}</style>
+<!doctype html><style>
+body{margin:10px;font:14px sans-serif;background:linear-gradient(#eef,#fff)}
+.r{display:flex;gap:16px;margin-bottom:16px;flex-wrap:wrap}
+.b{width:90px;height:70px;flex:none}
+.cube{transform-style:preserve-3d;transform:rotateX(-25deg) rotateY(35deg);width:60px;height:60px;position:relative;margin:20px 30px}
+.cube i{position:absolute;inset:0;opacity:.95}
+</style>
+<div class=r>
+<div style="background:linear-gradient(45deg,red,yellow 30%,blue);border-radius:20px 5px 40px/10px"></div>
+<div style="background:radial-gradient(circle at 30% 30%,#fff,#06c)"></div>
+<div style="background:conic-gradient(red,yellow,lime,aqua,blue,magenta,red);border-radius:50%"></div>
+<div style="background:repeating-linear-gradient(45deg,#ddd 0 8px,#888 8px 16px)"></div>
+<div style="background:radial-gradient(#06c 3px,transparent 4px) 0 0/12px 12px,#ffe"></div>
+<div style="background:#fff;box-shadow:0 4px 12px rgba(0,0,0,.4),0 0 0 3px red;border-radius:12px"></div>
+<div style="background:#fff;box-shadow:inset 0 0 14px 2px #06c;border-radius:12px"></div>
+<div style="border:5px dashed #c00;border-radius:20px;box-sizing:border-box"></div>
+<div style="border:6px dotted #080;border-radius:20px;box-sizing:border-box"></div>
+<div style="border:8px double #00c;border-radius:20px;box-sizing:border-box"></div>
+<div style="border:10px solid;border-color:red green blue orange;border-radius:20px;box-sizing:border-box"></div>
+<div style="border:10px solid;border-image:linear-gradient(to right,red,blue) 1;box-sizing:border-box"></div>
+<div style="border:8px ridge #aaa;box-sizing:border-box"></div>
+<div style="outline:3px solid #c0c;outline-offset:3px;background:#cfc;border-radius:10px"></div>
+<div style="background:#fc0;transform:rotate(15deg)">rotated text</div>
+<div style="background:#fc0;transform:scale(.7)">scaled text</div>
+<div style="background:#fc0;transform:perspective(200px) rot

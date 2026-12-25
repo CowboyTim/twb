@@ -6,9 +6,11 @@
 #include <tuple>
 #include <unordered_map>
 
+#include "css/animator.h"
 #include "css/parser.h"
 #include "css/presentation.h"
 #include "css/selector.h"
+#include "css/serialize.h"
 #include "css/ua_stylesheet.h"
 #include "css/variables.h"
 
@@ -21,7 +23,8 @@ using dom::Element;
 constexpr uint32_t kUaLevel = 0;
 constexpr uint32_t kHintLevel = 1;
 constexpr uint32_t kFirstLayer = 2;
-constexpr uint32_t kInlineLevel = std::numeric_limits<uint32_t>::max();
+constexpr uint32_t kAnimationLevel = std::numeric_limits<uint32_t>::max();
+constexpr uint32_t kInlineLevel = kAnimationLevel - 1;
 
 constexpr size_t kMaxInlineCacheBytes = size_t{4} << 20;
 constexpr size_t kMaxResolvedCache = 4096;
@@ -103,6 +106,11 @@ struct Index {
   bool quirks = false;
   bool usesHover = false;
   RuleIndex elements, before, after;
+  struct Keyframes {
+    std::shared_ptr<const KeyframesRule> rule;
+    uint32_t level = 0;
+  };
+  std::unordered_map<std::string, Keyframes> keyframes;
 };
 
 struct Matched {
@@ -208,9 +216,11 @@ struct StyleEngine::Impl {
   Impl(const dom::Document& d, UrlResolver r) : document(d), resolve(std::move(r)) {}
 
   std::function<bool(const Element&)> mayUseStyle;
+  Animator* animator = nullptr;
 
   struct Sheet {
     std::shared_ptr<const Stylesheet> sheet;
+    std::string media;
     ImportConditions conditions;
   };
 
@@ -334,6 +344,12 @@ struct StyleEngine::Impl {
         const size_t node =
             r.layer == kNoIndex ? sheetNodes[i] : layerNodes[i][static_cast<size_t>(r.layer)];
         addRule(r, tree.nodes[node].level);
+      }
+      for (const auto& k : rules.keyframes) {
+        if (k.condition != kNoIndex && !active[i][static_cast<size_t>(k.condition)]) continue;
+        const size_t node = k.layer == kNoIndex ? sheetNodes[i] : layerNodes[i][static_cast<size_t>(k.layer)];
+        Index::Keyframes& known = out->keyframes[k.rule->name];
+        if (!known.rule || tree.nodes[node].level >= known.level) known = {k.rule, tree.nodes[node].level};
       }
     }
     index = std::move(out);
@@ -512,9 +528,15 @@ struct StyleEngine::Impl {
     return resolved.emplace(key, std::move(r)).first->second;
   }
 
+  // Values that do not come from declarations.
+  struct Given {
+    const ComputedStyle* style;
+    const std::vector<Prop>* props;
+  };
+
   // Computes the style from `steps`.
   ComputedStyle cascade(const Element& e, const ComputedStyle* parent, bool hasDirection,
-                        bool& hasContent) const {
+                        bool& hasContent, const Given* given = nullptr) const {
     ComputedStyle style = ComputedStyle::inheritedFrom(parent ? *parent : initialStyle());
     const Internal& inherited = internalOf(parent);
 
@@ -610,16 +632,28 @@ struct StyleEngine::Impl {
       }
     }
     decided[0] &= ~uint64_t{1};  // the direction is done
+    std::array<bool, kPhysicalCount> isGiven{};
+    if (given) {
+      for (const Prop p : *given->props) {
+        const auto i = static_cast<size_t>(p);
+        isGiven[i] = true;
+        decided[i / 64] |= uint64_t{1} << (i % 64);
+      }
+    }
 
     // Until a declaration says otherwise. Borders without style vanish below.
     const Value mediumWidth = Value::numeric(3, Unit::Px);
     for (const Prop p : longhandsOf(Prop::BorderWidth)) applyValue(p, mediumWidth, context, style);
 
+    const auto settle = [&](Prop p) {
+      if (isGiven[static_cast<size_t>(p)]) return copyProperty(p, *given->style, style);
+      compute(p);
+    };
     const auto computeIfDeclared = [&](Prop p) {
       const auto i = static_cast<size_t>(p);
       if (!isDecided(i)) return;
       decided[i / 64] &= ~(uint64_t{1} << (i % 64));
-      compute(p);
+      settle(p);
     };
     computeIfDeclared(Prop::FontFamily);
     adjustForMonospace(parent, style);
@@ -632,7 +666,7 @@ struct StyleEngine::Impl {
         style.border.left.color = style.textDecoration.color = style.color;
     for (size_t word = 0; word < decided.size(); ++word) {
       for (uint64_t bits = decided[word]; bits; bits &= bits - 1) {
-        compute(static_cast<Prop>(word * 64 + static_cast<size_t>(std::countr_zero(bits))));
+        settle(static_cast<Prop>(word * 64 + static_cast<size_t>(std::countr_zero(bits))));
       }
     }
     hasContent = context.hasContent;
@@ -647,6 +681,42 @@ struct StyleEngine::Impl {
     }
     fixUp(e, parent, inherited.blockAlign, style);
     return style;
+  }
+
+  // What animations make of the style that was just computed from `steps`.
+  ComputedStyle animated(const Element& e, std::optional<PseudoElement> pseudo, const ComputedStyle* parent,
+                         ComputedStyle style, bool& hasContent) const {
+    if (!animator || (animator->isEmpty() && !Animator::concerns(style))) return style;
+    class Again final : public Cascade {
+     public:
+      Again(const Impl& impl, const Element& e, const ComputedStyle* parent, bool& hasContent)
+          : impl_(impl), e_(e), parent_(parent), hasContent_(hasContent) {}
+
+      ComputedStyle with(const DeclarationBlock& extra) const override {
+        const auto at = std::find_if(impl_.steps.begin(), impl_.steps.end(), [](const Step& s) { return !s.important; }) - impl_.steps.begin();
+        impl_.steps.insert(impl_.steps.begin() + at, {&extra, kAnimationLevel, false});
+        bool unused = false;
+        ComputedStyle out = impl_.cascade(e_, parent_, true, unused);
+        impl_.steps.erase(impl_.steps.begin() + at);
+        return out;
+      }
+      ComputedStyle over(const ComputedStyle& values, const std::vector<Prop>& props) const override {
+        const Given given{&values, &props};
+        return impl_.cascade(e_, parent_, true, hasContent_, &given);
+      }
+      std::shared_ptr<const KeyframesRule> keyframes(const std::string& name) const override {
+        const Index& all = impl_.currentIndex();
+        const auto it = all.keyframes.find(name);
+        return it == all.keyframes.end() ? nullptr : it->second.rule;
+      }
+
+     private:
+      const Impl& impl_;
+      const Element& e_;
+      const ComputedStyle* parent_;
+      bool& hasContent_;
+    };
+    return animator->apply(e, pseudo, std::move(style), Again(*this, e, parent, hasContent));
   }
 
   void sortCustomWithinSteps() const {
@@ -745,20 +815,33 @@ void StyleEngine::setViewport(const Viewport& viewport) {
 
 void StyleEngine::setStyleFilter(std::function<bool(const Element&)> mayUse) { impl_->mayUseStyle = std::move(mayUse); }
 
+void StyleEngine::setAnimator(Animator* animator) { impl_->animator = animator; }
+
 void StyleEngine::setInteraction(const Interaction& interaction) {
   impl_->interaction = interaction;
 }
 
+std::string customProperty(const ComputedStyle& style, std::string_view name) {
+  const auto& custom = internalOf(&style).custom;
+  const TokenList* const value = custom ? custom->find(Atom(name)) : nullptr;
+  return value ? serializeTokens(trimSpace(value->tokens)) : "";
+}
+
 void StyleEngine::setAuthorSheets(std::vector<AuthorSheet> sheets) {
-  impl_->index.reset();  // points into the old sheets
-  impl_->sheets.clear();
+  std::erase_if(sheets, [](const AuthorSheet& s) { return !s.sheet; });
   impl_->resolved.clear();
   impl_->recentCustom.clear();
+  if (std::equal(sheets.begin(), sheets.end(), impl_->sheets.begin(), impl_->sheets.end(),
+                 [](const AuthorSheet& a, const Impl::Sheet& b) { return a.sheet == b.sheet && a.media == b.media; })) {
+    return;
+  }
+  impl_->index.reset();  // points into the old sheets
+  impl_->sheets.clear();
   for (AuthorSheet& s : sheets) {
-    if (!s.sheet) continue;
     Impl::Sheet sheet;
     sheet.sheet = std::move(s.sheet);
     sheet.conditions = ImportConditions::parse(tokenize(s.media).tokens);
+    sheet.media = std::move(s.media);
     impl_->sheets.push_back(std::move(sheet));
   }
 }
@@ -793,7 +876,9 @@ ComputedStyle StyleEngine::styleFor(const Element& element, const ComputedStyle*
                   [](const Step& s) { return s.block->hasDirection; });
   bool hasContent = false;
   ComputedStyle style = impl_->cascade(element, parent, hasDirection, hasContent);
+  style = impl_->animated(element, std::nullopt, parent, std::move(style), hasContent);
   style.content.clear();  // has no effect on elements
+  style.contentInserts = nullptr;
   return style;
 }
 
@@ -810,6 +895,7 @@ std::optional<ComputedStyle> StyleEngine::styleForPseudo(const Element& element,
                   [](const Step& s) { return s.block->hasDirection; });
   bool hasContent = false;
   ComputedStyle out = impl_->cascade(element, &style, hasDirection, hasContent);
+  if (hasContent && out.display != Display::None) out = impl_->animated(element, pseudo, &style, std::move(out), hasContent);
   if (!hasContent || out.display == Display::None) return std::nullopt;
   return out;
 }

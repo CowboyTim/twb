@@ -81,6 +81,10 @@ interface Document : Node {
   readonly attribute DOMString inputEncoding;
   readonly attribute DOMString contentType;
   [SameObject] readonly attribute FontFaceSet fonts;
+  [SameObject] readonly attribute StyleSheetList styleSheets;
+  attribute any adoptedStyleSheets;
+  [SameObject] readonly attribute DocumentTimeline timeline;
+  any getAnimations();
   readonly attribute DocumentType? doctype;
   readonly attribute Element? documentElement;
   HTMLCollection getElementsByTagName(DOMString name);
@@ -91,6 +95,7 @@ interface Document : Node {
   Element createElementNS(DOMString? uri, DOMString name, optional any options);
   DocumentFragment createDocumentFragment();
   Text createTextNode(DOMString data);
+  CDATASection createCDATASection(DOMString data);
   Comment createComment(DOMString data);
   ProcessingInstruction createProcessingInstruction(DOMString target, DOMString data);
   Node importNode(Node node, optional boolean deep = false);
@@ -130,6 +135,7 @@ interface Document : Node {
   readonly attribute boolean hidden;
   readonly attribute DOMString visibilityState;
   Element? elementFromPoint(double x, double y);
+  any elementsFromPoint(double x, double y);
   static Document parseHTML(DOMString html, optional any options);
   static Document parseHTMLUnsafe([Trusted=HTML] DOMString html, optional any options);
   boolean execCommand(DOMString command, optional boolean showUi = false, optional DOMString value = "");
@@ -162,6 +168,8 @@ interface DocumentFragment : Node {
 DocumentFragment includes ParentNode;
 
 interface Element : Node {
+  Animation animate(any keyframes, optional any options);
+  any getAnimations(optional any options);
   readonly attribute DOMString? namespaceURI;
   readonly attribute DOMString? prefix;
   readonly attribute DOMString localName;
@@ -200,7 +208,7 @@ interface Element : Node {
   [NullToEmpty, Trusted=HTML] attribute DOMString outerHTML;
   undefined setHTML(DOMString html, optional any options);
   undefined setHTMLUnsafe([Trusted=HTML] DOMString html, optional any options);
-  any getClientRects();
+  DOMRectList getClientRects();
   DOMRect getBoundingClientRect();
   undefined scrollIntoView(optional any options);
   undefined scroll(optional any x, optional any y);
@@ -238,6 +246,7 @@ interface Text : CharacterData {
   Text splitText(unsigned long offset);
   readonly attribute DOMString wholeText;
 };
+[Cpp="dom::Text"] interface CDATASection : Text {};
 interface Comment : CharacterData {
   constructor(optional DOMString data = "");
 };
@@ -395,17 +404,4 @@ interface DOMException {
   const unsigned short QUOTA_EXCEEDED_ERR = 22;
   const unsigned short TIMEOUT_ERR = 23;
   const unsigned short DATA_CLONE_ERR = 25;
-};
-
-interface DOMRect {
-  constructor(optional unrestricted double x = 0, optional unrestricted double y = 0, optional unrestricted double width = 0, optional unrestricted double height = 0);
-  attribute unrestricted double x;
-  attribute unrestricted double y;
-  attribute unrestricted double width;
-  attribute unrestricted double height;
-  readonly attribute unrestricted double top;
-  readonly attribute unrestricted double right;
-  readonly attribute unrestricted double bottom;
-  readonly attribute unrestricted double left;
-  any toJSON();
 };

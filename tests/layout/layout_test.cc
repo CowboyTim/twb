@@ -3,9 +3,11 @@
 #include "layout/layout.h"
 
 #include <cmath>
+#include <sstream>
 
 #include "dom/forms.h"
 #include "html/parser.h"
+#include "layout/svg.h"
 #include "test.h"
 
 using namespace twb;
@@ -33,6 +35,11 @@ class Images final : public layout::ImageProvider {
     if (std::sscanf(url.c_str(), "%dx%d.png", &w, &h) != 2) return {0, 0, 0, true};
     return {1, static_cast<float>(w), static_cast<float>(h), false};
   }
+  layout::ImageInfo pictureFor(const std::shared_ptr<const layout::SvgPicture>& picture, const Rect&, int, int) override {
+    pictures.push_back(picture);
+    return {2, 1, 1, false};
+  }
+  std::vector<std::shared_ptr<const layout::SvgPicture>> pictures;
 };
 
 class Page {
@@ -80,6 +87,11 @@ class Page {
   void layOutAgain(const layout::Overlay& overlay = {}, float scrollY = 0) {
     layout = layout::Layout::create(document_, styles_, viewport_, fonts_, images_, overlay, scrollY);
   }
+
+  css::ComputedStyle styleFor(const dom::Element& e, const css::ComputedStyle* around) const { return styles_.styleFor(e, around); }
+  css::StyleEngine& styles() { return styles_; }
+  Fonts& fonts() { return fonts_; }
+  Images& images() { return images_; }
 
   std::unique_ptr<layout::Layout> layout;
 
@@ -743,4 +755,377 @@ TEST(nested_tables_do_not_explode) {
   for (int i = 0; i < 40; ++i) html += "<table style='width:100%'><tr><td>";
   Page p("", html + "<p id=a>x");
   EXPECT(p.at("a").w > 0);
+}
+
+// ---- Transforms ----
+
+TEST(transforms_move_what_is_seen) {
+  Page p("div{width:100px;height:50px}",
+         "<div id=a style='transform:translate(50%,10px) scale(2)'><p id=b>x</p></div>"
+         "<div id=c style='transform:rotate(90deg);transform-origin:0 0'></div><p id=p>x");
+  EXPECT_RECT(p.at("a"), 0, -15, 200, 100);
+  EXPECT_RECT(p.at("b"), 0, -15, 200, 40);
+  EXPECT_RECT(p.at("c"), -50, 50, 50, 100);
+  EXPECT_EQ(p.at("p").y, 100.f);  // nothing else moves
+  EXPECT_EQ(p.hit(190, 10), "b");
+  EXPECT_EQ(p.hit(190, 80), "a");
+  // The separate properties come first.
+  Page q("div{width:100px;height:50px}", "<div id=a style='translate:100px;scale:2 1;transform:translateX(10px)'>");
+  EXPECT_RECT(q.at("a"), 70, 0, 200, 50);
+}
+
+TEST(transforms_in_space) {
+  Page p("div{width:100px;height:100px}#b{transform:translateZ(100px)}",
+         "<div style='perspective:200px'><div id=b></div></div>"
+         "<div style='transform-style:preserve-3d;transform:rotateY(180deg)'><div id=c style='backface-visibility:hidden'></div></div>"
+         "<div style='transform-style:preserve-3d;position:relative'>"
+         "<div id=d style='position:absolute;transform:translateZ(5px)'></div><div id=e style='position:absolute;transform:translateZ(1px)'></div></div>");
+  EXPECT_RECT(p.at("b"), -50, -50, 200, 200);
+  EXPECT(p.hit(50, 170) != "c");
+  EXPECT_EQ(p.hit(50, 250), "d");  // it is nearer
+}
+
+TEST(transforms_hold_fixed_boxes) {
+  Page p("div{width:100px;height:50px}", "<div style='margin-left:30px;transform:translateX(10px)'><div id=a style='position:fixed;top:5px;left:0'></div></div>");
+  EXPECT_RECT(p.at("a"), 40, 5, 100, 50);
+  EXPECT_RECT(p.layout->find(p.element("a"))->area, 30, 5, 100, 50);
+}
+
+TEST(transforms_count_for_scrolling) {
+  Page p("div{width:100px;height:50px}", "<div style='transform:translate(700px,900px)'></div><div style='transform:translateX(-300px)'></div>");
+  EXPECT_EQ(p.layout->width(), 800.f);
+  EXPECT_EQ(p.layout->height(), 950.f);
+}
+
+// ---- What belongs together ----
+
+TEST(opacity_reaches_boxes_that_are_placed_elsewhere) {
+  Page p("#a{opacity:0}#b{position:fixed;inset:0;background:#f00}#c{position:absolute;background:#0f0;width:9px;height:9px}",
+         "<div id=a><div id=b></div><div id=c></div></div>");
+  EXPECT(!filled(p.paint(), 0xff0000));
+  EXPECT(!filled(p.paint(), 0x00ff00));
+  Page q("#a{z-index:1;position:relative}#b{position:fixed;inset:0;z-index:-1}#c{position:fixed;inset:0;z-index:0}", "<div id=a><p id=b></p></div><p id=c>");
+  EXPECT_EQ(q.hit(50, 50), "b");  // its context is on top
+}
+
+TEST(groups_are_only_made_when_things_overlap) {
+  const auto groups = [](std::string_view body) {
+    int n = 0;
+    for (const auto& item : Page("div,p{width:50px;height:50px}", body).paint()) n += std::holds_alternative<gfx::PushLayer>(item);
+    return n;
+  };
+  EXPECT_EQ(groups("<div style='opacity:.5;background:red'>"), 0);
+  EXPECT_EQ(groups("<div style='opacity:.5'>text"), 0);
+  EXPECT_EQ(groups("<div style='opacity:.5;background:red'>text"), 1);
+  EXPECT_EQ(groups("<div style='filter:blur(2px)'>text"), 1);
+  EXPECT_EQ(groups("<div style='isolation:isolate'><p style='mix-blend-mode:multiply;background:red'>"), 2);
+}
+
+// ---- Shapes ----
+
+TEST(round_corners_are_no_target) {
+  Page p("div{width:100px;height:100px;border-radius:50%}p{height:100px}", "<div id=a style='overflow:hidden'><p id=b></p></div><div id=c style='border-radius:0;clip-path:circle(20px)'></div>");
+  EXPECT_EQ(p.hit(50, 50), "b");
+  EXPECT_EQ(p.hit(5, 5), "");
+  EXPECT_EQ(p.hit(50, 150), "c");
+  EXPECT_EQ(p.hit(5, 150), "");
+  Page q("", "<div id=a><p id=b style='pointer-events:none'>x");
+  EXPECT_EQ(q.hit(3, 10), "a");
+}
+
+TEST(backgrounds_are_placed_and_repeated) {
+  const auto image = [](std::string_view style) {
+    Page p("#a{width:100px;height:60px;background-image:url(20x10.png);" + std::string(style) + "}", "<div id=a>");
+    for (const auto& item : p.paint()) {
+      if (const auto* d = std::get_if<gfx::DrawImage>(&item)) return *d;
+    }
+    return gfx::DrawImage{};
+  };
+  auto d = image("");
+  EXPECT_RECT(d.rect, 0, 0, 100, 60);
+  EXPECT_RECT(d.tile, 0, 0, 20, 10);
+  EXPECT_RECT(image("background-repeat:no-repeat;background-position:right 10px bottom").rect, 70, 50, 20, 10);
+  EXPECT_RECT(image("background-repeat:repeat-x;background-position:center").rect, 0, 25, 100, 10);
+  EXPECT_RECT(image("background-repeat:no-repeat;background-size:50% auto").rect, 0, 0, 50, 25);
+  d = image("background-size:cover;background-position:center");
+  EXPECT_RECT(d.rect, 0, 0, 100, 60);
+  EXPECT_RECT(d.part, 10 / 120.f, 0, 100 / 120.f, 1);
+  EXPECT_RECT(image("padding:5px;border:1px solid;background-repeat:no-repeat;background-origin:content-box").rect, 6, 6, 20, 10);
+}
+
+TEST(pictures_fit_in_their_box) {
+  const auto image = [](std::string_view style) {
+    Page p("img{width:100px;height:100px;display:block;" + std::string(style) + "}", "<img src=40x20.png>");
+    for (const auto& item : p.paint()) {
+      if (const auto* d = std::get_if<gfx::DrawImage>(&item)) return *d;
+    }
+    return gfx::DrawImage{};
+  };
+  EXPECT_RECT(image("").rect, 0, 0, 100, 100);
+  EXPECT_RECT(image("object-fit:contain").rect, 0, 25, 100, 50);
+  EXPECT_RECT(image("object-fit:cover").part, 0.25f, 0, 0.5f, 1);
+  EXPECT_RECT(image("object-fit:none;object-position:0 100%").rect, 0, 80, 40, 20);
+  EXPECT_RECT(image("object-fit:scale-down").rect, 30, 40, 40, 20);
+}
+
+TEST(long_lines_end_with_dots) {
+  const auto last = [](std::string_view style, std::string_view body) {
+    Page p("#a{width:100px;overflow:hidden;" + std::string(style) + "}", "<div id=a>" + std::string(body) + "</div>");
+    const layout::Box* b = p.layout->find(p.element("a"))->box;
+    while (b->lines.empty() && !b->blocks.empty()) b = b->blocks[0];
+    return std::pair(b->lines.size(), b->lines.back().fragments.back().rect.right());
+  };
+  const float dots = Page::textWidth("\u2026");
+  auto [lines, right] = last("white-space:nowrap;text-overflow:ellipsis", "This is far too long for it");
+  EXPECT(lines == 1 && right <= 100 && right > 100 - 2 * dots);
+  EXPECT(last("white-space:nowrap", "This is far too long for it").second > 100);
+  std::tie(lines, right) = last("white-space:nowrap;text-overflow:ellipsis", "short");
+  EXPECT(std::abs(right - Page::textWidth("short")) < 0.1f);
+  std::tie(lines, right) = last("display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2", "Text that needs quite a few lines, more than two of them");
+  EXPECT(lines == 2 && right <= 100);
+  Page p("#a{width:100px;overflow:hidden;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2}", "<div id=a>Text that needs quite a few lines, more than two of them</div>");
+  EXPECT_EQ(p.at("a").h, 40.f);
+}
+
+// ---- Without a new layout ----
+
+namespace {
+
+// All that a layout says about its boxes, apart from their styles.
+std::string describe(const layout::Box& b) {
+  std::ostringstream out;
+  for (const Rect& r : {Rect{b.x, b.y, b.width, b.height}, b.overflow, b.ink}) out << r.x << ',' << r.y << ',' << r.w << ',' << r.h << ' ';
+  out << b.isLayer << b.isContext << b.holdsFixed << '(';
+  for (const auto& child : b.children) out << describe(*child);
+  out << ')';
+  return out.str();
+}
+
+}  // namespace
+
+TEST(restyling_is_the_same_as_a_new_layout) {
+  const std::string css =
+      "#a{width:100px;height:50px;transform:rotate(10deg)}#b{opacity:.5;overflow:hidden;height:30px}#f{position:fixed;transform:scale(2)}"
+      "#p{position:relative;transform:translate(1px)}#q{position:absolute;left:20px;top:5px;width:10px;height:10px;box-shadow:red 1px 1px}"
+      "#g::before{content:'x';display:block;transform:scale(1.5)}#i{position:relative;top:7px;background:red}";
+  const std::string body =
+      "<div id=p><div id=a>some <span id=i>text</span><div id=q></div></div></div><div id=b><div id=c style='transform:scale(1.1)'>x<div id=f>y</div></div></div><div id=g>z</div>";
+  struct Case {
+    const char *id, *style;
+    std::vector<css::Prop> props;
+    std::optional<css::PseudoElement> pseudo = {};
+    bool isPossible = true;
+  };
+  const Case cases[] = {
+      {"a", "transform:translate(900px,40px) rotate(45deg)", {css::Prop::Transform}},
+      {"q", "transform:none;box-shadow:0 0 50px blue", {css::Prop::BoxShadow}},
+      {"p", "transform:scale(3);opacity:.3", {css::Prop::Transform, css::Prop::Opacity}},
+      {"b", "opacity:.7;background:lime", {css::Prop::Opacity, css::Prop::BackgroundColor}},
+      {"c", "transform:translate(5px,900px)", {css::Prop::Transform}},
+      {"f", "transform:scale(4)", {css::Prop::Transform}},
+      {"i", "background-color:blue;box-shadow:0 0 9px red", {css::Prop::BackgroundColor, css::Prop::BoxShadow}},
+      {"b", "opacity:1", {css::Prop::Opacity}, {}, false},      // no context of its own any more
+      {"a", "transform:none", {css::Prop::Transform}, {}, false},
+      {"a", "width:9px", {css::Prop::Width}, {}, false},
+  };
+  for (const Case& c : cases) {
+    Page p(css, body);
+    const std::string before = describe(*p.layout->root());
+    dom::Element& e = p.element(c.id);
+    e.setAttribute(Atom("style"), std::string(e.attribute("style") ? *e.attribute("style") + ";" : "") + c.style);
+    const layout::Layout::Restyle change{&e, c.pseudo, c.props};
+    const bool isDone = p.layout->restyle({&change, 1}, [&](const auto& r, const css::ComputedStyle* around) { return std::optional(p.styleFor(*r.element, around)); }, p.styles(), p.fonts(), p.images());
+    EXPECT_EQ(isDone, c.isPossible);
+    const std::string now = describe(*p.layout->root());
+    if (!isDone) EXPECT_EQ(now, before);
+    const size_t painted = p.paint().size();
+    const float width = p.layout->width(), height = p.layout->height();
+    p.layOutAgain();
+    if (!isDone) continue;
+    EXPECT_EQ(now, describe(*p.layout->root()));
+    EXPECT_EQ(painted, p.paint().size());
+    EXPECT_EQ(width, p.layout->width());
+    EXPECT_EQ(height, p.layout->height());
+  }
+}
+
+// ---- Scrolling ----
+
+TEST(contents_scroll_within_their_element) {
+  Page p("#s{width:100px;height:50px;overflow:auto;border:5px solid;padding-bottom:7px}#a{height:80px}#b{height:40px;width:300px}"
+         "#o{position:absolute;width:10px;height:10px;top:300px;left:0}#h{overflow:hidden;height:10px}#v{overflow:clip;height:10px}",
+         "<div id=s><div id=a></div><div id=b></div><i id=o></i></div><div id=h>a<br>b</div><div id=v>a<br>b</div>");
+  auto& l = *p.layout;
+  const auto s = l.scrollOf(p.element("s"));
+  EXPECT(s.has_value());
+  EXPECT_EQ(s->maxX, 200);
+  EXPECT_EQ(s->maxY, 80 + 40 + 7 - 57);
+  EXPECT(s->isForUsersY);
+  EXPECT(l.scrollTo(p.element("s"), 30, 60));
+  EXPECT_RECT(p.at("b"), -25, 25, 300, 40);
+  EXPECT_RECT(p.at("o"), 0, 300, 10, 10);  // is not placed by the scroller
+  EXPECT_EQ(p.hit(50, 30), "b");
+  EXPECT(l.scrollTo(p.element("s"), 0, 9999));
+  EXPECT_EQ(l.scrollOf(p.element("s"))->y, 70);
+  EXPECT(!l.scrollTo(p.element("s"), -5, 9999));
+  EXPECT(!l.scrollOf(p.element("h"))->isForUsersY);
+  EXPECT(!l.scrollOf(p.element("v")));
+  EXPECT_EQ(l.scrollersAround(p.element("b")).size(), 1u);
+  EXPECT_EQ(l.scrollersAround(p.element("o")).size(), 0u);
+  EXPECT(l.thumbAt(100, 50, 0, 0).has_value());
+  EXPECT(!l.thumbAt(50, 20, 0, 0).has_value());
+}
+
+TEST(contents_scroll_to_the_left_if_text_does) {
+  Page p("#s{width:100px;height:50px;overflow:auto;direction:rtl}#a{width:300px;height:10px}", "<div id=s><div id=a></div></div>");
+  const auto s = p.layout->scrollOf(p.element("s"));
+  EXPECT_EQ(s->minX, -200);
+  EXPECT_EQ(s->maxX, 0);
+  EXPECT_RECT(p.at("a"), -200, 0, 300, 10);
+}
+
+TEST(sticky_boxes_stay_in_view_and_in_their_container) {
+  Page p("#c{margin-top:100px;height:300px}#a{position:sticky;top:10px;height:20px}#e{height:900px}"
+         "#s{height:100px;overflow:auto}#t{height:200px}#b{position:sticky;bottom:0;height:20px}",
+         "<div id=c><div id=a></div></div><div id=s><div id=t></div><div id=b></div></div><div id=e></div>");
+  auto& l = *p.layout;
+  l.scrollPage(0, 0);
+  EXPECT_RECT(p.at("a"), 0, 100, 600, 20);
+  EXPECT_RECT(p.at("b"), 0, 480, 600, 20);
+  l.scrollPage(0, 200);
+  EXPECT_RECT(p.at("a"), 0, 210, 600, 20);
+  EXPECT_EQ(p.hit(5, 215), "a");
+  l.scrollPage(0, 390);
+  EXPECT_RECT(p.at("a"), 0, 380, 600, 20);
+  l.scrollPage(0, 0);
+  EXPECT_RECT(p.at("a"), 0, 100, 600, 20);
+  l.scrollTo(p.element("s"), 0, 999);
+  EXPECT_EQ(l.scrollOf(p.element("s"))->y, 120);
+  EXPECT_RECT(p.at("b"), 0, 480, 600, 20);
+}
+
+TEST(overflow_of_the_body_is_for_the_page) {
+  EXPECT(!Page("body{overflow:hidden}", "x").layout->pageScrolls().second);
+  EXPECT(Page("body{overflow-x:hidden}", "x").layout->pageScrolls().second);
+  const Page both("html{overflow:auto}body{overflow:auto;height:50px}#a{height:90px}", "<div id=a></div>");
+  EXPECT_EQ(both.layout->height(), 400);  // <body> scrolls by itself
+}
+
+// ---- SVG ----
+
+namespace {
+
+// The first picture in a page, drawn at its own size.
+gfx::Bitmap drawn(Page& p) {
+  p.paint();
+  const auto& pictures = p.images().pictures;
+  if (pictures.empty()) return {1, 1};
+  const auto& s = *pictures[0];
+  return layout::paintSvg(s, {0, 0, s.width, s.height}, static_cast<int>(s.width), static_cast<int>(s.height));
+}
+uint32_t pixel(const gfx::Bitmap& b, int x, int y) {
+  if (x >= b.width() || y >= b.height()) return 0;
+  const gfx::Pixel p = b.row(y)[x];
+  return static_cast<uint32_t>(p.a << 24 | p.r << 16 | p.g << 8 | p.b);
+}
+
+}  // namespace
+
+TEST(svg_sizes) {
+  const Page p("svg{display:block}#e{height:30px}#f{width:50%}",
+               "<svg id=a width=100 height=50></svg><svg id=b viewBox='0 0 4 2'></svg><svg id=c width=80 viewBox='0 0 4 2'></svg>"
+               "<svg id=d></svg><svg id=e viewBox='0 0 4 2'></svg><svg id=f height=10></svg>");
+  EXPECT_RECT(p.at("a"), 0, 0, 100, 50);
+  EXPECT_RECT(p.at("b"), 0, 50, 600, 300);
+  EXPECT_RECT(p.at("c"), 0, 350, 80, 40);
+  EXPECT_RECT(p.at("d"), 0, 390, 300, 150);
+  EXPECT_RECT(p.at("e"), 0, 540, 60, 30);
+  EXPECT_RECT(p.at("f"), 0, 570, 300, 10);
+}
+
+TEST(svg_shapes_can_be_found) {
+  Page p("svg{display:block;margin:10px}#c{pointer-events:none}",
+         "<svg id=s width=200 height=100 viewBox='0 0 100 50'><rect id=a x=10 y=10 width=20 height=10 />"
+         "<g id=g transform='translate(40 0)'><circle id=b cx=10 cy=10 r=5 /></g><rect id=c x=70 width=9 height=9 />"
+         "<path id=d d='M70 30h20' fill=none stroke=red stroke-width=4 /></svg>");
+  EXPECT_RECT(p.at("a"), 30, 30, 40, 20);
+  EXPECT_RECT(p.at("b"), 100, 20, 20, 20);
+  EXPECT_RECT(p.at("g"), 100, 20, 20, 20);
+  EXPECT_EQ(p.hit(35, 35), "a");
+  EXPECT_EQ(p.hit(110, 30), "b");
+  EXPECT_EQ(p.hit(101, 21), "s");  // the corner of the circle's box
+  EXPECT_EQ(p.hit(155, 15), "s");
+  EXPECT_EQ(p.hit(170, 72), "d");
+}
+
+TEST(svg_is_drawn) {
+  Page p("svg{display:block}.x{fill:#00f}",
+         "<svg width=100 height=100><defs><linearGradient id=g><stop stop-color='#f00'/><stop offset=.5 stop-color='#f00'/>"
+         "<stop offset=.5 stop-color='#0f0'/></linearGradient><clipPath id=k><rect width=5 height=99 /></clipPath></defs>"
+         "<rect width=20 height=20 fill='url(#g)'/><rect class=x fill=red x=20 width=20 height=20 />"
+         "<g clip-path='url(#k)'><rect y=20 width=20 height=20 /></g><use href='#u' x=50 fill='#ff0'/>"
+         "<g display=none><rect y=50 width=99 height=9 /></g><symbol><rect id=u y=60 width=10 height=10 /></symbol></svg>");
+  const gfx::Bitmap b = drawn(p);
+  EXPECT_EQ(b.width(), 100);
+  EXPECT_EQ(pixel(b, 5, 5), 0xffff0000u);
+  EXPECT_EQ(pixel(b, 15, 5), 0xff00ff00u);
+  EXPECT_EQ(pixel(b, 25, 5), 0xff0000ffu);
+  EXPECT_EQ(pixel(b, 2, 25), 0xff000000u);
+  EXPECT_EQ(pixel(b, 10, 25), 0u);
+  EXPECT_EQ(pixel(b, 55, 65), 0xffffff00u);
+  EXPECT_EQ(pixel(b, 5, 55), 0u);
+}
+
+TEST(svg_that_refers_to_itself) {
+  // Neither of these may run forever.
+  Page p("", "<svg width=50 height=50><g id=a><use href='#b'/></g><g id=b><use href='#a'/><rect width=5 height=5 /></g>"
+             "<pattern id=p width=5 height=5 patternUnits=userSpaceOnUse><rect width=5 height=5 fill='url(#p)'/></pattern>"
+             "<rect x=20 width=20 height=20 fill='url(#p)'/><clipPath id=c clip-path='url(#c)'><rect width=9 height=9 /></clipPath>"
+             "<rect y=20 width=20 height=20 clip-path='url(#c)'/><mask id=m mask='url(#m)'><rect width=9 height=9 fill='#fff'/></mask>"
+             "<rect y=40 width=20 height=20 mask='url(#m)'/><linearGradient id=l href='#l'/><rect fill='url(#l)' width=9 height=9 /></svg>");
+  EXPECT_EQ(drawn(p).width(), 50);
+}
+
+// ---- Generated content ----
+
+namespace {
+
+// All text of a page, in order.
+void collectText(const layout::Box& b, std::string& out) {
+  out += b.text;
+  if (b.hasMarker) out += "[" + (b.markerImage.empty() ? b.marker : b.markerImage) + "]";
+  if (!b.image.empty()) out += "<" + b.image + ">";
+  for (const auto& child : b.children) collectText(*child, out);
+}
+std::string textOf(std::string_view css, std::string_view body) {
+  const Page p(css, body);
+  std::string out;
+  collectText(*p.layout->root(), out);
+  return out;
+}
+
+}  // namespace
+
+TEST(counters) {
+  EXPECT_EQ(textOf("body{counter-reset:h}h2{counter-increment:h;counter-reset:s}h2::before{content:counter(h)'. '}"
+                   "h3{counter-increment:s 2}h3::before{content:counter(h)'.'counter(s,lower-roman)' '}",
+                   "<h2>a</h2><h3>b</h3><h3>c</h3><h2>d</h2><h3>e</h3>"),
+            "1. a1.ii b1.iv c2. d2.ii e");
+  EXPECT_EQ(textOf("ol{counter-reset:i;list-style:none}li{counter-increment:i}li::before{content:counters(i,'.')' '}",
+                   "<ol><li>a<ol><li>b</li><li>c</li></ol></li><li>d</li></ol>"),
+            "1 a1.1 b1.2 c2 d");
+  EXPECT_EQ(textOf("b::before{content:counter(none-such)}i{display:none;counter-increment:x}u::before{counter-increment:x;content:counter(x)}",
+                   "<b></b><i></i><u></u><u></u>"),
+            "011");
+  EXPECT_EQ(textOf("li{list-style:none}li::before{content:counter(list-item)}", "<ol start=4><li></li><li></li></ol>"), "45");
+}
+
+TEST(images_in_generated_content) {
+  EXPECT_EQ(textOf("p::before{content:'a' url(9x9.png) 'b'}", "<p>c</p>"), "a<9x9.png>bc");
+  EXPECT_EQ(textOf("p::before{content:url(missing)}", "<p>c</p>"), "c");
+  EXPECT_EQ(textOf("ul{list-style-image:url(8x9.png)}", "<ul><li>c</li></ul>"), "[8x9.png]c");
+  EXPECT_EQ(textOf("ul{list-style:url(missing) square}", "<ul><li>c</li></ul>"), "[]c");
+  EXPECT_EQ(textOf("ul{list-style:url(8x9.png) inside}", "<ul><li>c</li></ul>"), "<8x9.png>\u00a0c");
+  const Page p("p::before{content:url(30x40.png)}p{line-height:0}", "<p id=p></p>");
+  EXPECT_EQ(p.at("p").h, 40);
 }

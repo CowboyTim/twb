@@ -82,7 +82,7 @@
 - <style>body { background: url("javascript:HIT") }</style>
 - <div style="background: url(javascript:HIT)"></div>
 - <div style="width: expression(HIT)"></div>
-- <style>@keyframes x {}</style><p style="animation: x 1s" onanimationstart="HIT">x</p>
++ <style>@keyframes x {}</style><p style="animation: x 1s" onanimationstart="HIT">x</p>
 - <marquee onstart="HIT">x</marquee>
 - <xss onmouseover="HIT">x</xss>
 - <table background="javascript:HIT"></table>

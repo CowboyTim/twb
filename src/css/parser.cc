@@ -3,6 +3,7 @@
 #include <algorithm>
 
 #include "base/strings.h"
+#include "css/mix.h"
 
 namespace twb::css {
 namespace {
@@ -15,6 +16,21 @@ struct Scope {
   int depth = 0;
   std::shared_ptr<const SelectorList> selectors;  // of the enclosing style rule
 };
+
+// Declarations that no rules are among.
+template <typename Use>
+void eachStatement(Tokens tokens, Use use) {
+  for (size_t i = 0; i < tokens.size();) {
+    if (tokens[i].is(TokenType::Whitespace) || tokens[i].is(TokenType::Semicolon)) {
+      ++i;
+      continue;
+    }
+    size_t end = i;
+    while (end < tokens.size() && !tokens[end].is(TokenType::Semicolon)) end += tokens[end].skip;
+    use(tokens.subspan(i, end - i));
+    i = end;
+  }
+}
 
 class SheetParser {
  public:
@@ -132,6 +148,7 @@ class SheetParser {
                                           hasBlock, scope);
     importsAllowed_ = false;
     if (!hasBlock || scope.depth >= kMaxRuleDepth) return;
+    if (name == "keyframes" || name == "-webkit-keyframes" || name == "-moz-keyframes") return keyframesRule(prelude, blockContents(tokens, end), scope);
     if (name == "font-face") return fontFaceRule(blockContents(tokens, end), scope);
     Scope inner = scope;
     ++inner.depth;
@@ -152,6 +169,59 @@ class SheetParser {
     }
   }
 
+  void keyframesRule(Tokens prelude, Tokens content, const Scope& scope) {
+    Reader c(prelude);
+    if (c.done() || (!c.peek()->is(TokenType::Ident) && !c.peek()->is(TokenType::String))) return;
+    KeyframesRule rule;
+    rule.name = c.peek()->text;
+    const std::string folded = c.peek()->is(TokenType::Ident) ? toAsciiLower(rule.name) : "";
+    c.next();
+    if (!c.done() || folded == "none" || wideKeyword(prelude) != Wide::None || folded == "default") return;
+    for (size_t i = 0; i < content.size();) {
+      if (content[i].is(TokenType::Whitespace)) {
+        ++i;
+        continue;
+      }
+      const size_t start = i;
+      while (i < content.size() && !content[i].is(TokenType::OpenCurly)) i += content[i].skip;
+      if (i >= content.size()) break;
+      Keyframe frame;
+      if (parseOffsets(content.subspan(start, i - start), frame.offsets)) {
+        DeclarationBlock block;
+        eachStatement(blockContents(content, i), [&](Tokens t) { declaration(t, block); });
+        for (Declaration& d : block.list) {
+          if (d.important || (d.prop != Prop::Custom && !isOfKeyframe(d.prop))) continue;
+          frame.block.add(std::move(d));
+        }
+        rule.frames.push_back(std::move(frame));
+      }
+      i += content[i].skip;
+    }
+    rules_.keyframes.push_back({std::make_shared<const KeyframesRule>(std::move(rule)), scope.condition, scope.layer});
+  }
+  static bool isOfKeyframe(Prop p) {
+    return p == Prop::AnimationTimingFunction || p == Prop::AnimationComposition || isAnimatable(p);
+  }
+  static bool parseOffsets(Tokens tokens, std::vector<double>& out) {
+    for (const Tokens part : splitCommas(tokens)) {
+      Reader c(part);
+      ParseContext context;
+      Value v;
+      if (c.done()) return false;
+      if (c.peek()->is(TokenType::Ident)) {
+        const std::string word = toAsciiLower(c.peek()->text);
+        if (word != "from" && word != "to") return false;
+        out.push_back(word == "to" ? 1 : 0);
+        c.next();
+      } else if (parseNumeric(c, kPercent, context, v) && v.kind == Value::Kind::Numeric && v.number >= 0 && v.number <= 100) {
+        out.push_back(v.number / 100);
+      } else {
+        return false;
+      }
+      if (!c.done()) return false;
+    }
+    return !out.empty();
+  }
   void fontFaceRule(Tokens content, const Scope& scope) {
     FontFaceRule rule;
     eachDeclaration(content, [&](std::string_view name, Tokens value) {
@@ -239,6 +309,7 @@ std::shared_ptr<const Stylesheet> Stylesheet::parse(std::string_view utf8,
   if (utf8.starts_with("\xef\xbb\xbf")) utf8.remove_prefix(3);
   std::shared_ptr<Stylesheet> sheet(new Stylesheet());
   const TokenList list = tokenize(utf8);
+  sheet->text_ = list.texts[0];
   SheetParser(*sheet->rules_, list, resolve ? &resolve : nullptr, false).ruleList(list.tokens, {});
   return sheet;
 }
@@ -257,17 +328,7 @@ std::shared_ptr<const DeclarationBlock> parseInlineStyle(std::string_view source
   Stylesheet::Rules unused;
   SheetParser parser(unused, list, resolve ? &resolve : nullptr, false);
   // Nested rules are not supported here; they are skipped like bad input.
-  const Tokens tokens = list.tokens;
-  for (size_t i = 0; i < tokens.size();) {
-    if (tokens[i].is(TokenType::Whitespace) || tokens[i].is(TokenType::Semicolon)) {
-      ++i;
-      continue;
-    }
-    size_t end = i;
-    while (end < tokens.size() && !tokens[end].is(TokenType::Semicolon)) end += tokens[end].skip;
-    parser.declaration(tokens.subspan(i, end - i), *block);
-    i = end;
-  }
+  eachStatement(list.tokens, [&](Tokens t) { parser.declaration(t, *block); });
   return block;
 }
 

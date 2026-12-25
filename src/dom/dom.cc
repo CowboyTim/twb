@@ -202,7 +202,10 @@ Node& Node::clone(Document& into, bool deep) const {
         copyState(from, e);
         return e;
       }
-      case NodeType::Text: return into.createText(static_cast<const Text&>(n).data);
+      case NodeType::Text: {
+        const Text& t = static_cast<const Text&>(n);
+        return t.isCData ? into.createCData(t.data) : into.createText(t.data);
+      }
       case NodeType::Comment: return into.createComment(static_cast<const Comment&>(n).data);
       case NodeType::ProcessingInstruction: {
         const auto& from = static_cast<const ProcessingInstruction&>(n);
@@ -557,6 +560,11 @@ Element& Document::createElement(std::string_view nsUri, const Atom& prefix, con
 }
 
 Text& Document::createText(std::string data) { return own(new Text(*this, std::move(data))); }
+Text& Document::createCData(std::string data) {
+  Text& t = createText(std::move(data));
+  t.isCData = true;
+  return t;
+}
 Comment& Document::createComment(std::string data) {
   return own(new Comment(*this, std::move(data)));
 }

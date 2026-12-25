@@ -6,6 +6,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <variant>
 #include <vector>
 
 #include "browser/address.h"
@@ -112,6 +113,9 @@ class Tab : public std::enable_shared_from_this<Tab> {
     bool missesChanges = false;  // of that, until it asks again
     std::optional<gfx::Rect> textField;
     uint32_t historyLength = 1;  // as it knows
+    // What it did to the history before it was in the window: it has no entry
+    // of its own until then.
+    std::vector<std::variant<ipc::WentToPart, ipc::GoInHistory>> historyChanges;
     bool isInternal() const { return target.url.starts_with("twb:"); }
     std::unique_ptr<sandbox::Process> process;
     std::unique_ptr<sandbox::Process> decoder;

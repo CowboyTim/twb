@@ -2,6 +2,8 @@
 
 #include "base/strings.h"
 #include "bindings/glue.h"
+#include "css/matrix.h"
+#include "css/terms.h"
 #include "css/media.h"
 #include "css/serialize.h"
 
@@ -13,10 +15,18 @@ using css::Prop;
 
 namespace {
 
+bool isFontFace(const StyleDeclaration& s) { return s.rule && s.rule->node->kind == css::RuleNode::Kind::FontFace; }
+
 InlineStyle inlineStyle(Context& c, const StyleDeclaration& s) {
+  if (s.rule) return s.rule->node->style();
   return InlineStyle::parse(c.client().allowsStyle(s.element()) ? s.element().attributeOrEmpty("style") : "");
 }
-void store(StyleDeclaration& s, const InlineStyle& style) {
+void store(Context& c, StyleDeclaration& s, InlineStyle style) {
+  if (s.rule) {
+    s.rule->node->setStyle(std::move(style));
+    c.client().sheetChanged();
+    return;
+  }
   dom::Document& d = s.element().document();
   const bool before = std::exchange(d.isStyleFromScript, true);
   s.element().setAttribute(Atom("style"), style.text());
@@ -39,6 +49,10 @@ bool usesBox(Prop p) {
   switch (p) {
     case Prop::Width:
     case Prop::Height:
+    case Prop::Top:
+    case Prop::Right:
+    case Prop::Bottom:
+    case Prop::Left:
     case Prop::GridTemplateRows:
     case Prop::GridTemplateColumns:
     case Prop::MarginTop:
@@ -48,17 +62,61 @@ bool usesBox(Prop p) {
     case Prop::PaddingTop:
     case Prop::PaddingRight:
     case Prop::PaddingBottom:
-    case Prop::PaddingLeft: return true;
+    case Prop::PaddingLeft:
+    case Prop::Transform:
+    case Prop::TransformOrigin:
+    case Prop::PerspectiveOrigin: return true;
     default: return false;
   }
 }
 
 // Values that depend on the layout are the ones in use, where they are known.
+void useSize(css::ComputedStyle& s, float width, float height) {
+  using css::Term;
+  if (!css::isInitial(s, Prop::Transform)) {
+    const css::Matrix m = css::matrixOf(css::termsOf(s, Prop::Transform), width, height);
+    const bool isFlat = m.isFlat();
+    Term f = Term::numeric(Term::Kind::Function, 0);
+    f.text = isFlat ? "matrix" : "matrix3d";
+    for (size_t i = 0; i < 16; ++i) {
+      if (isFlat && (i % 4 > 1 || i / 4 == 2)) continue;
+      if (!f.parts.empty()) f.parts.push_back(Term::comma());
+      f.parts.push_back(Term::numeric(Term::Kind::Number, m.m[i]));
+    }
+    css::setTerms(s, Prop::Transform, {f});
+  }
+  for (const Prop p : {Prop::TransformOrigin, Prop::PerspectiveOrigin}) {
+    css::Terms t = css::termsOf(s, p);
+    if (t[0].parts.size() != 2) continue;
+    t[0].parts[0] = Term::length(static_cast<double>(t[0].parts[0].toLength().resolve(width)));
+    t[0].parts[1] = Term::length(static_cast<double>(t[0].parts[1].toLength().resolve(height)));
+    css::setTerms(s, p, std::move(t));
+  }
+}
+
 void useLayout(Context& c, const dom::Element& e, css::ComputedStyle& s) {
-  if (s.display == css::Display::Inline || s.display == css::Display::None || s.display == css::Display::Contents) return;
+  if (s.display == css::Display::Inline || s.display == css::Display::None || s.display == css::Display::Contents) return useSize(s, 0, 0);
   const Metrics m = c.client().metrics(e);
-  if (!m.hasBox) return;
+  if (!m.hasBox) return useSize(s, 0, 0);
+  useSize(s, m.area.w, m.area.h);
   if (m.grid) s.grid = m.grid;
+  if (s.position != css::Position::Static) {
+    // Offsets that are given, and what they come to where they are not.
+    const bool isRelative = s.position == css::Position::Relative, isSticky = s.position == css::Position::Sticky;
+    const auto pair = [&](css::Length& start, css::Length& end, float room, float usedStart, float usedEnd) {
+      const css::Length a = start, b = end;
+      const auto one = [&](const css::Length& own, const css::Length& other, float used) {
+        if (!own.isAuto) return css::Length::pixels(own.resolve(room));
+        if (isSticky) return own;
+        return css::Length::pixels(!isRelative ? used : other.isAuto ? 0 : -other.resolve(room));
+      };
+      start = one(a, b, usedStart);
+      end = one(b, a, usedEnd);
+    };
+    const gfx::Rect& i = m.inset;
+    pair(s.inset.left, s.inset.right, i.w, i.x, i.w - i.x - m.area.w - m.margin.left - m.margin.right);
+    pair(s.inset.top, s.inset.bottom, i.h, i.y, i.h - i.y - m.area.h - m.margin.top - m.margin.bottom);
+  }
   const auto use = [](css::Length& l, float px) {
     if (!l.isAuto || px != 0) l = css::Length::pixels(px);
   };
@@ -70,7 +128,7 @@ void useLayout(Context& c, const dom::Element& e, css::ComputedStyle& s) {
   use(s.margin.right, m.margin.right);
   use(s.margin.bottom, m.margin.bottom);
   use(s.margin.left, m.margin.left);
-  float width = m.border.w, height = m.border.h;
+  float width = m.area.w, height = m.area.h;
   if (s.boxSizing == css::BoxSizing::ContentBox) {
     width -= s.border.left.width + s.border.right.width + s.padding.left.px + s.padding.right.px;
     height -= s.border.top.width + s.border.bottom.width + s.padding.top.px + s.padding.bottom.px;
@@ -80,11 +138,17 @@ void useLayout(Context& c, const dom::Element& e, css::ComputedStyle& s) {
 }
 
 std::string valueOf(Context& c, StyleDeclaration& s, const std::string& name) {
+  if (isFontFace(s)) {
+    const auto& texts = s.rule->node->fontFace().texts;
+    const auto it = std::find_if(texts.begin(), texts.end(), [&](const auto& t) { return equalsIgnoreAsciiCase(name, t.first); });
+    return it == texts.end() ? "" : it->second;
+  }
   if (!s.isComputed) return inlineStyle(c, s).get(name);
   const auto prop = css::propertyFromName(name);
-  if (!prop || *prop == Prop::Custom) return "";
+  if (!prop || s.isEmpty) return "";
   auto style = c.client().style(s.element(), s.pseudo);
   if (!style) return "";
+  if (*prop == Prop::Custom) return css::customProperty(*style, name);
   const auto parts = css::longhandsOf(*prop);
   if (!s.pseudo && std::any_of(parts.begin(), parts.end(), [&](Prop p) { return usesBox(css::toPhysical(p, style->direction)); })) {
     useLayout(c, s.element(), *style);
@@ -93,9 +157,13 @@ std::string valueOf(Context& c, StyleDeclaration& s, const std::string& name) {
 }
 
 std::vector<std::string> namesOf(Context& c, const StyleDeclaration& s) {
-  if (!s.isComputed) return inlineStyle(c, s).names();
   std::vector<std::string> out;
-  if (!c.client().style(s.element(), s.pseudo)) return out;
+  if (isFontFace(s)) {
+    for (const auto& [name, value] : s.rule->node->fontFace().texts) out.push_back(name);
+    return out;
+  }
+  if (!s.isComputed) return inlineStyle(c, s).names();
+  if (s.isEmpty || !c.client().style(s.element(), s.pseudo)) return out;
   for (size_t i = 0; i < css::kPhysicalCount; ++i) out.emplace_back(css::nameOf(static_cast<Prop>(i)));
   return out;
 }
@@ -112,20 +180,33 @@ Value StyleDeclaration::at(Context& c, uint32_t i) { return c.vm().string(CSSSty
 Value StyleDeclaration::named(Context& c, String* name) {
   const std::string property = dashed(name->toUtf8());
   const auto prop = css::propertyFromName(property);
-  if (!prop || *prop == Prop::Custom) return Value::empty();
+  if (!isFontFace(*this) && (!prop || *prop == Prop::Custom)) return Value::empty();
+  if (isFontFace(*this) && css::FontFaceRule().text(property).empty() && property != "src" && property != "font-family") return Value::empty();
   return c.vm().string(valueOf(c, *this, property));
 }
 void StyleDeclaration::setNamed(Context& c, String* name, Value v) {
   const std::string property = dashed(name->toUtf8());
   const auto prop = css::propertyFromName(property);
-  if (!prop || *prop == Prop::Custom) return;
+  if (!isFontFace(*this) && (!prop || *prop == Prop::Custom)) return;
   const std::string value = v.isNull() ? "" : toText(c.vm(), v);
   if (!c.vm().hasException()) CSSStyleDeclaration_setProperty(c, *this, property, value, "");
 }
 
-std::string CSSStyleDeclaration_cssText(Context& c, StyleDeclaration& self) { return self.isComputed ? "" : inlineStyle(c, self).text(); }
+std::string CSSStyleDeclaration_cssText(Context& c, StyleDeclaration& self) {
+  if (!isFontFace(self)) return self.isComputed ? "" : inlineStyle(c, self).text();
+  std::string out;
+  for (const auto& [name, value] : self.rule->node->fontFace().texts) out += (out.empty() ? "" : " ") + name + ": " + value + ";";
+  return out;
+}
 void CSSStyleDeclaration_set_cssText(Context& c, StyleDeclaration& self, const std::string& value) {
-  if (!isReadOnly(c, self)) store(self, InlineStyle::parse(value));
+  if (isReadOnly(c, self)) return;
+  if (!isFontFace(self)) return store(c, self, InlineStyle::parse(value));
+  const auto rule = css::RuleNode::parseSheet("@font-face{" + value + "}");
+  self.rule->node->clearDescriptors();
+  if (rule->rules().size() == 1) {
+    for (const auto& [name, text] : rule->rules()[0]->fontFace().texts) self.rule->node->setDescriptor(name, text);
+  }
+  c.client().sheetChanged();
 }
 uint32_t CSSStyleDeclaration_length(Context& c, StyleDeclaration& self) { return self.size(c); }
 std::string CSSStyleDeclaration_item(Context& c, StyleDeclaration& self, uint32_t index) {
@@ -144,16 +225,27 @@ void CSSStyleDeclaration_setProperty(Context& c, StyleDeclaration& self, const s
     return;
   }
   if (!priority.empty() && !equalsIgnoreAsciiCase(priority, "important")) return;
+  if (isFontFace(self)) {
+    if (priority.empty() && self.rule->node->setDescriptor(name, value)) c.client().sheetChanged();
+    return;
+  }
   InlineStyle style = inlineStyle(c, self);
-  if (style.set(name, value, !priority.empty())) store(self, style);
+  if (style.set(name, value, !priority.empty())) store(c, self, std::move(style));
 }
 std::string CSSStyleDeclaration_removeProperty(Context& c, StyleDeclaration& self, const std::string& name) {
   if (isReadOnly(c, self)) return "";
+  if (isFontFace(self)) {
+    const std::string old = valueOf(c, self, name);
+    if (self.rule->node->setDescriptor(name, "")) c.client().sheetChanged();
+    return old;
+  }
   InlineStyle style = inlineStyle(c, self);
   const std::string old = style.get(name);
-  if (style.remove(name)) store(self, style);
+  if (style.remove(name)) store(c, self, std::move(style));
   return old;
 }
+
+RuleObject* CSSStyleDeclaration_parentRule(Context&, StyleDeclaration& self) { return self.rule; }
 
 StyleDeclaration* ElementCSSInlineStyle_style(Context& c, dom::Element& self) {
   return c.part(self, "style", [&] { return c.make<StyleDeclaration>(Id::CSSStyleDeclaration, c.wrap(self), false, std::nullopt); });
@@ -161,9 +253,12 @@ StyleDeclaration* ElementCSSInlineStyle_style(Context& c, dom::Element& self) {
 
 StyleDeclaration* Window_getComputedStyle(Context& c, EventTarget&, dom::Element* element, const std::optional<std::string>& pseudo) {
   std::optional<css::PseudoElement> which;
-  if (pseudo && pseudo->ends_with(":before")) which = css::PseudoElement::Before;
-  if (pseudo && pseudo->ends_with(":after")) which = css::PseudoElement::After;
-  return c.make<StyleDeclaration>(Id::CSSStyleDeclaration, c.wrap(*element), true, which);
+  const std::string name = pseudo ? toAsciiLower(*pseudo) : "";
+  if (name == ":before" || name == "::before") which = css::PseudoElement::Before;
+  if (name == ":after" || name == "::after") which = css::PseudoElement::After;
+  auto* s = c.make<StyleDeclaration>(Id::CSSStyleDeclaration, c.wrap(*element), true, which);
+  s->isEmpty = name.starts_with(':') && !which;
+  return s;
 }
 
 // ---- CSS ----
@@ -171,27 +266,7 @@ StyleDeclaration* Window_getComputedStyle(Context& c, EventTarget&, dom::Element
 bool CSS_supports(Context&, const std::string& property, const std::optional<std::string>& value) {
   return value ? css::supports(property, *value) : css::supports(property);
 }
-std::string CSS_escape(Context&, const std::string& text) {
-  std::string out;
-  for (size_t i = 0; i < text.size(); ++i) {
-    const char ch = text[i];
-    const auto byte = static_cast<unsigned char>(ch);
-    const bool isDigit = isAsciiDigit(ch);
-    if (ch == 0) {
-      out += "\xEF\xBF\xBD";
-    } else if (byte < 0x20 || byte == 0x7F || (isDigit && (i == 0 || (i == 1 && text[0] == '-')))) {
-      char buffer[8];
-      std::snprintf(buffer, sizeof buffer, "\\%x ", byte);
-      out += buffer;
-    } else if (byte >= 0x80 || isDigit || ch == '_' || (ch == '-' && !(i == 0 && text.size() == 1)) || isAsciiAlnum(ch)) {
-      out += ch;
-    } else {
-      out += '\\';
-      out += ch;
-    }
-  }
-  return out;
-}
+std::string CSS_escape(Context&, const std::string& text) { return css::escapeIdentifier(text); }
 
 // ---- Media queries ----
 

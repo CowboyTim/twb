@@ -9,10 +9,12 @@
 #include <vector>
 
 #include "bindings/scripts.h"
+#include "css/animator.h"
 #include "css/style_engine.h"
 #include "gfx/canvas.h"
 #include "html/encoding.h"
 #include "html/parser.h"
+#include "html/xml_parser.h"
 #include "layout/layout.h"
 #include "renderer/font_set.h"
 #include "renderer/image_store.h"
@@ -94,6 +96,8 @@ class Page final : private bindings::Client, private bindings::Frame::Owner {
 
   const dom::Document& document() const { return document_; }
   bindings::Context* context() { return context_.get(); }  // null without scripts
+  // Where something is to be seen after scrolling. Same: wherever it is.
+  enum class Edge : uint8_t { Same, Start, Center, End, Nearest };
   float scrollX() const { return scrollX_; }
   float scrollY() const { return scrollY_; }
 
@@ -109,11 +113,26 @@ class Page final : private bindings::Client, private bindings::Frame::Owner {
     std::string bytes, charset, url;  // as they arrive
     bool isCss = false, isOpaque = false;
     std::string integrity = {};
+    bool isWanted = false;  // not only by <link rel=preload>
   };
   struct InlineSheet {
     std::string text;
     std::shared_ptr<const css::Stylesheet> sheet;  // null if the policy forbids it
     bool isKnown = false;
+    std::shared_ptr<css::SheetModel> model = nullptr;  // once a script has asked for it
+  };
+  // The one that a <link> refers to.
+  struct SheetOfLink {
+    LinkedSheet* file = nullptr;
+    std::shared_ptr<const css::Stylesheet> original = nullptr;  // that the model was made from
+    std::shared_ptr<css::SheetModel> model = nullptr;
+    const LinkedSheet* told = nullptr;  // about which there has been an event, or will be
+  };
+  // `load` or `error`, once all of this is there.
+  struct SheetEvent {
+    std::shared_ptr<js::Handle<bindings::NodeWrapper>> wrapper;
+    const LinkedSheet* file;
+    std::vector<const LinkedSheet*> imports;
   };
 
   // An image whose `load` event is still to come.
@@ -128,10 +147,12 @@ class Page final : private bindings::Client, private bindings::Frame::Owner {
     bool wasChecked = false, wasIndeterminate = false;
     dom::Element* checkedBefore = nullptr;  // of the group of radio buttons
   };
-  enum class Drag { None, Text, Range, List };
+  enum class Drag { None, Text, Range, List, Thumb };
 
   void parse(std::string_view html);
   void finishDocument();
+  // What to show for one with an error, or with nothing that has a look.
+  void finishXml(const html::XmlParser& parser);
   // Runs the scripts that the parser has come to, and goes on after them.
   void pump();
   void startScripts();
@@ -212,9 +233,17 @@ class Page final : private bindings::Client, private bindings::Frame::Owner {
     url::ReferrerPolicy referrerPolicy = url::ReferrerPolicy::Default;
     std::string nonce = {}, integrity = {};
   };
-  void addSheet(const std::string& url, const std::string& media, const SheetTerms& terms, int depth,
+  // Loads it, unless it is known already. Null if there are too many.
+  LinkedSheet* linkedSheet(const std::string& url, const SheetTerms& terms);
+  // `model` has what scripts have changed, if they have asked for it.
+  void addSheet(const std::shared_ptr<const css::Stylesheet>& original, css::SheetModel* model, const std::string& media, int depth,
                 std::vector<css::AuthorSheet>& out);
-  void addImports(const css::Stylesheet& sheet, int depth, std::vector<css::AuthorSheet>& out);
+  void addImports(const css::Stylesheet& sheet, const css::SheetModel* model, int depth, std::vector<css::AuthorSheet>& out);
+  InlineSheet& inlineSheet(dom::Element& style);
+  void noticeAdopted();
+  void watchSheet(dom::Element& e, const LinkedSheet* file, const css::Stylesheet* sheet);
+  void settleSheets();
+  bool hasBlockingSheets() const;
   std::shared_ptr<const css::Stylesheet> parseSheet(std::string_view text, const std::string& base);
   void finishSheet(LinkedSheet& sheet);
 
@@ -223,10 +252,23 @@ class Page final : private bindings::Client, private bindings::Frame::Owner {
   // For a script that asks, at once and with the fonts that are there.
   void layOut(bool isForced);
   void ensureLayout();
+  // At the start of a frame. Returns its time.
+  double animate();
+  bool restyleAnimated();
+  void sendAnimationEvents();
+  void planNextFrame();
   void restoreControlScroll();
   css::Viewport cssViewport() const;
   void moveTo(float x, float y);  // scrolls
-  void scrollBy(float dx, float dy) { moveTo(scrollX_ + dx, scrollY_ + dy); }
+  // As a user does: what is around the element, or else the page.
+  bool scrollBy(const dom::Element* from, float dx, float dy);
+  bool moveContents(dom::Element& e, float x, float y);
+  void restoreScroll();
+  void tellScrolled(dom::Element* e);  // null: the page
+  void reveal(const dom::Element& e, Edge x, Edge y);
+  bool pressThumb();
+  void dragThumb(float x, float y);
+  std::optional<gfx::Rect> pageThumb() const { return layout_ ? layout_->pageThumb(scrollY_) : std::nullopt; }
   bool scrollToFragment(const std::string& fragment);
 
   // ---- Input ----
@@ -266,7 +308,7 @@ class Page final : private bindings::Client, private bindings::Frame::Owner {
 
   // ---- Focus ----
   bool isFocusable(const dom::Element& e) const;
-  void focus(dom::Element* e, bool byKeyboard);
+  void focus(dom::Element* e, bool byKeyboard, bool byScript = false);
   // From one end back to the other, except in a frame: false if there is no more.
   bool focusNext(bool isBackwards, bool isEntering = false);
   void commitText();  // sends `change` if the text is another since the control got the focus
@@ -310,17 +352,34 @@ class Page final : private bindings::Client, private bindings::Frame::Owner {
   bindings::Metrics metrics(const dom::Element& e) override;
   std::optional<css::ComputedStyle> style(const dom::Element& e, std::optional<css::PseudoElement> pseudo) override;
   dom::Element* elementAt(float x, float y) override;
+  std::vector<dom::Element*> elementsAt(float x, float y) override;
   void scrollTo(float x, float y) override;
-  void scrollIntoView(const dom::Element& e) override;
+  void scrollIntoView(const dom::Element& e, bindings::ScrollTo x, bindings::ScrollTo y) override;
+  void scrollTo(const dom::Element& e, float x, float y) override;
+  std::pair<float, float> scrollPosition(const dom::Element& e) override;
   std::pair<float, float> scrollPosition() override { return {scrollX_, scrollY_}; }
   css::Viewport viewport() override;
   bool matchesMedia(const std::string& query) override;
   bindings::FontBook* fonts() override { return &webFonts_; }
+  css::Animator* animator() override { return &animator_; }
+  std::shared_ptr<css::SheetModel> sheetOf(const dom::Element& e) override;
+  std::vector<dom::Element*> sheetOwners() override;
+  std::shared_ptr<css::SheetModel> importedSheet(css::SheetModel& from, const std::string& url) override;
+  void sheetChanged() override;
   bindings::ImageState imageState(const dom::Element& img) override { return images_.stateOf(img); }
   void imageChanged(dom::Element& img) override;
+  bindings::ImagePixels imagePixels(const dom::Element& img) override { return images_.pixelsOf(img); }
+  void decodeImage(const std::string& file, std::function<void(std::shared_ptr<const gfx::Bitmap>)> then) override {
+    images_.decodeFor({reinterpret_cast<const uint8_t*>(file.data()), file.size()}, std::move(then));
+  }
+  void canvasChanged() override;
+  gfx::TextLine shapeText(const css::ComputedStyle& style, const std::string& text) override;
+  const gfx::Font* fontOf(const css::ComputedStyle& style) override;
+  std::optional<std::vector<gfx::Filter>> filtersFrom(const std::string& text, const css::ComputedStyle& font) override;
   void metaChanged(dom::Element& meta, bool isNew) override;
   void setFocus(dom::Element* e) override;
   dom::Element* focused() override { return focus_ && focus_->isConnected() ? focus_ : nullptr; }
+  bool showsFocus() override { return interaction_.showsFocus; }
   void reportInvalid(dom::Element& control) override;
   dom::Element* beforeClick(dom::Node& target) override;
   void afterClick(dom::Element& activated, bool isCancelled, bool isTrusted, float x, float y) override;
@@ -367,8 +426,9 @@ class Page final : private bindings::Client, private bindings::Frame::Owner {
   std::unordered_map<ipc::FetchId, std::shared_ptr<bindings::FetchHandler>> scriptFetches_;
   std::unordered_map<const dom::Element*, WatchedImage> watchedImages_;
   std::vector<std::shared_ptr<js::Handle<bindings::NodeWrapper>>> changedImages_;  // since the last task
-  size_t imageEventsDue_ = 0;
-  bool scrollEventIsDue_ = false;
+  size_t eventsDue_ = 0;  // of images and stylesheets
+  std::vector<SheetEvent> sheetEvents_;
+  std::vector<dom::Element*> scrolled_;  // that have yet to be told; null is the page
   std::vector<uint8_t> imageFile_;
   std::string title_;
 
@@ -376,13 +436,21 @@ class Page final : private bindings::Client, private bindings::Frame::Owner {
   WebFonts webFonts_;
   ImageStore images_;
   css::StyleEngine styles_;
+  // What scripts asked for since the last layout, for elements without animations.
+  std::map<std::pair<const dom::Element*, std::optional<css::PseudoElement>>, std::shared_ptr<const css::ComputedStyle>> asked_;
+  css::Animator animator_;
+  Clock::time_point start_ = Clock::now(), frameStart_{};
+  std::optional<Clock::time_point> animationTimer_;  // when the next frame of animations is due
   std::map<std::string, LinkedSheet> linkedSheets_;  // by URL
   std::unordered_map<ipc::FetchId, LinkedSheet*> sheetFetches_;
   std::unordered_map<const dom::Element*, InlineSheet> inlineSheets_;
+  std::unordered_map<const dom::Element*, SheetOfLink> linkSheets_;
+  std::vector<dom::Element*> sheetOwners_;  // as of `ownersChanges_`
+  std::vector<std::shared_ptr<css::SheetModel>> adopted_;
 
   std::unique_ptr<layout::Layout> layout_;
   bool needsLayout_ = true;
-  uint64_t changes_ = 1, layoutChanges_ = 0, sheetsChanges_ = 0;  // counts, and up to where each has got
+  uint64_t changes_ = 1, layoutChanges_ = 0, sheetsChanges_ = 0, ownersChanges_ = 0;  // counts, and up to where each has got
   bool isShown_ = false;    // it is time to show something
   bool isDraft_ = false;    // the layout, for lack of fonts
   bool hoverIsOld_ = false;
@@ -408,13 +476,17 @@ class Page final : private bindings::Client, private bindings::Frame::Owner {
   dom::Element* dragged_ = nullptr;
 
   dom::Element* focus_ = nullptr;
-  bool showsRing_ = false;
+  bool wasPointerLast_ = false;   // what the user used, rather than the keyboard
   bool isFocusChecked_ = false;  // for `autofocus`
   std::string textAtFocus_;
   std::optional<float> cursorX_;  // where moving up and down started
   bool dropsText_ = false;        // the key was handled by a script
   dom::Element* spacePressed_ = nullptr;
   std::set<dom::Element*> scrolledControls_;
+  std::map<dom::Element*, std::pair<float, float>> scrolls_;  // where their contents are, unless at the start
+  const dom::Element* scrollsWith_ = nullptr;                   // pressed last; the keys move what is around it
+  layout::Layout::Thumb thumb_;                                 // being dragged
+  std::pair<float, float> thumbFrom_;                           // where the pointer and the contents were
   dom::Element* showsCursorOf_ = nullptr;  // once it is laid out
   layout::Overlay overlay_;
   std::pair<bool, gfx::Rect> textInput_{};

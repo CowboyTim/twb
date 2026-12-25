@@ -1500,3 +1500,125 @@ TEST(descriptors_of_fonts) {
          "show({display: 'swap', lineGapOverride: '50%'}); show({unicodeRange: 'U+110000'})</script>");
   EXPECT_EQ(h.said(), "100 bold oblique 10deg U+400-4FF, U+0|error|error|swap 50%|error");
 }
+
+TEST(transitions_and_animations) {
+  WithScripts h;
+  h.load("<!DOCTYPE html><style>#a{width:100px;transition:width 1000s -500s linear} @keyframes k{to{opacity:0}}"
+         "#b{opacity:.5} .run{animation:k 1000s -500s linear} .short{animation:k 1ms}</style><div id=a></div><div id=b></div>"
+         "<script>const css = (e, p) => getComputedStyle(e)[p];"
+         "css(a, 'width'); a.style.width = '200px'; console.log(css(a, 'width').slice(0, 3), a.getAnimations()[0].transitionProperty);"
+         "for (const t of ['transitionrun', 'transitioncancel']) a.addEventListener(t, e => console.log(t, e.propertyName));"
+         "for (const t of ['animationstart', 'animationend']) b.addEventListener(t, e => console.log(t, e.animationName));"
+         "b.className = 'run'; console.log(css(b, 'opacity').slice(0, 4))</script>");
+  EXPECT_EQ(h.said(), "150 width|0.25|transitionrun width|animationstart k");
+  h.element("a").setAttribute(Atom("style"), "display:none");
+  std::this_thread::sleep_for(std::chrono::milliseconds(60));  // no layouts in quick succession
+  h.settle();
+  EXPECT_EQ(h.said(), "transitioncancel width");
+}
+
+// Scripts may do anything while they are told about animations.
+TEST(scripts_in_the_middle_of_animations) {
+  WithScripts h;
+  h.load("<!DOCTYPE html><style>@keyframes k{to{opacity:0}} div{animation:k 1ms}</style><div id=a></div><div id=b></div><div id=c></div>"
+         "<script>const one = a, all = [a, b, c].flatMap(e => e.getAnimations());"
+         "for (const x of all) { x.ready.then(() => { one.remove(); c.animate({opacity: [0, 1]}, 1); b.append(c); console.log('ready') });"
+         "x.finished.then(() => console.log('finished'), e => console.log(e.name)) }"
+         "one.animate([{color: 'red'}, {color: 'blue'}], {duration: 1}).onfinish = () => { document.body.innerHTML = ''; console.log('gone') }</script>");
+  for (int i = 0; i < 5; ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(3));
+    h.wantsFrame = true;
+    h.settle();
+  }
+  EXPECT_EQ(h.said(), "ready|ready|ready|AbortError|AbortError|finished|gone");
+}
+
+TEST(wheels_and_scripts_scroll_elements) {
+  WithScripts h;
+  h.load("<!DOCTYPE html><style>body{margin:0;height:2000px}#s{height:100px;overflow:auto}#s div{height:150px}</style><div id=s><div></div><p id=p>x</p></div>"
+         "<script>s.onscroll = () => console.log('s', s.scrollTop); document.onscroll = () => console.log('page', scrollY)</script>");
+  bindings::Client& client = h.page.context()->client();
+  h.page.onPointer({PointerAction::Move, PointerButton::None, 10, 10});
+  h.page.onWheel({10, 10, 0, 30});
+  h.settle();
+  EXPECT_EQ(h.said(), "s 30");
+  h.page.onWheel({10, 10, 0, 900});
+  h.settle();
+  EXPECT(h.said().starts_with("s "));
+  h.page.onWheel({10, 10, 0, 40});  // at its end, so the page moves
+  h.settle();
+  EXPECT_EQ(h.said(), "page 40");
+  // Where it was is kept by the next layout.
+  const float at = client.scrollPosition(h.element("s")).second;
+  EXPECT(at > 0);
+  h.element("p").setAttribute(Atom("style"), "color:red");
+  std::this_thread::sleep_for(std::chrono::milliseconds(60));
+  h.settle();
+  EXPECT_EQ(client.scrollPosition(h.element("s")).second, at);
+  client.scrollTo(h.element("s"), 0, 0);
+  client.scrollIntoView(h.element("p"), bindings::ScrollTo::Nearest, bindings::ScrollTo::Nearest);
+  EXPECT(client.scrollPosition(h.element("s")).second > 0);
+}
+
+TEST(scripts_draw_on_canvases) {
+  WithScripts h;
+  h.load("<!DOCTYPE html><canvas id=c width=20 height=10></canvas><script>"
+         "const x = c.getContext('2d'), at = (px, py) => x.getImageData(px, py, 1, 1).data.join();"
+         "x.fillStyle = 'red'; x.fillRect(0, 0, 10, 10); console.log(at(3, 3), at(12, 3));"
+         "x.filter = 'invert(1)'; x.fillRect(10, 0, 10, 10); x.filter = 'none'; console.log(at(15, 5));"
+         "const d = structuredClone(x.getImageData(0, 0, 2, 1)); console.log(d instanceof ImageData, d.data[0], d.width);"
+         "x.globalCompositeOperation = 'destination-out'; x.fillRect(0, 0, 1, 1); console.log(at(0, 0), at(9, 9));"
+         "const o = new OffscreenCanvas(4, 4); o.getContext('2d').fillRect(0, 0, 4, 4);"
+         "x.globalCompositeOperation = 'source-over'; x.drawImage(o, 8, 0); console.log(at(8, 0), at(12, 0));"
+         "x.font = '1px serif'; x.font = 'nonsense'; console.log(x.font, c.toDataURL().slice(0, 22));"
+         "c.width = 5; console.log(at(0, 0), x.font)</script>");
+  EXPECT_EQ(h.said(), "255,0,0,255 0,0,0,0|0,255,255,255|true 255 2|0,0,0,0 255,0,0,255|0,0,0,255 0,255,255,255|"
+                      "1px serif data:image/png;base64,|0,0,0,0 10px sans-serif");
+}
+TEST(old_names_of_animation_events) {
+  WithScripts h;
+  h.load("<!DOCTYPE html><style>@keyframes k{to{opacity:0}} div{animation:k 1000s}</style><div id=a></div><div id=b></div><script>"
+         "a.addEventListener('webkitAnimationStart', e => console.log(e.type)); b.onanimationstart = e => console.log(e.type);"
+         "b.onwebkitanimationstart = () => console.log('not both')</script>");
+  h.settle();
+  EXPECT_EQ(h.said(), "webkitAnimationStart|animationstart");
+}
+TEST(scripts_change_stylesheets) {
+  WithScripts h;
+  h.load("<!DOCTYPE html><style id=s>p{color:red}</style><link id=l rel=stylesheet href='data:text/css,p{width:7px}' onload='console.log(1, sheet.cssRules.length)'>"
+         "<p id=p>x</p><script>const color = () => getComputedStyle(p).color, sheet = document.styleSheets[0];"
+         "console.log(document.styleSheets.length, sheet === s.sheet, sheet.cssRules[0] === sheet.cssRules[0], color())</script>");
+  EXPECT_EQ(h.said(), "2 true true rgb(255, 0, 0)|1 1");
+  const auto run = [&](const std::string& code) {
+    h.page.context()->runUrl("javascript:void(()=>{" + code + "})()");
+    return h.said();
+  };
+  EXPECT_EQ(run("sheet.insertRule('p{color:lime}', 1); console.log(color())"), "rgb(0, 255, 0)");
+  EXPECT_EQ(run("sheet.cssRules[1].style.color = 'blue'; console.log(color(), sheet.cssRules[1].cssText)"), "rgb(0, 0, 255) p { color: blue; }");
+  EXPECT_EQ(run("sheet.disabled = true; console.log(color())"), "rgb(0, 0, 0)");
+  EXPECT_EQ(run("const c = new CSSStyleSheet; c.replaceSync('p{color:teal}'); document.adoptedStyleSheets.push(c); console.log(color())"), "rgb(0, 128, 128)");
+  EXPECT_EQ(run("s.textContent = 'p{top:0}'; console.log(s.sheet !== sheet, sheet.ownerNode, s.sheet.cssRules.length)"), "true null 1");
+}
+
+TEST(svg_files_are_images) {
+  ScriptHost h;
+  h.load("<!DOCTYPE html><style>body{margin:0}img{display:block}#b{height:50px}</style><img id=a src=a.svg><img id=b src=b.svg><img id=c src=c.svg>"
+         "<script>onload = () => { for (const i of document.images) { const r = i.getBoundingClientRect(); console.log(i.naturalWidth, i.naturalHeight, r.width, r.height); } }</script>");
+  EXPECT_EQ(h.fetches.size(), size_t{3});
+  h.respond(1, "image/svg+xml", "<svg xmlns='http://www.w3.org/2000/svg' width='40' height='30'><rect width='40' height='30' fill='#123456'/></svg>");
+  h.respond(2, "image/svg+xml", "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 4 2'><script>console.log('never')</script></svg>");
+  h.respond(3, "image/svg+xml", "<svg xmlns='http://www.w3.org/2000/svg'>");  // not closed
+  h.settle();
+  EXPECT_EQ(h.decodes.size(), size_t{0});
+  EXPECT_EQ(h.said(), "40 30 40 30|300 150 100 50|0 0 0 0");
+}
+
+TEST(documents_that_are_svg) {
+  ScriptHost h;
+  h.start("https://example.com/a.svg", "image/svg+xml");
+  h.send("<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 10'><rect id='r' width='5' height='10'/>"
+         "<script>const b = document.getElementById('r').getBoundingClientRect(); console.log(b.width > 50, b.height &gt; 50, document.contentType)</script></svg>");
+  h.end();
+  h.settle();
+  EXPECT_EQ(h.said(), "true true image/svg+xml");
+}

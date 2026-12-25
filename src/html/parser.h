@@ -8,10 +8,14 @@
 
 namespace twb::html {
 
+class XmlParser;
+
 struct ParserOptions {
   // Scripts run: <noscript> content is parsed as text, and the parser waits at
   // the end of each <script>.
   bool scripting = false;
+  // XML instead, which is parsed once all of it is there. Nothing can be inserted.
+  bool isXml = false;
 };
 
 // Builds a document from HTML as it arrives, following the WHATWG tokenizer and
@@ -38,6 +42,9 @@ class Parser {
   void insert(std::string_view utf8);
   void resumeInserted();
   void endScript(size_t before);
+
+  // The parser of an XML document, else null.
+  const XmlParser* xml() const;
 
   // The nodes that must not be freed while the parser is in use.
   std::vector<dom::Node*> nodes() const;

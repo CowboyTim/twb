@@ -1,0 +1,1 @@
+@keyframes a{from,50.5%{top:0;animation-timing-function:linear(0,.5 20% 30%,1)}to{left:1px!important}}@-webkit-keyframes "b c"{120%{x:y}0%{--a:b;color:red}}i{animation:1s a,"b c" 2s steps(3,jump-both) infinite reverse both paused;transition:all .1s allow-discrete,left 2s}

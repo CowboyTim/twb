@@ -32,7 +32,7 @@ struct Constant {
   const char* name;
   double value;
 };
-enum InterfaceFlags : uint8_t { kGlobal = 1, kNoObject = 2 };
+enum InterfaceFlags : uint8_t { kGlobal = 1, kNoObject = 2, kNamespace = 4 };
 struct Interface {
   const char* name;
   uint16_t id, last;  // those derived from it have the numbers between

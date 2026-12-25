@@ -86,6 +86,9 @@ struct Font::Impl {
     return static_cast<float>(value) * scale(fontSize);
   }
 
+  // With the synthetic styles; belongs to the face. Null if there is none.
+  FT_Outline* loadOutline(uint32_t glyph, float fontSize) const;
+
   ~Impl() {
     if (hb) hb_font_destroy(hb);
     if (face) FT_Done_Face(face);
@@ -218,21 +221,48 @@ ShapedText Font::shape(std::string_view utf8, float size, bool rtl) const {
   return out;
 }
 
-std::optional<GlyphBitmap> Font::rasterize(uint32_t glyph, float size, float subpixel) const {
-  FT_Face face = impl_->face;
-  const auto size26 = static_cast<FT_F26Dot6>(std::lround(impl_->adjusted(size) * 64));
+FT_Outline* Font::Impl::loadOutline(uint32_t glyph, float fontSize) const {
+  const auto size26 = static_cast<FT_F26Dot6>(std::lround(adjusted(fontSize) * 64));
   // No hinting: glyphs sit at fractional positions, and keep their shape.
   if (FT_Set_Char_Size(face, 0, size26, 72, 72) != 0 ||
       FT_Load_Glyph(face, glyph, FT_LOAD_NO_HINTING | FT_LOAD_NO_BITMAP) != 0 ||
       face->glyph->format != FT_GLYPH_FORMAT_OUTLINE) {
-    return std::nullopt;
+    return nullptr;
   }
-  FT_Outline* outline = &face->glyph->outline;
-  if (impl_->syntheticBold) FT_Outline_Embolden(outline, size26 / kBoldPerEm);
-  if (impl_->syntheticItalic) {
+  FT_Outline* shape = &face->glyph->outline;
+  if (syntheticBold) FT_Outline_Embolden(shape, size26 / kBoldPerEm);
+  if (syntheticItalic) {
     const FT_Matrix slant{0x10000, static_cast<FT_Fixed>(kSlant * 0x10000), 0, 0x10000};
-    FT_Outline_Transform(outline, &slant);
+    FT_Outline_Transform(shape, &slant);
   }
+  return shape;
+}
+
+Path Font::outline(uint32_t glyph, float size) const {
+  Path path;
+  FT_Outline* shape = impl_->loadOutline(glyph, size);
+  if (!shape) return path;
+  static constexpr auto at = [](const FT_Vector* v) { return Point{static_cast<double>(v->x) / 64, static_cast<double>(v->y) / -64}; };
+  FT_Outline_Funcs to = {};
+  to.move_to = [](const FT_Vector* p, void* user) {
+    static_cast<Path*>(user)->close();
+    static_cast<Path*>(user)->moveTo(at(p));
+    return 0;
+  };
+  to.line_to = [](const FT_Vector* p, void* user) { return static_cast<Path*>(user)->lineTo(at(p)), 0; };
+  to.conic_to = [](const FT_Vector* c, const FT_Vector* p, void* user) { return static_cast<Path*>(user)->quadTo(at(c), at(p)), 0; };
+  to.cubic_to = [](const FT_Vector* a, const FT_Vector* b, const FT_Vector* p, void* user) {
+    return static_cast<Path*>(user)->cubicTo(at(a), at(b), at(p)), 0;
+  };
+  if (FT_Outline_Decompose(shape, &to, &path) != 0) return {};
+  path.close();
+  return path;
+}
+
+std::optional<GlyphBitmap> Font::rasterize(uint32_t glyph, float size, float subpixel) const {
+  FT_Face face = impl_->face;
+  FT_Outline* outline = impl_->loadOutline(glyph, size);
+  if (!outline) return std::nullopt;
   FT_Outline_Translate(outline, std::lround(subpixel * 64), 0);
   if (FT_Render_Glyph(face->glyph, FT_RENDER_MODE_NORMAL) != 0) return std::nullopt;
 
@@ -259,6 +289,24 @@ float Font::descent(float size) const {
   if (impl_->descent) return *impl_->descent * impl_->adjusted(size);
   return -static_cast<float>(impl_->face->descender) * impl_->adjusted(size) /
          static_cast<float>(impl_->face->units_per_EM);
+}
+
+float Font::emAscent(float size) const {
+  const auto* os2 = static_cast<const TT_OS2*>(FT_Get_Sfnt_Table(impl_->face, FT_SFNT_OS2));
+  float up = os2 ? os2->sTypoAscender : 0, down = os2 ? -static_cast<float>(os2->sTypoDescender) : 0;
+  if (!(up + down > 0)) up = impl_->face->ascender, down = -static_cast<float>(impl_->face->descender);
+  return up + down > 0 ? size * up / (up + down) : size;
+}
+
+float Font::hangingBaseline(float size) const {
+  hb_position_t out = 0;
+  hb_ot_layout_get_baseline_with_fallback(impl_->hb, HB_OT_LAYOUT_BASELINE_TAG_HANGING, HB_DIRECTION_LTR, HB_SCRIPT_LATIN, HB_TAG_NONE, &out);
+  return static_cast<float>(out) * impl_->scale(size);
+}
+float Font::ideographicBaseline(float size) const {
+  hb_position_t out = 0;
+  hb_ot_layout_get_baseline_with_fallback(impl_->hb, HB_OT_LAYOUT_BASELINE_TAG_IDEO_EMBOX_BOTTOM_OR_LEFT, HB_DIRECTION_LTR, HB_SCRIPT_LATIN, HB_TAG_NONE, &out);
+  return static_cast<float>(out) * impl_->scale(size);
 }
 
 float Font::lineHeight(float size) const {

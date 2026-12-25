@@ -34,11 +34,6 @@ bool isAnyOf(const dom::Element& e, std::initializer_list<std::string_view> name
          std::any_of(names.begin(), names.end(), [&](std::string_view n) { return e.name() == n; });
 }
 
-bool isVoid(const dom::Element& e) {
-  return isAnyOf(e, {"area", "base", "basefont", "bgsound", "br", "col", "embed", "frame", "hr", "img", "input",
-                     "keygen", "link", "meta", "param", "source", "track", "wbr"});
-}
-
 std::string tagName(const dom::Element& e) {
   return e.ns() == dom::Namespace::Other && !e.prefix().empty() ? e.prefix().str() + ":" + e.name().str() : e.name().str();
 }
@@ -87,7 +82,7 @@ void addContents(std::string& out, const Node& node, int depth);
 void addNode(std::string& out, const Node& n, int depth) {
   addStart(out, n);
   const dom::Element* e = dom::asElement(&n);
-  if (!e || isVoid(*e)) return;
+  if (!e || isVoidElement(*e)) return;
   addContents(out, n, depth + 1);
   out += "</" + tagName(*e) + ">";
 }
@@ -100,11 +95,16 @@ void addContents(std::string& out, const Node& node, int depth) {
 
 }  // namespace
 
+bool isVoidElement(const dom::Element& e) {
+  return isAnyOf(e, {"area", "base", "basefont", "bgsound", "br", "col", "embed", "frame", "hr", "img", "input",
+                     "keygen", "link", "meta", "param", "source", "track", "wbr"});
+}
+
 std::string serialize(const Node& node, bool includeSelf) {
   std::string out;
   if (includeSelf) {
     addNode(out, node, 0);
-  } else if (const dom::Element* e = dom::asElement(&node); !e || !isVoid(*e)) {
+  } else if (const dom::Element* e = dom::asElement(&node); !e || !isVoidElement(*e)) {
     addContents(out, node, 0);
   }
   return out;

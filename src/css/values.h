@@ -14,7 +14,7 @@
 
 namespace twb::css {
 
-enum class Unit : uint8_t { Number, Px, Percent, Em, Rem, Vw, Vh, Vmin, Vmax };
+enum class Unit : uint8_t { Number, Px, Percent, Em, Rem, Vw, Vh, Vmin, Vmax, Deg, Ms };
 
 // What relative units refer to.
 struct LengthContext {
@@ -29,18 +29,20 @@ struct LengthContext {
 struct CalcOp {
   enum class Code : uint8_t {
     Push, Add, Subtract, Multiply, Divide, Min, Max, Abs, Sign, RoundNearest, RoundUp, RoundDown,
-    RoundToZero, Mod, Rem
+    RoundToZero, Mod, Rem, Sin, Cos, Tan, Asin, Acos, Atan, Atan2, Pow, Sqrt, Hypot, Log, Exp
   } code = Code::Push;
   Unit unit = Unit::Number;
   double number = 0;
 };
 
 struct ContentPart {
-  enum class Kind : uint8_t { String, Attribute, OpenQuote, CloseQuote } kind;
-  std::string text;  // the string, or the attribute's name
+  enum class Kind : uint8_t { String, Attribute, OpenQuote, CloseQuote, Image, Counter, Counters } kind;
+  std::string text;  // the string, the attribute's or counter's name, or a URL
+  std::string separator = {};
+  ListStyleType style = ListStyleType::Decimal;
 };
 
-enum class Prop : uint8_t;
+enum class Prop : uint16_t;
 
 // A declaration's value as written, for what only gets its meaning at computed
 // value time: custom properties, and anything with var() or env().
@@ -52,6 +54,7 @@ struct RawValue : std::enable_shared_from_this<RawValue> {
 };
 
 struct GridData;  // see grid_values.h
+struct Term;      // see terms.h
 
 struct ValueData {
   std::vector<CalcOp> calc;
@@ -59,11 +62,12 @@ struct ValueData {
   std::vector<ContentPart> content;
   std::vector<double> numbers;
   std::shared_ptr<const GridData> grid;
+  std::shared_ptr<const std::vector<Term>> terms;
 };
 
 // A specified value.
 struct Value {
-  enum class Kind : uint8_t { Keyword, Numeric, Calc, Color, CurrentColor, Data } kind =
+  enum class Kind : uint8_t { Keyword, Numeric, Calc, Color, CurrentColor, Data, Terms } kind =
       Kind::Keyword;
   uint8_t keyword = 0;  // usually the value of the ComputedStyle field's enum
   Unit unit = Unit::Number;
@@ -104,7 +108,9 @@ struct ParseContext {
   // Quirks mode is a property of the document, not of the sheet, so values that
   // only parse there are accepted but reported.
   bool allowQuirks = false;
+  bool allowsThreePartPlaces = false;  // as only backgrounds do
   bool quirkUsed = false;
+  bool allowsUnitless = false;  // lengths in the attributes of SVG are pixels
   bool ua = false;  // the built-in stylesheet has a few private keywords
 };
 
@@ -114,6 +120,8 @@ enum NumericFlags : unsigned {
   kPercent = 4,
   kNonNegative = 8,
   kQuirkyLength = 16,  // unitless in quirks mode
+  kAngle = 32,         // in degrees
+  kTime = 64,          // in milliseconds
 };
 
 // These consume from the cursor only on success.
@@ -125,9 +133,13 @@ bool parseUrl(Reader& c, const ParseContext& context, std::string& out);
 // For Numeric and Calc values.
 Length toLength(const Value& v, const LengthContext& context);
 double toNumber(const Value& v);
+// How many pixels, degrees or milliseconds it has, or 1 if it is relative to something.
+double unitFactor(std::string_view unit);
 // Within the range where float still holds whole pixels, and never NaN.
 float finite(double v);
 
 std::optional<gfx::Color> namedColor(std::string_view name);
+// Of a value that is a colour: the name that it was written with, or "".
+std::string_view colorName(uint8_t keyword);
 
 }  // namespace twb::css

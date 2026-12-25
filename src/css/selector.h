@@ -26,7 +26,7 @@ enum class SimpleKind : uint8_t {
   Never,    // valid, but matches nothing here
   Root, Scope, Empty, FirstChild, LastChild, OnlyChild, FirstOfType, LastOfType, OnlyOfType,
   NthChild, NthLastChild, NthOfType, NthLastOfType,
-  Link, Hover, Active, Focus, FocusWithin, Checked, Disabled, Enabled, Required, Optional,
+  Link, Hover, Active, Focus, FocusVisible, FocusWithin, Checked, Disabled, Enabled, Required, Optional,
   PlaceholderShown, ReadOnly, ReadWrite, Indeterminate, Default, Open, Lang, DirLtr, DirRtl,
   Is, Not, Has,
 };
@@ -69,6 +69,9 @@ struct Selector {
 // null if any selector in the list is invalid.
 std::shared_ptr<const SelectorList> parseSelectorList(
     Tokens tokens, const std::shared_ptr<const SelectorList>& parent);
+
+// "2n+1", "odd" and the like.
+bool parseNth(Tokens tokens, int32_t& a, int32_t& b);
 
 struct MatchContext {
   const dom::Element* root = nullptr;

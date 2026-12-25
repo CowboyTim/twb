@@ -28,10 +28,13 @@ class MediaQueryList {
 
   // An empty list matches.
   bool matches(const Viewport& viewport) const;
+  // Whether this is one query, and one that can be read.
+  static bool isValid(Tokens tokens);
 
  private:
   struct Query {
     bool negated = false;
+    bool isInvalid = false;
     bool typeMatches = true;
     std::optional<MediaCondition> condition;
   };

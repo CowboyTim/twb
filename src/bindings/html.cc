@@ -227,18 +227,30 @@ namespace {
 std::pair<float, float> offset(Context& c, Element& e) {
   const Metrics m = c.client().metrics(e);
   const Element* parent = HTMLElement_offsetParent(c, e);
+  // How far things have been scrolled makes no difference.
+  float scrolledX = 0, scrolledY = 0;
+  const auto own = c.client().style(e, std::nullopt);
+  const bool isInFlow = own && own->position != css::Position::Absolute;
+  for (const Element* p = e.parentElement(); p && !p->isHtml("html"); p = p->parentElement()) {
+    if (isInFlow || p == parent) {
+      const auto [x, y] = c.client().scrollPosition(*p);
+      scrolledX += x;
+      scrolledY += y;
+    }
+    if (p == parent) break;
+  }
   if (!parent || parent->isHtml("body")) {
     const auto [x, y] = c.client().scrollPosition();
-    return {m.border.x + x, m.border.y + y};
+    return {m.area.x + x + scrolledX, m.area.y + y + scrolledY};
   }
   const Metrics p = c.client().metrics(*parent);
-  return {m.border.x - p.border.x - p.clientLeft, m.border.y - p.border.y - p.clientTop};
+  return {m.area.x - p.area.x - p.clientLeft + scrolledX, m.area.y - p.area.y - p.clientTop + scrolledY};
 }
 }  // namespace
 int32_t HTMLElement_offsetTop(Context& c, Element& self) { return static_cast<int32_t>(std::lround(offset(c, self).second)); }
 int32_t HTMLElement_offsetLeft(Context& c, Element& self) { return static_cast<int32_t>(std::lround(offset(c, self).first)); }
-int32_t HTMLElement_offsetWidth(Context& c, Element& self) { return static_cast<int32_t>(std::lround(c.client().metrics(self).border.w)); }
-int32_t HTMLElement_offsetHeight(Context& c, Element& self) { return static_cast<int32_t>(std::lround(c.client().metrics(self).border.h)); }
+int32_t HTMLElement_offsetWidth(Context& c, Element& self) { return static_cast<int32_t>(std::lround(c.client().metrics(self).area.w)); }
+int32_t HTMLElement_offsetHeight(Context& c, Element& self) { return static_cast<int32_t>(std::lround(c.client().metrics(self).area.h)); }
 
 // ---- Particular elements ----
 
@@ -269,7 +281,7 @@ void HTMLAnchorElement_set_text(Context&, Element& self, const std::string& valu
 namespace {
 uint32_t imageSize(Context& c, Element& e, const char* name, bool isWidth) {
   const Metrics m = c.client().metrics(e);
-  if (m.hasBox) return static_cast<uint32_t>(std::max(0L, std::lround(isWidth ? m.border.w : m.border.h)));
+  if (m.hasBox) return static_cast<uint32_t>(std::max(0L, std::lround(isWidth ? m.area.w : m.area.h)));
   const ImageState s = c.client().imageState(e);
   return static_cast<uint32_t>(reflectNumber(e, name, static_cast<int32_t>(isWidth ? s.width : s.height), false));
 }
@@ -278,6 +290,8 @@ uint32_t HTMLImageElement_width(Context& c, Element& self) { return imageSize(c,
 void HTMLImageElement_set_width(Context&, Element& self, uint32_t value) { self.setAttribute(Atom("width"), std::to_string(value)); }
 uint32_t HTMLImageElement_height(Context& c, Element& self) { return imageSize(c, self, "height", false); }
 void HTMLImageElement_set_height(Context&, Element& self, uint32_t value) { self.setAttribute(Atom("height"), std::to_string(value)); }
+int32_t HTMLImageElement_x(Context& c, Element& self) { return static_cast<int32_t>(std::lround(c.client().metrics(self).area.x + c.client().scrollPosition().first)); }
+int32_t HTMLImageElement_y(Context& c, Element& self) { return static_cast<int32_t>(std::lround(c.client().metrics(self).area.y + c.client().scrollPosition().second)); }
 uint32_t HTMLImageElement_naturalWidth(Context& c, Element& self) { return c.client().imageState(self).width; }
 uint32_t HTMLImageElement_naturalHeight(Context& c, Element& self) { return c.client().imageState(self).height; }
 bool HTMLImageElement_complete(Context& c, Element& self) { return c.client().imageState(self).isComplete; }
@@ -303,7 +317,6 @@ Value HTMLIFrameElement_contentWindow(Context& c, Element& self) {
   return f ? c.windowOf(*f) : Value::null();
 }
 DOMTokenList* HTMLIFrameElement_sandbox(Context& c, Element& self) { return tokenList(c, self, "sandbox"); }
-Value HTMLCanvasElement_getContext(Context&, Element&, const std::string&, Value) { return Value::null(); }
 dom::DocumentFragment* HTMLTemplateElement_content(Context&, Element& self) {
   return self.templateContents() ? self.templateContents() : &self.document().createFragment();
 }

@@ -6,6 +6,8 @@
 
 #include "base/strings.h"
 #include "css/selector.h"
+#include "css/terms.h"
+#include "gfx/path_data.h"
 
 namespace twb::css {
 namespace {
@@ -99,13 +101,8 @@ class Hints {
       : e_(e), resolve_(resolve), out_(out) {}
 
   void run() {
-    if (e_.ns() != dom::Namespace::Html) {
-      if (e_.ns() == dom::Namespace::Svg && e_.name() == "svg") {
-        length(Prop::Width, "width");
-        length(Prop::Height, "height");
-      }
-      return;
-    }
+    if (e_.ns() == dom::Namespace::Svg) return svg();
+    if (e_.ns() != dom::Namespace::Html) return;
     tag_ = tagOf(e_.name());
     // What applies without an attribute of the element's own.
     if (tag_ == Tag::Cell) fromTable();
@@ -137,9 +134,55 @@ class Hints {
   void addToAll(Prop shorthand, const Value& v) {
     for (const Prop p : longhandsOf(shorthand)) add(p, v);
   }
-  void length(Prop p, std::string_view attribute) {
-    if (const std::string* v = e_.attribute(attribute)) {
-      if (const auto d = parseDimension(*v)) add(p, *d);
+
+  // ---- SVG ----
+
+  // The property that an attribute of an SVG element stands for.
+  static std::optional<Prop> svgProp(const Atom& tag, const Atom& name) {
+    static const auto* const everywhere = [] {
+      auto* map = new std::unordered_map<Atom, Prop>();
+      for (const Prop p : {Prop::AlignmentBaseline, Prop::BaselineShift, Prop::ClipPath, Prop::ClipRule, Prop::Color, Prop::ColorInterpolation,
+                           Prop::ColorInterpolationFilters, Prop::Cursor, Prop::Direction, Prop::Display, Prop::DominantBaseline, Prop::Fill, Prop::FillOpacity, Prop::FillRule,
+                           Prop::Filter, Prop::FloodColor, Prop::FloodOpacity, Prop::FontFamily, Prop::FontSize, Prop::FontStyle, Prop::FontWeight,
+                           Prop::ImageRendering, Prop::LetterSpacing, Prop::LightingColor, Prop::MarkerStart, Prop::MarkerMid, Prop::MarkerEnd, Prop::Mask,
+                           Prop::MaskType, Prop::Opacity, Prop::Overflow, Prop::PaintOrder, Prop::PointerEvents, Prop::ShapeRendering, Prop::StopColor,
+                           Prop::StopOpacity, Prop::Stroke, Prop::StrokeDasharray, Prop::StrokeDashoffset, Prop::StrokeLinecap, Prop::StrokeLinejoin,
+                           Prop::StrokeMiterlimit, Prop::StrokeOpacity, Prop::StrokeWidth, Prop::TextAnchor, Prop::TextDecoration, Prop::TextOverflow,
+                           Prop::TextRendering, Prop::TransformOrigin, Prop::VectorEffect, Prop::Visibility, Prop::WhiteSpace, Prop::WordSpacing}) {
+        map->emplace(Atom(nameOf(p)), p);
+      }
+      return map;
+    }();
+    if (const auto it = everywhere->find(name); it != everywhere->end()) return it->second;
+    static const auto* const geometry = new std::unordered_map<Atom, Prop>{
+        {Atom("cx"), Prop::Cx}, {Atom("cy"), Prop::Cy}, {Atom("r"), Prop::R}, {Atom("rx"), Prop::Rx}, {Atom("ry"), Prop::Ry},
+        {Atom("x"), Prop::X}, {Atom("y"), Prop::Y}, {Atom("width"), Prop::Width}, {Atom("height"), Prop::Height}};
+    const auto it = geometry->find(name);
+    if (it == geometry->end()) return std::nullopt;
+    const bool isRect = tag == "rect", isCircle = tag == "circle", isEllipse = tag == "ellipse";
+    const bool isFit = it->second == Prop::Cx || it->second == Prop::Cy   ? isCircle || isEllipse
+                       : it->second == Prop::R                            ? isCircle
+                       : it->second == Prop::Rx || it->second == Prop::Ry ? isEllipse || isRect
+                                                                          : isRect || tag == "svg" || tag == "image" || tag == "use" || tag == "foreignObject";
+    return isFit ? std::optional(it->second) : std::nullopt;
+  }
+
+  void svg() {
+    // Points of SVG are not those of a box, so its own is not what things turn around.
+    static const Value kCorner = [] {
+      Term place;
+      place.kind = Term::Kind::Position;
+      place.parts = {Term::length(0), Term::length(0)};
+      return valueOf({place});
+    }();
+    const Element* const parent = e_.parentElement();
+    if (parent && parent->ns() == dom::Namespace::Svg && parent->name() != "foreignObject") add(Prop::TransformOrigin, kCorner);
+    for (const dom::Attribute& a : e_.attributes()) {
+      if (a.name == "transform") {
+        if (auto t = parseSvgTransform(a.value); t && !t->empty()) add(Prop::Transform, valueOf(std::move(*t)));
+      } else if (const auto p = svgProp(e_.name(), a.name)) {
+        parse(*p, a.value, true);
+      }
     }
   }
   bool isImageLike() const {
@@ -251,9 +294,11 @@ class Hints {
     parse(Prop::TextAlign, keyword);
   }
 
-  void parse(Prop p, std::string_view css) {
+  void parse(Prop p, std::string_view css, bool isSvg = false) {
     const TokenList tokens = tokenize(css);
     ParseContext context;
+    context.allowsUnitless = isSvg;
+    context.resolve = &resolve_;
     std::vector<Declaration> parsed;
     if (!parseValue(p, tokens.tokens, context, parsed)) return;
     for (Declaration& d : parsed) out_.add(std::move(d));
@@ -305,12 +350,9 @@ class Hints {
         if ((tablePart || tag_ == Tag::Body) && !trimmed(value).empty() && resolve_) {
           std::string url = resolve_(trimmed(value));
           if (url.empty()) return;
-          auto data = std::make_shared<ValueData>();
-          data->strings.push_back(std::move(url));
-          Value v;
-          v.kind = Value::Kind::Data;
-          v.data = std::move(data);
-          add(Prop::BackgroundImage, std::move(v));
+          Term image = Term::word(url);
+          image.kind = Term::Kind::Url;
+          add(Prop::BackgroundImage, valueOf({std::move(image)}));
         }
         return;
       case Attr::BgColor:
@@ -461,6 +503,61 @@ class Hints {
   DeclarationBlock& out_;
   Tag tag_ = Tag::Other;
 };
+
+}  // namespace
+
+std::optional<std::vector<Term>> parseSvgTransform(std::string_view s) {
+  using Kind = Term::Kind;
+  gfx::NumberReader r(s);
+  Terms out;
+  const auto function = [&](std::string_view name, std::initializer_list<Term> parts) {
+    Term f = Term::word(name);
+    f.kind = Kind::Function;
+    for (const Term& p : parts) {
+      if (!f.parts.empty()) f.parts.push_back(Term::comma());
+      f.parts.push_back(p);
+    }
+    out.push_back(std::move(f));
+  };
+  const auto angle = [](double degrees) { return Term::numeric(Kind::Angle, degrees, Unit::Deg); };
+  const auto number = [](double n) { return Term::numeric(Kind::Number, n); };
+  for (r.skipSpace(); !r.atEnd(); r.skipSpace()) {
+    std::string name;
+    while (isAsciiAlnum(r.peek())) {
+      name += r.peek();
+      r.skip();
+    }
+    while (dom::isHtmlSpace(r.peek())) r.skip();
+    if (r.peek() != '(') return std::nullopt;
+    r.skip();
+    std::vector<double> n;
+    for (r.skipSpace(); !r.atEnd() && r.peek() != ')'; r.skipSpace()) {
+      const auto one = r.number();
+      if (!one || n.size() == 6) return std::nullopt;
+      n.push_back(std::clamp(*one, -1e12, 1e12));
+    }
+    if (r.atEnd() || n.empty()) return std::nullopt;
+    r.skip();
+    if (name == "matrix" && n.size() == 6) {
+      function("matrix", {number(n[0]), number(n[1]), number(n[2]), number(n[3]), number(n[4]), number(n[5])});
+    } else if (name == "translate" && n.size() <= 2) {
+      function("translate", {Term::length(n[0]), Term::length(n.size() > 1 ? n[1] : 0)});
+    } else if (name == "scale" && n.size() <= 2) {
+      function("scale", {number(n[0]), number(n.back())});
+    } else if (name == "rotate" && (n.size() == 1 || n.size() == 3)) {
+      if (n.size() == 3) function("translate", {Term::length(n[1]), Term::length(n[2])});
+      function("rotate", {angle(n[0])});
+      if (n.size() == 3) function("translate", {Term::length(-n[1]), Term::length(-n[2])});
+    } else if ((name == "skewX" || name == "skewY") && n.size() == 1) {
+      function(name, {angle(n[0])});
+    } else {
+      return std::nullopt;
+    }
+  }
+  return out;
+}
+
+namespace {
 
 int hexDigit(char c) {
   if (isAsciiDigit(c)) return c - '0';

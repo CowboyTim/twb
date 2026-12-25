@@ -1,16 +1,24 @@
 #pragma once
 
+#include <deque>
+#include <functional>
+#include <map>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <unordered_map>
 
+#include "css/properties.h"
 #include "css/style_engine.h"
 #include "dom/dom.h"
 #include "gfx/canvas.h"
+#include "gfx/raster.h"
 #include "layout/box.h"
 
 namespace twb::layout {
+
+struct SvgPicture;  // see svg.h
 
 // Fonts for the text of a page.
 class FontProvider {
@@ -19,12 +27,35 @@ class FontProvider {
   // The best font at hand that has this character, or else the font that would
   // be used for a plain letter. Null only if there is no font at all.
   virtual const gfx::Font* fontFor(const css::ComputedStyle& style, char32_t character) = 0;
+  // For this, it is the first one that is there, whose metrics lines have.
+  static constexpr char32_t kAnyCharacter = 0;
+};
+
+// Text that is not part of the page, such as that in a <canvas>.
+gfx::TextLine shapeLine(FontProvider& fonts, const css::ComputedStyle& style, const std::string& text);
+
+// What anything replaced is given that has no size.
+constexpr float kUsualWidth = 300, kUsualHeight = 150;
+
+// An image that can be drawn at any size.
+class ScalableImage {
+ public:
+  virtual ~ScalableImage() = default;
+  // As it looks at this size, in CSS pixels. May be null.
+  virtual std::shared_ptr<const SvgPicture> at(float width, float height) = 0;
 };
 
 struct ImageInfo {
   gfx::ImageId id = 0;  // 0: not available (yet)
   float width = 0, height = 0;  // CSS pixels
   bool failed = false;
+  // Not made of pixels. Then the size is what the image is given where nothing says how
+  // large it should be, and it may only have one of its own in part, or proportions.
+  std::shared_ptr<ScalableImage> scalable = nullptr;
+  bool hasWidth = true, hasHeight = true;
+  float ratio = 0;  // 0: any
+
+  float proportions() const { return scalable ? ratio : height > 0 ? width / height : 0; }
 };
 
 class ImageProvider {
@@ -32,6 +63,14 @@ class ImageProvider {
   virtual ~ImageProvider() = default;
   virtual ImageInfo imageFor(const dom::Element& img) = 0;
   virtual ImageInfo backgroundFor(const std::string& url) = 0;
+  // For drawing without the GPU. The address is as the element has it.
+  struct Pixels {
+    std::shared_ptr<const gfx::Bitmap> bitmap = nullptr;
+    ImageInfo scalable = {};  // or else this
+  };
+  virtual Pixels pixelsAt(const std::string& /*url*/, const dom::Element& /*from*/) { return {}; }
+  // A part of the picture, drawn at this size.
+  virtual ImageInfo pictureFor(const std::shared_ptr<const SvgPicture>& /*picture*/, const gfx::Rect& /*area*/, int /*width*/, int /*height*/) { return {}; }
   // Draws what is in an <iframe>. The place is in device pixels, and clipped
   // already.
   virtual void paintFrame(const dom::Element& /*iframe*/, gfx::Canvas& /*canvas*/, const gfx::Rect& /*place*/) {}
@@ -49,7 +88,6 @@ struct Overlay {
 // What the keyboard goes to.
 struct Focus {
   const dom::Element* element = nullptr;
-  bool showsRing = false;
 };
 
 // The positions of everything on a page. Lengths are CSS pixels, relative to
@@ -62,6 +100,48 @@ class Layout {
                                         const css::Viewport& viewport, FontProvider& fonts,
                                         ImageProvider& images, const Overlay& overlay = {},
                                         float scrollY = 0);
+
+  // An element of which some properties have other values now, but nothing else.
+  struct Restyle {
+    const dom::Element* element = nullptr;
+    std::optional<css::PseudoElement> pseudo;
+    std::vector<css::Prop> props;
+  };
+  // Its style, given that of the box around it.
+  using StyleOf = std::function<std::optional<css::ComputedStyle>(const Restyle&, const css::ComputedStyle* around)>;
+  // Makes the best of the layout as it is. Returns false, with nothing changed, if it
+  // takes a new one.
+  bool restyle(std::span<const Restyle> changes, const StyleOf& styleOf, const css::StyleEngine& styles, FontProvider& fonts, ImageProvider& images);
+
+  // ---- Scrolling ----
+
+  // Where the contents of an element are, and where they can go.
+  struct Scroll {
+    float x = 0, y = 0, minX = 0, maxX = 0, maxY = 0;
+    bool isForUsersX = false, isForUsersY = false;  // rather than just for scripts
+    bool staysX = false, staysY = false;            // what is around it does not go on where it ends
+  };
+  std::optional<Scroll> scrollOf(const dom::Element& element) const;
+  // As far as possible. Returns whether anything has moved.
+  bool scrollTo(const dom::Element& element, float x, float y);
+  // From the innermost one, which may be the element. The page is not one of them.
+  std::vector<const dom::Element*> scrollersAround(const dom::Element& element) const;
+  // How far it has been moved so that it stays in view, by itself or with what it is in.
+  std::pair<float, float> stuckBy(const dom::Element& element) const;
+  // Sticky boxes go along with the page.
+  void scrollPage(float x, float y);
+  struct Thumb {
+    const dom::Element* element = nullptr;
+    bool isVertical = true;
+    float factor = 0;  // how far the contents move with it
+  };
+  // The part of a scrollbar that can be moved, at this point of the page.
+  std::optional<Thumb> thumbAt(float x, float y, float scrollX, float scrollY) const;
+  // Whether users can move the page, sideways and up and down.
+  std::pair<bool, bool> pageScrolls() const;
+  // Where the thumb of the page's own scrollbar is in the viewport.
+  std::optional<gfx::Rect> pageThumb(float scrollY) const;
+  static std::optional<gfx::Rect> thumbOf(const Box& box, bool isVertical);  // from the border box
 
   const Box* root() const { return root_.get(); }
   // The area that can be scrolled to, at least as large as the viewport.
@@ -78,15 +158,22 @@ class Layout {
   };
   // The innermost node at a point of the page.
   Hit nodeAt(float x, float y, float scrollX, float scrollY) const;
+  // All of them, from the front to the back.
+  std::vector<const dom::Node*> nodesAt(float x, float y, float scrollX, float scrollY) const;
   // Where an element is, or if it has no box, what comes after it.
   std::optional<gfx::Rect> boundsOf(const dom::Element& element) const;
   struct Found {
-    gfx::Rect rect;  // around all its boxes
+    gfx::Rect rect;  // around all its boxes, as they are seen
+    gfx::Rect area;  // the same without transforms
     const Box* box = nullptr;  // the first of them
     float x = 0, y = 0;        // of that
     bool isFixed = false;      // the position is the one when nothing is scrolled
+    // From where the box is to where it is seen, if there is any transform.
+    const gfx::Transform* transform = nullptr;
   };
   const Found* find(const dom::Element& element) const;
+  // Null if it has no box.
+  std::shared_ptr<const css::ComputedStyle> styleOf(const dom::Element& element, std::optional<css::PseudoElement> pseudo) const;
 
   // ---- Text in form controls ----
 
@@ -105,12 +192,23 @@ class Layout {
  private:
   Layout();
   void index() const;
+  void finish();
+  void measureAgain(std::map<uint32_t, Box*, std::greater<>> stale);  // by order
+  void forgetPlaces();
+  Box* scrollerOf(const dom::Element& element) const;
+  void findSticky(Box& box);
+  void findPictures(Box& box);
+  void stick(const Box* moved, bool isAll);
   void addOverlay(const Overlay& overlay, float scrollY, FontProvider& fonts, ImageProvider& images);
   std::unique_ptr<Box> root_;
   std::unique_ptr<Box> overlay_;
   float overlayHeight_ = 0, maxListScroll_ = 0;
   mutable std::unordered_map<const dom::Node*, Found> found_;  // filled when needed
+  mutable std::deque<gfx::Transform> transforms_;                // that are used there
   mutable bool isIndexed_ = false;
+  std::vector<Box*> sticky_;
+  std::vector<Box*> pictures_;  // made of SVG
+  float pageX_ = 0, pageY_ = 0;  // where the page is, for them
   const Box* canvasBox_ = nullptr;  // whose background covers the whole canvas
   css::Viewport viewport_;
   float width_ = 0, height_ = 0;

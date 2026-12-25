@@ -12,6 +12,11 @@ using namespace js;
 // ---- Conversions ----
 
 int32_t toLong(VM& vm, Value v) { return v.isInt() ? v.asInt() : toInt32(vm, v); }
+int32_t toLongInRange(VM& vm, Value v) {
+  TRY(const double d, toNumber(vm, v));
+  if (!std::isfinite(d) || std::trunc(d) < -2147483648.0 || std::trunc(d) > 2147483647.0) return vm.throwTypeError("the number is out of range"), 0;
+  return static_cast<int32_t>(d);
+}
 int32_t toShort(VM& vm, Value v) { return static_cast<int16_t>(toLong(vm, v)); }
 uint32_t toUnsignedShort(VM& vm, Value v) { return static_cast<uint16_t>(toLong(vm, v)); }
 uint32_t toOctet(VM& vm, Value v) { return static_cast<uint8_t>(toLong(vm, v)); }

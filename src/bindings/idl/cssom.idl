@@ -7,6 +7,7 @@
   DOMString getPropertyPriority(DOMString name);
   undefined setProperty(DOMString name, [NullToEmpty] DOMString value, [NullToEmpty] optional DOMString priority = "");
   DOMString removeProperty(DOMString name);
+  readonly attribute CSSRule? parentRule;
   iterable<DOMString>;
 };
 interface MediaQueryList : EventTarget {
@@ -16,7 +17,7 @@ interface MediaQueryList : EventTarget {
   undefined removeListener(any callback);
   attribute EventHandler onchange;
 };
-[NoObject] interface CSS {
+[Namespace] interface CSS {
   static boolean supports(DOMString property, optional DOMString value);
   static DOMString escape(DOMString text);
 };

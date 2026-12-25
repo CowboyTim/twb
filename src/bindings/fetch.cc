@@ -6,6 +6,8 @@
 #include "bindings/glue.h"
 #include "dom/forms.h"
 #include "html/encoding.h"
+#include "html/parser.h"
+#include "html/xml_parser.h"
 
 namespace twb::bindings {
 
@@ -893,6 +895,26 @@ void endBadly(Context& c, Xhr& x, const char* type) {
 std::string mimeOf(const Xhr& x) { return x.overrideType.empty() ? headerValue(x.head.headers, "content-type").value_or("text/xml") : x.overrideType; }
 std::string textOf(const Xhr& x) { return html::decodeText(asBytes(x.body), parameter(mimeOf(x), "charset").value_or("")); }
 
+// Null if there is none.
+dom::Document* documentOf(Context& c, const Xhr& x) {
+  std::string type = toAsciiLower(mimeOf(x));
+  type.erase(std::min(type.find(';'), type.size()));
+  while (type.ends_with(' ')) type.pop_back();
+  const bool isHtml = type == "text/html";
+  if (x.body.empty() || (isHtml ? x.responseType.empty() : type != "text/xml" && type != "application/xml" && !type.ends_with("+xml"))) return nullptr;
+  dom::Document& d = c.createDocument();
+  d.url = x.head.url;
+  d.contentType = type;
+  if (!isHtml) return html::parseXml(d, textOf(x)) ? nullptr : &d;
+  html::Parser parser(d);
+  parser.write(textOf(x));
+  parser.finish();
+  for (dom::Node* n = &d; n; n = n->next(&d)) {
+    if (dom::Element* e = dom::asElement(n)) e->isAlreadyStarted = true;
+  }
+  return &d;
+}
+
 }  // namespace
 
 Xhr* XMLHttpRequest_new(Context& c) {
@@ -1057,7 +1079,8 @@ Value XMLHttpRequest_response(Context& c, Xhr& self) {
       self.response = Value::null();
     }
   } else {
-    self.response = Value::null();
+    dom::Document* const d = documentOf(c, self);
+    self.response = d ? toJs(c, d) : Value::null();
   }
   return self.response;
 }
@@ -1065,7 +1088,15 @@ std::string XMLHttpRequest_responseText(Context& c, Xhr& self) {
   if (!self.responseType.empty() && self.responseType != "text") return c.throwDom("InvalidStateError", "the response is no text");
   return self.state < kLoading ? "" : textOf(self);
 }
-Value XMLHttpRequest_responseXML(Context&, Xhr&) { return Value::null(); }
+dom::Document* XMLHttpRequest_responseXML(Context& c, Xhr& self) {
+  if (!self.responseType.empty() && self.responseType != "document") return c.throwDom("InvalidStateError", "the response is no document");
+  if (self.state != kDone || !self.error.empty()) return nullptr;
+  if (self.response.isEmpty() || self.response.isUndefined()) {
+    dom::Document* const d = documentOf(c, self);
+    self.response = d ? toJs(c, d) : Value::null();
+  }
+  return objectOf<dom::Document>(c, self.response, Id::Document);
+}
 
 // ---- Text as bytes ----
 

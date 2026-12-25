@@ -1,0 +1,1 @@
+<style>@keyframes x{to{transform:translate(900px,40px) rotate3d(1,2,3,90deg);clip-path:inset(9px)}}#a,b,li{animation:x 5s -1s linear infinite;animation-composition:add;translate:3px}#a{position:relative}b{position:fixed;perspective:9px}</style><div id=a>q<b>r<ul><li>s</ul></b></div>

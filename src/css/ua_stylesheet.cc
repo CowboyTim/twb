@@ -15,6 +15,10 @@ fieldset, figcaption, figure, footer, form, h1, h2, h3, h4, h5, h6, header, hgro
 listing, main, menu, nav, ol, optgroup, option, p, plaintext, pre, search, section, summary, ul,
 xmp, frameset, frame { display: block; }
 
+svg:not(:root), symbol, marker, pattern, foreignObject { overflow: hidden; }
+svg a:any-link { color: inherit; text-decoration: none; }
+svg text, svg foreignObject { text-indent: 0; }
+parsererror { display: block; margin: 1em; padding: 1em; border: 2px solid #c00; background: #fee; color: #000; font: 16px sans-serif; }
 body { margin: 8px; }
 address, cite, dfn, em, i, var { font-style: italic; }
 b, strong { font-weight: bolder; }
@@ -115,6 +119,7 @@ input[type=image i] { cursor: pointer; }
 :is(input, select, button, textarea):disabled { color: graytext; cursor: default; }
 meter, progress { box-sizing: border-box; height: 1em; width: 10em; vertical-align: -0.2em;
   background-color: buttonface; border: 1px solid buttonborder; }
+:focus-visible { outline: auto 1px; }
 )css";
 
 constexpr std::string_view kQuirksRules = R"css(

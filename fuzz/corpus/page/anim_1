@@ -1,0 +1,3 @@
+<!doctype html><style>@keyframes a{from{transform:none;opacity:0}30%,60%{transform:scale(2) rotate(9deg);animation-timing-function:steps(3,start)}to{transform:matrix(1,2,3,4,5,6);width:50%}}
+@keyframes b{to{color:red;display:none;font-size:2em;filter:blur(3px)}}div{animation:a 9s -4s infinite alternate linear,b 2ms 3 ease-in both}p::before{content:"x";animation:a 1ms cubic-bezier(.1,-2,.9,3)}
+i{transition:all 1s -.5s;box-shadow:0 0 3px red}i:hover{box-shadow:none;color:blue;width:9px}</style><div>a<p>b</div><i>cc</i>

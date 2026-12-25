@@ -384,7 +384,9 @@ TokenList tokenize(std::string_view source) {
   }
   TokenList list;
   list.tokens = Tokenizer(*text).run();
+  const size_t written = list.tokens.size();
   matchBlocks(list.tokens);
+  for (size_t i = written; i < list.tokens.size(); ++i) list.tokens[i].start = static_cast<uint32_t>(text->source.size());
   list.texts.push_back(std::move(text));
   return list;
 }

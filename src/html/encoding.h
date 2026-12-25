@@ -18,7 +18,8 @@ std::optional<std::string> encodingFromLabel(std::string_view label);
 // bytes, and windows-1252. Malformed input becomes U+FFFD.
 class DocumentDecoder {
  public:
-  explicit DocumentDecoder(std::string_view httpCharset);
+  // XML says it in its first line, and is UTF-8 otherwise.
+  explicit DocumentDecoder(std::string_view httpCharset, bool isXml = false);
   ~DocumentDecoder();
 
   // May hold back output until the encoding is known.

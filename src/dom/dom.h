@@ -149,6 +149,7 @@ class Element final : public Node {
   const Atom& prefix() const { return prefix_; }
   const Atom& name() const { return name_; }  // local name, lower case for HTML
   bool isHtml(std::string_view name) const { return ns_ == Namespace::Html && name_ == name; }
+  bool isStyle() const { return (ns_ == Namespace::Html || ns_ == Namespace::Svg) && name_ == "style"; }
   bool isScript() const { return (ns_ == Namespace::Html || ns_ == Namespace::Svg) && name_ == "script"; }
 
   const std::vector<Attribute>& attributes() const { return attributes_; }
@@ -231,6 +232,7 @@ class Element final : public Node {
 class Text final : public Node {
  public:
   std::string data;
+  bool isCData = false;  // written as <![CDATA[...]]>, in XML only
 
  private:
   friend class Document;
@@ -308,6 +310,7 @@ class Document final : public Node {
   // `name` is the local name. An empty URI is no namespace.
   Element& createElement(std::string_view nsUri, const Atom& prefix, const Atom& name);
   Text& createText(std::string data);
+  Text& createCData(std::string data);
   Comment& createComment(std::string data);
   ProcessingInstruction& createProcessingInstruction(std::string target, std::string data);
   DocumentType& createDocumentType(std::string name, std::string publicId, std::string systemId);
@@ -336,6 +339,7 @@ class Document final : public Node {
   std::string contentType = "text/html";
   std::string encoding = "UTF-8";
   bool isHtml = true;  // rather than XML
+  bool isXmlDocument = false;  // scripts see an XMLDocument
   Observer* observer = nullptr;
 
  private:

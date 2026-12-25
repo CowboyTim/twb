@@ -7,7 +7,9 @@
 #include <unordered_map>
 
 #include "base/strings.h"
+#include "css/fields.h"
 #include "css/grid_values.h"
+#include "css/terms.h"
 #include "css/variables.h"
 
 namespace twb::css {
@@ -42,6 +44,12 @@ constexpr Named kNames[] = {
     {"border-end-end-radius", Prop::RadiusEndEnd},
     {"border-end-start-radius", Prop::RadiusEndStart},
     {"all", Prop::All},
+    {"background-position", Prop::BackgroundPosition},
+    {"mask", Prop::Mask},
+    {"border-image", Prop::BorderImage},
+    {"outline", Prop::Outline},
+    {"transition", Prop::Transition},
+    {"animation", Prop::Animation},
     {"margin", Prop::Margin},
     {"margin-inline", Prop::MarginInline},
     {"margin-block", Prop::MarginBlock},
@@ -87,6 +95,8 @@ constexpr Named kNames[] = {
     {"list-style", Prop::ListStyle},
     {"text-decoration", Prop::TextDecoration},
     {"overflow", Prop::Overflow},
+    {"overscroll-behavior", Prop::OverscrollBehavior},
+    {"marker", Prop::Marker},
     // Text is always horizontal, so the block axis is known.
     {"margin-block-start", Prop::MarginTop},
     {"margin-block-end", Prop::MarginBottom},
@@ -131,6 +141,67 @@ constexpr Named kNames[] = {
     {"-webkit-flex-shrink", Prop::FlexShrink},
     {"-webkit-flex-basis", Prop::FlexBasis},
     {"-webkit-order", Prop::Order},
+    {"-webkit-mask", Prop::Mask},
+    {"-webkit-background-size", Prop::BackgroundSize},
+    {"-webkit-background-origin", Prop::BackgroundOrigin},
+    {"-webkit-background-clip", Prop::BackgroundClip},
+    {"-webkit-mask-image", Prop::MaskImage},
+    {"-webkit-mask-position", Prop::MaskPosition},
+    {"-webkit-mask-size", Prop::MaskSize},
+    {"-webkit-mask-repeat", Prop::MaskRepeat},
+    {"-webkit-mask-origin", Prop::MaskOrigin},
+    {"-webkit-mask-clip", Prop::MaskClip},
+    {"-webkit-box-shadow", Prop::BoxShadow},
+    {"-webkit-filter", Prop::Filter},
+    {"-webkit-transform", Prop::Transform},
+    {"-webkit-transform-origin", Prop::TransformOrigin},
+    {"-webkit-transform-style", Prop::TransformStyle},
+    {"-webkit-backface-visibility", Prop::BackfaceVisibility},
+    {"-webkit-perspective", Prop::Perspective},
+    {"-webkit-perspective-origin", Prop::PerspectiveOrigin},
+    {"-webkit-clip-path", Prop::ClipPath},
+    {"-webkit-user-select", Prop::UserSelect},
+    {"-webkit-transition-property", Prop::TransitionProperty},
+    {"-webkit-transition-duration", Prop::TransitionDuration},
+    {"-webkit-transition-timing-function", Prop::TransitionTimingFunction},
+    {"-webkit-transition-delay", Prop::TransitionDelay},
+    {"-webkit-animation-name", Prop::AnimationName},
+    {"-webkit-animation-duration", Prop::AnimationDuration},
+    {"-webkit-animation-timing-function", Prop::AnimationTimingFunction},
+    {"-webkit-animation-delay", Prop::AnimationDelay},
+    {"-webkit-animation-iteration-count", Prop::AnimationIterationCount},
+    {"-webkit-animation-direction", Prop::AnimationDirection},
+    {"-webkit-animation-fill-mode", Prop::AnimationFillMode},
+    {"-webkit-animation-play-state", Prop::AnimationPlayState},
+    {"-webkit-transition", Prop::Transition},
+    {"-webkit-animation", Prop::Animation},
+    {"-webkit-border-image", Prop::BorderImage},
+    {"-webkit-text-decoration-style", Prop::TextDecorationStyle},
+    {"-moz-background-size", Prop::BackgroundSize},
+    {"-moz-box-shadow", Prop::BoxShadow},
+    {"-moz-transform", Prop::Transform},
+    {"-moz-transform-origin", Prop::TransformOrigin},
+    {"-moz-transform-style", Prop::TransformStyle},
+    {"-moz-user-select", Prop::UserSelect},
+    {"-moz-transition-property", Prop::TransitionProperty},
+    {"-moz-transition-duration", Prop::TransitionDuration},
+    {"-moz-transition-timing-function", Prop::TransitionTimingFunction},
+    {"-moz-transition-delay", Prop::TransitionDelay},
+    {"-moz-animation-name", Prop::AnimationName},
+    {"-moz-animation-duration", Prop::AnimationDuration},
+    {"-moz-animation-timing-function", Prop::AnimationTimingFunction},
+    {"-moz-animation-delay", Prop::AnimationDelay},
+    {"-moz-animation-iteration-count", Prop::AnimationIterationCount},
+    {"-moz-animation-direction", Prop::AnimationDirection},
+    {"-moz-animation-fill-mode", Prop::AnimationFillMode},
+    {"-moz-animation-play-state", Prop::AnimationPlayState},
+    {"-moz-transition", Prop::Transition},
+    {"-moz-animation", Prop::Animation},
+    {"-moz-border-image", Prop::BorderImage},
+    {"-ms-transform", Prop::Transform},
+    {"-ms-transform-origin", Prop::TransformOrigin},
+    {"-ms-user-select", Prop::UserSelect},
+    {"line-clamp", Prop::LineClamp},
     {"-webkit-align-content", Prop::AlignContent},
     {"-webkit-justify-content", Prop::JustifyContent},
     {"-webkit-align-items", Prop::AlignItems},
@@ -376,8 +447,7 @@ std::span<const Keyword> keywordsOf(Prop prop) {
     case Prop::ZIndex: return kAuto;
     case Prop::GridTemplateRows:
     case Prop::GridTemplateColumns:
-    case Prop::GridTemplateAreas:
-    case Prop::BackgroundImage: return kNone;
+    case Prop::GridTemplateAreas: return kNone;
     case Prop::BorderTopStyle:
     case Prop::BorderRightStyle:
     case Prop::BorderBottomStyle:
@@ -434,12 +504,14 @@ bool parseFamilies(Reader& c, Value& out) {
   return true;
 }
 
-bool parseContent(Reader& c, Value& out) {
+bool parseLonghand(Prop prop, Reader& c, ParseContext& context, Value& out);
+
+bool parseContent(Reader& c, ParseContext& context, Value& out) {
   auto data = std::make_shared<ValueData>();
   using Kind = ContentPart::Kind;
   bool any = false;
   size_t size = 0;
-  for (; !c.done() && !c.peek()->isDelim('/'); c.next(), any = true) {
+  for (bool isRead = false; !c.done() && !c.peek()->isDelim('/'); isRead ? void() : c.next(), any = true, isRead = false) {
     const Token& t = *c.peek();
     if (t.is(TokenType::String)) {
       size += t.text.size();
@@ -452,10 +524,30 @@ bool parseContent(Reader& c, Value& out) {
       data->content.push_back({Kind::OpenQuote, {}});
     } else if (isIdent(t, "close-quote")) {
       data->content.push_back({Kind::CloseQuote, {}});
-    } else if (!t.is(TokenType::Url) && !isFunction(t, "url") && !isFunction(t, "counter") &&
-               !isFunction(t, "counters") && !isIdent(t, "no-open-quote") &&
-               !isIdent(t, "no-close-quote")) {
-      // Counters and images are accepted but generate nothing yet.
+    } else if (isFunction(t, "counter") || isFunction(t, "counters")) {
+      Reader inside(c.contents());
+      ContentPart part{isFunction(t, "counter") ? Kind::Counter : Kind::Counters, {}};
+      if (inside.done() || !inside.peek()->is(TokenType::Ident) || isWide(inside.peek()->text) || inside.peek()->text == "none") return false;
+      part.text = inside.peek()->text;
+      inside.next();
+      if (part.kind == Kind::Counters) {
+        if (!inside.consume(TokenType::Comma) || inside.done() || !inside.peek()->is(TokenType::String)) return false;
+        part.separator = inside.peek()->text;
+        inside.next();
+      }
+      if (inside.consume(TokenType::Comma)) {
+        Value style;
+        if (inside.done() || !parseLonghand(Prop::ListStyleType, inside, context, style) || style.kind != Value::Kind::Keyword) return false;
+        part.style = static_cast<ListStyleType>(style.keyword);
+      }
+      if (!inside.done()) return false;
+      size += part.text.size() + part.separator.size();
+      data->content.push_back(std::move(part));
+    } else if (std::string url; parseUrl(c, context, url)) {
+      size += url.size();
+      data->content.push_back({Kind::Image, std::move(url)});
+      isRead = true;
+    } else if (!isIdent(t, "no-open-quote") && !isIdent(t, "no-close-quote")) {
       return false;
     }
     if (size > kMaxContent) return false;
@@ -467,73 +559,6 @@ bool parseContent(Reader& c, Value& out) {
   out = Value();
   out.kind = Value::Kind::Data;
   out.data = std::move(data);
-  return true;
-}
-
-// Passes over an image that cannot be drawn, such as a gradient.
-bool skipUnsupportedImage(Reader& c) {
-  if (c.done() || !c.peek()->is(TokenType::Function)) return false;
-  const std::string name = toAsciiLower(c.peek()->text);
-  if (!name.ends_with("-gradient") && !name.ends_with("image-set") && name != "cross-fade" &&
-      name != "image" && name != "paint" && name != "element") {
-    return false;
-  }
-  c.next();
-  return true;
-}
-
-Value urlValue(std::string url) {
-  if (url.empty()) return Value::ofKeyword(uint8_t{0});
-  auto data = std::make_shared<ValueData>();
-  data->strings.push_back(std::move(url));
-  Value v;
-  v.kind = Value::Kind::Data;
-  v.data = std::move(data);
-  return v;
-}
-
-// Only one image is supported: the first that has a URL.
-bool parseBackgroundImages(Reader& c, const ParseContext& context, Value& out) {
-  std::string chosen;
-  bool usable = false;
-  do {
-    std::string url;
-    if (c.consumeIdent("none")) {
-      usable = true;
-    } else if (parseUrl(c, context, url)) {
-      usable = true;
-      if (chosen.empty()) chosen = std::move(url);
-    } else if (!skipUnsupportedImage(c)) {
-      return false;
-    }
-  } while (c.consume(TokenType::Comma));
-  // Rejecting the rest lets an earlier declaration serve as the fallback.
-  if (!usable) return false;
-  out = urlValue(std::move(chosen));
-  return true;
-}
-
-bool parseRepeat(Reader& c, Value& out) {
-  if (c.consumeIdent("repeat-x")) {
-    out = Value::ofKeyword(BackgroundRepeat::RepeatX);
-    return true;
-  }
-  if (c.consumeIdent("repeat-y")) {
-    out = Value::ofKeyword(BackgroundRepeat::RepeatY);
-    return true;
-  }
-  const auto one = [&](bool& repeat) {
-    repeat = true;
-    if (c.consumeIdent("repeat") || c.consumeIdent("space") || c.consumeIdent("round")) return true;
-    repeat = false;
-    return c.consumeIdent("no-repeat");
-  };
-  bool x, y;
-  if (!one(x)) return false;
-  if (!one(y)) y = x;
-  out = Value::ofKeyword(x   ? y ? BackgroundRepeat::Repeat : BackgroundRepeat::RepeatX
-                         : y ? BackgroundRepeat::RepeatY
-                             : BackgroundRepeat::NoRepeat);
   return true;
 }
 
@@ -712,6 +737,12 @@ bool parseAspectRatio(Reader& c, ParseContext& context, Value& out) {
 // failure unless the property is a keyword, a number or a color.
 bool parseLonghand(Prop prop, Reader& c, ParseContext& context, Value& out) {
   if (c.done()) return false;
+  if (hasTerms(prop)) {
+    Terms terms;
+    if (!parseTerms(prop, c, context, terms)) return false;
+    out = valueOf(std::move(terms));
+    return true;
+  }
   if (prop == Prop::Display) return parseDisplay(c, out);
   if (c.peek()->is(TokenType::Ident)) {
     for (const Keyword& k : keywordsOf(prop)) {
@@ -854,24 +885,6 @@ bool parseLonghand(Prop prop, Reader& c, ParseContext& context, Value& out) {
     case Prop::BorderRightWidth:
     case Prop::BorderBottomWidth:
     case Prop::BorderLeftWidth: return parseBorderWidth(c, context, out);
-    case Prop::RadiusTopLeft:
-    case Prop::RadiusTopRight:
-    case Prop::RadiusBottomRight:
-    case Prop::RadiusBottomLeft: {
-      Value vertical;  // corners are round, not elliptic
-      if (!parseNumeric(c, kLength | kPercent | kNonNegative, context, out)) return false;
-      parseNumeric(c, kLength | kPercent | kNonNegative, context, vertical);
-      return true;
-    }
-    case Prop::BackgroundImage: return parseBackgroundImages(c, context, out);
-    case Prop::BackgroundRepeat: {
-      if (!parseRepeat(c, out)) return false;
-      Value other;  // of further layers
-      while (c.consume(TokenType::Comma)) {
-        if (!parseRepeat(c, other)) return false;
-      }
-      return true;
-    }
     case Prop::TextDecorationLine: return parseDecorationLine(c, out);
     case Prop::Opacity:
       if (!parseNumeric(c, kNumber, context, out)) {
@@ -885,7 +898,7 @@ bool parseLonghand(Prop prop, Reader& c, ParseContext& context, Value& out) {
       if (literal && !c.peek()->isInteger) return false;
       return parseNumeric(c, kNumber, context, out);
     }
-    case Prop::Content: return parseContent(c, out);
+    case Prop::Content: return parseContent(c, context, out);
     default: return false;
   }
 }
@@ -898,6 +911,8 @@ void emit(List& out, Prop prop, Value v) {
   d.value = std::move(v);
   out.push_back(std::move(d));
 }
+
+void emitInitial(List& out, Prop prop) { emit(out, prop, valueOf(initialTerms(prop))); }
 
 constexpr Prop at(Prop first, size_t i) {
   return static_cast<Prop>(static_cast<size_t>(first) + i);
@@ -938,90 +953,202 @@ bool parseBorder(std::span<const Prop> longhands, Reader& c, ParseContext& conte
     }
   }
   // longhandsOf() lists all widths, then all styles, then all colors.
-  const size_t sides = longhands.size() / 3;
-  for (size_t i = 0; i < longhands.size(); ++i) {
+  size_t count = longhands.size();
+  while (hasTerms(longhands[count - 1])) emitInitial(out, longhands[--count]);  // of the image
+  const size_t sides = count / 3;
+  for (size_t i = 0; i < count; ++i) {
     emit(out, longhands[i], i < sides ? width : i < 2 * sides ? style : color);
   }
   return true;
 }
 
+// "a b c d" for the four corners or sides, of which later ones may be left out.
+template <typename T>
+void fillUp(std::vector<T>& v) {
+  if (v.size() < 2) v.push_back(v[0]);
+  if (v.size() < 3) v.push_back(v[0]);
+  if (v.size() < 4) v.push_back(v[1]);
+}
+
 bool parseRadius(Reader& c, ParseContext& context, List& out) {
-  constexpr unsigned kFlags = kLength | kPercent | kNonNegative;
-  Value v[4], vertical;
-  size_t n = 0;
-  while (n < 4 && parseNumeric(c, kFlags, context, v[n])) ++n;
-  if (n == 0) return false;
+  Terms across, down;
+  if (!parseGrammar("<lp+>{1,4}", c, context, across)) return false;
   if (c.consumeDelim('/')) {
-    size_t m = 0;
-    while (m < 4 && parseNumeric(c, kFlags, context, vertical)) ++m;
-    if (m == 0) return false;
+    if (!parseGrammar("<lp+>{1,4}", c, context, down)) return false;
+  } else {
+    down = across;
   }
   if (!c.done()) return false;
+  fillUp(across);
+  fillUp(down);
   for (size_t i = 0; i < 4; ++i) {
-    emit(out, at(Prop::RadiusTopLeft, i), i < n ? v[i] : i == 3 && n > 1 ? v[1] : v[0]);
+    Terms both{across[i]};
+    if (!(across[i] == down[i])) both.push_back(down[i]);
+    emit(out, at(Prop::RadiusTopLeft, i), valueOf(std::move(both)));
   }
+  return true;
+}
+
+// ---- Layers ----
+
+// Something that a layer of a shorthand can have, in any order.
+struct Part {
+  Prop prop;
+  bool isAfterSlash = false;  // right after the previous one
+};
+
+// A list of layers, each with values for some of the properties. The rest gets the
+// initial value. `color` is for the last layer, if not null.
+bool parseLayers(std::span<const Part> parts, Tokens tokens, ParseContext& context, List& out, Value* color) {
+  std::vector<Terms> values(parts.size());
+  Terms positionsX, positionsY;
+  const std::vector<Tokens> layers = splitCommas(tokens);
+  for (size_t n = 0; n < layers.size(); ++n) {
+    Reader c(layers[n]);
+    if (c.done()) return false;
+    std::vector<Terms> found(parts.size());
+    bool hasColor = false;
+    const auto take = [&] {
+      for (size_t i = 0; i < parts.size(); ++i) {
+        if (parts[i].isAfterSlash || !found[i].empty() || !parseLayer(parts[i].prop, c, context, found[i])) continue;
+        if (i + 1 < parts.size() && parts[i + 1].isAfterSlash && c.consumeDelim('/')) {
+          return parseLayer(parts[i + 1].prop, c, context, found[i + 1]);
+        }
+        return true;
+      }
+      if (!color || hasColor || n + 1 != layers.size()) return false;
+      return hasColor = parseColor(c, context, *color);
+    };
+    while (!c.done()) {
+      if (!take()) return false;
+    }
+    for (size_t i = parts.size(); i-- > 0;) {
+      if (found[i].empty()) {
+        const Prop p = parts[i].prop;
+        // One box is for both.
+        const bool isClip = p == Prop::BackgroundClip || p == Prop::MaskClip;
+        found[i] = isClip && !found[i - 1].empty() ? found[i - 1] : initialTerms(p);
+      }
+    }
+    for (size_t i = 0; i < parts.size(); ++i) {
+      if (n > 0) values[i].push_back(Term::comma());
+      values[i].insert(values[i].end(), found[i].begin(), found[i].end());
+    }
+  }
+  for (size_t i = 0; i < parts.size(); ++i) emit(out, parts[i].prop, valueOf(std::move(values[i])));
+  return true;
+}
+
+// Turns places into values for the two axes.
+void emitPositions(List& out, const Terms& places) {
+  Terms x, y;
+  for (const Term& p : places) {
+    if (p.is(Term::Kind::Comma)) {
+      x.push_back(p);
+      y.push_back(p);
+      continue;
+    }
+    // Computed ones come from the initial value.
+    const size_t second = p.parts.size() == 4 || (p.parts.size() == 3 && !p.parts[0].isWord("center")) ? 2 : 1;
+    const auto middle = p.parts.begin() + static_cast<std::ptrdiff_t>(second);
+    x.insert(x.end(), p.parts.begin(), middle);
+    y.insert(y.end(), middle, p.parts.end());
+  }
+  emit(out, Prop::BackgroundPositionX, valueOf(std::move(x)));
+  emit(out, Prop::BackgroundPositionY, valueOf(std::move(y)));
+}
+
+bool parseBackgroundPosition(Reader& c, ParseContext& context, List& out) {
+  Terms places;
+  if (!parseGrammar("<bg-position>#", c, context, places) || !c.done()) return false;
+  emitPositions(out, places);
   return true;
 }
 
 bool parseBackground(Tokens tokens, ParseContext& context, List& out) {
   context.allowQuirks = false;
-  Value color = Value::ofColor({0, 0, 0, 0}), repeat = Value::ofKeyword(BackgroundRepeat::Repeat);
-  std::string chosen;
-  bool usable = false, unsupported = false;
-  const std::vector<Tokens> layers = splitCommas(tokens);
-  for (size_t i = 0; i < layers.size(); ++i) {
-    Reader c(layers[i]);
-    if (c.done()) return false;
-    bool hasImage = false, hasRepeat = false, hasColor = false, hasPosition = false;
-    int positions = 0;
-    Value layerRepeat = Value::ofKeyword(BackgroundRepeat::Repeat);
-    std::string layerUrl;
-    while (!c.done()) {
-      Value v;
-      if (!hasImage && c.consumeIdent("none")) {
-        hasImage = usable = true;
-      } else if (!hasImage && parseUrl(c, context, layerUrl)) {
-        hasImage = usable = true;
-      } else if (!hasImage && skipUnsupportedImage(c)) {
-        hasImage = unsupported = true;
-      } else if (!hasRepeat && parseRepeat(c, layerRepeat)) {
-        hasRepeat = true;
-      } else if (c.consumeIdent("scroll") || c.consumeIdent("fixed") || c.consumeIdent("local") ||
-                 c.consumeIdent("border-box") || c.consumeIdent("padding-box") ||
-                 c.consumeIdent("content-box") || c.consumeIdent("text")) {
-      } else if (positions < 4 &&
-                 (c.consumeIdent("left") || c.consumeIdent("right") || c.consumeIdent("top") ||
-                  c.consumeIdent("bottom") || c.consumeIdent("center") ||
-                  parseNumeric(c, kLength | kPercent, context, v))) {
-        ++positions;
-        hasPosition = true;
-        if (c.consumeDelim('/')) {
-          int sizes = 0;
-          while (sizes < 2 && (c.consumeIdent("auto") || c.consumeIdent("cover") ||
-                               c.consumeIdent("contain") ||
-                               parseNumeric(c, kLength | kPercent | kNonNegative, context, v))) {
-            ++sizes;
-          }
-          if (sizes == 0) return false;
-          positions = 4;
-        }
-      } else if (i + 1 == layers.size() && !hasColor && parseColor(c, context, color)) {
-        hasColor = usable = true;
-      } else {
-        return false;
-      }
-    }
-    if (chosen.empty() && !layerUrl.empty()) {
-      chosen = std::move(layerUrl);
-      repeat = layerRepeat;
-    }
-    usable = usable || (hasPosition && !unsupported) || (hasRepeat && !unsupported);
-  }
-  // As for background-image: a gradient alone is as good as invalid.
-  if (unsupported && !usable) return false;
+  // Mask properties read the same things, and have one for both axes.
+  constexpr Part kParts[] = {{Prop::BackgroundImage}, {Prop::MaskPosition}, {Prop::BackgroundSize, true}, {Prop::BackgroundRepeat},
+                             {Prop::BackgroundAttachment}, {Prop::BackgroundOrigin}, {Prop::BackgroundClip}};
+  Value color = Value::ofColor({0, 0, 0, 0});
+  List list;
+  context.allowsThreePartPlaces = true;
+  const bool ok = parseLayers(kParts, tokens, context, list, &color);
+  context.allowsThreePartPlaces = false;
+  if (!ok) return false;
   emit(out, Prop::BackgroundColor, std::move(color));
-  emit(out, Prop::BackgroundImage, urlValue(std::move(chosen)));
-  emit(out, Prop::BackgroundRepeat, std::move(repeat));
+  for (Declaration& d : list) {
+    if (d.prop == Prop::MaskPosition) {
+      emitPositions(out, *d.value.data->terms);
+    } else {
+      out.push_back(std::move(d));
+    }
+  }
+  return true;
+}
+
+bool parseMask(Tokens tokens, ParseContext& context, List& out) {
+  constexpr Part kParts[] = {{Prop::MaskImage}, {Prop::MaskPosition}, {Prop::MaskSize, true}, {Prop::MaskRepeat},
+                             {Prop::MaskOrigin}, {Prop::MaskClip}, {Prop::MaskComposite}, {Prop::MaskMode}};
+  return parseLayers(kParts, tokens, context, out, nullptr);
+}
+
+bool parseTransition(Tokens tokens, ParseContext& context, List& out) {
+  constexpr Part kParts[] = {{Prop::TransitionDuration}, {Prop::TransitionTimingFunction}, {Prop::TransitionDelay},
+                             {Prop::TransitionBehavior}, {Prop::TransitionProperty}};
+  List list;
+  if (!parseLayers(kParts, tokens, context, list, nullptr)) return false;
+  // "none" is only for all of it.
+  const Terms& names = *list.back().value.data->terms;
+  if (names.size() > 1 && std::any_of(names.begin(), names.end(), [](const Term& t) { return t.isWord("none"); })) return false;
+  out.push_back(std::move(list.back()));
+  list.pop_back();
+  out.insert(out.end(), std::make_move_iterator(list.begin()), std::make_move_iterator(list.end()));
+  return true;
+}
+
+bool parseAnimation(Tokens tokens, ParseContext& context, List& out) {
+  constexpr Part kParts[] = {{Prop::AnimationDuration}, {Prop::AnimationTimingFunction}, {Prop::AnimationDelay},
+                             {Prop::AnimationIterationCount}, {Prop::AnimationDirection}, {Prop::AnimationFillMode},
+                             {Prop::AnimationPlayState}, {Prop::AnimationName}};
+  if (!parseLayers(kParts, tokens, context, out, nullptr)) return false;
+  emitInitial(out, Prop::AnimationComposition);
+  return true;
+}
+
+bool parseBorderImage(Reader& c, ParseContext& context, List& out) {
+  Terms source, slice, width, outset, repeat;
+  if (c.done()) return false;
+  while (!c.done()) {
+    if (source.empty() && parseTerms(Prop::BorderImageSource, c, context, source)) continue;
+    if (repeat.empty() && parseTerms(Prop::BorderImageRepeat, c, context, repeat)) continue;
+    if (!slice.empty() || !parseTerms(Prop::BorderImageSlice, c, context, slice)) return false;
+    if (!c.consumeDelim('/')) continue;
+    parseTerms(Prop::BorderImageWidth, c, context, width);
+    if (c.consumeDelim('/')) {
+      if (!parseTerms(Prop::BorderImageOutset, c, context, outset)) return false;
+    } else if (width.empty()) {
+      return false;
+    }
+  }
+  Terms* const all[] = {&source, &slice, &width, &outset, &repeat};
+  for (size_t i = 0; i < std::size(all); ++i) {
+    const Prop p = at(Prop::BorderImageSource, i);
+    emit(out, p, valueOf(all[i]->empty() ? initialTerms(p) : std::move(*all[i])));
+  }
+  return true;
+}
+
+// Each at most once, in any order.
+bool parseAnyOrder(std::span<const Prop> props, Reader& c, ParseContext& context, List& out) {
+  std::vector<Terms> found(props.size());
+  if (c.done()) return false;
+  while (!c.done()) {
+    bool any = false;
+    for (size_t i = 0; i < props.size() && !any; ++i) any = found[i].empty() && parseTerms(props[i], c, context, found[i]);
+    if (!any) return false;
+  }
+  for (size_t i = 0; i < props.size(); ++i) emit(out, props[i], valueOf(found[i].empty() ? initialTerms(props[i]) : std::move(found[i])));
   return true;
 }
 
@@ -1080,16 +1207,16 @@ bool parseFont(Reader& c, ParseContext& context, List& out) {
 bool parseListStyle(Reader& c, ParseContext& context, List& out) {
   Value type = Value::ofKeyword(ListStyleType::Disc);
   Value position = Value::ofKeyword(ListStylePosition::Outside);
+  Terms image;
   bool hasType = false, hasPosition = false, hasImage = false;
   int nones = 0;
   if (c.done()) return false;
   while (!c.done()) {
-    std::string url;
     if (c.consumeIdent("none")) {
       ++nones;
     } else if (!hasPosition && parseLonghand(Prop::ListStylePosition, c, context, position)) {
       hasPosition = true;
-    } else if (!hasImage && (parseUrl(c, context, url) || skipUnsupportedImage(c))) {
+    } else if (!hasImage && parseTerms(Prop::ListStyleImage, c, context, image)) {
       hasImage = true;
     } else if (!hasType && parseLonghand(Prop::ListStyleType, c, context, type)) {
       hasType = true;
@@ -1102,33 +1229,31 @@ bool parseListStyle(Reader& c, ParseContext& context, List& out) {
   if (nones && !hasType) type = Value::ofKeyword(ListStyleType::None);
   emit(out, Prop::ListStyleType, std::move(type));
   emit(out, Prop::ListStylePosition, std::move(position));
+  emit(out, Prop::ListStyleImage, valueOf(hasImage ? std::move(image) : initialTerms(Prop::ListStyleImage)));
   return true;
 }
 
 bool parseTextDecoration(Reader& c, ParseContext& context, List& out) {
   context.allowQuirks = false;
-  Value line = Value::ofKeyword(uint8_t{0}), color, thickness;
+  Value line = Value::ofKeyword(uint8_t{0}), color;
   color.kind = Value::Kind::CurrentColor;
-  bool hasLine = false, hasColor = false, hasStyle = false, hasThickness = false;
+  Terms style, thickness;
+  bool hasLine = false, hasColor = false;
   if (c.done()) return false;
   while (!c.done()) {
     if (!hasLine && parseDecorationLine(c, line)) {
       hasLine = true;
     } else if (!hasColor && parseColor(c, context, color)) {
       hasColor = true;
-    } else if (!hasStyle &&
-               (c.consumeIdent("solid") || c.consumeIdent("double") || c.consumeIdent("dotted") ||
-                c.consumeIdent("dashed") || c.consumeIdent("wavy"))) {
-      hasStyle = true;
-    } else if (!hasThickness && (c.consumeIdent("auto") || c.consumeIdent("from-font") ||
-                                 parseNumeric(c, kLength | kPercent, context, thickness))) {
-      hasThickness = true;
-    } else {
+    } else if (!(style.empty() && parseTerms(Prop::TextDecorationStyle, c, context, style)) &&
+               !(thickness.empty() && parseTerms(Prop::TextDecorationThickness, c, context, thickness))) {
       return false;
     }
   }
   emit(out, Prop::TextDecorationLine, std::move(line));
   emit(out, Prop::TextDecorationColor, std::move(color));
+  emit(out, Prop::TextDecorationStyle, valueOf(style.empty() ? initialTerms(Prop::TextDecorationStyle) : std::move(style)));
+  emit(out, Prop::TextDecorationThickness, valueOf(thickness.empty() ? initialTerms(Prop::TextDecorationThickness) : std::move(thickness)));
   return true;
 }
 
@@ -1231,7 +1356,14 @@ bool parseUnchecked(Prop prop, Tokens value, ParseContext& context, List& out) {
     case Prop::BorderBlockColor:
     case Prop::Gap:
     case Prop::BorderSpacing:
+    case Prop::OverscrollBehavior:
     case Prop::Overflow: return parseSides(longhands, c, context, out);
+    case Prop::Marker: {
+      Value v;
+      if (!parseLonghand(Prop::MarkerStart, c, context, v) || !c.done()) return false;
+      for (const Prop p : longhands) emit(out, p, Value(v));
+      return true;
+    }
     case Prop::Flex: return parseFlex(c, context, out);
     case Prop::FlexFlow: return parseFlexFlow(c, context, out);
     case Prop::PlaceContent:
@@ -1253,6 +1385,12 @@ bool parseUnchecked(Prop prop, Tokens value, ParseContext& context, List& out) {
     case Prop::BorderInlineEnd: return parseBorder(longhands, c, context, out);
     case Prop::BorderRadius: return parseRadius(c, context, out);
     case Prop::Background: return parseBackground(value, context, out);
+    case Prop::BackgroundPosition: return parseBackgroundPosition(c, context, out);
+    case Prop::Mask: return parseMask(value, context, out);
+    case Prop::BorderImage: return parseBorderImage(c, context, out);
+    case Prop::Outline: return parseAnyOrder(longhands, c, context, out);
+    case Prop::Transition: return parseTransition(value, context, out);
+    case Prop::Animation: return parseAnimation(value, context, out);
     case Prop::Font: return parseFont(c, context, out);
     case Prop::ListStyle: return parseListStyle(c, context, out);
     case Prop::TextDecoration: return parseTextDecoration(c, context, out);
@@ -1272,8 +1410,9 @@ bool parseUnchecked(Prop prop, Tokens value, ParseContext& context, List& out) {
 
 // ---- Computing ----
 
-std::string evaluateContent(const std::vector<ContentPart>& parts, const dom::Element* element) {
+void evaluateContent(const std::vector<ContentPart>& parts, const dom::Element* element, ComputedStyle& s) {
   std::string out;
+  std::vector<ContentInsert> inserts;
   const auto quote = [&](bool open) {
     int depth = 0;
     for (const dom::Element* e = element; e; e = e->parentElement()) depth += e->isHtml("q");
@@ -1288,10 +1427,14 @@ std::string evaluateContent(const std::vector<ContentPart>& parts, const dom::El
         break;
       case ContentPart::Kind::OpenQuote: quote(true); break;
       case ContentPart::Kind::CloseQuote: quote(false); break;
+      case ContentPart::Kind::Image: inserts.push_back({ContentInsert::Kind::Image, out.size(), p.text}); break;
+      case ContentPart::Kind::Counter: inserts.push_back({ContentInsert::Kind::Counter, out.size(), p.text, {}, p.style}); break;
+      case ContentPart::Kind::Counters: inserts.push_back({ContentInsert::Kind::Counters, out.size(), p.text, p.separator, p.style}); break;
     }
     if (out.size() > kMaxContent) break;
   }
-  return out;
+  s.content = std::move(out);
+  s.contentInserts = inserts.empty() ? nullptr : std::make_shared<const std::vector<ContentInsert>>(std::move(inserts));
 }
 
 float fontSizeFor(const Value& v, const ComputeContext& c, const ComputedStyle& style) {
@@ -1434,6 +1577,12 @@ std::span<const Prop> longhandsOf(Prop prop) {
                                     Prop::BorderTopColor,    Prop::BorderBottomColor};
   static constexpr Prop kGridRow[] = {Prop::GridRowStart, Prop::GridRowEnd};
   static constexpr Prop kGridColumn[] = {Prop::GridColumnStart, Prop::GridColumnEnd};
+  static constexpr Prop kBorder[] = {
+      Prop::BorderTopWidth,    Prop::BorderRightWidth,  Prop::BorderBottomWidth, Prop::BorderLeftWidth,
+      Prop::BorderTopStyle,    Prop::BorderRightStyle,  Prop::BorderBottomStyle, Prop::BorderLeftStyle,
+      Prop::BorderTopColor,    Prop::BorderRightColor,  Prop::BorderBottomColor, Prop::BorderLeftColor,
+      Prop::BorderImageSource, Prop::BorderImageSlice,  Prop::BorderImageWidth,  Prop::BorderImageOutset,
+      Prop::BorderImageRepeat};
   static constexpr Prop kFont[] = {Prop::FontFamily, Prop::FontSize, Prop::FontWeight,
                                    Prop::FontStyle, Prop::LineHeight};
   switch (prop) {
@@ -1448,7 +1597,7 @@ std::span<const Prop> longhandsOf(Prop prop) {
     case Prop::Inset: return range(Prop::Top, 4);
     case Prop::InsetInline: return range(Prop::InsetInlineStart, 2);
     case Prop::InsetBlock: return kInsetBlock;
-    case Prop::Border: return range(Prop::BorderTopWidth, 12);
+    case Prop::Border: return kBorder;
     case Prop::BorderTop: return kTop;
     case Prop::BorderRight: return kRight;
     case Prop::BorderBottom: return kBottom;
@@ -1479,11 +1628,19 @@ std::span<const Prop> longhandsOf(Prop prop) {
     case Prop::GridArea: return range(Prop::GridRowStart, 4);
     case Prop::GridRow: return kGridRow;
     case Prop::GridColumn: return kGridColumn;
-    case Prop::Background: return range(Prop::BackgroundColor, 3);
+    case Prop::Background: return range(Prop::BackgroundColor, 9);
+    case Prop::BackgroundPosition: return range(Prop::BackgroundPositionX, 2);
+    case Prop::Mask: return range(Prop::MaskImage, 8);
+    case Prop::BorderImage: return range(Prop::BorderImageSource, 5);
+    case Prop::Outline: return range(Prop::OutlineWidth, 3);
+    case Prop::Transition: return range(Prop::TransitionProperty, 5);
+    case Prop::Animation: return range(Prop::AnimationName, 9);
     case Prop::Font: return kFont;
-    case Prop::ListStyle: return range(Prop::ListStyleType, 2);
-    case Prop::TextDecoration: return range(Prop::TextDecorationLine, 2);
+    case Prop::ListStyle: return range(Prop::ListStyleType, 3);
+    case Prop::TextDecoration: return range(Prop::TextDecorationLine, 4);
     case Prop::Overflow: return range(Prop::OverflowX, 2);
+    case Prop::OverscrollBehavior: return range(Prop::OverscrollBehaviorX, 2);
+    case Prop::Marker: return range(Prop::MarkerStart, 3);
     default: return range(prop, 1);
   }
 }
@@ -1594,12 +1751,22 @@ bool parseDeclaration(std::string_view name, Tokens value, ParseContext& context
   return true;
 }
 
+Value valueOf(Terms terms) {
+  auto data = std::make_shared<ValueData>();
+  data->terms = std::make_shared<const Terms>(std::move(terms));
+  Value v;
+  v.kind = Value::Kind::Terms;
+  v.data = std::move(data);
+  return v;
+}
+
 const ComputedStyle& initialStyle() {
   static const auto* style = new ComputedStyle();
   return *style;
 }
 
 void applyValue(Prop prop, const Value& v, ComputeContext& c, ComputedStyle& s) {
+  if (v.kind == Value::Kind::Terms) return setTerms(s, prop, computeTerms(prop, *v.data->terms, c.lengths));
   const bool keyword = v.kind == Value::Kind::Keyword;
   const auto length = [&] { return keyword ? Length::automatic() : toLength(v, c.lengths); };
   const auto size = [&] {
@@ -1724,15 +1891,7 @@ void applyValue(Prop prop, const Value& v, ComputeContext& c, ComputedStyle& s) 
     case Prop::BorderRightColor: s.border.right.color = color(); return;
     case Prop::BorderBottomColor: s.border.bottom.color = color(); return;
     case Prop::BorderLeftColor: s.border.left.color = color(); return;
-    case Prop::RadiusTopLeft: s.borderRadius[0] = length(); return;
-    case Prop::RadiusTopRight: s.borderRadius[1] = length(); return;
-    case Prop::RadiusBottomRight: s.borderRadius[2] = length(); return;
-    case Prop::RadiusBottomLeft: s.borderRadius[3] = length(); return;
     case Prop::BackgroundColor: s.backgroundColor = color(); return;
-    case Prop::BackgroundImage:
-      s.backgroundImage = keyword ? std::string() : v.data->strings[0];
-      return;
-    case Prop::BackgroundRepeat: return set(s.backgroundRepeat, v);
     case Prop::TextDecorationLine:
       s.textDecoration.underline = v.keyword & 1;
       s.textDecoration.overline = v.keyword & 2;
@@ -1759,103 +1918,18 @@ void applyValue(Prop prop, const Value& v, ComputeContext& c, ComputedStyle& s) 
       return;
     case Prop::Content:
       c.hasContent = !keyword;
-      s.content = keyword ? std::string() : evaluateContent(v.data->content, c.element);
+      evaluateContent(keyword ? std::vector<ContentPart>() : v.data->content, c.element, s);
       return;
     default: return;
   }
 }
 
 void copyProperty(Prop prop, const ComputedStyle& from, ComputedStyle& to) {
+  if (hasTerms(prop)) return copyTerms(prop, from, to);
   switch (prop) {
 #define X(name, field) \
   case Prop::name: to.field = from.field; return;
-    X(Direction, direction)
-    X(FontFamily, fontFamilies)
-    X(FontSize, fontSize)
-    X(Color, color)
-    X(FontWeight, fontWeight)
-    X(FontStyle, italic)
-    X(LineHeight, lineHeight)
-    X(LetterSpacing, letterSpacing)
-    X(WordSpacing, wordSpacing)
-    X(TextIndent, textIndent)
-    X(TextAlign, textAlign)
-    X(TextTransform, textTransform)
-    X(WhiteSpace, whiteSpace)
-    X(OverflowWrap, overflowWrap)
-    X(WordBreak, wordBreak)
-    X(TabSize, tabSize)
-    X(Visibility, visibility)
-    X(ListStyleType, listStyleType)
-    X(ListStylePosition, listStylePosition)
-    X(Cursor, cursor)
-    X(BorderCollapse, borderCollapse)
-    X(BorderSpacingX, borderSpacingX)
-    X(BorderSpacingY, borderSpacingY)
-    X(CaptionSide, captionSide)
-    X(EmptyCells, emptyCells)
-    X(TableLayout, tableLayout)
-    X(Display, display)
-    X(Position, position)
-    X(Float, floating)
-    X(Clear, clear)
-    X(BoxSizing, boxSizing)
-    X(Appearance, appearance)
-    X(OverflowX, overflowX)
-    X(OverflowY, overflowY)
-    X(Width, width)
-    X(Height, height)
-    X(MinWidth, minWidth)
-    X(MinHeight, minHeight)
-    X(MaxWidth, maxWidth)
-    X(MaxHeight, maxHeight)
-    X(FlexDirection, flexDirection)
-    X(FlexWrap, flexWrap)
-    X(FlexGrow, flexGrow)
-    X(FlexShrink, flexShrink)
-    X(FlexBasis, flexBasis)
-    X(Order, order)
-    X(AlignContent, alignContent)
-    X(JustifyContent, justifyContent)
-    X(AlignItems, alignItems)
-    X(JustifyItems, justifyItems)
-    X(AlignSelf, alignSelf)
-    X(JustifySelf, justifySelf)
-    X(RowGap, rowGap)
-    X(ColumnGap, columnGap)
-    X(MarginTop, margin.top)
-    X(MarginRight, margin.right)
-    X(MarginBottom, margin.bottom)
-    X(MarginLeft, margin.left)
-    X(PaddingTop, padding.top)
-    X(PaddingRight, padding.right)
-    X(PaddingBottom, padding.bottom)
-    X(PaddingLeft, padding.left)
-    X(Top, inset.top)
-    X(Right, inset.right)
-    X(Bottom, inset.bottom)
-    X(Left, inset.left)
-    X(BorderTopWidth, border.top.width)
-    X(BorderRightWidth, border.right.width)
-    X(BorderBottomWidth, border.bottom.width)
-    X(BorderLeftWidth, border.left.width)
-    X(BorderTopStyle, border.top.style)
-    X(BorderRightStyle, border.right.style)
-    X(BorderBottomStyle, border.bottom.style)
-    X(BorderLeftStyle, border.left.style)
-    X(BorderTopColor, border.top.color)
-    X(BorderRightColor, border.right.color)
-    X(BorderBottomColor, border.bottom.color)
-    X(BorderLeftColor, border.left.color)
-    X(RadiusTopLeft, borderRadius[0])
-    X(RadiusTopRight, borderRadius[1])
-    X(RadiusBottomRight, borderRadius[2])
-    X(RadiusBottomLeft, borderRadius[3])
-    X(BackgroundColor, backgroundColor)
-    X(BackgroundImage, backgroundImage)
-    X(BackgroundRepeat, backgroundRepeat)
-    X(TextDecorationColor, textDecoration.color)
-    X(Opacity, opacity)
+    TWB_CSS_FIELDS(X)
 #undef X
     case Prop::TextDecorationLine: {
       const gfx::Color color = to.textDecoration.color;
@@ -1876,7 +1950,10 @@ void copyProperty(Prop prop, const ComputedStyle& from, ComputedStyle& to) {
       to.zIndex = from.zIndex;
       to.zIndexAuto = from.zIndexAuto;
       return;
-    case Prop::Content: to.content = from.content; return;
+    case Prop::Content:
+      to.content = from.content;
+      to.contentInserts = from.contentInserts;
+      return;
     case Prop::GridTemplateRows:
     case Prop::GridTemplateColumns:
     case Prop::GridTemplateAreas:

@@ -961,7 +961,7 @@ class GridLayout {
     for (const auto& child : box_.children) {
       if (child->isOutOfFlow()) placeOutOfFlow(*child);
     }
-    if (!box_.isPositioned()) return;
+    if (!box_.holdsPositioned()) return;
     // Also those deeper inside are positioned by lines of this grid.
     for (size_t i = firstPending; i < layout_.pending_.size(); ++i) layout_.pending_[i].area = areaFor(*layout_.pending_[i].box);
   }
@@ -1008,7 +1008,7 @@ class GridLayout {
     float x = fractionOf(kColumns);
     const float y = fractionOf(kRows);
     if (isRtl_) x = 1 - x;
-    const bool hasPlace = b.style->gridPlacement != nullptr && box_.isPositioned();
+    const bool hasPlace = b.style->gridPlacement != nullptr && box_.holdsPositioned();
     const gfx::Rect at = hasPlace ? areaFor(b) : gfx::Rect{box_.contentX(), box_.contentY(), width_, height_};
     layout_.pending_.push_back({&b, &box_, at.x + x * at.w, at.y + y * at.h, x, y});
   }

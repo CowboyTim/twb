@@ -6,6 +6,7 @@
 #include "bindings/node_util.h"
 #include "html/parser.h"
 #include "html/serialize.h"
+#include "html/xml_parser.h"
 
 namespace twb::bindings {
 
@@ -48,6 +49,7 @@ css::MatchContext matchContext(Context& c, const Node& scope) {
   m.root = d.documentElement();
   m.quirks = d.quirksMode == dom::QuirksMode::Full;
   m.interaction.focus = &d == &c.document() ? c.client().focused() : nullptr;
+  m.interaction.showsFocus = m.interaction.focus && c.client().showsFocus();
   m.scope = dom::asElement(&scope);
   return m;
 }
@@ -518,6 +520,19 @@ bool placeFor(Context& c, Element& e, const std::string& where, Place& out) {
   return true;
 }
 
+// Null after an exception.
+dom::DocumentFragment* parsedIn(Context& c, Element& around, const std::string& text) {
+  if (around.document().isHtml) return &html::parseFragment(around, text, {.scripting = true});
+  dom::DocumentFragment& f = around.document().createFragment();
+  html::XmlParser parser(around, f);
+  parser.write(text);
+  parser.finish();
+  return parser.error() ? c.throwDom("SyntaxError", parser.error()->message) : &f;
+}
+std::string textOf(const Node& n, bool includesSelf) {
+  return n.document().isHtml ? html::serialize(n, includesSelf) : html::serializeXml(n, includesSelf);
+}
+
 Node& contentsOf(Element& e) { return e.templateContents() ? static_cast<Node&>(*e.templateContents()) : e; }
 
 }  // namespace
@@ -536,37 +551,56 @@ void Element_insertAdjacentHTML(Context& c, Element& self, const std::string& wh
   if (!placeFor(c, self, where, p)) return;
   Element* around = dom::asElement(p.parent);
   if (!around && p.parent != &self) return domError(c, "NoModificationAllowedError", "the element has no parent");
-  if (around->isHtml("html")) around = &self.document().createElement("body");
-  dom::DocumentFragment& f = html::parseFragment(*around, html, {.scripting = true});
-  insert(c, *p.parent, f, p.before);
+  if (around->isHtml("html") && self.document().isHtml) around = &self.document().createElement("body");
+  if (dom::DocumentFragment* f = parsedIn(c, *around, html)) insert(c, *p.parent, *f, p.before);
 }
-std::string Element_innerHTML(Context&, Element& self) { return html::serialize(contentsOf(self), false); }
-void Element_set_innerHTML(Context&, Element& self, const std::string& value) {
+std::string Element_innerHTML(Context&, Element& self) { return textOf(self, false); }
+void Element_set_innerHTML(Context& c, Element& self, const std::string& value) {
   Node& to = contentsOf(self);
-  dom::DocumentFragment& f = html::parseFragment(self, value, {.scripting = true});
-  if (&f.document() != &to.document()) to.document().adopt(f);
-  to.replaceChildren(&f);
+  dom::DocumentFragment* const f = parsedIn(c, self, value);
+  if (!f) return;
+  if (&f->document() != &to.document()) to.document().adopt(*f);
+  to.replaceChildren(f);
 }
-std::string Element_outerHTML(Context&, Element& self) { return html::serialize(self, true); }
+std::string Element_outerHTML(Context&, Element& self) { return textOf(self, true); }
 void Element_set_outerHTML(Context& c, Element& self, const std::string& value) {
   Node* parent = self.parent();
   if (!parent) return;
   if (parent->type() == NodeType::Document) return domError(c, "NoModificationAllowedError", "this is the document's element");
   Element* around = dom::asElement(parent);
   if (!around) around = &self.document().createElement("body");
-  parent->replaceChild(html::parseFragment(*around, value, {.scripting = true}), self);
+  if (dom::DocumentFragment* f = parsedIn(c, *around, value)) parent->replaceChild(*f, self);
 }
 
 // ---- Geometry ----
 
 DOMRect* Element_getBoundingClientRect(Context& c, Element& self) { return makeRect(c, c.client().metrics(self).border); }
-Value Element_getClientRects(Context& c, Element& self) {
+RectList* Element_getClientRects(Context& c, Element& self) {
   const Metrics m = c.client().metrics(self);
-  Array* out = c.vm().array();
-  if (m.hasBox) out->push(makeRect(c, m.border));
+  auto* out = c.make<RectList>(Id::DOMRectList);
+  if (m.hasBox) out->rects.push_back(makeRect(c, m.border));
   return out;
 }
-void Element_scrollIntoView(Context& c, Element& self, Value) { c.client().scrollIntoView(self); }
+void Element_scrollIntoView(Context& c, Element& self, Value options) {
+  VM& vm = c.vm();
+  constexpr std::string_view kNames[] = {"start", "center", "end", "nearest"};
+  ScrollTo to[] = {ScrollTo::Nearest, options.isObject() || toBoolean(options) || options.isUndefined() ? ScrollTo::Start : ScrollTo::End};
+  const char* const members[] = {"inline", "block"};
+  for (size_t i = 0; i < 2 && options.isObject(); ++i) {
+    const Value v = member(vm, options, members[i]);
+    if (vm.hasException()) return;
+    if (v.isUndefined()) continue;
+    const std::string name = toText(vm, v);
+    if (vm.hasException()) return;
+    const auto it = std::find(std::begin(kNames), std::end(kNames), name);
+    if (it == std::end(kNames)) {
+      vm.throwTypeError("that is not a place to scroll to");
+      return;
+    }
+    to[i] = static_cast<ScrollTo>(it - std::begin(kNames));
+  }
+  c.client().scrollIntoView(self, to[0], to[1]);
+}
 
 namespace {
 bool isScroller(Context& c, const Element& e) {
@@ -576,22 +610,17 @@ bool isScroller(Context& c, const Element& e) {
 int32_t rounded(float f) { return static_cast<int32_t>(std::lround(f)); }
 }  // namespace
 
-// Only the page itself scrolls so far.
-void Element_scroll(Context& c, Element& self, Value x, Value y) {
-  if (isScroller(c, self)) Window_scroll(c, c.window(), x, y);
-}
+void Element_scroll(Context& c, Element& self, Value x, Value y) { scroll(c, isScroller(c, self) ? nullptr : &self, x, y, false); }
 void Element_scrollTo(Context& c, Element& self, Value x, Value y) { Element_scroll(c, self, x, y); }
-void Element_scrollBy(Context& c, Element& self, Value x, Value y) {
-  if (isScroller(c, self)) Window_scrollBy(c, c.window(), x, y);
-}
-double Element_scrollTop(Context& c, Element& self) { return isScroller(c, self) ? static_cast<double>(c.client().scrollPosition().second) : 0; }
-double Element_scrollLeft(Context& c, Element& self) { return isScroller(c, self) ? static_cast<double>(c.client().scrollPosition().first) : 0; }
-void Element_set_scrollTop(Context& c, Element& self, double value) {
-  if (isScroller(c, self) && std::isfinite(value)) c.client().scrollTo(c.client().scrollPosition().first, static_cast<float>(value));
-}
-void Element_set_scrollLeft(Context& c, Element& self, double value) {
-  if (isScroller(c, self) && std::isfinite(value)) c.client().scrollTo(static_cast<float>(value), c.client().scrollPosition().second);
-}
+void Element_scrollBy(Context& c, Element& self, Value x, Value y) { scroll(c, isScroller(c, self) ? nullptr : &self, x, y, true); }
+
+namespace {
+std::pair<float, float> scrolledTo(Context& c, const Element& e) { return isScroller(c, e) ? c.client().scrollPosition() : c.client().scrollPosition(e); }
+}  // namespace
+double Element_scrollTop(Context& c, Element& self) { return static_cast<double>(scrolledTo(c, self).second); }
+double Element_scrollLeft(Context& c, Element& self) { return static_cast<double>(scrolledTo(c, self).first); }
+void Element_set_scrollTop(Context& c, Element& self, double value) { Element_scroll(c, self, {}, Value::number(value)); }
+void Element_set_scrollLeft(Context& c, Element& self, double value) { Element_scroll(c, self, Value::number(value), {}); }
 int32_t Element_scrollWidth(Context& c, Element& self) { return rounded(c.client().metrics(self).scrollWidth); }
 int32_t Element_scrollHeight(Context& c, Element& self) { return rounded(c.client().metrics(self).scrollHeight); }
 int32_t Element_clientTop(Context& c, Element& self) { return rounded(c.client().metrics(self).clientTop); }

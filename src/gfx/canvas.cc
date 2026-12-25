@@ -84,12 +84,12 @@ void Canvas::drawShadow(DrawShadow s) {
   frame_.items.push_back(s);
 }
 
-void Canvas::pushTransform(const Transform& t) {
+void Canvas::pushTransform(const Transform& t, float x, float y) {
   // Everything is moved by the offset first, also within the transform.
   begin(PushTransform{Transform::translation(dx_, dy_) * t * Transform::translation(-dx_, -dy_)}, PopTransform{});
   scales_.push_back(zoom_);
   // In steps, so that an animation does not need new glyphs in every frame.
-  const float wanted = zoom_ * t.scale();
+  const float wanted = zoom_ * t.scaleAt(x, y);
   float step = 1;
   while (step < wanted && step < 8) step *= 1.4142135f;
   while (step > wanted * 1.4142135f && step > 0.1f) step /= 1.4142135f;

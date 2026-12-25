@@ -1,5 +1,7 @@
 #include <algorithm>
+#include <cmath>
 
+#include "base/strings.h"
 #include "bindings/glue.h"
 #include "dom/forms.h"
 
@@ -12,7 +14,7 @@ namespace {
 struct FieldSpec {
   Id id;
   const char* name;
-  enum Kind : uint8_t { Null, Any, Number, Integer, False, Text, Enforce, Array } kind;
+  enum Kind : uint8_t { Null, Any, Number, Finite, Integer, False, Text, Enforce, Array } kind;
 };
 // What a constructor takes from its dictionary, and what is there otherwise.
 constexpr FieldSpec kFields[] = {
@@ -76,6 +78,18 @@ constexpr FieldSpec kFields[] = {
     {Id::HashChangeEvent, "oldURL", FieldSpec::Text},
     {Id::HashChangeEvent, "newURL", FieldSpec::Text},
     {Id::PageTransitionEvent, "persisted", FieldSpec::False},
+    {Id::MediaQueryListEvent, "media", FieldSpec::Text},
+    {Id::MediaQueryListEvent, "matches", FieldSpec::False},
+    {Id::AnimationPlaybackEvent, "currentTime", FieldSpec::Null},
+    {Id::AnimationPlaybackEvent, "timelineTime", FieldSpec::Null},
+    {Id::AnimationEvent, "animationName", FieldSpec::Text},
+    {Id::AnimationEvent, "elapsedTime", FieldSpec::Finite},
+    {Id::AnimationEvent, "animation", FieldSpec::Null},
+    {Id::AnimationEvent, "pseudoElement", FieldSpec::Text},
+    {Id::TransitionEvent, "propertyName", FieldSpec::Text},
+    {Id::TransitionEvent, "elapsedTime", FieldSpec::Finite},
+    {Id::TransitionEvent, "animation", FieldSpec::Null},
+    {Id::TransitionEvent, "pseudoElement", FieldSpec::Text},
     {Id::SecurityPolicyViolationEvent, "documentURI", FieldSpec::Text},
     {Id::SecurityPolicyViolationEvent, "referrer", FieldSpec::Text},
     {Id::SecurityPolicyViolationEvent, "blockedURI", FieldSpec::Text},
@@ -115,6 +129,11 @@ Value defaultOf(Context& c, FieldSpec::Kind kind) {
 Value converted(VM& vm, FieldSpec::Kind kind, Value v) {
   switch (kind) {
     case FieldSpec::Number: return Value::number(toDouble(vm, v));
+    case FieldSpec::Finite: {
+      const double d = toDouble(vm, v);
+      if (!vm.hasException() && !std::isfinite(d)) return vm.throwTypeError("that is not a number");
+      return Value::number(d);
+    }
     case FieldSpec::Integer: return toLong(vm, v);
     case FieldSpec::False: return toBoolean(v);
     case FieldSpec::Text: return js::toString(vm, v);
@@ -350,7 +369,7 @@ Value Context::compileHandler(EventTarget& target, Listener& l) {
   const Atom type = l.type;
   const bool isError = isWindow && type == "error";
   std::string parameters = isError ? "event, source, lineno, colno, error" : "event";
-  const std::string name = "on" + type.str();
+  const std::string name = "on" + toAsciiLower(type.str());
   l.callback = Value::null();
   if (!runsScripts_) return Value::null();
   dom::Element* const element = target.isA(Id::Node) ? dom::asElement(static_cast<NodeWrapper&>(target).node) : nullptr;
@@ -403,10 +422,39 @@ Value Context::compileHandler(EventTarget& target, Listener& l) {
   return f;
 }
 
+namespace {
+// Trusted events also reach those who only know their older names.
+struct OldName {
+  std::string_view type, old;
+};
+constexpr OldName kOldNames[] = {{"animationend", "webkitAnimationEnd"},
+                                 {"animationiteration", "webkitAnimationIteration"},
+                                 {"animationstart", "webkitAnimationStart"},
+                                 {"transitionend", "webkitTransitionEnd"}};
+}  // namespace
+
+std::string handlerEvent(std::string_view name) {
+  name.remove_prefix(2);
+  for (const OldName& o : kOldNames) {
+    if (name.starts_with("webkit") && name == toAsciiLower(o.old)) return std::string(o.old);
+  }
+  return std::string(name);
+}
+
 void Context::invoke(Event& event, EventTarget& target, bool isCapturing) {
   if (event.isStopped || target.listeners.empty()) return;
   const Atom type(event.type);
-  if (!target.hasListeners(type)) return;
+  if (!target.hasListeners(type)) {
+    if (!event.isTrusted) return;
+    for (const OldName& o : kOldNames) {
+      if (event.type != o.type || !target.hasListeners(Atom(o.old))) continue;
+      const std::string before = std::exchange(event.type, std::string(o.old));
+      invoke(event, target, isCapturing);
+      event.type = before;
+      return;
+    }
+    return;
+  }
   event.currentTarget = &target;
   ++target.dispatching;
   const Value outerEvent = std::exchange(currentEvent, Value(&event));

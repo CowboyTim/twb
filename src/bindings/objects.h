@@ -167,12 +167,54 @@ class DOMException final : public Wrapper {
   DOMException(js::Shape* shape, Id i, std::string n, std::string m) : Wrapper(shape, i), name(std::move(n)), message(std::move(m)) {}
   const std::string name, message;
 };
+
+// ---- Geometry; each of them stands for its read-only version too ----
+
+class DOMPoint final : public Wrapper {
+ public:
+  DOMPoint(js::Shape* shape, Id i, double x_, double y_, double z_ = 0, double w_ = 1) : Wrapper(shape, i), x(x_), y(y_), z(z_), w(w_) {}
+  double x, y, z, w;
+};
 class DOMRect final : public Wrapper {
  public:
   DOMRect(js::Shape* shape, Id i, double x_, double y_, double w, double h) : Wrapper(shape, i), x(x_), y(y_), width(w), height(h) {}
   double x, y, width, height;
 };
 DOMRect* makeRect(Context& c, const gfx::Rect& r);
+class RectList final : public Exotic {
+ public:
+  using Exotic::Exotic;
+  void trace(js::Tracer& t) override {
+    Exotic::trace(t);
+    for (const DOMRect* r : rects) t.visit(r);
+  }
+  uint32_t size(Context&) override { return static_cast<uint32_t>(rects.size()); }
+  js::Value at(Context&, uint32_t i) override { return i < rects.size() ? js::Value(rects[i]) : js::Value(); }
+  std::vector<DOMRect*> rects;
+};
+class DOMQuad final : public Wrapper {
+ public:
+  using Wrapper::Wrapper;
+  void trace(js::Tracer& t) override {
+    Wrapper::trace(t);
+    for (const DOMPoint* p : points) t.visit(p);
+  }
+  DOMPoint* points[4] = {};
+};
+class DOMMatrix final : public Wrapper {
+ public:
+  DOMMatrix(js::Shape* shape, Id i, const css::Matrix& m, bool isFlat) : Wrapper(shape, i), matrix(m), is2D(isFlat) {}
+  css::Matrix matrix;
+  bool is2D;
+};
+// From a DOMMatrixInit. Nothing if it has thrown.
+struct MatrixInit {
+  css::Matrix matrix;
+  bool is2D = true;
+};
+std::optional<MatrixInit> matrixFrom(Context& c, js::Value v);
+// The same with the members of a flat one only.
+std::optional<css::Matrix> flatMatrixFrom(Context& c, js::Value v);
 
 class MutationRecord final : public Wrapper {
  public:
@@ -214,15 +256,17 @@ class Walker final : public Wrapper {  // also NodeIterator
 
 // ---- Styles ----
 
+class MediaListObject;
+class RuleObject;
+class SheetObject;
 class StyleDeclaration final : public Exotic {
  public:
   // The style attribute of the element, or what applies to it.
   StyleDeclaration(js::Shape* shape, Id i, NodeWrapper* o, bool computed, std::optional<css::PseudoElement> p)
       : Exotic(shape, i), owner(o), isComputed(computed), pseudo(p) {}
-  void trace(js::Tracer& t) override {
-    Exotic::trace(t);
-    t.visit(owner);
-  }
+  // What a rule has between its braces.
+  StyleDeclaration(js::Shape* shape, Id i, RuleObject& r) : Exotic(shape, i), rule(&r) {}
+  void trace(js::Tracer& t) override;
   dom::Element& element() const { return static_cast<dom::Element&>(*owner->node); }
   uint32_t size(Context& c) override;
   js::Value at(Context& c, uint32_t i) override;
@@ -231,9 +275,70 @@ class StyleDeclaration final : public Exotic {
   bool canRemoveNames() const override { return false; }
   void setNamed(Context& c, js::String* name, js::Value v) override;
 
-  NodeWrapper* const owner;
-  const bool isComputed;
-  const std::optional<css::PseudoElement> pseudo;
+  NodeWrapper* const owner = nullptr;
+  RuleObject* const rule = nullptr;  // one of them is there
+  const bool isComputed = false;
+  const std::optional<css::PseudoElement> pseudo = std::nullopt;
+  bool isEmpty = false;  // of a pseudo-element that is not known
+};
+
+class RuleList final : public Exotic {
+ public:
+  RuleList(js::Shape* shape, Id i, std::shared_ptr<css::RuleNode> n, SheetObject* s, RuleObject* p)
+      : Exotic(shape, i), node(std::move(n)), sheet(s), parent(p), objects(node->rules().size()) {}
+  void trace(js::Tracer& t) override;
+  uint32_t size(Context&) override { return static_cast<uint32_t>(objects.size()); }
+  js::Value at(Context& c, uint32_t i) override;
+
+  const std::shared_ptr<css::RuleNode> node;  // whose rules these are
+  SheetObject* const sheet;
+  RuleObject* const parent;          // null for those of the sheet
+  std::vector<RuleObject*> objects;  // null until someone asks
+};
+class SheetObject final : public Wrapper {
+ public:
+  SheetObject(js::Shape* shape, Id i, std::shared_ptr<css::SheetModel> m) : Wrapper(shape, i), model(std::move(m)) {}
+  void trace(js::Tracer& t) override;
+
+  const std::shared_ptr<css::SheetModel> model;
+  NodeWrapper* owner = nullptr;   // the element
+  RuleObject* import = nullptr;   // or the rule
+  const void* maker = nullptr;    // or the document whose scripts have made it; only to compare
+  RuleList* rules = nullptr;      // made when asked for
+  MediaListObject* media = nullptr;
+};
+class RuleObject final : public Exotic {
+ public:
+  RuleObject(js::Shape* shape, Id i, std::shared_ptr<css::RuleNode> n, SheetObject* s, RuleObject* p)
+      : Exotic(shape, i), node(std::move(n)), sheet(s), parent(p) {}
+  void trace(js::Tracer& t) override;
+  bool hasIndices() const override { return id == Id::CSSKeyframesRule; }
+  uint32_t size(Context& c) override;
+  js::Value at(Context& c, uint32_t i) override;
+
+  const std::shared_ptr<css::RuleNode> node;
+  SheetObject* sheet;  // these are null once it has been removed
+  RuleObject* parent;
+  RuleList* rules = nullptr;
+  StyleDeclaration* style = nullptr;
+  MediaListObject* media = nullptr;
+  SheetObject* imported = nullptr;
+};
+class MediaListObject final : public Exotic {
+ public:
+  MediaListObject(js::Shape* shape, Id i, SheetObject* s, RuleObject* r) : Exotic(shape, i), sheet(s), rule(r) {}
+  void trace(js::Tracer& t) override;
+  uint32_t size(Context& c) override;
+  js::Value at(Context& c, uint32_t i) override;
+  SheetObject* const sheet;  // or
+  RuleObject* const rule;
+};
+class SheetList final : public Exotic {
+ public:
+  SheetList(js::Shape* shape, Id i, bool e) : Exotic(shape, i), isEmpty(e) {}
+  uint32_t size(Context& c) override;
+  js::Value at(Context& c, uint32_t i) override;
+  const bool isEmpty;
 };
 class MediaQueryList final : public EventTarget {
  public:
@@ -268,6 +373,55 @@ class FontFaceSet final : public EventTarget {
   // Since the last time that all was done.
   std::vector<uint32_t> loadingNow;
 };
+
+class TimelineObject final : public Wrapper {
+ public:
+  TimelineObject(js::Shape* shape, Id i, double o) : Wrapper(shape, i), origin(o) {}
+  const double origin;  // when it begins
+};
+// A keyframe as a script gave it.
+struct ScriptFrame {
+  std::optional<double> offset;
+  css::Term easing = css::Term::word("linear");
+  std::optional<css::Composite> composite;
+  std::vector<std::pair<std::string, std::string>> values;  // by the names that scripts use
+  std::string css;                                          // all of them, as declarations
+};
+class AnimationObject;
+class EffectObject final : public Wrapper {
+ public:
+  EffectObject(js::Shape* shape, Id i, std::shared_ptr<css::Animation> d) : Wrapper(shape, i), data(std::move(d)) {}
+  void trace(js::Tracer& t) override;
+  // That of the owner, or else one that nothing runs.
+  std::shared_ptr<css::Animation> data;
+  AnimationObject* owner = nullptr;
+  NodeWrapper* targetWrapper = nullptr;  // keeps the element
+  std::vector<ScriptFrame> frames;
+};
+class AnimationObject final : public EventTarget {
+ public:
+  AnimationObject(js::Shape* shape, Id i, std::shared_ptr<css::Animation> d) : EventTarget(shape, i), data(std::move(d)) {}
+  ~AnimationObject() override;
+  void trace(js::Tracer& t) override {
+    EventTarget::trace(t);
+    t.visit(effect);
+    t.visit(timeline);
+    t.visit(ready);
+    t.visit(finished);
+  }
+  const std::shared_ptr<css::Animation> data;
+  std::shared_ptr<std::set<AnimationObject*>> all;  // of the context
+  EffectObject* effect = nullptr;                   // null until someone asks, for those of stylesheets
+  TimelineObject* timeline = nullptr;
+  js::PromiseObject *ready = nullptr, *finished = nullptr;
+  bool isReady = false, isFinished = false, isSettling = false;
+  std::string name;
+};
+inline void EffectObject::trace(js::Tracer& t) {
+  Wrapper::trace(t);
+  t.visit(owner);
+  t.visit(targetWrapper);
+}
 
 class ValidityState final : public Wrapper {
  public:
@@ -447,6 +601,8 @@ void setUrlPart(url::Url& u, UrlPart part, const std::string& value);
 
 // A new Uint8Array with a buffer of its own.
 js::TypedArray* bytesArray(Context& c, std::string_view bytes);
+// Of any type, from what is in memory.
+js::TypedArray* numberArray(Context& c, js::ElementType type, std::string_view bytes);
 js::ArrayBuffer* bufferFrom(Context& c, std::string_view bytes);
 
 // Lets the element handle attributes such as onclick, which it has already.

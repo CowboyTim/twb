@@ -337,6 +337,12 @@ void Tab::on(Page& page, Painted m) {
         browser_.profile().history().add(page_->target.url, page_->title, page_->target.isTyped, std::time(nullptr));
       }
     }
+    // Each of these may end the page.
+    const uint32_t id = page_->id;
+    for (auto& change : std::exchange(page_->historyChanges, {})) {
+      if (!page_ || page_->id != id) return;
+      std::visit([&](auto&& c) { on(*page_, std::move(c)); }, std::move(change));
+    }
   } else if (entries_[index_].page == page.id) {
     entries_[index_].scrollX = m.scrollX;
     entries_[index_].scrollY = m.scrollY;
@@ -393,6 +399,17 @@ void Tab::on(Page& page, FollowLink m) {
 }
 
 void Tab::on(Page& page, WentToPart m) {
+  if (&page == nextPage_.get()) {
+    auto& changes = page.historyChanges;
+    auto* last = changes.empty() ? nullptr : std::get_if<WentToPart>(&changes.back());
+    if (m.replace && last) {
+      last->url = std::move(m.url);
+      last->state = std::move(m.state);
+      return;
+    }
+    if (changes.size() == kMaxEntries) changes.erase(changes.begin());
+    return changes.push_back(std::move(m));
+  }
   const auto parsed = url::Url::parse(m.url);
   const bool isSamePage = parsed && withoutFragment(parsed->href()) == withoutFragment(page.target.url);
   auto state = m.state.take(kMaxHistoryState);
@@ -401,8 +418,6 @@ void Tab::on(Page& page, WentToPart m) {
     return onPageGone(page.id, "forbidden address");
   }
   page.target.url = parsed->href();
-  // Before it is in the window, it has only the entry that it will get.
-  if (&page != page_.get()) return void(page.target.state = std::move(*state));
   Target target{.url = page.target.url, .scrollX = page.scrollX, .scrollY = page.scrollY, .state = std::move(*state)};
   if (m.replace) target.entry = index_;
   commit(target, page.title, page.id);
@@ -456,6 +471,10 @@ void Tab::on(Page& page, SetClipboard m) {
 void Tab::on(Page& page, GoInHistory m) {
   if (!page.hasScripts) return onPageGone(page.id, "no scripts here");
   if (!mayNavigate(page)) return;
+  if (m.offset != 0 && &page == nextPage_.get()) {
+    if (page.historyChanges.size() < kMaxEntries) page.historyChanges.push_back(m);
+    return;
+  }
   if (m.offset != 0) return go(std::clamp(m.offset, -static_cast<int>(kMaxEntries), static_cast<int>(kMaxEntries)));
   if (&page == page_.get()) return reload();
   open(Target(page.target));

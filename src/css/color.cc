@@ -62,6 +62,10 @@ constexpr Named kNamed[] = {
     {"violet", 0xee82ee}, {"wheat", 0xf5deb3}, {"white", 0xffffff}, {"whitesmoke", 0xf5f5f5},
     {"yellow", 0xffff00}, {"yellowgreen", 0x9acd32},
 };
+// For Value::keyword of colours.
+constexpr uint8_t kTransparent = 255;
+static_assert(std::size(kNamed) < kTransparent);
+
 static_assert(std::is_sorted(std::begin(kNamed), std::end(kNamed),
                              [](const Named& a, const Named& b) { return a.name < b.name; }));
 
@@ -361,6 +365,14 @@ bool parseColorFunction(std::string_view name, Reader c, ParseContext& context, 
   return false;
 }
 
+// 0 if there is none.
+uint8_t indexOfName(std::string_view name) {
+  const std::string lower = toAsciiLower(name);
+  if (lower == "transparent") return kTransparent;
+  const auto it = std::lower_bound(std::begin(kNamed), std::end(kNamed), lower, [](const Named& n, const std::string& s) { return n.name < s; });
+  return it != std::end(kNamed) && it->name == lower ? static_cast<uint8_t>(it - std::begin(kNamed) + 1) : 0;
+}
+
 bool parseColorAt(Reader& c, ParseContext& context, int depth, Value& out);
 
 bool parseColorMix(Reader c, ParseContext& context, int depth, gfx::Color& out) {
@@ -488,6 +500,7 @@ bool parseQuirkyHex(const Token& t, const ParseContext& context, gfx::Color& out
 }
 
 bool parseColorAt(Reader& c, ParseContext& context, int depth, Value& out) {
+  uint8_t name = 0;
   if (c.done()) return false;
   const Token& t = *c.peek();
   gfx::Color color;
@@ -518,17 +531,21 @@ bool parseColorAt(Reader& c, ParseContext& context, int depth, Value& out) {
     return true;
   } else if (const auto named = t.is(TokenType::Ident) ? namedColor(t.text) : std::nullopt) {
     color = *named;
+    name = indexOfName(t.text);
   } else if (depth == 0 && context.allowQuirks && parseQuirkyHex(t, context, color)) {
     context.quirkUsed = true;
   } else {
     return false;
   }
   out = Value::ofColor(color);
+  out.keyword = name;
   c.next();
   return true;
 }
 
 }  // namespace
+
+std::string_view colorName(uint8_t n) { return n == kTransparent ? "transparent" : n > 0 && n <= std::size(kNamed) ? kNamed[n - 1].name : ""; }
 
 std::optional<gfx::Color> namedColor(std::string_view name) {
   if (name.size() > 24) return std::nullopt;

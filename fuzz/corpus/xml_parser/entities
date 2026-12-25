@@ -1,0 +1,1 @@
+<?xml version='1.0'?><!DOCTYPE a [<!ENTITY x 'one'><!ENTITY y '&x;<b>&#38;x;</b>'><!ELEMENT a (b)*>]><a t='&x;'>-&y;<![CDATA[<&]]><!-- c --><?p q?></a>

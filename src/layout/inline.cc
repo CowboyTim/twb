@@ -11,6 +11,8 @@
 #include <cmath>
 #include <map>
 
+#include "css/properties.h"
+#include "css/terms.h"
 #include "base/log.h"
 #include "layout/layout.h"
 
@@ -142,6 +144,24 @@ struct InlineContent {
 };
 
 namespace {
+
+gfx::ShapedText shapeText(const gfx::Font& font, const ComputedStyle& s, std::string_view text, bool isRtl) {
+  if (!(s.fontSize > 0)) return {};
+  gfx::ShapedText out = font.shape(text, s.fontSize, isRtl);
+  if (s.letterSpacing == 0 && s.wordSpacing == 0) return out;
+  float shift = 0;
+  for (size_t i = 0; i < out.glyphs.size(); ++i) {
+    gfx::ShapedGlyph& g = out.glyphs[i];
+    g.x += shift;
+    const bool endsCluster = i + 1 == out.glyphs.size() || out.glyphs[i + 1].cluster != g.cluster;
+    float extra = endsCluster ? s.letterSpacing : 0;
+    if (g.cluster < text.size() && text[g.cluster] == ' ') extra += s.wordSpacing;
+    g.advance += extra;
+    shift += extra;
+  }
+  out.width += shift;
+  return out;
+}
 
 // Turns the inline boxes in a block into pieces.
 class Collector {
@@ -308,7 +328,7 @@ class Collector {
       if (at > start && (breaks[at] || (!levels.empty() && levels[at] != levels[at - 1]))) emit(at);
       const auto character = static_cast<char32_t>(c);
       if (font && isInvisible(character)) continue;
-      const gfx::Font* better = fontFor(isInvisible(character) ? U'x' : character);
+      const gfx::Font* better = fontFor(isInvisible(character) ? U' ' : character);
       if (font && better != font) emit(at);
       font = better;
     }
@@ -319,22 +339,7 @@ class Collector {
   static void shapePiece(Piece& p, const std::string& text) {
     const ComputedStyle& s = *p.box->style;
     const std::string_view part = std::string_view(text).substr(p.begin, p.end - p.begin);
-    p.shaped = {};
-    if (p.font && s.fontSize > 0) p.shaped = p.font->shape(part, s.fontSize, p.level & 1);
-    if (s.letterSpacing != 0 || s.wordSpacing != 0) {
-      float shift = 0;
-      for (size_t i = 0; i < p.shaped.glyphs.size(); ++i) {
-        gfx::ShapedGlyph& g = p.shaped.glyphs[i];
-        g.x += shift;
-        const bool endsCluster =
-            i + 1 == p.shaped.glyphs.size() || p.shaped.glyphs[i + 1].cluster != g.cluster;
-        float extra = endsCluster ? s.letterSpacing : 0;
-        if (g.cluster < part.size() && part[g.cluster] == ' ') extra += s.wordSpacing;
-        g.advance += extra;
-        shift += extra;
-      }
-      p.shaped.width += shift;
-    }
+    p.shaped = p.font ? shapeText(*p.font, s, part, p.level & 1) : gfx::ShapedText();
     p.width = p.shaped.width;
     p.spaceWidth = 0;
     if (s.whiteSpace == WhiteSpace::BreakSpaces || s.whiteSpace == WhiteSpace::Pre) return;
@@ -353,6 +358,48 @@ class Collector {
   bool afterSpace_ = true;  // so that spaces at the start vanish
   bool lastWraps_ = true;
 };
+
+}  // namespace
+
+gfx::TextLine shapeLine(FontProvider& fonts, const ComputedStyle& style, const std::string& text) {
+  const auto levels = bidiLevels(text, style.direction == Direction::Rtl);
+  gfx::TextLine out;
+  std::vector<UBiDiLevel> order;  // of each run
+  const gfx::Font* font = nullptr;
+  size_t start = 0;
+  const auto emit = [&](size_t end) {
+    if (end == start || !font) return;
+    const uint8_t level = levels.empty() ? 0 : levels[start];
+    out.runs.push_back({font, shapeText(*font, style, std::string_view(text).substr(start, end - start), level & 1), 0});
+    order.push_back(level);
+    start = end;
+  };
+  const auto size = static_cast<int32_t>(text.size());
+  for (int32_t i = 0; i < size;) {
+    const auto at = static_cast<size_t>(i);
+    UChar32 c;
+    U8_NEXT_OR_FFFD(text.data(), i, size, c);
+    if (at > start && !levels.empty() && levels[at] != levels[at - 1]) emit(at);
+    const auto character = static_cast<char32_t>(c);
+    if (font && isInvisible(character)) continue;
+    const gfx::Font* better = fonts.fontFor(style, isInvisible(character) ? U' ' : character);
+    if (font && better != font) emit(at);
+    font = better;
+  }
+  emit(text.size());
+  std::vector<int32_t> map(order.size());
+  ubidi_reorderVisual(order.data(), static_cast<int32_t>(order.size()), map.data());
+  std::vector<gfx::TextLine::Run> runs;
+  for (const int32_t from : map) {
+    gfx::TextLine::Run& r = runs.emplace_back(std::move(out.runs[static_cast<size_t>(from)]));
+    r.x = out.width;
+    out.width += r.text.width;
+  }
+  out.runs = std::move(runs);
+  return out;
+}
+
+namespace {
 
 InlineContent& contentOf(BlockLayout& layout, Box& block) {
   if (!block.inlineContent) {
@@ -564,7 +611,7 @@ class LineBuilder {
 
   FontMetrics metrics(const ComputedStyle& s) {
     FontMetrics m;
-    const gfx::Font* f = layout_.fonts().fontFor(s, U'x');
+    const gfx::Font* f = layout_.fonts().fontFor(s, FontProvider::kAnyCharacter);
     if (f && s.fontSize > 0) {
       m = {f->ascent(s.fontSize), f->descent(s.fontSize), f->lineHeight(s.fontSize)};
     }
@@ -631,7 +678,7 @@ class LineBuilder {
     const ComputedStyle& s = *parent.style;
     switch (box.style->verticalAlign) {
       case VerticalAlign::Middle: {
-        const gfx::Font* f = layout_.fonts().fontFor(s, U'x');
+        const gfx::Font* f = layout_.fonts().fontFor(s, FontProvider::kAnyCharacter);
         return around - (f ? f->xHeight(s.fontSize) / 2 : 0) - marginHeight / 2;
       }
       case VerticalAlign::TextTop:
@@ -752,6 +799,11 @@ class LineBuilder {
     }
     if (how == TextAlign::Start) how = rtl ? TextAlign::Right : TextAlign::Left;
     if (how == TextAlign::End) how = rtl ? TextAlign::Left : TextAlign::Right;
+    // What does not fit sticks out at the end, which is on the left here.
+    if (rtl && used > lineRight_ - lineLeft_) {
+      startX_ = lineRight_ - used + indent_;
+      return;
+    }
     startX_ = lineLeft_ + indent_ + (how == TextAlign::Right ? free : how == TextAlign::Center ? free / 2 : 0);
   }
 
@@ -814,7 +866,7 @@ class LineBuilder {
     for (Active& a : all) {
       const Box& b = *a.fragment.box;
       const ComputedStyle& s = *b.style;
-      const bool hasLook = s.backgroundColor.a != 0 || !s.backgroundImage.empty() ||
+      const bool hasLook = s.backgroundColor.a != 0 || !css::isInitial(s, css::Prop::OutlineStyle) || !css::isInitial(s, css::Prop::BoxShadow) || !css::isInitial(s, css::Prop::BackgroundImage) ||
                            b.borderWidth.top + b.borderWidth.right + b.borderWidth.bottom +
                                    b.borderWidth.left > 0;
       if (!hasLook || a.left >= a.right) continue;
@@ -985,7 +1037,7 @@ ContentSizes inlineContentSizes(BlockLayout& layout, Box& block) {
   }
   endLine();
   if (!block.widest.empty()) {
-    if (const gfx::Font* f = layout.fonts().fontFor(*block.style, U'x')) {
+    if (const gfx::Font* f = layout.fonts().fontFor(*block.style, FontProvider::kAnyCharacter)) {
       out.max = std::max(out.max, f->shape(block.widest, block.style->fontSize).width);
       out.min = out.max;
     }

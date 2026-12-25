@@ -1,0 +1,138 @@
+[Cpp=PathHolder] interface mixin CanvasPath {
+  undefined closePath();
+  undefined moveTo(unrestricted double x, unrestricted double y);
+  undefined lineTo(unrestricted double x, unrestricted double y);
+  undefined quadraticCurveTo(unrestricted double cpx, unrestricted double cpy, unrestricted double x, unrestricted double y);
+  undefined bezierCurveTo(unrestricted double cp1x, unrestricted double cp1y, unrestricted double cp2x, unrestricted double cp2y, unrestricted double x, unrestricted double y);
+  undefined arcTo(unrestricted double x1, unrestricted double y1, unrestricted double x2, unrestricted double y2, unrestricted double radius);
+  undefined rect(unrestricted double x, unrestricted double y, unrestricted double w, unrestricted double h);
+  undefined roundRect(unrestricted double x, unrestricted double y, unrestricted double w, unrestricted double h, optional any radii);
+  undefined arc(unrestricted double x, unrestricted double y, unrestricted double radius, unrestricted double startAngle, unrestricted double endAngle, optional boolean counterclockwise = false);
+  undefined ellipse(unrestricted double x, unrestricted double y, unrestricted double radiusX, unrestricted double radiusY, unrestricted double rotation, unrestricted double startAngle, unrestricted double endAngle, optional boolean counterclockwise = false);
+};
+[Cpp=CanvasContext] interface mixin Canvas2D {
+  undefined save();
+  undefined restore();
+  undefined reset();
+  boolean isContextLost();
+  undefined scale(unrestricted double x, unrestricted double y);
+  undefined rotate(unrestricted double angle);
+  undefined translate(unrestricted double x, unrestricted double y);
+  undefined transform(unrestricted double m11, unrestricted double m12, unrestricted double m21, unrestricted double m22, unrestricted double dx, unrestricted double dy);
+  DOMMatrix getTransform();
+  undefined setTransform(any... values);
+  undefined resetTransform();
+  attribute unrestricted double globalAlpha;
+  attribute DOMString globalCompositeOperation;
+  attribute boolean imageSmoothingEnabled;
+  attribute DOMString imageSmoothingQuality;
+  attribute any strokeStyle;
+  attribute any fillStyle;
+  CanvasGradient createLinearGradient(double x0, double y0, double x1, double y1);
+  CanvasGradient createRadialGradient(double x0, double y0, double r0, double x1, double y1, double r1);
+  CanvasGradient createConicGradient(double startAngle, double x, double y);
+  CanvasPattern? createPattern(any image, [NullToEmpty] DOMString repetition);
+  attribute unrestricted double shadowOffsetX;
+  attribute unrestricted double shadowOffsetY;
+  attribute unrestricted double shadowBlur;
+  attribute DOMString shadowColor;
+  attribute DOMString filter;
+  undefined clearRect(unrestricted double x, unrestricted double y, unrestricted double w, unrestricted double h);
+  undefined fillRect(unrestricted double x, unrestricted double y, unrestricted double w, unrestricted double h);
+  undefined strokeRect(unrestricted double x, unrestricted double y, unrestricted double w, unrestricted double h);
+  undefined beginPath();
+  undefined fill(optional any path, optional any fillRule);
+  undefined stroke(optional any path);
+  undefined clip(optional any path, optional any fillRule);
+  boolean isPointInPath(any path, any x, optional any y, optional any fillRule);
+  boolean isPointInStroke(any path, any x, optional any y);
+  undefined fillText(DOMString text, unrestricted double x, unrestricted double y, optional unrestricted double maxWidth);
+  undefined strokeText(DOMString text, unrestricted double x, unrestricted double y, optional unrestricted double maxWidth);
+  TextMetrics measureText(DOMString text);
+  undefined drawImage(any image, any... numbers);
+  ImageData createImageData(any width, optional any height, optional any settings);
+  ImageData getImageData([EnforceRange] long sx, [EnforceRange] long sy, [EnforceRange] long sw, [EnforceRange] long sh, optional any settings);
+  undefined putImageData(ImageData image, [EnforceRange] long dx, [EnforceRange] long dy, [EnforceRange] optional long dirtyX, [EnforceRange] optional long dirtyY, [EnforceRange] optional long dirtyWidth, [EnforceRange] optional long dirtyHeight);
+  attribute unrestricted double lineWidth;
+  attribute DOMString lineCap;
+  attribute DOMString lineJoin;
+  attribute unrestricted double miterLimit;
+  undefined setLineDash(any segments);
+  any getLineDash();
+  attribute unrestricted double lineDashOffset;
+  attribute DOMString lang;
+  attribute DOMString font;
+  attribute DOMString textAlign;
+  attribute DOMString textBaseline;
+  attribute DOMString direction;
+  attribute DOMString letterSpacing;
+  attribute DOMString fontKerning;
+  attribute DOMString fontStretch;
+  attribute DOMString fontVariantCaps;
+  attribute DOMString textRendering;
+  attribute DOMString wordSpacing;
+};
+[Cpp=CanvasContext] interface CanvasRenderingContext2D {
+  readonly attribute HTMLCanvasElement? canvas;
+  any getContextAttributes();
+  undefined drawFocusIfNeeded(any path, optional any element);
+};
+CanvasRenderingContext2D includes Canvas2D;
+CanvasRenderingContext2D includes CanvasPath;
+[Cpp=CanvasContext] interface OffscreenCanvasRenderingContext2D {
+  readonly attribute OffscreenCanvas? canvas;
+};
+OffscreenCanvasRenderingContext2D includes Canvas2D;
+OffscreenCanvasRenderingContext2D includes CanvasPath;
+[Cpp=CanvasObject] interface OffscreenCanvas : EventTarget {
+  constructor(any width, any height);
+  attribute any width;
+  attribute any height;
+  any getContext(DOMString id, optional any options);
+  ImageBitmap transferToImageBitmap();
+  Promise<Blob> convertToBlob(optional any options);
+  attribute EventHandler oncontextlost;
+  attribute EventHandler oncontextrestored;
+};
+[Cpp=BitmapContext] interface ImageBitmapRenderingContext {
+  readonly attribute any canvas;
+  undefined transferFromImageBitmap(ImageBitmap? bitmap);
+};
+[Cpp=GradientObject] interface CanvasGradient {
+  undefined addColorStop(double offset, DOMString color);
+};
+[Cpp=PatternObject] interface CanvasPattern {
+  undefined setTransform(optional any matrix);
+};
+interface TextMetrics {
+  readonly attribute double width;
+  readonly attribute double actualBoundingBoxLeft;
+  readonly attribute double actualBoundingBoxRight;
+  readonly attribute double fontBoundingBoxAscent;
+  readonly attribute double fontBoundingBoxDescent;
+  readonly attribute double actualBoundingBoxAscent;
+  readonly attribute double actualBoundingBoxDescent;
+  readonly attribute double emHeightAscent;
+  readonly attribute double emHeightDescent;
+  readonly attribute double hangingBaseline;
+  readonly attribute double alphabeticBaseline;
+  readonly attribute double ideographicBaseline;
+};
+interface ImageData {
+  constructor(any first, any second, optional any third, optional any settings);
+  readonly attribute unsigned long width;
+  readonly attribute unsigned long height;
+  readonly attribute any data;
+  readonly attribute DOMString colorSpace;
+  readonly attribute DOMString pixelFormat;
+};
+interface Path2D {
+  constructor(optional any path);
+  undefined addPath(Path2D path, optional any transform);
+};
+Path2D includes CanvasPath;
+interface ImageBitmap {
+  readonly attribute unsigned long width;
+  readonly attribute unsigned long height;
+  undefined close();
+};

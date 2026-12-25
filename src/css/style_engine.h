@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "css/style.h"
+#include "css/tokenizer.h"
 #include "dom/dom.h"
 
 namespace twb::css {
@@ -32,12 +33,16 @@ class Stylesheet {
 
   struct Rules;
   const Rules& rules() const { return *rules_; }
+  // What it was made from.
+  const std::string& source() const { return text_->source; }
 
  private:
   Stylesheet();
   std::unique_ptr<Rules> rules_;
+  std::shared_ptr<const TokenText> text_;
 };
 
+class Animator;
 struct FontFaceRule;  // see font_face.h
 
 struct AuthorSheet {
@@ -56,6 +61,7 @@ struct Interaction {
   const dom::Element* hover = nullptr;
   const dom::Element* active = nullptr;
   const dom::Element* focus = nullptr;
+  bool showsFocus = false;  // it was reached with the keyboard, or text goes there
 };
 
 enum class PseudoElement { Before, After };
@@ -76,8 +82,11 @@ class StyleEngine {
   // Asked before a style attribute counts.
   void setStyleFilter(std::function<bool(const dom::Element&)> mayUse);
 
+  // Asked about the style of every element. May be null.
+  void setAnimator(Animator* animator);
+
   // `parent` is the parent element's style, or null for the root element.
-  // Reads the document as it is now, and keeps no per-element state.
+  // Reads the document as it is now, and keeps no per-element state itself.
   ComputedStyle styleFor(const dom::Element& element, const ComputedStyle* parent) const;
   // `style` is that of the element itself. Returns nullopt unless the pseudo
   // element generates a box.
@@ -97,5 +106,8 @@ class StyleEngine {
   struct Impl;
   std::unique_ptr<Impl> impl_;
 };
+
+// The value of a custom property, or "".
+std::string customProperty(const ComputedStyle& style, std::string_view name);
 
 }  // namespace twb::css

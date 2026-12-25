@@ -1,0 +1,17 @@
+<style>div{width:90px;height:70px}</style>
+ateY(40deg)">in space text</div>
+<div style="background:#0cf;filter:blur(3px)">blurred</div>
+<div style="background:#0cf;filter:grayscale(1)">gray</div>
+<div style="background:#0cf;clip-path:circle(30px)">clipped by circle</div>
+<div style="background:#0cf;-webkit-mask-image:linear-gradient(#000,transparent)">masked</div>
+<div style="background:#0cf;opacity:.4"><b style="background:red">half</b></div>
+<h1 style="margin:0;background:linear-gradient(90deg,red,blue);-webkit-background-clip:text;-webkit-text-fill-color:transparent">Gradient text</h1>
+<h1 style="margin:0;text-shadow:2px 2px 4px #000;color:#fff">Shadow</h1>
+<span><u style="text-decoration:underline wavy red">wavy</u> <u style="text-decoration:underline dotted 3px">dotted</u> <u style="text-decoration-style:double">double</u></span>
+<div style="width:120px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis">This is much too long to fit</div>
+<div style="width:120px;overflow:hidden;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2">Two lines of this text are shown but not the rest of it at all</div>
+<div style="perspective:300px"><div class=cube><i style="background:red;transform:translateZ(30px)"></i><i style="background:green;transform:rotateY(90deg) translateZ(30px)"></i><i style="background:blue;transform:rotateX(90deg) translateZ(30px)"></i><i style="background:gold;transform:rotateY(180deg) translateZ(30px)"></i><i style="background:cyan;transform:rotateY(-90deg) translateZ(30px)"></i></div></div>
+<div style="background:linear-gradient(red,blue)"><div style="mix-blend-mode:difference;background:#fff;width:50px;height:50px"></div></div>
+<div style="background:repeating-linear-gradient(#000 0 4px,#fff 4px 8px);position:relative"><div style="position:absolute;inset:15px;backdrop-filter:blur(6px);background:#fff6"></div></div>
+</div>
+<div style="overflow:hidden;border-radius:20px;w

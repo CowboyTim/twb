@@ -9,6 +9,8 @@
 #include "bindings/form_util.h"
 #include "bindings/glue.h"
 #include "csp/sandbox.h"
+#include "css/font_face.h"
+#include "layout/paint_values.h"
 #include "renderer/child_frame.h"
 #include "renderer/data_url.h"
 #include "renderer/page.h"
@@ -99,6 +101,7 @@ void Page::startScripts() {
 
 void Page::pump() {
   if (!context_) {
+    if (inputEnded_ && !documentDone_ && parser_->xml()) finishXml(*parser_->xml());
     documentDone_ = inputEnded_;
     return;
   }
@@ -111,6 +114,7 @@ void Page::pump() {
   }
   isPumping_ = false;
   if (!goesOn || !inputEnded_ || documentDone_) return;
+  if (parser_->xml()) finishXml(*parser_->xml());
   documentDone_ = true;
   isOpened_ = false;
   context_->scripts().parsingEnded();
@@ -163,7 +167,7 @@ void Page::closeDocument() {
 
 bool Page::hasPendingSheets() {
   updateSheets();
-  return !sheetFetches_.empty();
+  return hasBlockingSheets();
 }
 
 void Page::afterTask() {
@@ -173,13 +177,15 @@ void Page::afterTask() {
       if (!img.isInTemplate()) watchImage(img);
     }
     settleImages();
+    settleSheets();
+    noticeAdopted();
   }
   fireLoad();
 }
 
 void Page::fireLoad() {
   if (isLoadFired_ || !documentDone_ || !wasLaidOutWhole_ || !sheetFetches_.empty() || images_.isWaiting() || webFonts_.isWaiting() ||
-      imageEventsDue_ > 0 || (context_ && (context_->isRunning() || context_->scripts().isWaiting()))) {
+      eventsDue_ > 0 || !sheetEvents_.empty() || (context_ && (context_->isRunning() || context_->scripts().isWaiting()))) {
     return;
   }
   for (const auto& [e, child] : frames_) {
@@ -203,11 +209,14 @@ void Page::fireLoadEvents() {
 
 void Page::sweep() {
   // Right after a layout, which then refers only to what is in the document.
-  if (!context_ || !layout_ || layoutChanges_ != changes_ || document_.nodeCount() < sweepAt_) return;
+  if (!context_ || !layout_ || layoutChanges_ != changes_ || document_.nodeCount() < sweepAt_ || animator_.hasEvents()) return;
   std::vector<dom::Node*> kept;
   if (!documentDone_) kept = parser_->nodes();
-  for (const dom::Element* e : {interaction_.hover, interaction_.active}) {
+  for (const dom::Element* e : {interaction_.hover, interaction_.active, scrollsWith_}) {
     if (e) kept.push_back(const_cast<dom::Element*>(e));
+  }
+  for (dom::Element* e : scrolled_) {
+    if (e) kept.push_back(e);
   }
   for (dom::Element* e : {pointerTarget_, pressTarget_, dragged_, focus_, spacePressed_, showsCursorOf_}) {
     if (e) kept.push_back(e);
@@ -216,8 +225,12 @@ void Page::sweep() {
     dom::Element* e = dom::asElement(&n);
     if (!e) return;
     inlineSheets_.erase(e);
+    linkSheets_.erase(e);
+    ownersChanges_ = 0;
+    animator_.forget(e);
     watchedImages_.erase(e);
     scrolledControls_.erase(e);
+    scrolls_.erase(e);
   });
   sweepAt_ = std::max<size_t>(2000, document_.nodeCount() * 2);
 }
@@ -313,12 +326,45 @@ void Page::settleImages() {
     if (!w.wrapper) continue;
     const bindings::ImageState state = images_.stateOf(*e);
     if (!state.isComplete) continue;
-    ++imageEventsDue_;
+    ++eventsDue_;
     context_->post([this, wrapper = std::exchange(w.wrapper, nullptr), hasFailed = state.hasFailed] {
-      --imageEventsDue_;
+      --eventsDue_;
       context_->fire(*wrapper->get(), hasFailed ? "error" : "load");
     });
   }
+}
+
+// The same for a <style> or <link>.
+void Page::watchSheet(dom::Element& e, const LinkedSheet* file, const css::Stylesheet* sheet) {
+  if (!context_) return;
+  sheetEvents_.push_back({std::make_shared<js::Handle<bindings::NodeWrapper>>(context_->vm(), context_->wrap(e)), file, {}});
+  if (sheet) {
+    for (const auto& import : sheet->imports()) sheetEvents_.back().imports.push_back(linkedSheet(import.url, {}));
+  }
+  runAfter(std::chrono::milliseconds(0), [] {});
+}
+
+void Page::settleSheets() {
+  if (context_->isRunning() || sheetEvents_.empty()) return;
+  for (SheetEvent& e : std::exchange(sheetEvents_, {})) {
+    const bool isLoading = (e.file && e.file->isLoading) ||
+                           std::any_of(e.imports.begin(), e.imports.end(), [](const LinkedSheet* s) { return s && s->isLoading; });
+    if (isLoading) {
+      sheetEvents_.push_back(std::move(e));
+      continue;
+    }
+    const auto isBad = [](const LinkedSheet* s) { return s && !s->sheet; };
+    const bool hasFailed = isBad(e.file) || std::any_of(e.imports.begin(), e.imports.end(), isBad);
+    ++eventsDue_;
+    context_->post([this, wrapper = std::move(e.wrapper), hasFailed] {
+      --eventsDue_;
+      context_->fire(*wrapper->get(), hasFailed ? "error" : "load");
+    });
+  }
+}
+
+bool Page::hasBlockingSheets() const {
+  return std::any_of(sheetFetches_.begin(), sheetFetches_.end(), [](const auto& f) { return f.second->isWanted; });
 }
 
 // ---- What is where ----
@@ -334,7 +380,7 @@ bool Page::matchesMedia(const std::string& query) {
 }
 
 void Page::setFocus(dom::Element* e) {
-  focus(e, false);
+  focus(e, false, true);
   if (e && options_.holder) options_.holder->focusFrame();
 }
 
@@ -345,10 +391,12 @@ bindings::Metrics Page::metrics(const dom::Element& e) {
   bindings::Metrics m;
   m.hasBox = true;
   m.border = f->isFixed ? f->rect : f->rect.translated(-scrollX_, -scrollY_);
+  m.area = f->isFixed ? f->area : f->area.translated(-scrollX_, -scrollY_);
   const layout::Box& b = *f->box;
   m.grid = b.usedGrid;
   m.margin = b.margin;
   m.padding = b.padding;
+  m.inset = b.insetArea;
   if (&e == document_.documentElement()) {
     m.clientWidth = cssViewport().width;
     m.clientHeight = cssViewport().height;
@@ -359,8 +407,8 @@ bindings::Metrics Page::metrics(const dom::Element& e) {
     m.clientTop = b.borderWidth.top;
     m.clientWidth = std::max(0.f, b.width - b.borderWidth.left - b.borderWidth.right);
     m.clientHeight = std::max(0.f, b.height - b.borderWidth.top - b.borderWidth.bottom);
-    m.scrollWidth = std::max(m.clientWidth, b.overflow.right() - b.x - b.borderWidth.left);
-    m.scrollHeight = std::max(m.clientHeight, b.overflow.bottom() - b.y - b.borderWidth.top);
+    m.scrollWidth = b.reach.w;
+    m.scrollHeight = b.reach.h;
   }
   return m;
 }
@@ -370,9 +418,27 @@ std::optional<css::ComputedStyle> Page::style(const dom::Element& e, std::option
   updateSheets();
   std::vector<const dom::Element*> chain;
   for (const dom::Element* p = &e; p; p = p->parentElement()) chain.push_back(p);
-  css::ComputedStyle s;
-  for (size_t i = chain.size(); i-- > 0;) s = styles_.styleFor(*chain[i], i + 1 == chain.size() ? nullptr : &s);
-  return pseudo ? styles_.styleForPseudo(e, *pseudo, s) : std::optional(s);
+  // Asking for a style is what makes transitions start, so those need a layout.
+  bool isUpToDate = layout_ && layoutChanges_ == changes_;
+  bool isAnimated = !animator_.isEmpty();
+  for (;;) {
+    css::ComputedStyle s;
+    bool isHidden = !e.isConnected();
+    for (size_t i = chain.size(); i-- > 0;) {
+      s = styles_.styleFor(*chain[i], i + 1 == chain.size() ? nullptr : &s);
+      isAnimated |= css::Animator::concerns(s);
+      isHidden |= s.display == css::Display::None;
+    }
+    auto out = pseudo ? styles_.styleForPseudo(e, *pseudo, s) : std::optional(s);
+    isAnimated |= out && css::Animator::concerns(*out);
+    if (!isAnimated && !isUpToDate && !isHidden && out) {
+      // Without a layout, but a transition that begins later starts from here.
+      constexpr size_t kMaxAsked = 1000;
+      if (asked_.size() < kMaxAsked) asked_[{&e, pseudo}] = std::make_shared<const css::ComputedStyle>(*out);
+    }
+    if (!isAnimated || std::exchange(isUpToDate, true)) return out;
+    ensureLayout();
+  }
 }
 
 dom::Element* Page::elementAt(float x, float y) {
@@ -383,19 +449,22 @@ dom::Element* Page::elementAt(float x, float y) {
   return e || !node ? e : node->parentElement();
 }
 
+std::vector<dom::Element*> Page::elementsAt(float x, float y) {
+  ensureLayout();
+  std::vector<dom::Element*> out;
+  if (!layout_) return out;
+  for (const dom::Node* n : layout_->nodesAt(x + scrollX_, y + scrollY_, scrollX_, scrollY_)) {
+    auto* const node = const_cast<dom::Node*>(n);
+    dom::Element* const e = dom::asElement(node) ? dom::asElement(node) : node->parentElement();
+    if (e && std::find(out.begin(), out.end(), e) == out.end()) out.push_back(e);
+  }
+  return out;
+}
+
 void Page::scrollTo(float x, float y) {
   ensureLayout();
   hasScrolled_ = true;
   moveTo(x, y);
-}
-
-void Page::scrollIntoView(const dom::Element& e) {
-  ensureLayout();
-  const auto bounds = layout_ ? layout_->boundsOf(e) : std::nullopt;
-  if (!bounds) return;
-  hasScrolled_ = true;
-  const bool isBeside = bounds->x < scrollX_ || bounds->right() > scrollX_ + cssViewport().width;
-  moveTo(isBeside ? bounds->x : scrollX_, bounds->y);
 }
 
 // ---- Going elsewhere ----
@@ -578,6 +647,32 @@ void Page::onStorageChanged(const std::optional<std::u16string>& key, const std:
     if (c->page()) c->page()->onStorageChanged(key, oldValue, newValue, url);
   }
   afterTask();
+}
+
+// ---- Canvas ----
+
+void Page::canvasChanged() {
+  if (std::exchange(needsPaint_, true)) return;
+  host_.scheduleFrame();
+}
+
+gfx::TextLine Page::shapeText(const css::ComputedStyle& style, const std::string& text) {
+  // What is drawn stays as it is, so the fonts have to be there now.
+  while (true) {
+    gfx::TextLine line = layout::shapeLine(webFonts_, style, text);
+    if (!fonts_.isWaiting() || !host_.waitForFont()) return line;
+  }
+}
+std::optional<std::vector<gfx::Filter>> Page::filtersFrom(const std::string& text, const css::ComputedStyle& font) {
+  const auto style = css::parseOnto(css::Prop::Filter, text, font);
+  if (!style) return std::nullopt;
+  return layout::filtersOf(*style, css::Prop::Filter, 1);
+}
+const gfx::Font* Page::fontOf(const css::ComputedStyle& style) {
+  while (true) {
+    const gfx::Font* const font = webFonts_.fontFor(style, layout::FontProvider::kAnyCharacter);
+    if (font || !fonts_.isWaiting() || !host_.waitForFont()) return font;
+  }
 }
 
 }  // namespace twb::renderer

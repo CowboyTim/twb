@@ -15,6 +15,8 @@ std::string quoted(std::string_view text);
 std::string serialize(const Length& length, std::string_view automatic = "auto");
 // A computed value. Of a shorthand: "" if it cannot be written as one.
 std::string serialize(Prop prop, const ComputedStyle& style);
+// Of one longhand, as it was written.
+std::string serialize(const Declaration& d);
 
 // The declarations of a style attribute. Those that are not valid are left out.
 class InlineStyle {
@@ -41,5 +43,13 @@ class InlineStyle {
  private:
   std::vector<Entry> entries_;
 };
+
+// So that the same tokens come out again, as those of custom properties.
+std::string serializeTokens(Tokens tokens);
+// These, which are some of the list, as they were written; but nothing is missing at the end.
+std::string sourceText(const TokenList& list, Tokens tokens);
+
+// As it has to be written to be read as one identifier.
+std::string escapeIdentifier(const std::string& text);
 
 }  // namespace twb::css

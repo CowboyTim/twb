@@ -1,0 +1,5 @@
+<!doctype html><style>@keyframes k{to{opacity:0;width:9px}}div{animation:k 1ms -.5ms 2;transition:all 1ms}</style><div id=a>x</div><div id=b>y</div><script>
+const l=[a,b].flatMap(e=>e.getAnimations());for(const x of l){x.ready.then(()=>{a.remove();b.append(a)});x.finished.catch(()=>b.remove());x.onfinish=x.oncancel=()=>{document.body.innerHTML='<p>'}}
+const m=a.animate([{color:'red',offset:.2,easing:'steps(2)'},{color:'blue',transform:'scale(2)'}],{duration:3,iterations:2,fill:'both',pseudoElement:null});m.currentTime=1;m.reverse();m.updatePlaybackRate(-2);m.commitStyles();
+m.effect.setKeyframes({left:['1px','9px'],composite:'add'});m.effect.updateTiming({delay:-1,direction:'alternate'});m.effect.target=b;l[0].cancel();l[0].play();new Animation(l[0].effect).play();document.getAnimations().map(x=>x.pause());
+a.ontransitionend=e=>e.animation.cancel();a.style.width='1px';getComputedStyle(a).width;a.style.width='9px'</script>

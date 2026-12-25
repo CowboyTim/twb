@@ -33,6 +33,7 @@ struct Color {
     return {static_cast<uint8_t>(hex >> 16), static_cast<uint8_t>(hex >> 8),
             static_cast<uint8_t>(hex), 255};
   }
+  bool operator==(const Color&) const = default;
   template <typename V>
   void visit(V& v) { v(r, g, b, a); }
 };
@@ -146,6 +147,11 @@ struct Transform {
       bottom = k ? std::max(bottom, y) : y;
     }
     return Rect{l, t, right - l, bottom - t};
+  }
+  // How much larger things get at a point. The same everywhere, if it is flat.
+  float scaleAt(float x, float y) const {
+    const float w = std::abs(g * x + h * y + i);
+    return w > 1e-4f ? static_cast<float>(std::sqrt(std::abs(determinant()) / static_cast<double>(w * w * w))) : 1;
   }
   // How much larger things get by it, about.
   float scale() const {

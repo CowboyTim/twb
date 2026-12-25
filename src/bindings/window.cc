@@ -6,6 +6,7 @@
 
 #include "base/log.h"
 #include "base/user_agent.h"
+#include "base/strings.h"
 #include "bindings/glue.h"
 
 namespace twb::bindings {
@@ -138,20 +139,13 @@ void Window_cancelIdleCallback(Context& c, EventTarget&, uint32_t id) { c.clearT
 std::string Window_btoa(Context& c, EventTarget&, Value data) {
   VM& vm = c.vm();
   TRY(const String* s, js::toString(vm, data));
-  constexpr char kDigits[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
   const Chars in = s->chars();
-  std::string out;
-  uint32_t bits = 0;
-  int count = 0;
+  std::string bytes;
   for (uint32_t i = 0; i < in.size; ++i) {
     if (in[i] > 255) return c.throwDom("InvalidCharacterError", "the text has characters beyond Latin-1");
-    bits = bits << 8 | in[i];
-    count += 8;
-    for (; count >= 6; count -= 6) out += kDigits[bits >> (count - 6) & 63];
+    bytes += static_cast<char>(in[i]);
   }
-  if (count > 0) out += kDigits[bits << (6 - count) & 63];
-  while (out.size() % 4) out += '=';
-  return out;
+  return encodeBase64(bytes);
 }
 
 std::string Window_atob(Context& c, EventTarget&, Value data) {
@@ -227,10 +221,10 @@ double Window_screenX(Context&, EventTarget&) { return 0; }
 double Window_screenY(Context&, EventTarget&) { return 0; }
 double Window_devicePixelRatio(Context& c, EventTarget&) { return static_cast<double>(c.client().viewport().scale); }
 
-namespace {
-void scroll(Context& c, Value x, Value y, bool isRelative) {
+// Of the page, or of an element.
+void scroll(Context& c, const dom::Element* e, Value x, Value y, bool isRelative) {
   VM& vm = c.vm();
-  const auto [oldX, oldY] = c.client().scrollPosition();
+  const auto [oldX, oldY] = e ? c.client().scrollPosition(*e) : c.client().scrollPosition();
   double to[] = {isRelative ? 0.0 : static_cast<double>(oldX), isRelative ? 0.0 : static_cast<double>(oldY)};
   const Value given[] = {x.isObject() ? member(vm, x, "left") : x, x.isObject() ? member(vm, x, "top") : y};
   for (size_t i = 0; i < 2 && !vm.hasException(); ++i) {
@@ -243,12 +237,12 @@ void scroll(Context& c, Value x, Value y, bool isRelative) {
     to[1] += static_cast<double>(oldY);
   }
   constexpr double kFar = 1e7;
-  c.client().scrollTo(static_cast<float>(std::clamp(to[0], -kFar, kFar)), static_cast<float>(std::clamp(to[1], -kFar, kFar)));
+  const auto toX = static_cast<float>(std::clamp(to[0], -kFar, kFar)), toY = static_cast<float>(std::clamp(to[1], -kFar, kFar));
+  e ? c.client().scrollTo(*e, toX, toY) : c.client().scrollTo(toX, toY);
 }
-}  // namespace
-void Window_scroll(Context& c, EventTarget&, Value x, Value y) { scroll(c, x, y, false); }
-void Window_scrollTo(Context& c, EventTarget&, Value x, Value y) { scroll(c, x, y, false); }
-void Window_scrollBy(Context& c, EventTarget&, Value x, Value y) { scroll(c, x, y, true); }
+void Window_scroll(Context& c, EventTarget&, Value x, Value y) { scroll(c, nullptr, x, y, false); }
+void Window_scrollTo(Context& c, EventTarget&, Value x, Value y) { scroll(c, nullptr, x, y, false); }
+void Window_scrollBy(Context& c, EventTarget&, Value x, Value y) { scroll(c, nullptr, x, y, true); }
 
 // ---- Location ----
 

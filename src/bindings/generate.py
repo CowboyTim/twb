@@ -166,6 +166,7 @@ class Parser:
         else:
             m.static = self.accept("static")
             m.stringifier = self.accept("stringifier")
+            m.inherit = self.accept("inherit")
             m.readonly = self.accept("readonly")
             if self.accept("attribute"):
                 m.kind, m.type, m.name = "attribute", self.type(), self.next()
@@ -298,6 +299,8 @@ class Generator:
         if t.name in PLAIN:
             plain = PLAIN[t.name]
             call = f"{CONVERT[t.name]}(vm, {value})"
+            if "EnforceRange" in a.ext:
+                call = f"toLongInRange(vm, {value})"
             if "NullToEmpty" in a.ext:
                 call = f"{value}.isNull() ? std::string() : {call}"
             empty = ("isNullish" if t.nullable else "isUndefined") if a.optional else "isNullish"
@@ -443,8 +446,10 @@ class Generator:
         elif t.name == "any" and "Fields" in i.ext:
             call = f"field(c{own}, {quoted(m.name)})"
         else:
-            self.declare(m, i, impl, result, [])
-            call = f"{impl}(c{own})"
+            # What is inherited has the getter of the interface above.
+            source = f"{i.parent}_{m.name}" if m.inherit else impl
+            self.declare(m, i, source, result, [])
+            call = f"{source}(c{own})"
         self.finish(lines, call, result, t.name == "Promise")
         if m.readonly and "PutForwards" not in m.ext and "Replaceable" not in m.ext:
             return getter, None
@@ -519,7 +524,8 @@ class Generator:
         for name, mixin in includes:
             self.all[name].members += self.all[mixin].members
         order = self.number([i for i in self.all.values() if not i.mixin])
-        forward = sorted({self.cpp(i.name) for i in order if not self.is_node(i.name)})
+        forward = sorted({self.cpp(i.name) for i in order if not self.is_node(i.name)} |
+                         {i.ext["Cpp"] for i in self.all.values() if i.mixin and not i.ext.get("Cpp", "dom::").startswith("dom::")})
         tables = []
         for i in order:
             rows, constants, construct = [], [], ("nullptr", 0)
@@ -561,7 +567,7 @@ class Generator:
                 consts = f"constants_{i.name}"
                 tables.append(f"constexpr Constant {consts}[] = {{" + ", ".join(constants) + "};")
             parent = self.all[i.parent].id if i.parent else 0
-            flags = [f for e, f in (("Global", "kGlobal"), ("NoObject", "kNoObject")) if e in i.ext]
+            flags = [f for e, f in (("Global", "kGlobal"), ("NoObject", "kNoObject"), ("Namespace", "kNamespace")) if e in i.ext]
             i.row = (f"{{{quoted(i.name)}, {i.id}, {i.last}, {parent}, {table}, {len(rows)}, {consts}, {len(constants)}, "
                      f"{construct[0]}, {construct[1]}, {' | '.join(flags) or '0'}}}")
         header = ["// Generated from the IDL files by generate.py.", "#pragma once", "",
@@ -570,7 +576,7 @@ class Generator:
                   "class Context;", "class BodyObject;"] + [f"class {f};" for f in forward] + [
                   "", "enum class Id : uint16_t {", "  None,"] + [f"  {i.name}," for i in order] + ["  kCount", "};", ""]
         header += self.header + ["", "}  // namespace twb::bindings", ""]
-        code = ["// Generated from the IDL files by generate.py.", '#include "bindings/glue.h"', "",
+        code = ["// Generated from the IDL files by generate.py.", '#include "bindings/canvas.h"', '#include "bindings/glue.h"', "",
                 "namespace twb::bindings {", "namespace {", ""] + self.code + [""] + tables + ["", "}  // namespace", "",
                 "const Interface kInterfaces[] = {", '  {"", 0, 0, 0, nullptr, 0, nullptr, 0, nullptr, 0, kNoObject},',
                 "  " + ",\n  ".join(i.row for i in order) + "};", f"const size_t kInterfaceCount = {len(order) + 1};",

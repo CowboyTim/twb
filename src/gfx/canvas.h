@@ -62,7 +62,8 @@ class Canvas {
   void pushClip(const Rect& r, const Corners& corners = {}, bool isOutside = false) {
     begin(PushClip{at(r), corners, isOutside}, PopClip{});
   }
-  void pushTransform(const Transform& t);
+  // Glyphs are made for the size that they get at (x, y).
+  void pushTransform(const Transform& t, float x = 0, float y = 0);
   // What is drawn until pop() becomes one picture. After beginMask() comes what
   // says how much of it is shown.
   void pushLayer(PushLayer layer) {

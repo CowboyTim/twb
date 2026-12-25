@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "css/style.h"
+#include "css/style_engine.h"
 #include "dom/dom.h"
 #include "gfx/font.h"
 #include "gfx/geometry.h"
@@ -15,6 +16,7 @@ namespace twb::layout {
 
 struct Box;
 struct InlineContent;  // see inline.cc
+struct SvgPicture;     // see svg.h
 
 // Part of a line. Positions are relative to the border box of the block that
 // contains the line.
@@ -43,6 +45,14 @@ struct Line {
   float startX = 0;
   uint32_t sourceBegin = 0, sourceEnd = 0;
   bool endsHard = false;  // with a line break
+  bool hasMore = false;   // lines after it are not shown
+};
+
+// A line along text, with what it looks like.
+struct Decoration : css::TextDecoration {
+  enum class Look : uint8_t { Solid, Double, Dotted, Dashed, Wavy };
+  Look look = Look::Solid;
+  std::optional<float> thickness, offset;  // the font's, if not given
 };
 
 struct ContentSizes {
@@ -108,24 +118,45 @@ struct Box {
   bool isItem = false;  // of a container that is not Flow; then neither float nor inline-level
   const dom::Node* node = nullptr;  // for anonymous boxes, whose content it is
   std::shared_ptr<const css::ComputedStyle> style;  // Text: that of the parent
+  std::optional<css::PseudoElement> pseudo;  // which one of the node this is
   Box* parent = nullptr;
   std::vector<std::unique_ptr<Box>> children;
   std::string text;    // Text only
+  std::string image;   // Replaced: the URL, if it comes from the style rather than being the element
   std::string marker;  // text such as "3." outside a list item; empty for a bullet
   bool hasMarker = false;
+  std::string markerImage;  // its URL, if it is there; or else the above
+  float markerWidth = 0, markerHeight = 0;
   std::unique_ptr<Fragment> markerFragment;  // text, or the area of the bullet
   bool anonymous = false;
   bool isControlText = false;  // what a form control has for its value
   std::string widest;  // for a <select>: the label that it needs to have room for
-  float scrollX = 0, scrollY = 0;  // how far the contents have been moved, in form controls
-  std::vector<css::TextDecoration> decorations;  // that apply to text in here
+  float scrollX = 0, scrollY = 0;  // how far the contents have been moved to the left and up
+  // What the contents cover before that, from the padding box, which is part of it.
+  gfx::Rect reach;
+  float stuckX = 0, stuckY = 0;  // how far a sticky box has been moved
+  // Of a positioned box: the size of what its offsets are from. Out of the flow, also where it is in there.
+  gfx::Rect insetArea;
+  std::vector<Decoration> decorations;  // that apply to text in here
 
   // The border box, relative to that of the box that placed this one.
   float x = 0, y = 0, width = 0, height = 0;
   css::Edges<float> margin, borderWidth, padding;  // as used
-  // What this box and those in it cover, in the same coordinates as `x`.
-  gfx::Rect overflow;
+  // The room that this box and those in it take, in the same coordinates as `x`,
+  // with transforms. And where anything of them is drawn, such as shadows.
+  gfx::Rect overflow, ink;
+  const Box* placer = nullptr;  // the box that `x` and `y` are relative to
   uint32_t order = 0;  // position in the document
+
+  // Whether the box is drawn as a whole, after normal content.
+  bool isLayer = false;
+  // Whether it also has its own order for the layers inside.
+  bool isContext = false;
+  const Box* context = nullptr;  // the one that this box is in
+  // The layers of this context that are placed by a box outside of it.
+  std::vector<const Box*> escaped;
+  // Everything positioned in here is relative to this box, even if it is fixed.
+  bool holdsFixed = false;
 
   // Blocks: exactly one of these two is in use, if there is content.
   std::vector<Line> lines;
@@ -143,6 +174,7 @@ struct Box {
   float freeAbove = 0, contentOffset = 0;
 
   std::unique_ptr<TableGrid> table;
+  std::shared_ptr<const SvgPicture> svg;  // what an <svg> shows
   // Of a grid: the style, but with the tracks that came out of it.
   std::shared_ptr<const css::GridContainer> usedGrid;
   // Of a table or cell whose borders are shared with others.
@@ -187,8 +219,15 @@ struct Box {
                           style->position == css::Position::Fixed);
   }
   bool isPositioned() const { return hasOwnStyle() && style->position != css::Position::Static; }
+  // Whether absolute positions in here are relative to this box.
+  bool holdsPositioned() const { return isPositioned() || holdsFixed; }
+  bool hasOwnZIndex() const {
+    return !style->zIndexAuto && (isPositioned() || (isItem && (parent->inside == Inside::Flex || parent->inside == Inside::Grid)));
+  }
   bool isInlineLevel() const;
   bool clipsContents() const;
+  // Whether its contents can be moved, at least by scripts. Text in form controls has its own way.
+  bool isScroller() const;
   // Floats inside never affect the outside, and margins do not collapse with it.
   bool isFormattingRoot() const;
 

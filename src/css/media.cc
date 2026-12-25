@@ -376,7 +376,7 @@ MediaQueryList MediaQueryList::parse(Tokens tokens) {
   const auto operand = [](Tokens t) { return parseMediaOperand(t, 0); };
   for (const Tokens part : splitCommas(tokens)) {
     Query invalid;  // "not all"
-    invalid.negated = true;
+    invalid.negated = invalid.isInvalid = true;
     const auto parseQuery = [&]() -> Query {
       Query q;
       Reader c(part);
@@ -403,6 +403,11 @@ MediaQueryList MediaQueryList::parse(Tokens tokens) {
     list.queries_.push_back(parseQuery());
   }
   return list;
+}
+
+bool MediaQueryList::isValid(Tokens tokens) {
+  const MediaQueryList list = parse(tokens);
+  return list.queries_.size() == 1 && !list.queries_[0].isInvalid;
 }
 
 bool MediaQueryList::matches(const Viewport& viewport) const {

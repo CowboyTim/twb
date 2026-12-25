@@ -1,7 +1,11 @@
 #include <algorithm>
 #include <charconv>
+#include <climits>
+#include <map>
 #include <unordered_map>
 
+#include "css/properties.h"
+#include "css/terms.h"
 #include "dom/forms.h"
 #include "layout/control_text.h"
 #include "layout/layout.h"
@@ -71,27 +75,32 @@ std::string roman(int n, bool upper) {
   return out;
 }
 
-std::string markerText(ListStyleType type, int n) {
+std::string counterText(ListStyleType type, int n) {
   switch (type) {
-    case ListStyleType::None:
-    case ListStyleType::Disc:
-    case ListStyleType::Circle:
-    case ListStyleType::Square:
-      return {};
+    case ListStyleType::None: return {};
+    case ListStyleType::Disc: return "\u2022";
+    case ListStyleType::Circle: return "\u25E6";
+    case ListStyleType::Square: return "\u25AA";
     case ListStyleType::DecimalLeadingZero:
-      return (n >= 0 && n < 10 ? "0" : "") + std::to_string(n) + ".";
+      return (n < 0 ? "-" : "") + std::string(n > -10 && n < 10 ? "0" : "") + std::to_string(std::abs(static_cast<int64_t>(n)));
     case ListStyleType::LowerAlpha:
     case ListStyleType::UpperAlpha:
-      if (n > 0) return alphabetic(n, type == ListStyleType::LowerAlpha ? 'a' : 'A') + ".";
+      if (n > 0) return alphabetic(n, type == ListStyleType::LowerAlpha ? 'a' : 'A');
       break;
     case ListStyleType::LowerRoman:
     case ListStyleType::UpperRoman:
-      if (n > 0 && n < 4000) return roman(n, type == ListStyleType::UpperRoman) + ".";
+      if (n > 0 && n < 4000) return roman(n, type == ListStyleType::UpperRoman);
       break;
     case ListStyleType::Decimal:
       break;
   }
-  return std::to_string(n) + ".";
+  return std::to_string(n);
+}
+
+// Empty for what is drawn as a shape.
+std::string markerText(ListStyleType type, int n) {
+  if (type == ListStyleType::None || type == ListStyleType::Disc || type == ListStyleType::Circle || type == ListStyleType::Square) return {};
+  return counterText(type, n) + ".";
 }
 
 std::optional<int> integerAttribute(const dom::Element& e, std::string_view name) {
@@ -112,6 +121,7 @@ class Builder {
   std::unique_ptr<Box> buildRoot(const dom::Element& element) {
     auto style = std::make_shared<ComputedStyle>(styles_.styleFor(element, nullptr));
     if (style->display == Display::None) return nullptr;
+    if (element.ns() == dom::Namespace::Svg && element.name() == "svg") return buildPicture(element, std::move(style));
     auto box = std::make_unique<Box>();
     box->node = &element;
     box->style = style;
@@ -123,6 +133,23 @@ class Builder {
 
  private:
   using Style = std::shared_ptr<const ComputedStyle>;
+
+  // A document that is a picture. It fills the window, unless it has a size.
+  static std::unique_ptr<Box> buildPicture(const dom::Element& svg, std::shared_ptr<ComputedStyle> style) {
+    css::Length all;
+    all.isAuto = false;
+    all.percent = 100;
+    ComputedStyle around = ComputedStyle::inheritedFrom(*style);
+    around.display = Display::Block;
+    around.height = all;
+    auto box = make(Box::Kind::Block, &svg, std::make_shared<ComputedStyle>(std::move(around)));
+    box->anonymous = true;
+    style->display = Display::Block;
+    if (style->width.isAuto) style->width = all;
+    if (style->height.isAuto) style->height = all;
+    add(*box, make(Box::Kind::Replaced, &svg, std::move(style)));
+    return box;
+  }
 
   static std::unique_ptr<Box> make(Box::Kind kind, const dom::Node* node,
                                    std::shared_ptr<const ComputedStyle> style) {
@@ -147,8 +174,19 @@ class Builder {
   }
 
   static void addOwnDecoration(Box& box) {
-    const TextDecoration& d = box.style->textDecoration;
-    if (d.underline || d.overline || d.lineThrough) box.decorations.push_back(d);
+    const ComputedStyle& s = *box.style;
+    if (!s.textDecoration.underline && !s.textDecoration.overline && !s.textDecoration.lineThrough) return;
+    Decoration d{s.textDecoration, {}, {}, {}};
+    const auto length = [&](Prop prop) {
+      const Term& t = termsOf(s, prop)[0];
+      return t.is(Term::Kind::Length) ? std::optional(t.toLength().resolve(s.fontSize)) : std::nullopt;
+    };
+    const Term& look = termsOf(s, Prop::TextDecorationStyle)[0];
+    using Look = Decoration::Look;
+    d.look = look.isWord("double") ? Look::Double : look.isWord("dotted") ? Look::Dotted : look.isWord("dashed") ? Look::Dashed : look.isWord("wavy") ? Look::Wavy : Look::Solid;
+    d.thickness = length(Prop::TextDecorationThickness);
+    d.offset = length(Prop::TextUnderlineOffset);
+    box.decorations.push_back(d);
   }
 
   static void addText(Box& parent, const dom::Node& node, std::string text, const Style& style) {
@@ -189,22 +227,104 @@ class Builder {
   }
 
   // `around` is the style that is inherited.
-  void addPseudo(Box& parent, const dom::Element& e, PseudoElement which, const Style& around) {
+  void addPseudo(Box& parent, const dom::Element& e, PseudoElement which, const Style& around, int depth) {
     auto style = styles_.styleForPseudo(e, which, *around);
     if (!style || style->display == Display::None) return;
-    std::string content = style->content;
+    count(*style, depth + 1);
     if (style->display == Display::Contents) {
-      addText(parent, e, std::move(content), std::make_shared<ComputedStyle>(std::move(*style)));
+      addGenerated(parent, e, std::make_shared<ComputedStyle>(std::move(*style)));
       return;
     }
     const bool isInline = isInlineBox(parent, *style);
     auto box = make(isInline ? Box::Kind::Inline : Box::Kind::Block, &e,
                     std::make_shared<ComputedStyle>(std::move(*style)));
+    box->pseudo = which;
     addOwnDecoration(*box);
     box->inside = insideOf(*box->style);
     Box& added = add(parent, std::move(box));
-    addText(added, e, std::move(content));
+    addGenerated(added, e, added.style);
     if (!isInline) arrange(added);
+  }
+
+  void addGenerated(Box& box, const dom::Element& e, const Style& style) {
+    const std::string& all = style->content;
+    std::string text;
+    size_t at = 0;
+    if (style->contentInserts) {
+      for (const ContentInsert& i : *style->contentInserts) {
+        text += all.substr(at, i.at - at);
+        at = i.at;
+        if (i.kind != ContentInsert::Kind::Image) {
+          text += valueOf(i);
+          continue;
+        }
+        addText(box, e, std::exchange(text, {}), style);
+        addImage(box, e, *style, i.name);
+      }
+    }
+    addText(box, e, text + all.substr(at), style);
+  }
+
+  void addImage(Box& box, const dom::Element& e, const ComputedStyle& around, const std::string& url) {
+    if (images_.backgroundFor(url).id == 0) return;
+    auto image = make(Box::Kind::Replaced, &e, std::make_shared<ComputedStyle>(ComputedStyle::inheritedFrom(around)));
+    image->anonymous = true;
+    image->image = url;
+    add(box, std::move(image));
+  }
+
+  // ---- Counters ----
+
+  // An element counts in the scope that is nearest: its own, or one that was made by an
+  // element before it, or before something around it.
+  void count(const ComputedStyle& s, int depth) {
+    const auto each = [&](Prop prop, int otherwise, const auto& then) {
+      if (isInitial(s, prop)) return;
+      const Terms& t = termsOf(s, prop);
+      for (size_t i = 0; i < t.size(); ++i) {
+        if (!t[i].is(Term::Kind::Word) || t[i].text == "none") continue;
+        const bool hasNumber = i + 1 < t.size() && t[i + 1].is(Term::Kind::Number);
+        then(scopes_[t[i].text], hasNumber ? static_cast<int>(std::clamp(t[i + 1].number, -2147483647.0, 2147483647.0)) : otherwise);
+      }
+    };
+    each(Prop::CounterReset, 0, [&](std::vector<Scope>& all, int n) { open(all, depth, n); });
+    each(Prop::CounterIncrement, 1, [&](std::vector<Scope>& all, int n) {
+      if (all.empty()) open(all, depth, 0);
+      if (int& value = all.back().value; __builtin_add_overflow(value, n, &value)) value = n > 0 ? INT_MAX : INT_MIN;
+    });
+    each(Prop::CounterSet, 0, [&](std::vector<Scope>& all, int n) {
+      if (all.empty()) open(all, depth, 0);
+      all.back().value = n;
+    });
+  }
+
+  struct Scope {
+    int value = 0, depth = 0;
+  };
+  void open(std::vector<Scope>& all, int depth, int value) {
+    if (all.empty() || all.back().depth != depth) {
+      all.push_back({value, depth});
+      deepest_ = std::max(deepest_, depth);
+    } else {
+      all.back().value = value;
+    }
+  }
+  // What was made inside an element ends with it.
+  void closeScopes(int depth) {
+    if (deepest_ <= depth) return;
+    for (auto& [name, all] : scopes_) {
+      while (!all.empty() && all.back().depth > depth) all.pop_back();
+    }
+    deepest_ = depth;
+  }
+
+  std::string valueOf(const ContentInsert& i) {
+    const auto it = scopes_.find(i.name);
+    if (it == scopes_.end() || it->second.empty()) return counterText(i.style, 0);
+    if (i.kind == ContentInsert::Kind::Counter) return counterText(i.style, it->second.back().value);
+    std::string out;
+    for (const Scope& s : it->second) out += (&s == &it->second.front() ? "" : i.separator) + counterText(i.style, s.value);
+    return out;
   }
 
   void fill(Box& box, const dom::Element& e, int depth) {
@@ -213,9 +333,10 @@ class Builder {
   }
 
   void addContents(Box& box, const dom::Element& e, const Style& style, int depth) {
-    addPseudo(box, e, PseudoElement::Before, style);
+    addPseudo(box, e, PseudoElement::Before, style, depth);
     addChildren(box, e, style, depth);
-    addPseudo(box, e, PseudoElement::After, style);
+    addPseudo(box, e, PseudoElement::After, style, depth);
+    closeScopes(depth);
   }
 
   void addChildren(Box& box, const dom::Node& node, const Style& style, int depth) {
@@ -232,6 +353,8 @@ class Builder {
   void addElement(Box& parent, const dom::Element& e, const Style& around, int depth) {
     auto style = std::make_shared<ComputedStyle>(styles_.styleFor(e, around.get()));
     if (style->display == Display::None) return;
+    if (e.isHtml("ol") || e.isHtml("ul") || e.isHtml("menu")) open(scopes_["list-item"], depth, 0);
+    count(*style, depth);
     if (e.isHtml("br")) {
       add(parent, make(Box::Kind::Break, &e, style));
       return;
@@ -267,16 +390,30 @@ class Builder {
     const bool isListItem = style->display == Display::ListItem;
     Box& box = add(parent, make(isInline ? Box::Kind::Inline : Box::Kind::Block, &e, style));
     if (!isControl(e) || (e.isHtml("select") && !dom::isDropDown(e))) box.inside = insideOf(*style);
-    if (isListItem && style->listStyleType != ListStyleType::None) {
-      box.hasMarker = true;
-      box.marker = markerText(style->listStyleType, nextNumber(e));
+    if (isListItem) {
+      const int number = nextNumber(e);
+      std::vector<Scope>& all = scopes_["list-item"];
+      if (all.empty()) open(all, depth, 0);
+      all.back().value = number;
+      box.hasMarker = style->listStyleType != ListStyleType::None;
+      box.marker = markerText(style->listStyleType, number);
+      const Term& image = termsOf(*style, Prop::ListStyleImage)[0];
+      if (const ImageInfo info = image.is(Term::Kind::Url) ? images_.backgroundFor(image.text) : ImageInfo{}; info.id != 0) {
+        const bool isAnySize = !info.hasWidth && !info.hasHeight;
+        box.hasMarker = true;
+        box.markerImage = image.text;
+        box.markerWidth = isAnySize ? style->fontSize : info.width;
+        box.markerHeight = isAnySize ? style->fontSize : info.height;
+      }
+    }
+    if (box.hasMarker && !box.markerImage.empty() && style->listStylePosition == ListStylePosition::Inside) {
+      box.hasMarker = false;
+      addImage(box, e, *style, box.markerImage);
+      addText(box, e, "\u00a0");
     }
     if (box.hasMarker && style->listStylePosition == ListStylePosition::Inside) {
       box.hasMarker = false;
-      const char* bullet = style->listStyleType == ListStyleType::Circle   ? "\u25E6"
-                           : style->listStyleType == ListStyleType::Square ? "\u25AA"
-                                                                           : "\u2022";
-      addText(box, e, (box.marker.empty() ? bullet : box.marker) + "\u00a0");
+      addText(box, e, (box.marker.empty() ? counterText(style->listStyleType, 0) : box.marker) + "\u00a0");
     }
     if (!addControl(box, e)) fill(box, e, depth);
     if (isInline) {
@@ -619,7 +756,9 @@ class Builder {
 
   const StyleEngine& styles_;
   ImageProvider& images_;
-  std::unordered_map<const dom::Element*, Counter> counters_;
+  std::unordered_map<const dom::Element*, Counter> counters_;  // of lists
+  std::map<std::string, std::vector<Scope>> scopes_;           // of what the author counts, the innermost last
+  int deepest_ = 0;                                            // at least as deep as any of them
 };
 
 // A panel on top of the page, in the style of the element that it belongs to.
