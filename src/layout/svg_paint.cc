@@ -2,6 +2,7 @@
 #include <cmath>
 
 #include "layout/svg.h"
+#include "layout/svg_filter.h"
 
 namespace twb::layout {
 
@@ -66,13 +67,14 @@ class Painter {
     }
     // One shape that is only filled, or only a line, can be faded by itself.
     const bool isSimple = n.children.empty() && n.kind == SvgNode::Kind::Shape && (n.fill.kind == SvgPaint::Kind::None || n.stroke.kind == SvgPaint::Kind::None);
-    const bool isWhole = !n.filters.empty() || n.mask || n.blend != gfx::BlendMode::Normal || n.isIsolated || (n.opacity < 1 && !isSimple);
+    const bool isWhole = !n.filters.empty() || n.filter || n.mask || n.blend != gfx::BlendMode::Normal || n.isIsolated || (n.opacity < 1 && !isSimple);
     if (!isWhole) return contents(on, n, to, clip, n.opacity);
 
     ++depth_;
     Bitmap layer(area.w, area.h);
     const Affine inside = Affine::translation(-area.x, -area.y) * to;
     contents(layer, n, inside, nullptr, 1);
+    if (n.filter) apply(layer, *n.filter, n.box.value_or(Rect{}), inside);
     if (!n.filters.empty()) {
       std::vector<gfx::Filter> filters = n.filters;
       const auto scale = static_cast<float>(to.scale());
@@ -302,8 +304,11 @@ const SvgNode* hit(const SvgNode& n, gfx::Point p, const Affine& around) {
   if (n.hit == SvgNode::Hit::None || !n.element) return nullptr;
   if (n.kind == SvgNode::Kind::Image) return contains(n.place, p) ? &n : nullptr;
   if (n.kind != SvgNode::Kind::Shape) return nullptr;
-  if (n.textBox) return contains(*n.textBox, p) ? &n : nullptr;
   using Hit = SvgNode::Hit;
+  if (n.textBox) {
+    const bool isPainted = n.fill.kind != SvgPaint::Kind::None || n.stroke.kind != SvgPaint::Kind::None;
+    return (n.hit != Hit::Painted || isPainted) && contains(*n.textBox, p) ? &n : nullptr;
+  }
   if ((n.hit == Hit::Fill || n.hit == Hit::All || (n.hit == Hit::Painted && n.fill.kind != SvgPaint::Kind::None)) &&
       gfx::contains(n.path.flatten(kTolerance), n.fillRule, p)) {
     return &n;
@@ -349,6 +354,12 @@ std::vector<SvgPlace> placesInSvg(const SvgPicture& picture) {
   std::vector<SvgPlace> out;
   collect(picture.root, {}, out);
   return out;
+}
+
+SvgPlace placeOfWhole(const SvgPicture& picture) {
+  const SvgNode& inner = picture.root.children.back();
+  const Rect box = inner.box.value_or(Rect{});
+  return {nullptr, {}, inner.transform, box, mapped(box, inner.transform)};
 }
 
 }  // namespace twb::layout

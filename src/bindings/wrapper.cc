@@ -35,7 +35,7 @@ bool Exotic::getOwnProperty(VM& vm, PropertyKey key, PropertyDescriptor& out) {
   TRY(const Value v, lookUp(c, key, isIndex));
   if (v.isEmpty()) return !isIndex && Object::getOwnProperty(vm, key, out);
   const bool isEnumerable = isIndex || areNamesEnumerable();
-  const bool isWritable = !isIndex && canSetNames();
+  const bool isWritable = !isIndex && (canSetNames() || canHideNames());
   out = PropertyDescriptor::data(v, static_cast<uint8_t>(kConfigurable | (isEnumerable ? kEnumerable : 0) | (isWritable ? kWritable : 0)));
   return true;
 }

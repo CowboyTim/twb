@@ -37,10 +37,13 @@ class RawChannel {
   RawChannel(const RawChannel&) = delete;
   RawChannel& operator=(const RawChannel&) = delete;
 
-  // Never blocks. Messages to a closed channel are dropped.
+  // Blocks only after waitWhenFull(). Messages to a closed channel are dropped.
   void send(std::vector<uint8_t> bytes, std::vector<UniqueFd> fds);
   void close();
   size_t queued() const { return queue_.size(); }
+  // From now on, send() waits for a peer that is slower than this side. For a
+  // process whose peers never wait for it; without this, the channel fails.
+  void waitWhenFull() { waitsWhenFull_ = true; }
 
   struct Message {
     std::vector<uint8_t> bytes;
@@ -61,6 +64,7 @@ class RawChannel {
   bool handle(Message m);
   void handlePostponed();
   bool flush();
+  bool makeRoom();
   void updateWatch();
   void fail(std::string_view reason);
 
@@ -70,6 +74,7 @@ class RawChannel {
   ClosedHandler onClosed_;
   std::deque<Message> queue_;
   std::deque<Message> postponed_;  // came in while waiting for another
+  bool waitsWhenFull_ = false;
   std::shared_ptr<int> alive_ = std::make_shared<int>(0);
 };
 
@@ -100,6 +105,7 @@ class Channel {
   void close() { raw_.close(); }
   // Messages that the other side has not made room for yet.
   size_t queued() const { return raw_.queued(); }
+  void waitWhenFull() { raw_.waitWhenFull(); }
 
   // Blocks until the other side sends a T, which does not go to the handler.
   // Only for asking someone who is trusted to answer at once.

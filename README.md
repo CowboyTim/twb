@@ -6,7 +6,8 @@ and JavaScript engines and its own Vulkan renderer.
 **Status:** early. It shows the text, images and basic CSS of web pages, in tabs and
 incognito windows, with history, bookmarks, cookies and a cache. Forms work.
 JavaScript in pages works too, and sites are protected from each other and from scripts
-that someone smuggles in, as their policies demand. Flexbox, grid, tables and web fonts work.
+that someone smuggles in, as their policies demand. Flexbox, grid, tables, web fonts, animations,
+canvas, SVG and animated images work, and many news and reference sites look as they should.
 [docs/PLAN.md](docs/PLAN.md) has the design and the milestones.
 
 ## Goals

@@ -1,0 +1,7 @@
+<svg id=s viewBox="0 0 10 20"><rect id=r width=10 x=2cm stroke=red /><text id=t x="1 2 3">abc</text><polygon id=o points="1,2 3,4"/><g id=g transform="translate(1 2) scale(3)"><path id=p d="M1 2h3a4 5 6 0 1 7 8t9 9z"/></g><a xlink:href=/x><use id=u href=#r /></a></svg><script>
+const w=r.width.baseVal;w.value=7;w.convertToSpecifiedUnits(5);w.valueAsString='3em';r.removeAttribute('width');w.value=2;
+const l=t.x.baseVal,q=s.createSVGPoint();l.insertItemBefore(l[1],0);l.replaceItem(s.createSVGLength(),1);const z=l.removeItem(0);t.remove();z.value=4;l.clear();
+q.x=5;o.points.appendItem(q).y=6;o.points.initialize(o.points[0]);g.transform.baseVal.consolidate().matrix.e=9;g.transform.baseVal[0].setSkewX(4);
+s.viewBox.baseVal.x=5;u.href.baseVal='#g';console.log(r.getBBox().x,p.getCTM().a,g.getScreenCTM().inverse().f,p.getTotalLength(),p.getPointAtLength(3).x,p.isPointInStroke(q),p.isPointInFill(q));
+p.setPathData(p.getPathData({normalize:true}));p.getPathSegmentAtLength(2);s.preserveAspectRatio.baseVal.align=3;s.currentScale=2;document.elementFromPoint(9,9);
+</script>

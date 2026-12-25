@@ -5,6 +5,7 @@
 #include "bindings/glue.h"
 #include "bindings/node_util.h"
 #include "bindings/scripts.h"
+#include "bindings/svg.h"
 #include "dom/forms.h"
 
 namespace twb::bindings {
@@ -14,7 +15,7 @@ using dom::Element;
 using dom::Node;
 
 Id interfaceOf(const Element& e) {
-  if (e.ns() == dom::Namespace::Svg) return e.isScript() ? Id::SVGScriptElement : Id::SVGElement;
+  if (e.ns() == dom::Namespace::Svg) return svgInterfaceOf(e);
   if (e.ns() == dom::Namespace::MathMl) return Id::MathMLElement;
   if (e.ns() != dom::Namespace::Html) return Id::Element;
   static const std::unordered_map<std::string_view, Id> kTags = {
@@ -56,7 +57,7 @@ Dataset* HTMLOrSVGElement_dataset(Context& c, Element& self) {
 std::string HTMLOrSVGElement_nonce(Context&, Element& self) { return self.nonce(); }
 void HTMLOrSVGElement_set_nonce(Context&, Element& self, const std::string& value) { self.setNonce(value); }
 int32_t HTMLOrSVGElement_tabIndex(Context&, Element& self) {
-  const bool isFocusable = dom::isListed(self) || (self.isHtml("a") && self.hasAttribute("href")) || self.isHtml("iframe") || self.isHtml("summary");
+  const bool isFocusable = dom::isListed(self) || dom::linkAddress(self) || self.isHtml("iframe") || self.isHtml("summary");
   return reflectNumber(self, "tabindex", isFocusable ? 0 : -1, true);
 }
 void HTMLOrSVGElement_set_tabIndex(Context&, Element& self, int32_t value) { self.setAttribute(Atom("tabindex"), std::to_string(value)); }
@@ -389,28 +390,29 @@ void HTMLMeterElement_set_max(Context& c, Element& self, double value) { setNumb
 
 namespace {
 std::string linkPart(Context& c, const Element& e, UrlPart part) {
-  const std::string* href = e.attribute("href");
+  const std::string* href = dom::linkAddress(e);
   const auto u = href ? c.resolve(*href) : std::nullopt;
   return u ? urlPart(*u, part) : part == UrlPart::Protocol ? ":" : "";
 }
 void setLinkPart(Context& c, Element& e, UrlPart part, const std::string& value) {
-  const std::string* href = e.attribute("href");
+  const std::string* href = dom::linkAddress(e);
   auto u = href ? c.resolve(*href) : std::nullopt;
   if (!u) return;
   setUrlPart(*u, part, value);
-  e.setAttribute(Atom("href"), u->href());
+  if (e.hasAttribute("href")) return e.setAttribute(Atom("href"), u->href());
+  e.setAttribute(Atom("xlink:href"), u->href(), Atom("xlink"));
 }
 }  // namespace
 std::string HTMLHyperlinkElementUtils_href(Context& c, Element& self) { return reflectUrl(c, self, "href"); }
 void HTMLHyperlinkElementUtils_set_href(Context&, Element& self, const std::string& value) { self.setAttribute(Atom("href"), value); }
-std::string HTMLHyperlinkElementUtils_origin(Context& c, Element& self) {
-  const std::string* href = self.attribute("href");
+std::string LinkParts_origin(Context& c, Element& self) {
+  const std::string* href = dom::linkAddress(self);
   const auto u = href ? c.resolve(*href) : std::nullopt;
   return u ? u->origin() : "";
 }
 #define TWB_LINK_PART(name, part)                                                                                              \
-  std::string HTMLHyperlinkElementUtils_##name(Context& c, Element& self) { return linkPart(c, self, UrlPart::part); }         \
-  void HTMLHyperlinkElementUtils_set_##name(Context& c, Element& self, const std::string& value) {                             \
+  std::string LinkParts_##name(Context& c, Element& self) { return linkPart(c, self, UrlPart::part); }         \
+  void LinkParts_set_##name(Context& c, Element& self, const std::string& value) {                             \
     setLinkPart(c, self, UrlPart::part, value);                                                                                \
   }
 TWB_LINK_PART(protocol, Protocol)

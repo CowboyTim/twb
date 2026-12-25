@@ -16,6 +16,7 @@
 
 namespace twb::layout {
 
+struct SvgFilter;  // see svg_filter.h
 struct SvgNode;
 struct SvgPicture;
 
@@ -73,6 +74,7 @@ struct SvgNode {
   gfx::BlendMode blend = gfx::BlendMode::Normal;
   bool isIsolated = false;
   std::vector<gfx::Filter> filters;  // lengths are its own
+  std::shared_ptr<const SvgFilter> filter;  // instead of them
   std::shared_ptr<const SvgClip> clipPath;
   std::shared_ptr<const SvgMask> mask;
 
@@ -122,6 +124,15 @@ struct SvgSources {
 std::shared_ptr<const SvgPicture> buildSvg(const dom::Element& svg, const css::ComputedStyle& style, float width, float height,
                                            const SvgSources& sources);
 
+// Of clip-path: a polygon or path in the box, or a <clipPath>. Null if it is none of them.
+std::shared_ptr<const SvgPicture> clipPictureOf(const dom::Element& of, const css::ComputedStyle& style, const gfx::Rect& border, const gfx::Rect& box,
+                                                const SvgSources& sources);
+// Of a <mask>. Null if the mask is something else.
+std::shared_ptr<const SvgPicture> maskPictureOf(const dom::Element& of, const css::ComputedStyle& style, const gfx::Rect& border, const SvgSources& sources);
+
+// Of a filter that is a <filter>, as far as the GPU can do the same.
+std::vector<gfx::Filter> filtersFromSvg(const dom::Element& of, const css::ComputedStyle& style, const gfx::Rect& border, const SvgSources& sources);
+
 // What the attributes say about the size. Percentages do not count.
 struct SvgSize {
   std::optional<float> width, height;
@@ -148,6 +159,16 @@ struct SvgPlace {
   gfx::Rect seen;         // around them in the picture, lines included
 };
 std::vector<SvgPlace> placesInSvg(const SvgPicture& picture);
+// That of what is in the outermost <svg>.
+SvgPlace placeOfWhole(const SvgPicture& picture);
+
+// What a shape has, wherever it is, with this much room for percentages.
+struct SvgOutline {
+  gfx::Path path;
+  gfx::FillRule rule = gfx::FillRule::NonZero;
+  gfx::StrokeStyle line;
+};
+SvgOutline outlineOf(const dom::Element& shape, const css::ComputedStyle& style, float width, float height, const css::Viewport& viewport);
 
 // ---- Between the parts ----
 

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <chrono>
 #include <deque>
 #include <functional>
@@ -33,6 +34,7 @@ namespace twb::bindings {
 
 class AnimationObject;
 class Scripts;
+struct Watchers;
 
 struct HttpHeader {
   std::string name, value;
@@ -74,6 +76,7 @@ enum class ScrollTo : uint8_t { Start, Center, End, Nearest };
 
 struct Metrics {
   bool hasBox = false;
+  bool isBlock = false;  // rather than a part of lines
   gfx::Rect border;
   gfx::Rect area;  // the same without transforms
   float clientLeft = 0, clientTop = 0, clientWidth = 0, clientHeight = 0;
@@ -84,9 +87,32 @@ struct Metrics {
   gfx::Rect inset;
   std::shared_ptr<const css::GridContainer> grid;  // with the tracks as they are
 };
+// On the four sides, as in CSS.
+using Margins = std::array<css::Length, 4>;
+// How much of an element can be seen, from the top left of the viewport.
+struct Overlap {
+  bool isIntersecting = false;     // perhaps without any area
+  gfx::Rect target, seen;          // all of it, and the part
+  std::optional<gfx::Rect> root;   // what it is seen in, unless that is a secret
+};
 struct ImageState {
   bool isComplete = true, hasFailed = false;
   uint32_t width = 0, height = 0;
+};
+
+// Where an element of SVG is.
+struct SvgGeometry {
+  gfx::Rect box;             // around its shapes, in its own coordinates
+  gfx::Affine transform;     // from there to the outermost <svg>
+  gfx::Affine onScreen;      // from there to the viewport
+  bool isShown = false;      // else there is no box
+};
+
+// The shape of one, and its line.
+struct SvgOutline {
+  gfx::Path path;
+  gfx::FillRule rule = gfx::FillRule::NonZero;
+  gfx::StrokeStyle line;
 };
 
 // What an <img> shows, for scripts that draw it.
@@ -157,6 +183,11 @@ class Client {
   // These bring the layout up to date first.
   virtual Metrics metrics(const dom::Element& e) = 0;
   virtual std::optional<css::ComputedStyle> style(const dom::Element& e, std::optional<css::PseudoElement> pseudo) = 0;
+  virtual std::optional<SvgGeometry> svgGeometry(const dom::Element& /*e*/) { return std::nullopt; }
+  // With percentages of this size, and whether or not it is in the document.
+  virtual std::optional<SvgOutline> svgOutline(const dom::Element& /*shape*/, float /*width*/, float /*height*/) { return std::nullopt; }
+  // Within an element around it, a document, or (null) what the user sees.
+  virtual Overlap overlap(const dom::Element& /*target*/, const dom::Node* /*root*/, const Margins& /*margin*/, const Margins& /*ofScrollers*/) { return {}; }
   virtual dom::Element* elementAt(float x, float y) = 0;
   virtual std::vector<dom::Element*> elementsAt(float /*x*/, float /*y*/) { return {}; }  // from the front
   virtual void scrollTo(float x, float y) = 0;
@@ -416,6 +447,10 @@ class Context final : private dom::Observer {
   void cancelFrame(uint32_t id);
   bool wantsFrame() const;
   void runFrameCallbacks(double time);
+  // After a layout. The first may change the page.
+  void watchSizes();
+  void watchIntersections();
+  Watchers& watchers() { return *watchers_; }
 
   double now() const;  // milliseconds since the page began
 
@@ -534,6 +569,7 @@ class Context final : private dom::Observer {
   std::unordered_set<std::string> handlerNames_;  // such as "onclick"
   bool isCompilingHandler_ = false;
   bool needsWork_ = false;
+  std::unique_ptr<Watchers> watchers_;
   std::vector<js::PromiseObject*> rejections_;   // that nobody has handled yet
   std::vector<js::PromiseObject*> reported_;
   bool isReportingScheduled_ = false;

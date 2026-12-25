@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <charconv>
+#include <cmath>
+#include <numbers>
 #include <unordered_map>
 
 #include "base/strings.h"
@@ -180,6 +182,8 @@ class Hints {
     for (const dom::Attribute& a : e_.attributes()) {
       if (a.name == "transform") {
         if (auto t = parseSvgTransform(a.value); t && !t->empty()) add(Prop::Transform, valueOf(std::move(*t)));
+      } else if (a.name == "fill" && (e_.name() == "set" || e_.name().str().starts_with("animate"))) {
+        continue;  // there it says what remains after the animation
       } else if (const auto p = svgProp(e_.name(), a.name)) {
         parse(*p, a.value, true);
       }
@@ -506,21 +510,10 @@ class Hints {
 
 }  // namespace
 
-std::optional<std::vector<Term>> parseSvgTransform(std::string_view s) {
-  using Kind = Term::Kind;
+std::optional<std::vector<SvgFunction>> readSvgTransform(std::string_view s) {
+  using Kind = SvgFunction::Kind;
   gfx::NumberReader r(s);
-  Terms out;
-  const auto function = [&](std::string_view name, std::initializer_list<Term> parts) {
-    Term f = Term::word(name);
-    f.kind = Kind::Function;
-    for (const Term& p : parts) {
-      if (!f.parts.empty()) f.parts.push_back(Term::comma());
-      f.parts.push_back(p);
-    }
-    out.push_back(std::move(f));
-  };
-  const auto angle = [](double degrees) { return Term::numeric(Kind::Angle, degrees, Unit::Deg); };
-  const auto number = [](double n) { return Term::numeric(Kind::Number, n); };
+  std::vector<SvgFunction> out;
   for (r.skipSpace(); !r.atEnd(); r.skipSpace()) {
     std::string name;
     while (isAsciiAlnum(r.peek())) {
@@ -539,19 +532,67 @@ std::optional<std::vector<Term>> parseSvgTransform(std::string_view s) {
     if (r.atEnd() || n.empty()) return std::nullopt;
     r.skip();
     if (name == "matrix" && n.size() == 6) {
-      function("matrix", {number(n[0]), number(n[1]), number(n[2]), number(n[3]), number(n[4]), number(n[5])});
+      out.push_back({Kind::Matrix, n});
     } else if (name == "translate" && n.size() <= 2) {
-      function("translate", {Term::length(n[0]), Term::length(n.size() > 1 ? n[1] : 0)});
+      out.push_back({Kind::Translate, {n[0], n.size() > 1 ? n[1] : 0}});
     } else if (name == "scale" && n.size() <= 2) {
-      function("scale", {number(n[0]), number(n.back())});
+      out.push_back({Kind::Scale, {n[0], n.back()}});
     } else if (name == "rotate" && (n.size() == 1 || n.size() == 3)) {
-      if (n.size() == 3) function("translate", {Term::length(n[1]), Term::length(n[2])});
-      function("rotate", {angle(n[0])});
-      if (n.size() == 3) function("translate", {Term::length(-n[1]), Term::length(-n[2])});
+      out.push_back({Kind::Rotate, n});
     } else if ((name == "skewX" || name == "skewY") && n.size() == 1) {
-      function(name, {angle(n[0])});
+      out.push_back({name == "skewX" ? Kind::SkewX : Kind::SkewY, n});
     } else {
       return std::nullopt;
+    }
+  }
+  return out;
+}
+
+gfx::Affine SvgFunction::matrix() const {
+  using gfx::Affine;
+  constexpr double kRadians = std::numbers::pi / 180;
+  const auto& n = numbers;
+  switch (kind) {
+    case Kind::Matrix: return {n[0], n[1], n[2], n[3], n[4], n[5]};
+    case Kind::Translate: return Affine::translation(n[0], n[1]);
+    case Kind::Scale: return Affine::scaling(n[0], n[1]);
+    case Kind::SkewX: return {1, 0, std::tan(n[0] * kRadians), 1, 0, 0};
+    case Kind::SkewY: return {1, std::tan(n[0] * kRadians), 0, 1, 0, 0};
+    case Kind::Rotate: break;
+  }
+  const Affine turn = Affine::rotation(n[0] * kRadians);
+  return n.size() < 3 ? turn : Affine::translation(n[1], n[2]) * turn * Affine::translation(-n[1], -n[2]);
+}
+
+std::optional<std::vector<Term>> parseSvgTransform(std::string_view s) {
+  using Kind = SvgFunction::Kind;
+  const auto functions = readSvgTransform(s);
+  if (!functions) return std::nullopt;
+  Terms out;
+  const auto function = [&](std::string_view name, std::initializer_list<Term> parts) {
+    Term f = Term::word(name);
+    f.kind = Term::Kind::Function;
+    for (const Term& p : parts) {
+      if (!f.parts.empty()) f.parts.push_back(Term::comma());
+      f.parts.push_back(p);
+    }
+    out.push_back(std::move(f));
+  };
+  const auto angle = [](double degrees) { return Term::numeric(Term::Kind::Angle, degrees, Unit::Deg); };
+  const auto number = [](double v) { return Term::numeric(Term::Kind::Number, v); };
+  for (const SvgFunction& f : *functions) {
+    const auto& n = f.numbers;
+    switch (f.kind) {
+      case Kind::Matrix: function("matrix", {number(n[0]), number(n[1]), number(n[2]), number(n[3]), number(n[4]), number(n[5])}); break;
+      case Kind::Translate: function("translate", {Term::length(n[0]), Term::length(n[1])}); break;
+      case Kind::Scale: function("scale", {number(n[0]), number(n[1])}); break;
+      case Kind::SkewX: function("skewX", {angle(n[0])}); break;
+      case Kind::SkewY: function("skewY", {angle(n[0])}); break;
+      case Kind::Rotate:
+        if (n.size() == 3) function("translate", {Term::length(n[1]), Term::length(n[2])});
+        function("rotate", {angle(n[0])});
+        if (n.size() == 3) function("translate", {Term::length(-n[1]), Term::length(-n[2])});
+        break;
     }
   }
   return out;

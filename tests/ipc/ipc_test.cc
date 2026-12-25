@@ -3,6 +3,7 @@
 #include <sys/socket.h>
 
 #include <limits>
+#include <thread>
 
 #include "ipc/channel.h"
 #include "ipc/shared_blob.h"
@@ -150,6 +151,30 @@ TEST(channel_gives_up_on_a_peer_that_never_reads) {
   EXPECT_EQ(p.closed, "");
   p.turn();
   EXPECT_EQ(p.closed, "cannot send");
+}
+
+TEST(channel_that_waits_loses_nothing) {
+  Peers p;
+  p.near->waitWhenFull();
+  std::thread reader([fd = p.raw.get()] {
+    std::vector<uint8_t> bytes(kMaxMessageSize);
+    std::vector<UniqueFd> none;
+    for (uint32_t i = 0; i < 10000;) {
+      const ssize_t n = ::recv(fd, bytes.data(), bytes.size(), 0);
+      if (n <= 0) {
+        std::this_thread::yield();
+        continue;
+      }
+      const auto m = decode<Message>(std::span(bytes).first(static_cast<size_t>(n)), none);
+      EXPECT(m && std::get<Big>(*m).data == std::to_string(i));
+      ++i;
+    }
+  });
+  for (uint32_t i = 0; i < 10000; ++i) p.near->send(Big{std::to_string(i)});
+  while (p.near->queued() > 0) p.loop.runPending();
+  reader.join();
+  p.turn();
+  EXPECT_EQ(p.closed, "");
 }
 
 TEST(channel_destroyed_by_its_handler) {

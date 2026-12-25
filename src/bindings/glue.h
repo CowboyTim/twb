@@ -31,6 +31,7 @@ uint32_t toUnsignedShort(VM& vm, Value v);
 uint32_t toOctet(VM& vm, Value v);
 double toDouble(VM& vm, Value v);
 double toFinite(VM& vm, Value v);
+float toFloat(VM& vm, Value v);  // throws if it is too large, or no number
 double toLongLong(VM& vm, Value v);
 void scroll(Context& c, const dom::Element* e, Value x, Value y, bool isRelative);  // null: the page
 std::string toText(VM& vm, Value v);
@@ -54,6 +55,7 @@ inline Value toJs(Context&, bool b) { return b; }
 inline Value toJs(Context&, int32_t i) { return i; }
 inline Value toJs(Context&, uint32_t u) { return Value::number(u); }
 inline Value toJs(Context&, double d) { return Value::number(d); }
+inline Value toJs(Context&, float f) { return Value::number(static_cast<double>(f)); }
 inline Value toJs(Context& c, const std::string& s) { return c.vm().string(s); }
 inline Value toJs(Context&, const js::Object* o) { return o ? Value(o) : Value::null(); }
 Value toJs(Context& c, const dom::Node* n);

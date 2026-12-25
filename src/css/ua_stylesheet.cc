@@ -9,6 +9,7 @@ area, base, basefont, datalist, head, link, meta, noembed, noframes, param, rp, 
 template, title { display: none; }
 input[type=hidden i] { display: none !important; }
 noscript { display: inline; }
+@media (scripting) { noscript { display: none !important; } }
 
 html, body, address, article, aside, blockquote, center, dd, details, dialog, dir, div, dl, dt,
 fieldset, figcaption, figure, footer, form, h1, h2, h3, h4, h5, h6, header, hgroup, hr, legend,

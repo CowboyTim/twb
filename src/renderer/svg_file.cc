@@ -116,6 +116,8 @@ std::shared_ptr<const layout::SvgPicture> SvgFile::at(float width, float height)
   return picture;
 }
 
+layout::ImageProvider::Shapes SvgFile::shapes() { return {&document_, &styles_, images_.get()}; }
+
 void SvgFile::imagesChanged() {
   if (images_->wasAsked) known_.clear();
 }

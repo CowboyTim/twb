@@ -381,6 +381,17 @@ inline const Text* asText(const Node* n) {
   return n && n->type() == NodeType::Text ? static_cast<const Text*>(n) : nullptr;
 }
 
+// Where an element of SVG refers to, or null.
+inline const std::string* svgHref(const Element& e) {
+  const std::string* const s = e.attribute("href");
+  return s ? s : e.attribute("xlink:href");
+}
+// Where a link goes to, or null if the element is not a link.
+inline const std::string* linkAddress(const Element& e) {
+  if (e.isHtml("a") || e.isHtml("area")) return e.attribute("href");
+  return e.ns() == Namespace::Svg && e.name() == "a" ? svgHref(e) : nullptr;
+}
+
 constexpr bool isHtmlSpace(char c) {
   return c == ' ' || c == '\t' || c == '\n' || c == '\f' || c == '\r';
 }

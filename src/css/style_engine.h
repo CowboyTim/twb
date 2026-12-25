@@ -53,6 +53,7 @@ struct AuthorSheet {
 struct Viewport {
   float width = 0, height = 0;  // CSS pixels
   float scale = 1;              // device pixels per CSS pixel
+  bool hasScripts = false;
 };
 
 // The elements the user is interacting with. :hover and :active also match

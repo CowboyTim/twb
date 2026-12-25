@@ -113,8 +113,33 @@ class PagePainter {
     return true;
   }
 
+  // Leaves as much of what is drawn as this picture is opaque, which is from the border box.
+  template <typename Draw>
+  void masked(const std::shared_ptr<const SvgPicture>& by, const Placed& p, Draw draw) {
+    static constexpr float kMaxSide = 4096;
+    Rect part = by->ink;
+    if (std::max(part.w, part.h) * pen_.scale() > kMaxSide) part = part.intersected(pen_.state().view.translated(-p.x, -p.y));
+    const float left = std::floor(part.x), top = std::floor(part.y);
+    part = {left, top, std::ceil(part.right()) - left, std::ceil(part.bottom()) - top};
+    if (part.empty() || !pen_.isVisible(part.translated(p.x, p.y))) return;
+    const Rect d = pen_.device(part.translated(p.x, p.y));
+    const auto size = [](float v) { return static_cast<int>(std::clamp(std::ceil(v), 1.f, kMaxSide)); };
+    const ImageInfo image = images_.pictureFor(by, part, size(d.w), size(d.h));
+    gfx::PushLayer whole;
+    whole.bounds = d;
+    pen_.canvas().pushLayer(std::move(whole));
+    draw();
+    pen_.canvas().beginMask();
+    if (image.id != 0) pen_.canvas().drawImage({d, image.id, 255, {}});
+    pen_.canvas().pop();
+  }
+
   // A stacking context, with what is done to it as a whole.
   void paintGroup(const Placed& p, const Matrix& total) {
+    if (const auto& clip = p.box->clipPicture) return masked(clip, p, [&] { paintClipped(p, total); });
+    paintClipped(p, total);
+  }
+  void paintClipped(const Placed& p, const Matrix& total) {
     const Box& b = *p.box;
     const ComputedStyle& s = *b.style;
     const float opacity = std::clamp(s.opacity, 0.f, 1.f);
@@ -144,8 +169,12 @@ class PagePainter {
 
     gfx::PushLayer whole;
     whole.filters = filtersOf(s, Prop::Filter, pen_.scale());
+    for (gfx::Filter f : b.svgFilters) {
+      for (float* const length : {&f.sigma, &f.dx, &f.dy}) *length *= pen_.scale();
+      whole.filters.push_back(f);
+    }
     whole.blend = blendModeOf(termsOf(s, Prop::MixBlendMode)[0]);
-    const bool isMasked = !isInitial(s, Prop::MaskImage);
+    const bool isMasked = !isInitial(s, Prop::MaskImage) && !b.maskPicture;
     const bool hasBlending = b.parent && std::any_of(layers.begin(), layers.end(), [](const Layer& l) { return !isInitial(*l.placed.box->style, Prop::MixBlendMode); });
     const bool isWhole = !whole.filters.empty() || whole.blend != gfx::BlendMode::Normal || isMasked || hasBlending ||
                          (opacity < 1 && !isSimple(b, !layers.empty()));
@@ -162,7 +191,11 @@ class PagePainter {
     } else {
       pen_.state().opacity *= opacity;
     }
-    paintBox(p, total, layers);
+    if (b.maskPicture) {
+      masked(b.maskPicture, p, [&] { paintBox(p, total, layers); });
+    } else {
+      paintBox(p, total, layers);
+    }
     if (isMasked) {
       canvas.beginMask(isWord(s, Prop::MaskMode, "luminance"));
       decorator_.mask(s, areaOf(b, p.rect()));

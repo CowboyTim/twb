@@ -68,6 +68,12 @@ DOMPoint* mapped(Context& c, const Matrix& matrix, const DOMPoint& p) {
   return c.make<DOMPoint>(Id::DOMPoint, row(0), row(1), row(2), row(3));
 }
 
+void setNumber(Context& c, Part& p, double& to, double value) {
+  if (!p.mayChange(c)) return;
+  to = value;
+  p.changed();
+}
+
 // ---- Matrices ----
 
 bool isRelative(const css::Term& t) {
@@ -144,7 +150,7 @@ DOMMatrix* fromArray(Context& c, Id id, Value array, ElementType type) {
   return made(c, id, matrixFromNumbers(c, numbers));
 }
 
-DOMMatrix* copied(Context& c, const DOMMatrix& m) { return c.make<DOMMatrix>(Id::DOMMatrix, m.matrix, m.is2D); }
+DOMMatrix* copied(Context& c, DOMMatrix& m) { return m.read(c), c.make<DOMMatrix>(Id::DOMMatrix, m.matrix, m.is2D); }
 
 Matrix scaling(double x, double y, double z) { return Matrix::scaling(x, y, z); }
 
@@ -220,19 +226,21 @@ DOMPoint* DOMPointReadOnly_new(Context& c, double x, double y, double z, double 
 DOMPoint* DOMPoint_new(Context& c, double x, double y, double z, double w) { return c.make<DOMPoint>(Id::DOMPoint, x, y, z, w); }
 DOMPoint* DOMPointReadOnly_fromPoint(Context& c, Value other) { return makePoint(c, Id::DOMPointReadOnly, other); }
 DOMPoint* DOMPoint_fromPoint(Context& c, Value other) { return makePoint(c, Id::DOMPoint, other); }
-double DOMPointReadOnly_x(Context&, DOMPoint& self) { return self.x; }
-double DOMPointReadOnly_y(Context&, DOMPoint& self) { return self.y; }
-double DOMPointReadOnly_z(Context&, DOMPoint& self) { return self.z; }
-double DOMPointReadOnly_w(Context&, DOMPoint& self) { return self.w; }
-void DOMPoint_set_x(Context&, DOMPoint& self, double value) { self.x = value; }
-void DOMPoint_set_y(Context&, DOMPoint& self, double value) { self.y = value; }
-void DOMPoint_set_z(Context&, DOMPoint& self, double value) { self.z = value; }
-void DOMPoint_set_w(Context&, DOMPoint& self, double value) { self.w = value; }
+double DOMPointReadOnly_x(Context& c, DOMPoint& self) { return self.read(c), self.x; }
+double DOMPointReadOnly_y(Context& c, DOMPoint& self) { return self.read(c), self.y; }
+double DOMPointReadOnly_z(Context& c, DOMPoint& self) { return self.read(c), self.z; }
+double DOMPointReadOnly_w(Context& c, DOMPoint& self) { return self.read(c), self.w; }
+void DOMPoint_set_x(Context& c, DOMPoint& self, double value) { setNumber(c, self, self.x, value); }
+void DOMPoint_set_y(Context& c, DOMPoint& self, double value) { setNumber(c, self, self.y, value); }
+void DOMPoint_set_z(Context& c, DOMPoint& self, double value) { setNumber(c, self, self.z, value); }
+void DOMPoint_set_w(Context& c, DOMPoint& self, double value) { setNumber(c, self, self.w, value); }
 DOMPoint* DOMPointReadOnly_matrixTransform(Context& c, DOMPoint& self, Value matrix) {
   const auto m = matrixFrom(c, matrix);
+  self.read(c);
   return m ? mapped(c, m->matrix, self) : nullptr;
 }
 Value DOMPointReadOnly_toJSON(Context& c, DOMPoint& self) {
+  self.read(c);
   Object* o = c.vm().object();
   put(c, o, "x", Value::number(self.x));
   put(c, o, "y", Value::number(self.y));
@@ -250,19 +258,20 @@ DOMRect* DOMRectReadOnly_new(Context& c, double x, double y, double width, doubl
 DOMRect* DOMRect_new(Context& c, double x, double y, double width, double height) { return c.make<DOMRect>(Id::DOMRect, x, y, width, height); }
 DOMRect* DOMRectReadOnly_fromRect(Context& c, Value other) { return makeRectFrom(c, Id::DOMRectReadOnly, other); }
 DOMRect* DOMRect_fromRect(Context& c, Value other) { return makeRectFrom(c, Id::DOMRect, other); }
-double DOMRectReadOnly_x(Context&, DOMRect& self) { return self.x; }
-double DOMRectReadOnly_y(Context&, DOMRect& self) { return self.y; }
-double DOMRectReadOnly_width(Context&, DOMRect& self) { return self.width; }
-double DOMRectReadOnly_height(Context&, DOMRect& self) { return self.height; }
-void DOMRect_set_x(Context&, DOMRect& self, double value) { self.x = value; }
-void DOMRect_set_y(Context&, DOMRect& self, double value) { self.y = value; }
-void DOMRect_set_width(Context&, DOMRect& self, double value) { self.width = value; }
-void DOMRect_set_height(Context&, DOMRect& self, double value) { self.height = value; }
-double DOMRectReadOnly_top(Context&, DOMRect& self) { return least({self.y, self.y + self.height}); }
-double DOMRectReadOnly_right(Context&, DOMRect& self) { return greatest({self.x, self.x + self.width}); }
-double DOMRectReadOnly_bottom(Context&, DOMRect& self) { return greatest({self.y, self.y + self.height}); }
-double DOMRectReadOnly_left(Context&, DOMRect& self) { return least({self.x, self.x + self.width}); }
+double DOMRectReadOnly_x(Context& c, DOMRect& self) { return self.read(c), self.x; }
+double DOMRectReadOnly_y(Context& c, DOMRect& self) { return self.read(c), self.y; }
+double DOMRectReadOnly_width(Context& c, DOMRect& self) { return self.read(c), self.width; }
+double DOMRectReadOnly_height(Context& c, DOMRect& self) { return self.read(c), self.height; }
+void DOMRect_set_x(Context& c, DOMRect& self, double value) { setNumber(c, self, self.x, value); }
+void DOMRect_set_y(Context& c, DOMRect& self, double value) { setNumber(c, self, self.y, value); }
+void DOMRect_set_width(Context& c, DOMRect& self, double value) { setNumber(c, self, self.width, value); }
+void DOMRect_set_height(Context& c, DOMRect& self, double value) { setNumber(c, self, self.height, value); }
+double DOMRectReadOnly_top(Context& c, DOMRect& self) { return self.read(c), least({self.y, self.y + self.height}); }
+double DOMRectReadOnly_right(Context& c, DOMRect& self) { return self.read(c), greatest({self.x, self.x + self.width}); }
+double DOMRectReadOnly_bottom(Context& c, DOMRect& self) { return self.read(c), greatest({self.y, self.y + self.height}); }
+double DOMRectReadOnly_left(Context& c, DOMRect& self) { return self.read(c), least({self.x, self.x + self.width}); }
 Value DOMRectReadOnly_toJSON(Context& c, DOMRect& self) {
+  self.read(c);
   Object* o = c.vm().object();
   put(c, o, "x", Value::number(self.x));
   put(c, o, "y", Value::number(self.y));
@@ -339,10 +348,12 @@ DOMMatrix* DOMMatrix_fromFloat32Array(Context& c, Value a) { return fromArray(c,
 DOMMatrix* DOMMatrix_fromFloat64Array(Context& c, Value a) { return fromArray(c, Id::DOMMatrix, a, ElementType::Float64); }
 
 #define TWB_MATRIX_MEMBER(name, index, isDeep, other)                                             \
-  double DOMMatrixReadOnly_##name(Context&, DOMMatrix& self) { return self.matrix.m[index]; }     \
-  void DOMMatrix_set_##name(Context&, DOMMatrix& self, double value) {                             \
+  double DOMMatrixReadOnly_##name(Context& context, DOMMatrix& self) { return self.read(context), self.matrix.m[index]; } \
+  void DOMMatrix_set_##name(Context& context, DOMMatrix& self, double value) {                     \
+    if (!self.mayChange(context)) return;                                                          \
     self.matrix.m[index] = value;                                                                  \
     if (isDeep && value != other) self.is2D = false;                                               \
+    self.changed();                                                                                \
   }
 TWB_MATRIX_MEMBER(a, 0, false, 0)
 TWB_MATRIX_MEMBER(b, 1, false, 0)
@@ -369,79 +380,91 @@ TWB_MATRIX_MEMBER(m44, 15, true, 1)
 #undef TWB_MATRIX_MEMBER
 
 bool DOMMatrixReadOnly_is2D(Context&, DOMMatrix& self) { return self.is2D; }
-bool DOMMatrixReadOnly_isIdentity(Context&, DOMMatrix& self) { return self.matrix.isIdentity(); }
+bool DOMMatrixReadOnly_isIdentity(Context& c, DOMMatrix& self) { return self.read(c), self.matrix.isIdentity(); }
 
 DOMMatrix* DOMMatrix_multiplySelf(Context& c, DOMMatrix& self, Value other) {
+  if (!self.mayChange(c)) return nullptr;
   const auto m = matrixFrom(c, other);
   if (!m) return nullptr;
   self.matrix = self.matrix * m->matrix;
   self.is2D = self.is2D && m->is2D;
-  return &self;
+  return self.changed(), &self;
 }
 DOMMatrix* DOMMatrix_preMultiplySelf(Context& c, DOMMatrix& self, Value other) {
+  if (!self.mayChange(c)) return nullptr;
   const auto m = matrixFrom(c, other);
   if (!m) return nullptr;
   self.matrix = m->matrix * self.matrix;
   self.is2D = self.is2D && m->is2D;
-  return &self;
+  return self.changed(), &self;
 }
-DOMMatrix* DOMMatrix_translateSelf(Context&, DOMMatrix& self, double tx, double ty, double tz) {
+DOMMatrix* DOMMatrix_translateSelf(Context& c, DOMMatrix& self, double tx, double ty, double tz) {
+  if (!self.mayChange(c)) return nullptr;
   self.matrix = self.matrix * Matrix::translation(tx, ty, tz);
   if (tz != 0) self.is2D = false;
-  return &self;
+  return self.changed(), &self;
 }
 DOMMatrix* DOMMatrix_scaleSelf(Context& c, DOMMatrix& self, double x, const std::optional<double>& y, double z, double ox, double oy, double oz) {
+  if (!self.mayChange(c)) return nullptr;
   DOMMatrix_translateSelf(c, self, ox, oy, oz);
   self.matrix = self.matrix * scaling(x, y.value_or(x), z);
   DOMMatrix_translateSelf(c, self, -ox, -oy, -oz);
   if (z != 1 || oz != 0) self.is2D = false;
-  return &self;
+  return self.changed(), &self;
 }
 DOMMatrix* DOMMatrix_scale3dSelf(Context& c, DOMMatrix& self, double scale, double ox, double oy, double oz) {
+  if (!self.mayChange(c)) return nullptr;
   DOMMatrix_scaleSelf(c, self, scale, scale, scale, ox, oy, oz);
-  return &self;
+  return self.changed(), &self;
 }
-DOMMatrix* DOMMatrix_rotateSelf(Context&, DOMMatrix& self, double x, const std::optional<double>& y, const std::optional<double>& z) {
+DOMMatrix* DOMMatrix_rotateSelf(Context& c, DOMMatrix& self, double x, const std::optional<double>& y, const std::optional<double>& z) {
+  if (!self.mayChange(c)) return nullptr;
   const bool isFlat = !y && !z;
   const double rx = isFlat ? 0 : x, ry = y.value_or(0), rz = isFlat ? x : z.value_or(0);
   if (rx != 0 || ry != 0) self.is2D = false;
   self.matrix = self.matrix * Matrix::rotation(0, 0, 1, rz);
   if (ry != 0) self.matrix = self.matrix * Matrix::rotation(0, 1, 0, ry);
   if (rx != 0) self.matrix = self.matrix * Matrix::rotation(1, 0, 0, rx);
-  return &self;
+  return self.changed(), &self;
 }
-DOMMatrix* DOMMatrix_rotateFromVectorSelf(Context&, DOMMatrix& self, double x, double y) {
+DOMMatrix* DOMMatrix_rotateFromVectorSelf(Context& c, DOMMatrix& self, double x, double y) {
+  if (!self.mayChange(c)) return nullptr;
   self.matrix = self.matrix * Matrix::rotation(0, 0, 1, x == 0 && y == 0 ? 0 : std::atan2(y, x) * kDegrees);
-  return &self;
+  return self.changed(), &self;
 }
-DOMMatrix* DOMMatrix_rotateAxisAngleSelf(Context&, DOMMatrix& self, double x, double y, double z, double angle) {
+DOMMatrix* DOMMatrix_rotateAxisAngleSelf(Context& c, DOMMatrix& self, double x, double y, double z, double angle) {
+  if (!self.mayChange(c)) return nullptr;
   if (x != 0 || y != 0) self.is2D = false;
   if (x != 0 || y != 0 || z != 0) self.matrix = self.matrix * Matrix::rotation(x, y, z, angle);
-  return &self;
+  return self.changed(), &self;
 }
-DOMMatrix* DOMMatrix_skewXSelf(Context&, DOMMatrix& self, double sx) {
+DOMMatrix* DOMMatrix_skewXSelf(Context& c, DOMMatrix& self, double sx) {
+  if (!self.mayChange(c)) return nullptr;
   self.matrix = self.matrix * Matrix::skewing(sx, 0);
-  return &self;
+  return self.changed(), &self;
 }
-DOMMatrix* DOMMatrix_skewYSelf(Context&, DOMMatrix& self, double sy) {
+DOMMatrix* DOMMatrix_skewYSelf(Context& c, DOMMatrix& self, double sy) {
+  if (!self.mayChange(c)) return nullptr;
   self.matrix = self.matrix * Matrix::skewing(0, sy);
-  return &self;
+  return self.changed(), &self;
 }
-DOMMatrix* DOMMatrix_invertSelf(Context&, DOMMatrix& self) {
+DOMMatrix* DOMMatrix_invertSelf(Context& c, DOMMatrix& self) {
+  if (!self.mayChange(c)) return nullptr;
   if (const auto back = self.matrix.inverse()) {
     self.matrix = *back;
   } else {
     self.matrix.m.fill(NAN);
     self.is2D = false;
   }
-  return &self;
+  return self.changed(), &self;
 }
 DOMMatrix* DOMMatrix_setMatrixValue(Context& c, DOMMatrix& self, const std::string& transformList) {
+  if (!self.mayChange(c)) return nullptr;
   const auto m = matrixFromText(c, transformList);
   if (!m) return nullptr;
   self.matrix = m->matrix;
   self.is2D = m->is2D;
-  return &self;
+  return self.changed(), &self;
 }
 
 DOMMatrix* DOMMatrixReadOnly_translate(Context& c, DOMMatrix& self, double tx, double ty, double tz) {

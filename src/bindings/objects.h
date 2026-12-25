@@ -170,14 +170,39 @@ class DOMException final : public Wrapper {
 
 // ---- Geometry; each of them stands for its read-only version too ----
 
-class DOMPoint final : public Wrapper {
+// An object that may be part of what an attribute of SVG says; see svg.h. Before its
+// values are used, read() brings them up to date.
+class Part : public Wrapper {
  public:
-  DOMPoint(js::Shape* shape, Id i, double x_, double y_, double z_ = 0, double w_ = 1) : Wrapper(shape, i), x(x_), y(y_), z(z_), w(w_) {}
+  using Wrapper::Wrapper;
+  void trace(js::Tracer& t) override {
+    Wrapper::trace(t);
+    t.visit(holder);
+  }
+  Wrapper* around() const override { return holder; }
+  void read(Context& c) {
+    if (holder) refreshAll(c);
+  }
+  bool mayChange(Context& c);  // has thrown if not
+  void changed() {
+    if (holder) writeAll();
+  }
+  Wrapper* holder = nullptr;
+  bool isReadOnly = false;
+
+ private:
+  void refreshAll(Context& c);
+  void writeAll();
+};
+
+class DOMPoint final : public Part {
+ public:
+  DOMPoint(js::Shape* shape, Id i, double x_, double y_, double z_ = 0, double w_ = 1) : Part(shape, i), x(x_), y(y_), z(z_), w(w_) {}
   double x, y, z, w;
 };
-class DOMRect final : public Wrapper {
+class DOMRect final : public Part {
  public:
-  DOMRect(js::Shape* shape, Id i, double x_, double y_, double w, double h) : Wrapper(shape, i), x(x_), y(y_), width(w), height(h) {}
+  DOMRect(js::Shape* shape, Id i, double x_, double y_, double w, double h) : Part(shape, i), x(x_), y(y_), width(w), height(h) {}
   double x, y, width, height;
 };
 DOMRect* makeRect(Context& c, const gfx::Rect& r);
@@ -201,9 +226,9 @@ class DOMQuad final : public Wrapper {
   }
   DOMPoint* points[4] = {};
 };
-class DOMMatrix final : public Wrapper {
+class DOMMatrix final : public Part {
  public:
-  DOMMatrix(js::Shape* shape, Id i, const css::Matrix& m, bool isFlat) : Wrapper(shape, i), matrix(m), is2D(isFlat) {}
+  DOMMatrix(js::Shape* shape, Id i, const css::Matrix& m, bool isFlat) : Part(shape, i), matrix(m), is2D(isFlat) {}
   css::Matrix matrix;
   bool is2D;
 };

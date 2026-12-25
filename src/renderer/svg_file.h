@@ -23,6 +23,8 @@ class SvgFile final : public layout::ScalableImage {
   // How large it is by itself. `id` is still missing.
   layout::ImageInfo info() const;
   std::shared_ptr<const layout::SvgPicture> at(float width, float height) override;
+  // For taking single elements out of it.
+  layout::ImageProvider::Shapes shapes();
   // One of the images in it may have arrived.
   void imagesChanged();
 

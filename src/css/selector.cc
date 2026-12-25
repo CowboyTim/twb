@@ -563,14 +563,6 @@ bool sameType(const Element& a, const Element& b) {
   return a.name() == b.name() && a.ns() == b.ns();
 }
 
-bool isLink(const Element& e) {
-  if (e.ns() == dom::Namespace::Html) {
-    return (e.name() == "a" || e.name() == "area") && e.hasAttribute("href");
-  }
-  return e.ns() == dom::Namespace::Svg && e.name() == "a" &&
-         (e.hasAttribute("href") || e.hasAttribute("xlink:href"));
-}
-
 bool canBeDisabled(const Element& e) {
   for (const std::string_view n :
        {"input", "button", "select", "textarea", "option", "optgroup", "fieldset"}) {
@@ -758,7 +750,7 @@ class Matcher {
       case SimpleKind::NthLastChild: return matchNth(s, e, false, true);
       case SimpleKind::NthOfType: return matchNth(s, e, true, false);
       case SimpleKind::NthLastOfType: return matchNth(s, e, true, true);
-      case SimpleKind::Link: return isLink(e);
+      case SimpleKind::Link: return dom::linkAddress(e) != nullptr;
       case SimpleKind::Hover: return c_.interaction.hover && e.contains(*c_.interaction.hover);
       case SimpleKind::Active: return c_.interaction.active && e.contains(*c_.interaction.active);
       case SimpleKind::Focus: return &e == c_.interaction.focus;

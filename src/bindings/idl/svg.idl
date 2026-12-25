@@ -1,0 +1,696 @@
+interface SVGElement : Element {
+  [Svg=class] readonly attribute SVGAnimatedString className;
+  readonly attribute SVGSVGElement? ownerSVGElement;
+  readonly attribute SVGElement? viewportElement;
+};
+SVGElement includes GlobalEventHandlers;
+SVGElement includes HTMLOrSVGElement;
+SVGElement includes ElementCSSInlineStyle;
+
+interface SVGGraphicsElement : SVGElement {
+  [Svg] readonly attribute SVGAnimatedTransformList transform;
+  readonly attribute SVGElement? nearestViewportElement;
+  readonly attribute SVGElement? farthestViewportElement;
+  DOMRect getBBox(optional any options);
+  DOMMatrix? getCTM();
+  DOMMatrix? getScreenCTM();
+};
+SVGGraphicsElement includes SVGTests;
+interface mixin SVGTests {
+  readonly attribute SVGStringList requiredExtensions;
+  readonly attribute SVGStringList systemLanguage;
+};
+interface mixin SVGURIReference {
+  [Svg] readonly attribute SVGAnimatedString href;
+};
+interface mixin SVGFitToViewBox {
+  [Svg] readonly attribute SVGAnimatedRect viewBox;
+  [Svg] readonly attribute SVGAnimatedPreserveAspectRatio preserveAspectRatio;
+};
+interface SVGGeometryElement : SVGGraphicsElement {
+  [Svg, Default="0"] readonly attribute SVGAnimatedNumber pathLength;
+  boolean isPointInFill(optional any point);
+  boolean isPointInStroke(optional any point);
+  float getTotalLength();
+  DOMPoint getPointAtLength(float distance);
+};
+
+interface SVGSVGElement : SVGGraphicsElement {
+  [Svg, Axis=x, Default="0"] readonly attribute SVGAnimatedLength x;
+  [Svg, Axis=y, Default="0"] readonly attribute SVGAnimatedLength y;
+  [Svg, Axis=x, Default="100%"] readonly attribute SVGAnimatedLength width;
+  [Svg, Axis=y, Default="100%"] readonly attribute SVGAnimatedLength height;
+  attribute float currentScale;
+  readonly attribute DOMPoint currentTranslate;
+  undefined deselectAll();
+  SVGNumber createSVGNumber();
+  SVGLength createSVGLength();
+  SVGAngle createSVGAngle();
+  DOMPoint createSVGPoint();
+  DOMMatrix createSVGMatrix();
+  DOMRect createSVGRect();
+  SVGTransform createSVGTransform();
+  SVGTransform createSVGTransformFromMatrix(optional any matrix);
+  Element? getElementById(DOMString elementId);
+  unsigned long suspendRedraw(unsigned long maxWaitMilliseconds);
+  undefined unsuspendRedraw(unsigned long suspendHandleID);
+  undefined unsuspendRedrawAll();
+  undefined forceRedraw();
+  undefined pauseAnimations();
+  undefined unpauseAnimations();
+  boolean animationsPaused();
+  float getCurrentTime();
+  undefined setCurrentTime(float seconds);
+};
+SVGSVGElement includes SVGFitToViewBox;
+
+interface SVGGElement : SVGGraphicsElement {};
+interface SVGDefsElement : SVGGraphicsElement {};
+interface SVGSwitchElement : SVGGraphicsElement {};
+interface SVGDescElement : SVGElement {};
+interface SVGMetadataElement : SVGElement {};
+interface SVGTitleElement : SVGElement {};
+interface SVGSymbolElement : SVGGraphicsElement {};
+SVGSymbolElement includes SVGFitToViewBox;
+interface SVGUseElement : SVGGraphicsElement {
+  [Svg, Axis=x, Default="0"] readonly attribute SVGAnimatedLength x;
+  [Svg, Axis=y, Default="0"] readonly attribute SVGAnimatedLength y;
+  [Svg, Axis=x, Default="0"] readonly attribute SVGAnimatedLength width;
+  [Svg, Axis=y, Default="0"] readonly attribute SVGAnimatedLength height;
+};
+SVGUseElement includes SVGURIReference;
+interface SVGImageElement : SVGGraphicsElement {
+  [Svg, Axis=x, Default="0"] readonly attribute SVGAnimatedLength x;
+  [Svg, Axis=y, Default="0"] readonly attribute SVGAnimatedLength y;
+  [Svg, Axis=x, Default="0"] readonly attribute SVGAnimatedLength width;
+  [Svg, Axis=y, Default="0"] readonly attribute SVGAnimatedLength height;
+  [Svg] readonly attribute SVGAnimatedPreserveAspectRatio preserveAspectRatio;
+  [Reflect, Values="anonymous|use-credentials", Invalid="anonymous"] attribute DOMString? crossOrigin;
+  [Reflect, Values="no-referrer|no-referrer-when-downgrade|same-origin|origin|strict-origin|origin-when-cross-origin|strict-origin-when-cross-origin|unsafe-url"] attribute DOMString referrerPolicy;
+};
+SVGImageElement includes SVGURIReference;
+interface SVGForeignObjectElement : SVGGraphicsElement {
+  [Svg, Axis=x, Default="0"] readonly attribute SVGAnimatedLength x;
+  [Svg, Axis=y, Default="0"] readonly attribute SVGAnimatedLength y;
+  [Svg, Axis=x, Default="0"] readonly attribute SVGAnimatedLength width;
+  [Svg, Axis=y, Default="0"] readonly attribute SVGAnimatedLength height;
+};
+interface SVGAElement : SVGGraphicsElement {
+  [Svg] readonly attribute SVGAnimatedString target;
+  [Reflect] attribute DOMString download;
+  [Reflect] attribute DOMString ping;
+  [Reflect] attribute DOMString rel;
+  [PutForwards=value] readonly attribute DOMTokenList relList;
+  [Reflect] attribute DOMString hreflang;
+  [Reflect] attribute DOMString type;
+  [Reflect, Values="no-referrer|no-referrer-when-downgrade|same-origin|origin|strict-origin|origin-when-cross-origin|strict-origin-when-cross-origin|unsafe-url"] attribute DOMString referrerPolicy;
+};
+SVGAElement includes SVGURIReference;
+SVGAElement includes LinkParts;
+interface SVGScriptElement : SVGElement {
+  [Reflect] attribute DOMString type;
+  [Reflect, Values="anonymous|use-credentials", Invalid="anonymous"] attribute DOMString? crossOrigin;
+};
+SVGScriptElement includes SVGURIReference;
+interface SVGStyleElement : SVGElement {
+  [Reflect] attribute DOMString type;
+  [Reflect] attribute DOMString media;
+  [Reflect] attribute DOMString title;
+};
+SVGStyleElement includes LinkStyle;
+interface SVGViewElement : SVGElement {};
+SVGViewElement includes SVGFitToViewBox;
+
+// ---- Shapes ----
+
+interface SVGPathElement : SVGGeometryElement {
+  any getPathSegmentAtLength(float distance);
+  any getPathData(optional any settings);
+  undefined setPathData(any pathData);
+};
+interface SVGRectElement : SVGGeometryElement {
+  [Svg, Axis=x, Default="0"] readonly attribute SVGAnimatedLength x;
+  [Svg, Axis=y, Default="0"] readonly attribute SVGAnimatedLength y;
+  [Svg, Axis=x, Default="0"] readonly attribute SVGAnimatedLength width;
+  [Svg, Axis=y, Default="0"] readonly attribute SVGAnimatedLength height;
+  [Svg, Axis=x, Default="0"] readonly attribute SVGAnimatedLength rx;
+  [Svg, Axis=y, Default="0"] readonly attribute SVGAnimatedLength ry;
+};
+interface SVGCircleElement : SVGGeometryElement {
+  [Svg, Axis=x, Default="0"] readonly attribute SVGAnimatedLength cx;
+  [Svg, Axis=y, Default="0"] readonly attribute SVGAnimatedLength cy;
+  [Svg, Default="0"] readonly attribute SVGAnimatedLength r;
+};
+interface SVGEllipseElement : SVGGeometryElement {
+  [Svg, Axis=x, Default="0"] readonly attribute SVGAnimatedLength cx;
+  [Svg, Axis=y, Default="0"] readonly attribute SVGAnimatedLength cy;
+  [Svg, Axis=x, Default="0"] readonly attribute SVGAnimatedLength rx;
+  [Svg, Axis=y, Default="0"] readonly attribute SVGAnimatedLength ry;
+};
+interface SVGLineElement : SVGGeometryElement {
+  [Svg, Axis=x, Default="0"] readonly attribute SVGAnimatedLength x1;
+  [Svg, Axis=y, Default="0"] readonly attribute SVGAnimatedLength y1;
+  [Svg, Axis=x, Default="0"] readonly attribute SVGAnimatedLength x2;
+  [Svg, Axis=y, Default="0"] readonly attribute SVGAnimatedLength y2;
+};
+interface mixin SVGAnimatedPoints {
+  readonly attribute SVGPointList points;
+  readonly attribute SVGPointList animatedPoints;
+};
+interface SVGPolylineElement : SVGGeometryElement {};
+SVGPolylineElement includes SVGAnimatedPoints;
+interface SVGPolygonElement : SVGGeometryElement {};
+SVGPolygonElement includes SVGAnimatedPoints;
+
+// ---- Text ----
+
+interface SVGTextContentElement : SVGGraphicsElement {
+  const unsigned short LENGTHADJUST_UNKNOWN = 0;
+  const unsigned short LENGTHADJUST_SPACING = 1;
+  const unsigned short LENGTHADJUST_SPACINGANDGLYPHS = 2;
+  [Svg, Axis=x, Default="0"] readonly attribute SVGAnimatedLength textLength;
+  [Svg, Values="spacing|spacingAndGlyphs"] readonly attribute SVGAnimatedEnumeration lengthAdjust;
+  long getNumberOfChars();
+  float getComputedTextLength();
+  float getSubStringLength(unsigned long charnum, unsigned long nchars);
+};
+interface SVGTextPositioningElement : SVGTextContentElement {
+  [Svg, Axis=x] readonly attribute SVGAnimatedLengthList x;
+  [Svg, Axis=y] readonly attribute SVGAnimatedLengthList y;
+  [Svg, Axis=x] readonly attribute SVGAnimatedLengthList dx;
+  [Svg, Axis=y] readonly attribute SVGAnimatedLengthList dy;
+  [Svg] readonly attribute SVGAnimatedNumberList rotate;
+};
+interface SVGTextElement : SVGTextPositioningElement {};
+interface SVGTSpanElement : SVGTextPositioningElement {};
+interface SVGTextPathElement : SVGTextContentElement {
+  const unsigned short TEXTPATH_METHODTYPE_UNKNOWN = 0;
+  const unsigned short TEXTPATH_METHODTYPE_ALIGN = 1;
+  const unsigned short TEXTPATH_METHODTYPE_STRETCH = 2;
+  const unsigned short TEXTPATH_SPACINGTYPE_UNKNOWN = 0;
+  const unsigned short TEXTPATH_SPACINGTYPE_AUTO = 1;
+  const unsigned short TEXTPATH_SPACINGTYPE_EXACT = 2;
+  const unsigned short TEXTPATH_SIDETYPE_UNKNOWN = 0;
+  const unsigned short TEXTPATH_SIDETYPE_LEFT = 1;
+  const unsigned short TEXTPATH_SIDETYPE_RIGHT = 2;
+  [Svg, Axis=x, Default="0"] readonly attribute SVGAnimatedLength startOffset;
+  [Svg, Values="align|stretch"] readonly attribute SVGAnimatedEnumeration method;
+  [Svg, Values="auto|exact", Default="exact"] readonly attribute SVGAnimatedEnumeration spacing;
+  [Svg, Values="left|right"] readonly attribute SVGAnimatedEnumeration side;
+};
+SVGTextPathElement includes SVGURIReference;
+
+// ---- What paints refer to ----
+
+interface SVGGradientElement : SVGElement {
+  const unsigned short SVG_SPREADMETHOD_UNKNOWN = 0;
+  const unsigned short SVG_SPREADMETHOD_PAD = 1;
+  const unsigned short SVG_SPREADMETHOD_REFLECT = 2;
+  const unsigned short SVG_SPREADMETHOD_REPEAT = 3;
+  [Svg, Values="userSpaceOnUse|objectBoundingBox", Default="objectBoundingBox"] readonly attribute SVGAnimatedEnumeration gradientUnits;
+  [Svg] readonly attribute SVGAnimatedTransformList gradientTransform;
+  [Svg, Values="pad|reflect|repeat"] readonly attribute SVGAnimatedEnumeration spreadMethod;
+};
+SVGGradientElement includes SVGURIReference;
+interface SVGLinearGradientElement : SVGGradientElement {
+  [Svg, Axis=x, Default="0%"] readonly attribute SVGAnimatedLength x1;
+  [Svg, Axis=y, Default="0%"] readonly attribute SVGAnimatedLength y1;
+  [Svg, Axis=x, Default="100%"] readonly attribute SVGAnimatedLength x2;
+  [Svg, Axis=y, Default="0%"] readonly attribute SVGAnimatedLength y2;
+};
+interface SVGRadialGradientElement : SVGGradientElement {
+  [Svg, Axis=x, Default="50%"] readonly attribute SVGAnimatedLength cx;
+  [Svg, Axis=y, Default="50%"] readonly attribute SVGAnimatedLength cy;
+  [Svg, Default="50%"] readonly attribute SVGAnimatedLength r;
+  [Svg, Axis=x, Default="50%"] readonly attribute SVGAnimatedLength fx;
+  [Svg, Axis=y, Default="50%"] readonly attribute SVGAnimatedLength fy;
+  [Svg, Default="0%"] readonly attribute SVGAnimatedLength fr;
+};
+interface SVGStopElement : SVGElement {
+  [Svg, Default="0"] readonly attribute SVGAnimatedNumber offset;
+};
+interface SVGPatternElement : SVGElement {
+  [Svg, Values="userSpaceOnUse|objectBoundingBox", Default="objectBoundingBox"] readonly attribute SVGAnimatedEnumeration patternUnits;
+  [Svg, Values="userSpaceOnUse|objectBoundingBox"] readonly attribute SVGAnimatedEnumeration patternContentUnits;
+  [Svg] readonly attribute SVGAnimatedTransformList patternTransform;
+  [Svg, Axis=x, Default="0"] readonly attribute SVGAnimatedLength x;
+  [Svg, Axis=y, Default="0"] readonly attribute SVGAnimatedLength y;
+  [Svg, Axis=x, Default="0"] readonly attribute SVGAnimatedLength width;
+  [Svg, Axis=y, Default="0"] readonly attribute SVGAnimatedLength height;
+};
+SVGPatternElement includes SVGURIReference;
+SVGPatternElement includes SVGFitToViewBox;
+interface SVGMarkerElement : SVGElement {
+  const unsigned short SVG_MARKERUNITS_UNKNOWN = 0;
+  const unsigned short SVG_MARKERUNITS_USERSPACEONUSE = 1;
+  const unsigned short SVG_MARKERUNITS_STROKEWIDTH = 2;
+  const unsigned short SVG_MARKER_ORIENT_UNKNOWN = 0;
+  const unsigned short SVG_MARKER_ORIENT_AUTO = 1;
+  const unsigned short SVG_MARKER_ORIENT_ANGLE = 2;
+  const unsigned short SVG_MARKER_ORIENT_AUTO_START_REVERSE = 3;
+  [Svg, Axis=x, Default="0"] readonly attribute SVGAnimatedLength refX;
+  [Svg, Axis=y, Default="0"] readonly attribute SVGAnimatedLength refY;
+  [Svg, Values="userSpaceOnUse|strokeWidth", Default="strokeWidth"] readonly attribute SVGAnimatedEnumeration markerUnits;
+  [Svg, Axis=x, Default="3"] readonly attribute SVGAnimatedLength markerWidth;
+  [Svg, Axis=y, Default="3"] readonly attribute SVGAnimatedLength markerHeight;
+  [Svg=orient, Values="auto|angle|auto-start-reverse", Default="angle"] readonly attribute SVGAnimatedEnumeration orientType;
+  [Svg=orient, Default="0"] readonly attribute SVGAnimatedAngle orientAngle;
+  [Reflect] attribute DOMString orient;
+  undefined setOrientToAuto();
+  undefined setOrientToAngle(SVGAngle angle);
+};
+SVGMarkerElement includes SVGFitToViewBox;
+interface SVGClipPathElement : SVGElement {
+  [Svg, Values="userSpaceOnUse|objectBoundingBox"] readonly attribute SVGAnimatedEnumeration clipPathUnits;
+  [Svg] readonly attribute SVGAnimatedTransformList transform;
+};
+interface SVGMaskElement : SVGElement {
+  [Svg, Values="userSpaceOnUse|objectBoundingBox", Default="objectBoundingBox"] readonly attribute SVGAnimatedEnumeration maskUnits;
+  [Svg, Values="userSpaceOnUse|objectBoundingBox"] readonly attribute SVGAnimatedEnumeration maskContentUnits;
+  [Svg, Axis=x, Default="-10%"] readonly attribute SVGAnimatedLength x;
+  [Svg, Axis=y, Default="-10%"] readonly attribute SVGAnimatedLength y;
+  [Svg, Axis=x, Default="120%"] readonly attribute SVGAnimatedLength width;
+  [Svg, Axis=y, Default="120%"] readonly attribute SVGAnimatedLength height;
+};
+SVGMaskElement includes SVGTests;
+interface SVGUnitTypes {
+  const unsigned short SVG_UNIT_TYPE_UNKNOWN = 0;
+  const unsigned short SVG_UNIT_TYPE_USERSPACEONUSE = 1;
+  const unsigned short SVG_UNIT_TYPE_OBJECTBOUNDINGBOX = 2;
+};
+
+// ---- Filters ----
+
+interface SVGFilterElement : SVGElement {
+  [Svg, Values="userSpaceOnUse|objectBoundingBox", Default="objectBoundingBox"] readonly attribute SVGAnimatedEnumeration filterUnits;
+  [Svg, Values="userSpaceOnUse|objectBoundingBox"] readonly attribute SVGAnimatedEnumeration primitiveUnits;
+  [Svg, Axis=x, Default="-10%"] readonly attribute SVGAnimatedLength x;
+  [Svg, Axis=y, Default="-10%"] readonly attribute SVGAnimatedLength y;
+  [Svg, Axis=x, Default="120%"] readonly attribute SVGAnimatedLength width;
+  [Svg, Axis=y, Default="120%"] readonly attribute SVGAnimatedLength height;
+};
+SVGFilterElement includes SVGURIReference;
+interface mixin SVGFilterPrimitiveStandardAttributes {
+  [Svg, Axis=x, Default="0%"] readonly attribute SVGAnimatedLength x;
+  [Svg, Axis=y, Default="0%"] readonly attribute SVGAnimatedLength y;
+  [Svg, Axis=x, Default="100%"] readonly attribute SVGAnimatedLength width;
+  [Svg, Axis=y, Default="100%"] readonly attribute SVGAnimatedLength height;
+  [Svg] readonly attribute SVGAnimatedString result;
+};
+interface SVGFEBlendElement : SVGElement {
+  const unsigned short SVG_FEBLEND_MODE_UNKNOWN = 0;
+  const unsigned short SVG_FEBLEND_MODE_NORMAL = 1;
+  const unsigned short SVG_FEBLEND_MODE_MULTIPLY = 2;
+  const unsigned short SVG_FEBLEND_MODE_SCREEN = 3;
+  const unsigned short SVG_FEBLEND_MODE_DARKEN = 4;
+  const unsigned short SVG_FEBLEND_MODE_LIGHTEN = 5;
+  const unsigned short SVG_FEBLEND_MODE_OVERLAY = 6;
+  const unsigned short SVG_FEBLEND_MODE_COLOR_DODGE = 7;
+  const unsigned short SVG_FEBLEND_MODE_COLOR_BURN = 8;
+  const unsigned short SVG_FEBLEND_MODE_HARD_LIGHT = 9;
+  const unsigned short SVG_FEBLEND_MODE_SOFT_LIGHT = 10;
+  const unsigned short SVG_FEBLEND_MODE_DIFFERENCE = 11;
+  const unsigned short SVG_FEBLEND_MODE_EXCLUSION = 12;
+  const unsigned short SVG_FEBLEND_MODE_HUE = 13;
+  const unsigned short SVG_FEBLEND_MODE_SATURATION = 14;
+  const unsigned short SVG_FEBLEND_MODE_COLOR = 15;
+  const unsigned short SVG_FEBLEND_MODE_LUMINOSITY = 16;
+  [Svg=in] readonly attribute SVGAnimatedString in1;
+  [Svg] readonly attribute SVGAnimatedString in2;
+  [Svg, Values="normal|multiply|screen|darken|lighten|overlay|color-dodge|color-burn|hard-light|soft-light|difference|exclusion|hue|saturation|color|luminosity"] readonly attribute SVGAnimatedEnumeration mode;
+};
+SVGFEBlendElement includes SVGFilterPrimitiveStandardAttributes;
+interface SVGFEColorMatrixElement : SVGElement {
+  const unsigned short SVG_FECOLORMATRIX_TYPE_UNKNOWN = 0;
+  const unsigned short SVG_FECOLORMATRIX_TYPE_MATRIX = 1;
+  const unsigned short SVG_FECOLORMATRIX_TYPE_SATURATE = 2;
+  const unsigned short SVG_FECOLORMATRIX_TYPE_HUEROTATE = 3;
+  const unsigned short SVG_FECOLORMATRIX_TYPE_LUMINANCETOALPHA = 4;
+  [Svg=in] readonly attribute SVGAnimatedString in1;
+  [Svg, Values="matrix|saturate|hueRotate|luminanceToAlpha"] readonly attribute SVGAnimatedEnumeration type;
+  [Svg] readonly attribute SVGAnimatedNumberList values;
+};
+SVGFEColorMatrixElement includes SVGFilterPrimitiveStandardAttributes;
+interface SVGFEComponentTransferElement : SVGElement {
+  [Svg=in] readonly attribute SVGAnimatedString in1;
+};
+SVGFEComponentTransferElement includes SVGFilterPrimitiveStandardAttributes;
+interface SVGComponentTransferFunctionElement : SVGElement {
+  const unsigned short SVG_FECOMPONENTTRANSFER_TYPE_UNKNOWN = 0;
+  const unsigned short SVG_FECOMPONENTTRANSFER_TYPE_IDENTITY = 1;
+  const unsigned short SVG_FECOMPONENTTRANSFER_TYPE_TABLE = 2;
+  const unsigned short SVG_FECOMPONENTTRANSFER_TYPE_DISCRETE = 3;
+  const unsigned short SVG_FECOMPONENTTRANSFER_TYPE_LINEAR = 4;
+  const unsigned short SVG_FECOMPONENTTRANSFER_TYPE_GAMMA = 5;
+  [Svg, Values="identity|table|discrete|linear|gamma"] readonly attribute SVGAnimatedEnumeration type;
+  [Svg] readonly attribute SVGAnimatedNumberList tableValues;
+  [Svg, Default="1"] readonly attribute SVGAnimatedNumber slope;
+  [Svg, Default="0"] readonly attribute SVGAnimatedNumber intercept;
+  [Svg, Default="1"] readonly attribute SVGAnimatedNumber amplitude;
+  [Svg, Default="1"] readonly attribute SVGAnimatedNumber exponent;
+  [Svg, Default="0"] readonly attribute SVGAnimatedNumber offset;
+};
+interface SVGFEFuncRElement : SVGComponentTransferFunctionElement {};
+interface SVGFEFuncGElement : SVGComponentTransferFunctionElement {};
+interface SVGFEFuncBElement : SVGComponentTransferFunctionElement {};
+interface SVGFEFuncAElement : SVGComponentTransferFunctionElement {};
+interface SVGFECompositeElement : SVGElement {
+  const unsigned short SVG_FECOMPOSITE_OPERATOR_UNKNOWN = 0;
+  const unsigned short SVG_FECOMPOSITE_OPERATOR_OVER = 1;
+  const unsigned short SVG_FECOMPOSITE_OPERATOR_IN = 2;
+  const unsigned short SVG_FECOMPOSITE_OPERATOR_OUT = 3;
+  const unsigned short SVG_FECOMPOSITE_OPERATOR_ATOP = 4;
+  const unsigned short SVG_FECOMPOSITE_OPERATOR_XOR = 5;
+  const unsigned short SVG_FECOMPOSITE_OPERATOR_ARITHMETIC = 6;
+  const unsigned short SVG_FECOMPOSITE_OPERATOR_LIGHTER = 7;
+  [Svg=in] readonly attribute SVGAnimatedString in1;
+  [Svg] readonly attribute SVGAnimatedString in2;
+  [Svg, Values="over|in|out|atop|xor|arithmetic|lighter"] readonly attribute SVGAnimatedEnumeration operator;
+  [Svg, Default="0"] readonly attribute SVGAnimatedNumber k1;
+  [Svg, Default="0"] readonly attribute SVGAnimatedNumber k2;
+  [Svg, Default="0"] readonly attribute SVGAnimatedNumber k3;
+  [Svg, Default="0"] readonly attribute SVGAnimatedNumber k4;
+};
+SVGFECompositeElement includes SVGFilterPrimitiveStandardAttributes;
+interface SVGFEConvolveMatrixElement : SVGElement {
+  const unsigned short SVG_EDGEMODE_UNKNOWN = 0;
+  const unsigned short SVG_EDGEMODE_DUPLICATE = 1;
+  const unsigned short SVG_EDGEMODE_WRAP = 2;
+  const unsigned short SVG_EDGEMODE_NONE = 3;
+  [Svg=in] readonly attribute SVGAnimatedString in1;
+  [Svg=order, Default="3", Part=1] readonly attribute SVGAnimatedInteger orderX;
+  [Svg=order, Default="3", Part=2] readonly attribute SVGAnimatedInteger orderY;
+  [Svg] readonly attribute SVGAnimatedNumberList kernelMatrix;
+  [Svg, Default="1"] readonly attribute SVGAnimatedNumber divisor;
+  [Svg, Default="0"] readonly attribute SVGAnimatedNumber bias;
+  [Svg, Default="0"] readonly attribute SVGAnimatedInteger targetX;
+  [Svg, Default="0"] readonly attribute SVGAnimatedInteger targetY;
+  [Svg, Values="duplicate|wrap|none"] readonly attribute SVGAnimatedEnumeration edgeMode;
+  [Svg=kernelUnitLength, Default="0", Part=1] readonly attribute SVGAnimatedNumber kernelUnitLengthX;
+  [Svg=kernelUnitLength, Default="0", Part=2] readonly attribute SVGAnimatedNumber kernelUnitLengthY;
+  [Svg] readonly attribute SVGAnimatedBoolean preserveAlpha;
+};
+SVGFEConvolveMatrixElement includes SVGFilterPrimitiveStandardAttributes;
+interface SVGFEDiffuseLightingElement : SVGElement {
+  [Svg=in] readonly attribute SVGAnimatedString in1;
+  [Svg, Default="1"] readonly attribute SVGAnimatedNumber surfaceScale;
+  [Svg, Default="1"] readonly attribute SVGAnimatedNumber diffuseConstant;
+  [Svg=kernelUnitLength, Default="0", Part=1] readonly attribute SVGAnimatedNumber kernelUnitLengthX;
+  [Svg=kernelUnitLength, Default="0", Part=2] readonly attribute SVGAnimatedNumber kernelUnitLengthY;
+};
+SVGFEDiffuseLightingElement includes SVGFilterPrimitiveStandardAttributes;
+interface SVGFESpecularLightingElement : SVGElement {
+  [Svg=in] readonly attribute SVGAnimatedString in1;
+  [Svg, Default="1"] readonly attribute SVGAnimatedNumber surfaceScale;
+  [Svg, Default="1"] readonly attribute SVGAnimatedNumber specularConstant;
+  [Svg, Default="1"] readonly attribute SVGAnimatedNumber specularExponent;
+  [Svg=kernelUnitLength, Default="0", Part=1] readonly attribute SVGAnimatedNumber kernelUnitLengthX;
+  [Svg=kernelUnitLength, Default="0", Part=2] readonly attribute SVGAnimatedNumber kernelUnitLengthY;
+};
+SVGFESpecularLightingElement includes SVGFilterPrimitiveStandardAttributes;
+interface SVGFEDistantLightElement : SVGElement {
+  [Svg, Default="0"] readonly attribute SVGAnimatedNumber azimuth;
+  [Svg, Default="0"] readonly attribute SVGAnimatedNumber elevation;
+};
+interface SVGFEPointLightElement : SVGElement {
+  [Svg, Default="0"] readonly attribute SVGAnimatedNumber x;
+  [Svg, Default="0"] readonly attribute SVGAnimatedNumber y;
+  [Svg, Default="0"] readonly attribute SVGAnimatedNumber z;
+};
+interface SVGFESpotLightElement : SVGElement {
+  [Svg, Default="0"] readonly attribute SVGAnimatedNumber x;
+  [Svg, Default="0"] readonly attribute SVGAnimatedNumber y;
+  [Svg, Default="0"] readonly attribute SVGAnimatedNumber z;
+  [Svg, Default="0"] readonly attribute SVGAnimatedNumber pointsAtX;
+  [Svg, Default="0"] readonly attribute SVGAnimatedNumber pointsAtY;
+  [Svg, Default="0"] readonly attribute SVGAnimatedNumber pointsAtZ;
+  [Svg, Default="1"] readonly attribute SVGAnimatedNumber specularExponent;
+  [Svg, Default="0"] readonly attribute SVGAnimatedNumber limitingConeAngle;
+};
+interface SVGFEDisplacementMapElement : SVGElement {
+  const unsigned short SVG_CHANNEL_UNKNOWN = 0;
+  const unsigned short SVG_CHANNEL_R = 1;
+  const unsigned short SVG_CHANNEL_G = 2;
+  const unsigned short SVG_CHANNEL_B = 3;
+  const unsigned short SVG_CHANNEL_A = 4;
+  [Svg=in] readonly attribute SVGAnimatedString in1;
+  [Svg] readonly attribute SVGAnimatedString in2;
+  [Svg, Default="0"] readonly attribute SVGAnimatedNumber scale;
+  [Svg, Values="R|G|B|A", Default="A"] readonly attribute SVGAnimatedEnumeration xChannelSelector;
+  [Svg, Values="R|G|B|A", Default="A"] readonly attribute SVGAnimatedEnumeration yChannelSelector;
+};
+SVGFEDisplacementMapElement includes SVGFilterPrimitiveStandardAttributes;
+interface SVGFEDropShadowElement : SVGElement {
+  [Svg=in] readonly attribute SVGAnimatedString in1;
+  [Svg, Default="2"] readonly attribute SVGAnimatedNumber dx;
+  [Svg, Default="2"] readonly attribute SVGAnimatedNumber dy;
+  [Svg=stdDeviation, Default="2", Part=1] readonly attribute SVGAnimatedNumber stdDeviationX;
+  [Svg=stdDeviation, Default="2", Part=2] readonly attribute SVGAnimatedNumber stdDeviationY;
+  undefined setStdDeviation(float stdDeviationX, float stdDeviationY);
+};
+SVGFEDropShadowElement includes SVGFilterPrimitiveStandardAttributes;
+interface SVGFEFloodElement : SVGElement {};
+SVGFEFloodElement includes SVGFilterPrimitiveStandardAttributes;
+interface SVGFEGaussianBlurElement : SVGElement {
+  const unsigned short SVG_EDGEMODE_UNKNOWN = 0;
+  const unsigned short SVG_EDGEMODE_DUPLICATE = 1;
+  const unsigned short SVG_EDGEMODE_WRAP = 2;
+  const unsigned short SVG_EDGEMODE_NONE = 3;
+  [Svg=in] readonly attribute SVGAnimatedString in1;
+  [Svg=stdDeviation, Default="0", Part=1] readonly attribute SVGAnimatedNumber stdDeviationX;
+  [Svg=stdDeviation, Default="0", Part=2] readonly attribute SVGAnimatedNumber stdDeviationY;
+  [Svg, Values="duplicate|wrap|none", Default="none"] readonly attribute SVGAnimatedEnumeration edgeMode;
+  undefined setStdDeviation(float stdDeviationX, float stdDeviationY);
+};
+SVGFEGaussianBlurElement includes SVGFilterPrimitiveStandardAttributes;
+interface SVGFEImageElement : SVGElement {
+  [Svg] readonly attribute SVGAnimatedPreserveAspectRatio preserveAspectRatio;
+  [Reflect, Values="anonymous|use-credentials", Invalid="anonymous"] attribute DOMString? crossOrigin;
+};
+SVGFEImageElement includes SVGURIReference;
+SVGFEImageElement includes SVGFilterPrimitiveStandardAttributes;
+interface SVGFEMergeElement : SVGElement {};
+SVGFEMergeElement includes SVGFilterPrimitiveStandardAttributes;
+interface SVGFEMergeNodeElement : SVGElement {
+  [Svg=in] readonly attribute SVGAnimatedString in1;
+};
+interface SVGFEMorphologyElement : SVGElement {
+  const unsigned short SVG_MORPHOLOGY_OPERATOR_UNKNOWN = 0;
+  const unsigned short SVG_MORPHOLOGY_OPERATOR_ERODE = 1;
+  const unsigned short SVG_MORPHOLOGY_OPERATOR_DILATE = 2;
+  [Svg=in] readonly attribute SVGAnimatedString in1;
+  [Svg, Values="erode|dilate"] readonly attribute SVGAnimatedEnumeration operator;
+  [Svg=radius, Default="0", Part=1] readonly attribute SVGAnimatedNumber radiusX;
+  [Svg=radius, Default="0", Part=2] readonly attribute SVGAnimatedNumber radiusY;
+};
+SVGFEMorphologyElement includes SVGFilterPrimitiveStandardAttributes;
+interface SVGFEOffsetElement : SVGElement {
+  [Svg=in] readonly attribute SVGAnimatedString in1;
+  [Svg, Default="0"] readonly attribute SVGAnimatedNumber dx;
+  [Svg, Default="0"] readonly attribute SVGAnimatedNumber dy;
+};
+SVGFEOffsetElement includes SVGFilterPrimitiveStandardAttributes;
+interface SVGFETileElement : SVGElement {
+  [Svg=in] readonly attribute SVGAnimatedString in1;
+};
+SVGFETileElement includes SVGFilterPrimitiveStandardAttributes;
+interface SVGFETurbulenceElement : SVGElement {
+  const unsigned short SVG_TURBULENCE_TYPE_UNKNOWN = 0;
+  const unsigned short SVG_TURBULENCE_TYPE_FRACTALNOISE = 1;
+  const unsigned short SVG_TURBULENCE_TYPE_TURBULENCE = 2;
+  const unsigned short SVG_STITCHTYPE_UNKNOWN = 0;
+  const unsigned short SVG_STITCHTYPE_STITCH = 1;
+  const unsigned short SVG_STITCHTYPE_NOSTITCH = 2;
+  [Svg=baseFrequency, Default="0", Part=1] readonly attribute SVGAnimatedNumber baseFrequencyX;
+  [Svg=baseFrequency, Default="0", Part=2] readonly attribute SVGAnimatedNumber baseFrequencyY;
+  [Svg, Default="1"] readonly attribute SVGAnimatedInteger numOctaves;
+  [Svg, Default="0"] readonly attribute SVGAnimatedNumber seed;
+  [Svg, Values="stitch|noStitch", Default="noStitch"] readonly attribute SVGAnimatedEnumeration stitchTiles;
+  [Svg, Values="fractalNoise|turbulence", Default="turbulence"] readonly attribute SVGAnimatedEnumeration type;
+};
+SVGFETurbulenceElement includes SVGFilterPrimitiveStandardAttributes;
+
+// ---- Values ----
+
+[Cpp=SvgItem] interface SVGNumber {
+  attribute float value;
+};
+[Cpp=SvgItem] interface SVGLength {
+  const unsigned short SVG_LENGTHTYPE_UNKNOWN = 0;
+  const unsigned short SVG_LENGTHTYPE_NUMBER = 1;
+  const unsigned short SVG_LENGTHTYPE_PERCENTAGE = 2;
+  const unsigned short SVG_LENGTHTYPE_EMS = 3;
+  const unsigned short SVG_LENGTHTYPE_EXS = 4;
+  const unsigned short SVG_LENGTHTYPE_PX = 5;
+  const unsigned short SVG_LENGTHTYPE_CM = 6;
+  const unsigned short SVG_LENGTHTYPE_MM = 7;
+  const unsigned short SVG_LENGTHTYPE_IN = 8;
+  const unsigned short SVG_LENGTHTYPE_PT = 9;
+  const unsigned short SVG_LENGTHTYPE_PC = 10;
+  readonly attribute unsigned short unitType;
+  attribute float value;
+  attribute float valueInSpecifiedUnits;
+  attribute DOMString valueAsString;
+  undefined newValueSpecifiedUnits(unsigned short unitType, float valueInSpecifiedUnits);
+  undefined convertToSpecifiedUnits(unsigned short unitType);
+};
+[Cpp=SvgItem] interface SVGAngle {
+  const unsigned short SVG_ANGLETYPE_UNKNOWN = 0;
+  const unsigned short SVG_ANGLETYPE_UNSPECIFIED = 1;
+  const unsigned short SVG_ANGLETYPE_DEG = 2;
+  const unsigned short SVG_ANGLETYPE_RAD = 3;
+  const unsigned short SVG_ANGLETYPE_GRAD = 4;
+  readonly attribute unsigned short unitType;
+  attribute float value;
+  attribute float valueInSpecifiedUnits;
+  attribute DOMString valueAsString;
+  undefined newValueSpecifiedUnits(unsigned short unitType, float valueInSpecifiedUnits);
+  undefined convertToSpecifiedUnits(unsigned short unitType);
+};
+[Cpp=SvgItem] interface SVGTransform {
+  const unsigned short SVG_TRANSFORM_UNKNOWN = 0;
+  const unsigned short SVG_TRANSFORM_MATRIX = 1;
+  const unsigned short SVG_TRANSFORM_TRANSLATE = 2;
+  const unsigned short SVG_TRANSFORM_SCALE = 3;
+  const unsigned short SVG_TRANSFORM_ROTATE = 4;
+  const unsigned short SVG_TRANSFORM_SKEWX = 5;
+  const unsigned short SVG_TRANSFORM_SKEWY = 6;
+  readonly attribute unsigned short type;
+  readonly attribute DOMMatrix matrix;
+  readonly attribute float angle;
+  undefined setMatrix(optional any matrix);
+  undefined setTranslate(float tx, float ty);
+  undefined setScale(float sx, float sy);
+  undefined setRotate(float angle, float cx, float cy);
+  undefined setSkewX(float angle);
+  undefined setSkewY(float angle);
+};
+[Cpp=SvgItem] interface SVGPreserveAspectRatio {
+  const unsigned short SVG_PRESERVEASPECTRATIO_UNKNOWN = 0;
+  const unsigned short SVG_PRESERVEASPECTRATIO_NONE = 1;
+  const unsigned short SVG_PRESERVEASPECTRATIO_XMINYMIN = 2;
+  const unsigned short SVG_PRESERVEASPECTRATIO_XMIDYMIN = 3;
+  const unsigned short SVG_PRESERVEASPECTRATIO_XMAXYMIN = 4;
+  const unsigned short SVG_PRESERVEASPECTRATIO_XMINYMID = 5;
+  const unsigned short SVG_PRESERVEASPECTRATIO_XMIDYMID = 6;
+  const unsigned short SVG_PRESERVEASPECTRATIO_XMAXYMID = 7;
+  const unsigned short SVG_PRESERVEASPECTRATIO_XMINYMAX = 8;
+  const unsigned short SVG_PRESERVEASPECTRATIO_XMIDYMAX = 9;
+  const unsigned short SVG_PRESERVEASPECTRATIO_XMAXYMAX = 10;
+  const unsigned short SVG_MEETORSLICE_UNKNOWN = 0;
+  const unsigned short SVG_MEETORSLICE_MEET = 1;
+  const unsigned short SVG_MEETORSLICE_SLICE = 2;
+  attribute unsigned short align;
+  attribute unsigned short meetOrSlice;
+};
+[Cpp=SvgList] interface SVGNumberList {
+  readonly attribute unsigned long length;
+  readonly attribute unsigned long numberOfItems;
+  undefined clear();
+  SVGNumber initialize(SVGNumber newItem);
+  SVGNumber getItem(unsigned long index);
+  SVGNumber insertItemBefore(SVGNumber newItem, unsigned long index);
+  SVGNumber replaceItem(SVGNumber newItem, unsigned long index);
+  SVGNumber removeItem(unsigned long index);
+  SVGNumber appendItem(SVGNumber newItem);
+  [OnlyIterator] iterable<SVGNumber>;
+};
+[Cpp=SvgList] interface SVGLengthList {
+  readonly attribute unsigned long length;
+  readonly attribute unsigned long numberOfItems;
+  undefined clear();
+  SVGLength initialize(SVGLength newItem);
+  SVGLength getItem(unsigned long index);
+  SVGLength insertItemBefore(SVGLength newItem, unsigned long index);
+  SVGLength replaceItem(SVGLength newItem, unsigned long index);
+  SVGLength removeItem(unsigned long index);
+  SVGLength appendItem(SVGLength newItem);
+  [OnlyIterator] iterable<SVGLength>;
+};
+[Cpp=SvgList] interface SVGPointList {
+  readonly attribute unsigned long length;
+  readonly attribute unsigned long numberOfItems;
+  undefined clear();
+  DOMPoint initialize(DOMPoint newItem);
+  DOMPoint getItem(unsigned long index);
+  DOMPoint insertItemBefore(DOMPoint newItem, unsigned long index);
+  DOMPoint replaceItem(DOMPoint newItem, unsigned long index);
+  DOMPoint removeItem(unsigned long index);
+  DOMPoint appendItem(DOMPoint newItem);
+  [OnlyIterator] iterable<DOMPoint>;
+};
+[Cpp=SvgList] interface SVGTransformList {
+  readonly attribute unsigned long length;
+  readonly attribute unsigned long numberOfItems;
+  undefined clear();
+  SVGTransform initialize(SVGTransform newItem);
+  SVGTransform getItem(unsigned long index);
+  SVGTransform insertItemBefore(SVGTransform newItem, unsigned long index);
+  SVGTransform replaceItem(SVGTransform newItem, unsigned long index);
+  SVGTransform removeItem(unsigned long index);
+  SVGTransform appendItem(SVGTransform newItem);
+  SVGTransform createSVGTransformFromMatrix(optional any matrix);
+  SVGTransform? consolidate();
+  [OnlyIterator] iterable<SVGTransform>;
+};
+[Cpp=SvgStrings] interface SVGStringList {
+  readonly attribute unsigned long length;
+  readonly attribute unsigned long numberOfItems;
+  undefined clear();
+  DOMString initialize(DOMString newItem);
+  DOMString getItem(unsigned long index);
+  DOMString insertItemBefore(DOMString newItem, unsigned long index);
+  DOMString replaceItem(DOMString newItem, unsigned long index);
+  DOMString removeItem(unsigned long index);
+  DOMString appendItem(DOMString newItem);
+  [OnlyIterator] iterable<DOMString>;
+};
+
+[Cpp=SvgAnimated] interface SVGAnimatedBoolean {
+  attribute boolean baseVal;
+  readonly attribute boolean animVal;
+};
+[Cpp=SvgAnimated] interface SVGAnimatedEnumeration {
+  attribute unsigned short baseVal;
+  readonly attribute unsigned short animVal;
+};
+[Cpp=SvgAnimated] interface SVGAnimatedInteger {
+  attribute long baseVal;
+  readonly attribute long animVal;
+};
+[Cpp=SvgAnimated] interface SVGAnimatedNumber {
+  attribute float baseVal;
+  readonly attribute float animVal;
+};
+[Cpp=SvgAnimated] interface SVGAnimatedString {
+  attribute any baseVal;  // for the href of a script it may be a TrustedScriptURL
+  readonly attribute any animVal;
+};
+[Cpp=SvgAnimated] interface SVGAnimatedLength {
+  readonly attribute SVGLength baseVal;
+  readonly attribute SVGLength animVal;
+};
+[Cpp=SvgAnimated] interface SVGAnimatedAngle {
+  readonly attribute SVGAngle baseVal;
+  readonly attribute SVGAngle animVal;
+};
+[Cpp=SvgAnimated] interface SVGAnimatedRect {
+  readonly attribute DOMRect baseVal;
+  readonly attribute DOMRect animVal;
+};
+[Cpp=SvgAnimated] interface SVGAnimatedPreserveAspectRatio {
+  readonly attribute SVGPreserveAspectRatio baseVal;
+  readonly attribute SVGPreserveAspectRatio animVal;
+};
+[Cpp=SvgAnimated] interface SVGAnimatedNumberList {
+  readonly attribute SVGNumberList baseVal;
+  readonly attribute SVGNumberList animVal;
+};
+[Cpp=SvgAnimated] interface SVGAnimatedLengthList {
+  readonly attribute SVGLengthList baseVal;
+  readonly attribute SVGLengthList animVal;
+};
+[Cpp=SvgAnimated] interface SVGAnimatedTransformList {
+  readonly attribute SVGTransformList baseVal;
+  readonly attribute SVGTransformList animVal;
+};

@@ -269,6 +269,7 @@ struct StyleEngine::Impl {
       for (const auto& c : s.sheet->rules().conditions)
         results.push_back(c.media.matches(viewport));
     }
+    results.push_back(viewport.hasScripts);  // for the built-in sheet
     return results;
   }
 
@@ -301,7 +302,9 @@ struct StyleEngine::Impl {
       }
     };
     const auto addBuiltIn = [&](const Stylesheet::Rules& rules) {
-      for (const StyleRule& r : rules.styles) addRule(r, kUaLevel);
+      for (const StyleRule& r : rules.styles) {
+        if (r.condition == kNoIndex || rules.conditions[static_cast<size_t>(r.condition)].media.matches(viewport)) addRule(r, kUaLevel);
+      }
     };
     addBuiltIn(builtInRules());
     if (quirks) addBuiltIn(builtInQuirksRules());

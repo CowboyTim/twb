@@ -11,7 +11,7 @@
 namespace twb::css {
 
 struct MediaCondition {
-  enum class Kind : uint8_t { Unknown, And, Or, Not, Constant, Feature } kind = Kind::Unknown;
+  enum class Kind : uint8_t { Unknown, And, Or, Not, Constant, Scripting, Feature } kind = Kind::Unknown;
   enum class Subject : uint8_t { Width, Height, AspectRatio, Resolution } subject{};
   enum class Compare : uint8_t { None, Less, LessEqual, Equal, GreaterEqual, Greater };
   bool constant = false;

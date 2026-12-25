@@ -15,6 +15,7 @@ namespace {
 // A peer that stops reading must not make us use memory without limit.
 constexpr size_t kMaxQueued = 4096;
 constexpr int kReceiveBatch = 32;
+constexpr std::chrono::seconds kMaxWait{10};
 }  // namespace
 
 std::pair<UniqueFd, UniqueFd> createSocketPair() {
@@ -61,14 +62,27 @@ void RawChannel::send(std::vector<uint8_t> bytes, std::vector<UniqueFd> fds) {
   const bool wasEmpty = queue_.empty();
   queue_.push_back({std::move(bytes), std::move(fds)});
   if (!wasEmpty && queue_.size() <= kMaxQueued) return;
-  if (queue_.size() <= kMaxQueued && flush()) {
-    if (!queue_.empty()) updateWatch();
+  if (queue_.size() <= kMaxQueued ? flush() : waitsWhenFull_ && makeRoom()) {
+    if (!wasEmpty || !queue_.empty()) updateWatch();
     return;
   }
   // Report the failure later, so that callers need not expect it here.
   loop_.post([this, alive = std::weak_ptr<int>(alive_)] {
     if (!alive.expired()) fail("cannot send");
   });
+}
+
+// Waits until half of the queue is gone. Returns false if the peer does not read.
+bool RawChannel::makeRoom() {
+  const auto end = std::chrono::steady_clock::now() + kMaxWait;
+  while (flush()) {
+    if (queue_.size() <= kMaxQueued / 2) return true;
+    const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(end - std::chrono::steady_clock::now());
+    if (left.count() <= 0) return false;
+    pollfd p{socket_.get(), POLLOUT, 0};
+    if (::poll(&p, 1, static_cast<int>(left.count()) + 1) < 0 && errno != EINTR) return false;
+  }
+  return false;
 }
 
 // Returns false on a broken connection.

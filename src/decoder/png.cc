@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <png.h>
 
 #include "decoder/codec.h"
@@ -84,7 +85,11 @@ std::optional<DecodedImage> decodePng(std::span<const uint8_t> file, const Image
     png_set_keep_unknown_chunks(reader.png, PNG_HANDLE_CHUNK_NEVER, kUnused, sizeof kUnused / 5);
     // Being pushed data, libpng decodes all there is of a file that was cut off.
     png_set_progressive_read_fn(reader.png, &reader, onInfo, onRow, nullptr);
-    png_process_data(reader.png, reader.info, const_cast<png_bytep>(file.data()), file.size());
+    // Wrong checksums are common, and no reason to show nothing. So the pixels go first: what
+    // follows them are two of those, of 4 bytes each, and the 12 of the last chunk.
+    const size_t end = file.size() - std::min<size_t>(file.size(), 20);
+    png_process_data(reader.png, reader.info, const_cast<png_bytep>(file.data()), end);
+    png_process_data(reader.png, reader.info, const_cast<png_bytep>(file.data()) + end, file.size() - end);
   });
   // A damaged file must have some pixels; one that was cut off need not.
   if (reader.image.rgba.empty() || (!ok && !reader.anyRows)) return std::nullopt;

@@ -221,7 +221,7 @@ class Finisher {
     }
     if (box.markerFragment) include(ink, box.markerFragment->rect);
     include(ink, box.hasOwnStyle() ? grown(own, reach(*box.style)) : own);
-    if (box.hasOwnStyle() && !isInitial(*box.style, Prop::Filter)) ink = grown(ink, filterReach(*box.style));
+    if (box.hasOwnStyle() && !isInitial(*box.style, Prop::Filter)) ink = grown(ink, filterReach(box));
     box.overflow = extent.translated(box.x, box.y);
     box.ink = box.escaped.empty() ? ink.translated(box.x, box.y) : kEverywhere;
     if (box.svg && !box.clipsContents() && !box.svg->ink.empty()) {
@@ -305,9 +305,9 @@ class Finisher {
   }
 
  private:
-  static float filterReach(const ComputedStyle& s) {
+  static float filterReach(const Box& b) {
     float out = 0;
-    for (const gfx::Filter& f : filtersOf(s, Prop::Filter, 1)) out += 3 * f.sigma + std::max(std::abs(f.dx), std::abs(f.dy));
+    for (const gfx::Filter& f : b.svgFilters.empty() ? filtersOf(*b.style, Prop::Filter, 1) : b.svgFilters) out += 3 * f.sigma + std::max(std::abs(f.dx), std::abs(f.dy));
     return out;
   }
   static float shadowReach(const ComputedStyle& s, Prop prop) {
@@ -413,6 +413,7 @@ class HitTester {
   bool isInShape(const Placed& box) const {
     const Box& b = *box.box;
     if (!b.isLayer) return true;
+    if (b.clipPicture) return hitSvg(*b.clipPicture, x_ - box.x, y_ - box.y).element != nullptr;
     const auto shape = clipShapeOf(*b.style, box.rect(), b.borderWidth, b.padding, b.margin);
     return !shape || Clip{shape->rect, shape->corners}.contains(x_, y_);
   }
@@ -541,7 +542,9 @@ void collectFound(const Placed& p, Seen seen, Index& all, std::deque<gfx::Transf
   for (const Line& line : box.lines) {
     for (const Fragment& f : line.fragments) {
       const Rect r = f.rect.translated(p.x, p.y);
-      for (const Box* b = f.box; b && b != &box; b = b->parent) addFound(all, b->node, r, {b, r.x, r.y}, seen);
+      // Those with contents of their own come below, with their transforms.
+      const Box* const from = f.kind == Fragment::Kind::Atomic && f.box ? f.box->parent : f.box;
+      for (const Box* b = from; b && b != &box; b = b->parent) addFound(all, b->node, r, {b, r.x, r.y}, seen);
     }
   }
   eachPlaced(box, [&](const Box& child) { collectFound(p.child(child), seen, all, transforms); });
@@ -564,6 +567,31 @@ Layout::~Layout() = default;
 
 namespace {
 
+// The pictures that say how much of the box is shown.
+bool hasShape(const ComputedStyle& s) {
+  if (!s.terms) return false;
+  const auto isMadeOfSvg = [&](Prop p) {
+    const Terms& all = termsOf(s, p);
+    return std::any_of(all.begin(), all.end(), [](const Term& t) {
+      return t.is(Term::Kind::Url) ? t.text.find('#') != std::string::npos : t.is(Term::Kind::Function) && (t.text == "polygon" || t.text == "path");
+    });
+  };
+  return isMadeOfSvg(Prop::ClipPath) || isMadeOfSvg(Prop::MaskImage) || isMadeOfSvg(Prop::Filter);
+}
+
+void drawShapes(Box& box, const SvgSources& sources) {
+  box.clipPicture = box.maskPicture = nullptr;
+  box.svgFilters.clear();
+  const dom::Node* node = box.node;
+  while (node && !dom::asElement(node)) node = node->parent();
+  if (!node || !box.hasOwnStyle() || !hasShape(*box.style)) return;
+  const dom::Element& e = *dom::asElement(node);
+  const Rect border{0, 0, box.width, box.height};
+  box.clipPicture = clipPictureOf(e, *box.style, border, clipBoxOf(*box.style, border, box.borderWidth, box.padding, box.margin), sources);
+  box.maskPicture = maskPictureOf(e, *box.style, border, sources);
+  box.svgFilters = filtersFromSvg(e, *box.style, border, sources);
+}
+
 void drawSvg(Box& box, const SvgSources& sources) {
   box.svg = buildSvg(*dom::asElement(box.node), *box.style, box.contentWidth(), std::max(0.f, box.height - box.verticalEdges()), sources);
 }
@@ -584,7 +612,9 @@ std::unique_ptr<Layout> Layout::create(const dom::Document& document, const Styl
   number(root, next, nullptr);
   BlockLayout(viewport, fonts, images).layoutRoot(root);
   out->findPictures(root);
-  for (Box* const box : out->pictures_) drawSvg(*box, {styles, fonts, images, viewport});
+  const SvgSources sources{styles, fonts, images, viewport};
+  for (Box* const box : out->pictures_) drawSvg(*box, sources);
+  for (Box* const box : out->shaped_) drawShapes(*box, sources);
   Finisher(fonts).finish(root);
   out->finish();
   out->findSticky(root);
@@ -603,6 +633,7 @@ void Layout::finish() {
 void Layout::findPictures(Box& box) {
   const dom::Element* const e = box.kind == Box::Kind::Replaced ? dom::asElement(box.node) : nullptr;
   if (e && e->ns() == dom::Namespace::Svg) pictures_.push_back(&box);
+  if (box.kind != Box::Kind::Inline && box.hasOwnStyle() && hasShape(*box.style)) shaped_.push_back(&box);
   for (const auto& child : box.children) findPictures(*child);
 }
 
@@ -654,18 +685,21 @@ bool Layout::restyle(std::span<const Restyle> changes, const StyleOf& styleOf, c
   }
   // From the innermost outwards; what is around a box comes before it.
   std::map<uint32_t, Box*, std::greater<>> stale;
+  const SvgSources sources{styles, fonts, images, viewport_};
   for (auto& [box, style] : found) {
     box->style = std::move(style);
     if (box->svg) pictures.insert(box->node);
+    if (box->kind != Box::Kind::Inline && hasShape(*box->style) && std::find(shaped_.begin(), shaped_.end(), box) == shaped_.end()) shaped_.push_back(box);
     while (box->kind == Box::Kind::Inline && box->parent) box = box->parent;
     while (box->anonymous && !box->placer && box->parent) box = box->parent;
     stale.emplace(box->order, box);
   }
   for (Box* const box : pictures_) {
     if (!hasSharedPart && !pictures.contains(box->node)) continue;
-    drawSvg(*box, {styles, fonts, images, viewport_});
+    drawSvg(*box, sources);
     stale.emplace(box->order, box);
   }
+  for (Box* const box : shaped_) drawShapes(*box, sources);
   measureAgain(std::move(stale));
   return true;
 }
@@ -683,6 +717,7 @@ void Layout::measureAgain(std::map<uint32_t, Box*, std::greater<>> stale) {
 
 void Layout::forgetPlaces() {
   found_.clear();
+  inPictures_.clear();
   transforms_.clear();
   isIndexed_ = false;
 }
@@ -705,6 +740,59 @@ const Box* scrollerAround(const Box& box) {
 }
 
 }  // namespace
+
+Layout::Overlap Layout::overlapOf(const dom::Element& target, const std::optional<Rect>& shape, const dom::Element* root, const Rect& viewport, float scrollX, float scrollY,
+                                  const Margins& margin, const Margins& ofScrollers) const {
+  Overlap out;
+  const dom::Element* holder = &target;
+  while (shape && holder && !find(*holder)) holder = holder->parentElement();
+  const Found* const f = holder ? find(*holder) : nullptr;
+  const Found* const outer = root ? find(*root) : nullptr;
+  const auto onScreen = [&](const Found& of) { return of.isFixed ? of.rect : of.rect.translated(-scrollX, -scrollY); };
+  const auto larger = [](const Rect& r, const Margins& m) {
+    const float top = m[0].resolve(r.h), right = m[1].resolve(r.w), bottom = m[2].resolve(r.h), left = m[3].resolve(r.w);
+    return Rect{r.x - left, r.y - top, std::max(0.f, r.w + left + right), std::max(0.f, r.h + top + bottom)};
+  };
+  const auto inside = [&](const Box& b, const Found& of) {
+    const Rect r = onScreen(of);
+    const auto& w = b.borderWidth;
+    return Rect{r.x + w.left, r.y + w.top, std::max(0.f, r.w - w.left - w.right), std::max(0.f, r.h - w.top - w.bottom)};
+  };
+  const Box* const rootBox = outer ? blockOf(outer->box) : nullptr;
+  const bool isPage = !root || (rootBox && !rootBox->parent);
+  if (isPage) {
+    out.root = larger(viewport, margin);  // it scrolls, too: see below
+  } else if (outer) {
+    out.root = larger(rootBox->clipsContents() ? inside(*rootBox, *outer) : onScreen(*outer), margin);
+  }
+  if (!f) return {};
+  out.target = out.seen = shape ? *shape : onScreen(*f);
+  if (root && (!outer || (f == outer && !shape))) return out;
+  // Edges that only touch count, too.
+  const auto cut = [&](const Rect& by) {
+    const float left = std::max(out.seen.x, by.x), top = std::max(out.seen.y, by.y);
+    const float right = std::min(out.seen.right(), by.right()), bottom = std::min(out.seen.bottom(), by.bottom());
+    if (right < left || bottom < top) return false;
+    out.seen = {left, top, right - left, bottom - top};
+    return true;
+  };
+  const Box* b = shape ? f->box : f->box->kind == Box::Kind::Inline ? blockOf(f->box) : f->box->placer;
+  if (shape && f->box->style->overflowX != Overflow::Visible) {
+    const Rect r = onScreen(*f);
+    if (!cut({r.x + f->box->contentX(), r.y + f->box->contentY(), f->box->contentWidth(), std::max(0.f, r.h - f->box->verticalEdges())})) return out;
+  }
+  for (; b && b != rootBox; b = b->placer) {
+    const dom::Element* const e = dom::asElement(b->node);
+    if (!b->parent || !b->clipsContents() || !e) continue;
+    const Found* const at = find(*e);
+    if (!at || at->box != b) continue;
+    const Rect area = inside(*b, *at);
+    if (!cut(b->isScroller() ? larger(area, ofScrollers) : area)) return out;
+  }
+  if (!isPage && b != rootBox) return out;  // it is not around it
+  out.isIntersecting = cut(isPage ? larger(out.root, ofScrollers) : out.root);
+  return out;
+}
 
 std::vector<const dom::Element*> Layout::scrollersAround(const dom::Element& element) const {
   std::vector<const dom::Element*> out;
@@ -966,6 +1054,22 @@ const Layout::Found* Layout::find(const dom::Element& element) const {
   index();
   const auto it = found_.find(&element);
   return it == found_.end() ? nullptr : &it->second;
+}
+
+const Layout::InPicture* Layout::findInPicture(const dom::Element& element) const {
+  if (inPictures_.empty()) {
+    for (const Box* const box : pictures_) {
+      const Found* const f = box->svg ? find(*dom::asElement(box->node)) : nullptr;
+      if (!f) continue;
+      const auto add = [&](const dom::Node* node, const SvgPlace& place) {
+        inPictures_.try_emplace(node, InPicture{place.box, place.transform, f->x + box->contentX(), f->y + box->contentY(), f->transform, f->isFixed});
+      };
+      add(box->node, placeOfWhole(*box->svg));
+      for (const SvgPlace& place : placesInSvg(*box->svg)) add(place.element, place);
+    }
+  }
+  const auto it = inPictures_.find(&element);
+  return it == inPictures_.end() ? nullptr : &it->second;
 }
 
 std::shared_ptr<const ComputedStyle> Layout::styleOf(const dom::Element& element, std::optional<css::PseudoElement> pseudo) const {

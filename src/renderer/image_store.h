@@ -42,6 +42,7 @@ class ImageStore final : public layout::ImageProvider {
   layout::ImageInfo imageFor(const dom::Element& img) override;
   layout::ImageInfo backgroundFor(const std::string& url) override;
   layout::ImageProvider::Pixels pixelsAt(const std::string& url, const dom::Element& from) override;
+  layout::ImageProvider::Shapes shapesAt(const std::string& url) override;
   layout::ImageInfo pictureFor(const std::shared_ptr<const layout::SvgPicture>& picture, const gfx::Rect& area, int width, int height) override;
   void paintFrame(const dom::Element& iframe, gfx::Canvas& canvas, const gfx::Rect& place) override { paintFrame_(iframe, canvas, place); }
   // What a script gets to know. Starts loading it, as layout does.

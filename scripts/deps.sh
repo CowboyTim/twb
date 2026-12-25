@@ -93,7 +93,7 @@ if [ "$(git -C .deps/wpt rev-parse HEAD 2>/dev/null)" != $wpt_html ] || [ ! -d .
       /content-security-policy/ /trusted-types/ /sanitizer-api/ /subresource-integrity/ /cors/ /referrer-policy/ \
       /x-frame-options/ /html/semantics/embedded-content/the-iframe-element/ /common/ /tools/ /config.json '/resources/*' \
       /mathml/support/ /reporting/resources/ /fonts/ /css/support/ /css/reference/ /css/CSS2/ /css/cssom-view/ \
-      /css/css-align/ /css/css-animations/ /css/css-backgrounds/ /css/css-display/ /css/css-flexbox/ /css/css-fonts/ \
+      /intersection-observer/ /resize-observer/ /css/css-align/ /css/css-animations/ /css/css-backgrounds/ /css/css-display/ /css/css-flexbox/ /css/css-fonts/ \
       /css/css-grid/ /css/css-images/ /css/css-overflow/ /css/css-position/ /css/css-sizing/ /css/css-tables/ \
       /css/css-transforms/ /css/css-transitions/ /css/css-values/ /html/canvas/ /images/ /svg/ /web-animations/ \
       /css/css-font-loading/ /css/css-cascade/ /css/css-color/ /css/css-conditional/ /css/css-easing/ /css/css-masking/ \

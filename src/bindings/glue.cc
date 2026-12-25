@@ -28,6 +28,13 @@ double toFinite(VM& vm, Value v) {
   return d;
 }
 
+float toFloat(VM& vm, Value v) {
+  TRY(const double d, toFinite(vm, v));
+  const auto f = static_cast<float>(d);
+  if (!std::isfinite(f)) return vm.throwTypeError("the number is too large");
+  return f;
+}
+
 double toLongLong(VM& vm, Value v) {
   TRY(const double d, toNumber(vm, v));
   return std::isfinite(d) ? std::trunc(d) : 0;

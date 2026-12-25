@@ -69,6 +69,14 @@ class ImageProvider {
     ImageInfo scalable = {};  // or else this
   };
   virtual Pixels pixelsAt(const std::string& /*url*/, const dom::Element& /*from*/) { return {}; }
+  // Another document made of SVG, which a <use> takes a part of. It stays as long as
+  // this does. Nulls while there is none.
+  struct Shapes {
+    const dom::Document* document = nullptr;
+    const css::StyleEngine* styles = nullptr;
+    ImageProvider* images = nullptr;  // for those in there
+  };
+  virtual Shapes shapesAt(const std::string& /*url*/) { return {}; }
   // A part of the picture, drawn at this size.
   virtual ImageInfo pictureFor(const std::shared_ptr<const SvgPicture>& /*picture*/, const gfx::Rect& /*area*/, int /*width*/, int /*height*/) { return {}; }
   // Draws what is in an <iframe>. The place is in device pixels, and clipped
@@ -152,6 +160,16 @@ class Layout {
   // what is there already.
   void paint(gfx::Canvas& canvas, float scrollX, float scrollY, ImageProvider& images, const Focus& focus = {},
              bool hasPaper = true) const;
+  // How much of an element is not cut off by what is around it, up to `root`, or to an
+  // area of the viewport if that is null. All from the top left of the viewport.
+  struct Overlap {
+    bool isIntersecting = false;  // even if it is only an edge
+    gfx::Rect target, seen, root;
+  };
+  using Margins = std::array<css::Length, 4>;
+  // `shape`: where the target is on the screen, if it is part of a picture.
+  Overlap overlapOf(const dom::Element& target, const std::optional<gfx::Rect>& shape, const dom::Element* root, const gfx::Rect& viewport, float scrollX, float scrollY,
+                    const Margins& margin, const Margins& ofScrollers) const;
   struct Hit {
     const dom::Node* node = nullptr;
     css::Cursor cursor = css::Cursor::Auto;
@@ -172,6 +190,15 @@ class Layout {
     const gfx::Transform* transform = nullptr;
   };
   const Found* find(const dom::Element& element) const;
+  // An element within a picture made of SVG, or one that is a picture.
+  struct InPicture {
+    gfx::Rect box;          // around the shapes, in its own coordinates
+    gfx::Affine toPicture;  // from there
+    float x = 0, y = 0;                         // of the picture on the page
+    const gfx::Transform* transform = nullptr;  // as above
+    bool isFixed = false;
+  };
+  const InPicture* findInPicture(const dom::Element& element) const;
   // Null if it has no box.
   std::shared_ptr<const css::ComputedStyle> styleOf(const dom::Element& element, std::optional<css::PseudoElement> pseudo) const;
 
@@ -208,6 +235,8 @@ class Layout {
   mutable bool isIndexed_ = false;
   std::vector<Box*> sticky_;
   std::vector<Box*> pictures_;  // made of SVG
+  std::vector<Box*> shaped_;    // of which a part is shown, as pictures say
+  mutable std::unordered_map<const dom::Node*, InPicture> inPictures_;  // filled when needed
   float pageX_ = 0, pageY_ = 0;  // where the page is, for them
   const Box* canvasBox_ = nullptr;  // whose background covers the whole canvas
   css::Viewport viewport_;

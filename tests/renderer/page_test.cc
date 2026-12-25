@@ -1626,6 +1626,108 @@ TEST(documents_that_are_svg) {
   EXPECT_EQ(h.said(), "true true image/svg+xml");
 }
 
+TEST(places_of_svg_elements) {
+  ScriptHost h;
+  h.load("<!DOCTYPE html><style>body{margin:0}svg{display:block;margin:10px 0 0 20px}</style>"
+         "<svg id=s width=200 height=100 viewBox='0 0 100 50'><g id=g transform='translate(5 5)'><rect id=r x=1 y=2 width=10 height=20 stroke=red /></g>"
+         "<path id=p d='M0 0H30V40' fill=none /></svg><span id=i style='display:inline-block;width:20px;height:10px;transform:scale(2)'></span>"
+         "<script>onload = () => { for (const e of document.querySelectorAll('[id]')) globalThis[e.id] = e;"
+         "const box = (b) => [b.x, b.y, b.width, b.height].join(), matrix = (m) => [m.a, m.b, m.c, m.d, m.e, m.f].join();"
+         "console.log(box(r.getBBox())); console.log(box(g.getBBox())); console.log(matrix(r.getCTM())); console.log(matrix(r.getScreenCTM()));"
+         "console.log(p.getTotalLength(), p.getPointAtLength(35).y, p.isPointInFill(new DOMPoint(29, 5)));"
+         "console.log(document.elementFromPoint(20 + 2 * 7, 10 + 2 * 9).id, document.elementFromPoint(20 + 2 * 29, 10 + 2 * 5).id);"
+         "console.log(i.getBoundingClientRect().width) }</script>");
+  h.settle();
+  EXPECT_EQ(h.said(), "1,2,10,20|1,2,10,20|2,0,0,2,10,10|2,0,0,2,30,20|70 5 true|r s|40");
+}
+
+TEST(links_in_svg) {
+  Host h;
+  h.load("<style>*{margin:0}svg{display:block}</style><svg width=100 height=100><a href=one><rect width=100 height=50 /></a>"
+         "<a xlink:href='#two' target=_blank><rect y=50 width=50 height=50 /></a><a><rect x=50 y=50 width=50 height=50 /></a></svg>");
+  h.click(10, 10);
+  EXPECT_EQ(h.links.size(), size_t{1});
+  EXPECT_EQ(h.links.at(0), "https://example.com/dir/one");
+  EXPECT(h.cursor == Cursor::Pointer);
+  h.click(70, 70);
+  EXPECT_EQ(h.links.size(), size_t{1});
+  h.click(10, 70);
+  EXPECT(h.links.size() == 2 && h.lastTarget == LinkTarget::NewTab);
+}
+
+TEST(icons_from_another_file) {
+  ScriptHost h;
+  h.load("<!DOCTYPE html><style>body{margin:0}svg{display:block;color:#123456}</style><svg id=a width=20 height=20><use href='icons.svg#one'/></svg>"
+         "<svg width=20 height=20><use xlink:href='icons.svg#two'/></svg><svg width=20 height=20><use href='https://other.org/icons.svg#one'/><use href='data:image/svg+xml,x#y'/></svg>"
+         "<script>onload = () => { const u = document.querySelectorAll('use'); const b = u[0].getBBox(); console.log(b.x, b.width, u[1].getBBox().height);"
+         "console.log(document.elementFromPoint(5, 5) === u[0], document.elementFromPoint(18, 18).id) }</script>");
+  EXPECT_EQ(h.fetches.size(), size_t{2});  // the network process refuses the other origin
+  EXPECT(h.fetches[0].mode == RequestMode::SameOrigin && h.fetches[1].mode == RequestMode::SameOrigin);
+  h.respond(1, "image/svg+xml", "<svg xmlns='http://www.w3.org/2000/svg'><style>.g{fill:url(#g)}</style><linearGradient id='g'><stop stop-color='red'/></linearGradient>"
+            "<symbol id='one' viewBox='0 0 10 10'><path class='g' d='M1 1H8V8H1z'/></symbol><rect id='r' width='3' height='7'/><g id='two'><use href='#r'/></g>"
+            "<script>console.log('never')</script></svg>");
+  h.respond(2, "image/svg+xml", "<svg/>");
+  h.settle();
+  EXPECT_EQ(h.said(), "2 14 7|true a");
+}
+
+TEST(noscript_and_names_that_scripts_take) {
+  ScriptHost h;
+  h.load("<style>noscript,noscript *{display:block!important}#a{color:red}@media(scripting){#a{color:lime}}@media(scripting:none){#a{color:blue}}</style>"
+         "<noscript id=n>text</noscript><p id=a></p><script id=DATA type=text/plain>1</script>"
+         "<script>'use strict'; console.log(typeof DATA, n.getBoundingClientRect().height, getComputedStyle(a).color); window.DATA = 2; console.log(DATA, delete window.DATA, typeof DATA)</script>");
+  h.settle();
+  EXPECT_EQ(h.said(), "object 0 rgb(0, 255, 0)|2 true object");
+}
+
+TEST(watching_what_can_be_seen) {
+  ScriptHost h;
+  const auto wait = [&] {
+    std::this_thread::sleep_for(std::chrono::milliseconds(60));
+    h.settle();
+  };
+  h.load("<style>body{margin:0}</style><div id=a style='height:100px'></div><div style='height:5000px'></div><div id=b style='height:100px'></div>"
+         "<div id=s style='height:50px;overflow:hidden'><div id=in style='height:100px'></div></div>"
+         "<script>const o = new IntersectionObserver((all, me) => { for (const e of all) console.log(e.target.id, e.isIntersecting, e.intersectionRatio, me === o) },"
+         " {threshold: [0.5, 0], rootMargin: '10px 5%'});"
+         "console.log(o.rootMargin, o.thresholds.join(), o.root);"
+         "o.observe(a); o.observe(b);"
+         "const p = new IntersectionObserver(all => console.log('in s', all[0].isIntersecting, all[0].intersectionRect.height, all[0].rootBounds.height), {root: s});"
+         "p.observe(document.getElementById('in'));"
+         "try { new IntersectionObserver(() => {}, {rootMargin: '1em'}) } catch (e) { console.log(e.name) }"
+         "try { new IntersectionObserver(() => {}, {threshold: 2}) } catch (e) { console.log(e.name) }</script>");
+  wait();
+  EXPECT_EQ(h.said(), "10px 5% 10px 5% 0,0.5 null|SyntaxError|RangeError|a true 1 true|b false 0 true|in s true 50 50");
+  h.page.onKey({Key::End});
+  wait();
+  wait();
+  EXPECT_EQ(h.said(), "a false 0 true|b true 1 true");
+}
+
+TEST(watching_sizes) {
+  ScriptHost h;
+  const auto wait = [&] {
+    std::this_thread::sleep_for(std::chrono::milliseconds(60));
+    h.settle();
+  };
+  h.load("<div id=a style='width:100px;height:20px;padding:5px;border:1px solid'></div><div id=b style='width:10px;height:10px'></div>"
+         "<script>const o = new ResizeObserver(all => { for (const e of all) { const r = e.contentRect, x = e.borderBoxSize[0];"
+         " console.log(e.target.id, r.x, r.width, r.height, x.inlineSize, x.blockSize); } b.style.width = a.offsetWidth + 'px'; });"
+         "o.observe(a); o.observe(b);"
+         "onkeydown = e => { if (e.key === 'End') o.disconnect(); a.style.width = e.key === 'End' ? '70px' : '50px' }</script>");
+  wait();
+  wait();
+  // What a handler changes at the same depth comes with a later frame.
+  EXPECT_EQ(h.said(), "a 5 100 20 112 32|b 0 10 10 10 10|b 0 112 10 112 10");
+  h.page.onKey({Key::Home});
+  wait();
+  wait();
+  EXPECT_EQ(h.said(), "a 5 50 20 62 32|b 0 62 10 62 10");
+  h.page.onKey({Key::End});
+  wait();
+  EXPECT_EQ(h.said(), "");
+}
+
 TEST(images_that_move) {
   Host h;
   const auto frame = [&](uint32_t index, uint32_t plays) {

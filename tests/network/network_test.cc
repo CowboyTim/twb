@@ -400,7 +400,7 @@ TEST(headers_of_images_and_stylesheets) {
   EXPECT(contains(echo, R"(["sec-fetch-site", "cross-site"])"));
 
   echo = f.fetch(*r, FetchKind::Image, https("/echo?type=image/svg%2Bxml")).body;
-  EXPECT(contains(echo, R"(["accept", "image/png,)"));
+  EXPECT(contains(echo, R"(["accept", "image/avif,)"));
   EXPECT(contains(echo, R"(["sec-fetch-dest", "image"])"));
 }
 

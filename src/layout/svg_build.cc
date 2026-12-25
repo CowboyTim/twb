@@ -10,6 +10,7 @@
 #include "gfx/path_data.h"
 #include "layout/paint_values.h"
 #include "layout/svg.h"
+#include "layout/svg_filter.h"
 
 namespace twb::layout {
 
@@ -147,10 +148,7 @@ namespace {
 constexpr size_t kMaxNodes = 50'000, kMaxParts = 5'000'000;
 constexpr int kMaxDepth = 150;
 
-const std::string* hrefOf(const Element& e) {
-  const std::string* const s = e.attribute("href");
-  return s ? s : e.attribute("xlink:href");
-}
+using dom::svgHref;
 bool isSvg(const Element& e, std::string_view name) { return e.ns() == dom::Namespace::Svg && e.name() == name; }
 
 Rect grown(const Rect& r, float x, float y) { return {r.x - x, r.y - y, r.w + 2 * x, r.h + 2 * y}; }
@@ -221,7 +219,7 @@ double angleAt(const Vertex& v) {
 
 class Builder final : public TextTree {
  public:
-  Builder(const Element& outer, const ComputedStyle& style, const SvgSources& sources) : outer_(outer), s_(sources) {
+  Builder(const Element& outer, const ComputedStyle& style, const SvgSources& sources) : outer_(outer), s_(sources), from_{&outer.document(), &sources.styles, &sources.images} {
     styles_[&outer] = std::make_shared<ComputedStyle>(style);
   }
 
@@ -260,7 +258,105 @@ class Builder final : public TextTree {
     return out;
   }
 
+  std::shared_ptr<const SvgPicture> clip(const Rect& border, const Rect& box) {
+    const auto style = styles_[&outer_];
+    SvgNode n;
+    if (const Term* const shape = drawnShapeOf(*style)) {
+      n.path = pathOf(*shape, box);
+      n.fillRule = ruleOf(*shape);
+      return pictureOf(std::move(n), border, std::nullopt);
+    }
+    const Term& t = termsOf(*style, Prop::ClipPath)[0];
+    if (t.is(Term::Kind::Url)) n.clipPath = clipAt(target(t.text), roomOf(border.w, border.h, *style));
+    if (!n.clipPath) return nullptr;
+    const Rect area = reachOf(*n.clipPath->contents, n.clipPath->isOfBox, border);
+    return pictureOf(std::move(n), border, area);
+  }
+
+  std::shared_ptr<const SvgPicture> mask(const Rect& border) {
+    const auto style = styles_[&outer_];
+    const Terms& all = termsOf(*style, Prop::MaskImage);
+    if (all.size() != 1 || !all[0].is(Term::Kind::Url)) return nullptr;
+    SvgNode n;
+    n.mask = maskAt(target(all[0].text), roomOf(border.w, border.h, *style));
+    if (!n.mask) return nullptr;
+    Rect area = n.mask->area;
+    if (n.mask->isOfBox) area = {area.x * border.w, area.y * border.h, area.w * border.w, area.h * border.h};
+    return pictureOf(std::move(n), border, area);
+  }
+
+  std::vector<gfx::Filter> filters(const Rect& border) {
+    const auto style = styles_[&outer_];
+    const auto f = filterOf(*style, roomOf(border.w, border.h, *style));
+    return f ? filtersLike(*f, border) : std::vector<gfx::Filter>();
+  }
+
  private:
+  std::shared_ptr<const SvgFilter> filterOf(const ComputedStyle& style, const Room& room) {
+    const Terms& all = termsOf(style, Prop::Filter);
+    const Element* const e = all.size() == 1 && all[0].is(Term::Kind::Url) ? target(all[0].text) : nullptr;
+    if (!e || !isSvg(*e, "filter")) return nullptr;
+    return readFilter(*e, room, [this](const Element& of) { return styleInPlace(of); });
+  }
+
+  // That of clip-path which takes a path; null if there is none.
+  static const Term* drawnShapeOf(const ComputedStyle& style) {
+    for (const Term& t : termsOf(style, Prop::ClipPath)) {
+      if (t.is(Term::Kind::Function) && (t.text == "polygon" || t.text == "path")) return &t;
+    }
+    return nullptr;
+  }
+  static gfx::FillRule ruleOf(const Term& shape) {
+    const bool isEvenOdd = std::any_of(shape.parts.begin(), shape.parts.end(), [](const Term& p) { return p.isWord("evenodd"); });
+    return isEvenOdd ? gfx::FillRule::EvenOdd : gfx::FillRule::NonZero;
+  }
+  static Path pathOf(const Term& shape, const Rect& box) {
+    if (shape.text == "path") {
+      const auto text = std::find_if(shape.parts.begin(), shape.parts.end(), [](const Term& t) { return t.is(Term::Kind::String); });
+      return text == shape.parts.end() ? Path() : gfx::parsePathData(text->text).transformed(Affine::translation(static_cast<double>(box.x), static_cast<double>(box.y)));
+    }
+    Path out;
+    std::vector<float> at;
+    for (const Term& t : shape.parts) {
+      if (!t.is(Term::Kind::Length) && !t.is(Term::Kind::Number)) continue;
+      at.push_back(t.toLength().resolve(at.empty() ? box.w : box.h));
+      if (at.size() < 2) continue;
+      const gfx::Point p{static_cast<double>(box.x + at[0]), static_cast<double>(box.y + at[1])};
+      out.empty() ? out.moveTo(p) : out.lineTo(p);
+      at.clear();
+    }
+    out.close();
+    return out;
+  }
+
+  // Where the contents can be seen at most.
+  static Rect reachOf(const SvgNode& contents, bool isOfBox, const Rect& border) {
+    Rect r = contents.ink ? mapped(*contents.ink, contents.transform) : Rect{};
+    return isOfBox ? Rect{r.x * border.w, r.y * border.h, r.w * border.w, r.h * border.h} : r;
+  }
+
+  // One shape, or an area of which a clip or mask leaves a part.
+  std::shared_ptr<const SvgPicture> pictureOf(SvgNode n, const Rect& border, const std::optional<Rect>& area) {
+    auto out = std::make_shared<SvgPicture>();
+    out->width = border.w;
+    out->height = border.h;
+    n.kind = SvgNode::Kind::Shape;
+    n.element = &outer_;
+    n.hit = SvgNode::Hit::Fill;
+    n.fill.kind = SvgPaint::Kind::Color;
+    n.fill.color = {255, 255, 255, 255};
+    if (area) n.path.addRect(static_cast<double>(area->x), static_cast<double>(area->y), static_cast<double>(area->w), static_cast<double>(area->h));
+    measure(n);
+    if (area) n.box = Rect{0, 0, border.w, border.h};
+    out->ink = n.ink.value_or(Rect{});
+    out->nodes = count_;
+    Hasher h;
+    add(h, n);
+    out->root = std::move(n);
+    out->fingerprint = h.value();
+    return out;
+  }
+
   Room roomOf(float width, float height, const ComputedStyle& style) const { return {width, height, &style, 16, s_.viewport}; }
 
   // ---- Styles ----
@@ -275,20 +371,24 @@ class Builder final : public TextTree {
     }
     std::shared_ptr<const ComputedStyle> style = around ? styles_[around] : nullptr;
     for (size_t i = missing.size(); i-- > 0;) {
-      style = std::make_shared<ComputedStyle>(s_.styles.styleFor(*missing[i], style.get()));
+      style = std::make_shared<ComputedStyle>(from_.styles->styleFor(*missing[i], style.get()));
       styles_[missing[i]] = style;
     }
     return style;
   }
   std::shared_ptr<const ComputedStyle> styleOf(const Element& e, const ComputedStyle& parent) override {
-    return std::make_shared<ComputedStyle>(s_.styles.styleFor(e, &parent));
+    return std::make_shared<ComputedStyle>(from_.styles->styleFor(e, &parent));
   }
 
   // ---- References ----
 
   const Element* target(std::string_view url) const {
-    if (!url.starts_with('#') || url.size() < 2) return nullptr;
-    return outer_.document().elementById(url.substr(1));
+    const size_t hash = url.find('#');
+    if (hash == std::string_view::npos || hash + 1 == url.size()) return nullptr;
+    // Some write the whole address of the page.
+    const std::string_view page = std::string_view(from_.document->url);
+    if (hash > 0 && url.substr(0, hash) != page.substr(0, page.find('#'))) return nullptr;
+    return from_.document->elementById(url.substr(hash + 1));
   }
 
   // While this is there, following the reference again leads nowhere.
@@ -312,7 +412,7 @@ class Builder final : public TextTree {
     std::vector<const Element*> out;
     for (const Element* at = &e; at && out.size() < 20 && std::find(out.begin(), out.end(), at) == out.end();) {
       out.push_back(at);
-      const std::string* const href = hrefOf(*at);
+      const std::string* const href = svgHref(*at);
       at = href ? target(*href) : nullptr;
       if (at && !(isSvg(*at, "linearGradient") || isSvg(*at, "radialGradient") || isSvg(*at, "pattern"))) at = nullptr;
     }
@@ -552,19 +652,10 @@ class Builder final : public TextTree {
 
   void look(SvgNode& n, const ComputedStyle& style) override { lookIn(n, style, textRoom_); }
 
-  void lookIn(SvgNode& n, const ComputedStyle& style, const Room& room) {
-    n.kind = SvgNode::Kind::Shape;
-    n.cursor = style.cursor;
-    n.isVisible = style.visibility == Visibility::Visible;
-    n.fill = paintOf(style, Prop::Fill, room);
-    n.stroke = paintOf(style, Prop::Stroke, room);
-    n.fillOpacity = finite(termsOf(style, Prop::FillOpacity)[0].number);
-    n.strokeOpacity = finite(termsOf(style, Prop::StrokeOpacity)[0].number);
-    n.fillRule = isWord(style, Prop::FillRule, "evenodd") ? gfx::FillRule::EvenOdd : gfx::FillRule::NonZero;
-    n.clipRule = isWord(style, Prop::ClipRule, "evenodd") ? gfx::FillRule::EvenOdd : gfx::FillRule::NonZero;
+  static gfx::StrokeStyle lineOf(const ComputedStyle& style, const Room& room) {
     const double basis = basisOf(room, Along::Both);
     const auto length = [&](const Term& t) { return t.number + static_cast<double>(t.percent) / 100 * basis; };
-    gfx::StrokeStyle& line = n.line;
+    gfx::StrokeStyle line;
     line.width = std::max(0.0, length(termsOf(style, Prop::StrokeWidth)[0]));
     line.cap = isWord(style, Prop::StrokeLinecap, "round")    ? gfx::StrokeStyle::Cap::Round
                : isWord(style, Prop::StrokeLinecap, "square") ? gfx::StrokeStyle::Cap::Square
@@ -582,6 +673,19 @@ class Builder final : public TextTree {
     }
     if (!(sum > 0)) line.dashes.clear();
     line.dashOffset = length(termsOf(style, Prop::StrokeDashoffset)[0]);
+    return line;
+  }
+  void lookIn(SvgNode& n, const ComputedStyle& style, const Room& room) {
+    n.kind = SvgNode::Kind::Shape;
+    n.cursor = style.cursor;
+    n.isVisible = style.visibility == Visibility::Visible;
+    n.fill = paintOf(style, Prop::Fill, room);
+    n.stroke = paintOf(style, Prop::Stroke, room);
+    n.fillOpacity = finite(termsOf(style, Prop::FillOpacity)[0].number);
+    n.strokeOpacity = finite(termsOf(style, Prop::StrokeOpacity)[0].number);
+    n.fillRule = isWord(style, Prop::FillRule, "evenodd") ? gfx::FillRule::EvenOdd : gfx::FillRule::NonZero;
+    n.clipRule = isWord(style, Prop::ClipRule, "evenodd") ? gfx::FillRule::EvenOdd : gfx::FillRule::NonZero;
+    n.line = lineOf(style, room);
     n.hasFixedLine = isWord(style, Prop::VectorEffect, "non-scaling-stroke");
     for (const Term& t : termsOf(style, Prop::PaintOrder)) {
       if (t.isWord("fill")) break;
@@ -612,26 +716,35 @@ class Builder final : public TextTree {
     n.opacity = std::clamp(style.opacity, 0.f, 1.f);
     n.blend = blendModeOf(termsOf(style, Prop::MixBlendMode)[0]);
     n.isIsolated = isWord(style, Prop::Isolation, "isolate");
-    n.filters = filtersOf(style, Prop::Filter, 1);
+    n.filter = filterOf(style, room);
+    if (n.filter && n.filter->isOfBox && n.box.value_or(Rect{}).empty()) n.filter = nullptr;
+    if (!n.filter) n.filters = filtersOf(style, Prop::Filter, 1);
     const Term& clip = termsOf(style, Prop::ClipPath)[0];
     if (clip.is(Term::Kind::Url)) {
       n.clipPath = clipAt(target(clip.text), room);
     } else if (!isInitial(style, Prop::ClipPath)) {
-      const auto shape = clipShapeOf(style, n.box.value_or(Rect{}), {}, {}, {});
-      if (shape) n.clipPath = clipOf(*shape);
+      const Rect box = n.box.value_or(Rect{});
+      if (const auto shape = clipShapeOf(style, box, {}, {}, {})) {
+        const Rect& r = shape->rect;
+        Path path;
+        path.addRoundedRect(static_cast<double>(r.x), static_cast<double>(r.y), static_cast<double>(r.w), static_cast<double>(r.h), shape->corners);
+        n.clipPath = clipOf(std::move(path), gfx::FillRule::NonZero);
+      } else if (const Term* const own = drawnShapeOf(style)) {
+        n.clipPath = clipOf(pathOf(*own, box), ruleOf(*own));
+      }
     }
     const Term& mask = termsOf(style, Prop::MaskImage)[0];
     if (mask.is(Term::Kind::Url)) n.mask = maskAt(target(mask.text), room);
     measure(n);
   }
 
-  std::shared_ptr<const SvgClip> clipOf(const ClipShape& shape) {
+  std::shared_ptr<const SvgClip> clipOf(Path path, gfx::FillRule rule) {
     auto out = std::make_shared<SvgClip>();
     auto contents = std::make_shared<SvgNode>();
     SvgNode& n = contents->children.emplace_back();
     n.kind = SvgNode::Kind::Shape;
-    const Rect& r = shape.rect;
-    n.path.addRoundedRect(static_cast<double>(r.x), static_cast<double>(r.y), static_cast<double>(r.w), static_cast<double>(r.h), shape.corners);
+    n.path = std::move(path);
+    n.clipRule = rule;
     n.fill = {SvgPaint::Kind::Color, {}, nullptr};
     measure(n);
     measure(*contents);
@@ -782,11 +895,25 @@ class Builder final : public TextTree {
       p.moveTo({length("x1", Along::X), length("y1", Along::Y)});
       p.lineTo({length("x2", Along::X), length("y2", Along::Y)});
     } else if (name == "polyline" || name == "polygon") {
-      const auto n = numbersOf(e.attributeOrEmpty("points"));
+      const std::string text = e.attributeOrEmpty("points");
+      const size_t from = text.find_first_not_of(" \t\r\n\f");
+      if (from != std::string::npos && text[from] == ',') return p;
+      const auto n = numbersOf(text);
       for (size_t i = 0; i + 1 < n.size(); i += 2) i == 0 ? p.moveTo({n[0], n[1]}) : p.lineTo({n[i], n[i + 1]});
       if (name == "polygon" && !p.empty()) p.close();
     }
     return p;
+  }
+
+  static SvgOutline outlineOf(const Element& e, const ComputedStyle& style, const Room& room) {
+    SvgOutline out;
+    out.path = pathOf(e, style, room);
+    out.line = lineOf(style, room);
+    scaleDashes(e, out.path, out.line);
+    bool isClip = false;
+    for (const Element* p = e.parentElement(); p && !isClip; p = p->parentElement()) isClip = isSvg(*p, "clipPath");
+    if (isWord(style, isClip ? Prop::ClipRule : Prop::FillRule, "evenodd")) out.rule = gfx::FillRule::EvenOdd;
+    return out;
   }
 
  private:
@@ -804,7 +931,7 @@ class Builder final : public TextTree {
   }
 
   std::optional<Path> pathOf(const Element& textPath, double& scale) override {
-    const std::string* const href = hrefOf(textPath);
+    const std::string* const href = svgHref(textPath);
     const Element* const e = href ? target(*href) : nullptr;
     if (!e || e->ns() != dom::Namespace::Svg) return std::nullopt;
     const auto style = styleInPlace(*e);
@@ -840,10 +967,23 @@ class Builder final : public TextTree {
   }
 
   void addUse(const Element& use, const ComputedStyle& s, const Room& room, SvgNode& n, int depth) {
-    const std::string* const href = hrefOf(use);
-    const Element* const e = href ? target(*href) : nullptr;
+    const std::string* const href = svgHref(use);
+    if (!href || depth > kMaxDepth) return;
+    const Element* e = target(*href);
+    const ImageProvider::Shapes here = from_;
+    if (const size_t hash = href->find('#'); !e && hash != std::string::npos && hash > 0) {
+      const ImageProvider::Shapes there = from_.images->shapesAt(*href);
+      if (!there.document) return;
+      from_ = there;
+      e = from_.document->elementById(std::string_view(*href).substr(hash + 1));
+    }
+    if (e && !e->contains(use)) addUsed(use, *e, s, room, n, depth);
+    from_ = here;
+  }
+  void addUsed(const Element& use, const Element& it, const ComputedStyle& s, const Room& room, SvgNode& n, int depth) {
+    const Element* const e = &it;
     const Following f(*this, e);
-    if (!f || depth > kMaxDepth || e->contains(use)) return;
+    if (!f) return;
     const Element* const before = owner_;
     if (!owner_) owner_ = &use;
     SvgNode& moved = n.children.emplace_back();
@@ -868,9 +1008,9 @@ class Builder final : public TextTree {
   }
 
   void addImage(const Element& e, const ComputedStyle& s, const Room& room, SvgNode& n) {
-    const std::string* const href = hrefOf(e);
+    const std::string* const href = svgHref(e);
     if (!href || href->empty()) return;
-    const ImageProvider::Pixels image = s_.images.pixelsAt(*href, e);
+    const ImageProvider::Pixels image = from_.images->pixelsAt(*href, e);
     float iw = image.bitmap ? static_cast<float>(image.bitmap->width()) : image.scalable.width;
     float ih = image.bitmap ? static_cast<float>(image.bitmap->height()) : image.scalable.height;
     if (!(iw > 0) || !(ih > 0)) return;
@@ -996,7 +1136,7 @@ class Builder final : public TextTree {
     if (n.kind == SvgNode::Kind::Shape) {
       n.box = n.textBox ? n.textBox : n.path.bounds();
       n.ink = n.path.bounds();
-      if (n.ink && n.stroke.kind != SvgPaint::Kind::None && !n.hasFixedLine) {
+      if (n.ink && (n.stroke.kind != SvgPaint::Kind::None || n.hit == SvgNode::Hit::Stroke || n.hit == SvgNode::Hit::All) && !n.hasFixedLine) {
         const double reach = n.line.width / 2 * (n.line.join == gfx::StrokeStyle::Join::Miter ? std::max(1.5, n.line.miterLimit) : 1.5);
         n.ink = grown(*n.ink, finite(reach), finite(reach));
       } else if (n.hasFixedLine && n.ink) {
@@ -1014,6 +1154,7 @@ class Builder final : public TextTree {
       if (n.ink) n.ink = n.ink->intersected(*n.clip);
       if (n.box) n.box = n.box->intersected(*n.clip);
     }
+    if (n.ink && n.filter) n.ink = n.filter->areaFor(n.box.value_or(Rect{}));
     if (n.ink) {
       float x = 0, y = 0;
       for (const gfx::Filter& f : n.filters) {
@@ -1046,6 +1187,7 @@ class Builder final : public TextTree {
     }
     if (n.clipPath) h.add(n.clipPath->fingerprint);
     if (n.mask) h.add(n.mask->fingerprint);
+    if (n.filter) h.add(n.filter->fingerprint);
     if (n.kind == SvgNode::Kind::Shape) {
       h.add(uint64_t{n.path.size()});
       for (const Path::Verb v : n.path.verbs()) h.add(uint64_t{static_cast<uint8_t>(v)});
@@ -1069,6 +1211,7 @@ class Builder final : public TextTree {
 
   const Element& outer_;
   const SvgSources& s_;
+  ImageProvider::Shapes from_;  // the document that references are looked up in now
   std::unordered_map<const Element*, std::shared_ptr<const ComputedStyle>> styles_;
   struct Known {
     const Element* element;
@@ -1085,8 +1228,22 @@ class Builder final : public TextTree {
 
 }  // namespace
 
+std::shared_ptr<const SvgPicture> clipPictureOf(const Element& of, const ComputedStyle& style, const Rect& border, const Rect& box, const SvgSources& sources) {
+  return Builder(of, style, sources).clip(border, box);
+}
+std::vector<gfx::Filter> filtersFromSvg(const Element& of, const ComputedStyle& style, const Rect& border, const SvgSources& sources) {
+  return Builder(of, style, sources).filters(border);
+}
+std::shared_ptr<const SvgPicture> maskPictureOf(const Element& of, const ComputedStyle& style, const Rect& border, const SvgSources& sources) {
+  return Builder(of, style, sources).mask(border);
+}
+
 std::shared_ptr<const SvgPicture> buildSvg(const Element& svg, const ComputedStyle& style, float width, float height, const SvgSources& sources) {
   return Builder(svg, style, sources).run(width, height);
+}
+
+SvgOutline outlineOf(const Element& shape, const ComputedStyle& style, float width, float height, const Viewport& viewport) {
+  return Builder::outlineOf(shape, style, {width, height, &style, 16, viewport});
 }
 
 SvgSize sizeOfSvg(const Element& e) {

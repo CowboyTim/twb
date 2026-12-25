@@ -79,6 +79,8 @@ std::array<float, 20> scaledColors(float by, float plus = 0) {
   return {by, 0, 0, 0, plus, 0, by, 0, 0, plus, 0, 0, by, 0, plus, 0, 0, 0, 1, 0};
 }
 
+}  // namespace
+
 // What the primitives of the Filter Effects standard do.
 std::array<float, 20> saturation(float s) {
   return {0.213f + 0.787f * s, 0.715f - 0.715f * s, 0.072f - 0.072f * s, 0, 0,  //
@@ -86,6 +88,8 @@ std::array<float, 20> saturation(float s) {
           0.213f - 0.213f * s, 0.715f - 0.715f * s, 0.072f + 0.928f * s, 0, 0,  //
           0,                   0,                   0,                   1, 0};
 }
+
+namespace {
 
 std::array<float, 20> sepia(float amount) {
   const float k = 1 - std::min(amount, 1.f);
@@ -95,6 +99,8 @@ std::array<float, 20> sepia(float amount) {
           0,                   0,                   0,                   1, 0};
 }
 
+}  // namespace
+
 std::array<float, 20> hueRotation(double degrees) {
   const double a = std::remainder(degrees, 360) * std::numbers::pi / 180;
   const auto c = static_cast<float>(std::cos(a)), s = static_cast<float>(std::sin(a));
@@ -103,8 +109,6 @@ std::array<float, 20> hueRotation(double degrees) {
           0.213f - c * 0.213f - s * 0.787f, 0.715f - c * 0.715f + s * 0.715f, 0.072f + c * 0.928f + s * 0.072f, 0, 0,  //
           0,                                0,                                0,                                1, 0};
 }
-
-}  // namespace
 
 // ---- Corners ----
 
@@ -464,20 +468,27 @@ bool keepsDepth(const ComputedStyle& s) {
 
 // ---- Shapes ----
 
-std::optional<ClipShape> clipShapeOf(const ComputedStyle& s, const Rect& border, const Edges<float>& b, const Edges<float>& p, const Edges<float>& m) {
-  if (isInitial(s, Prop::ClipPath)) return std::nullopt;
+Rect clipBoxOf(const ComputedStyle& s, const Rect& border, const Edges<float>& b, const Edges<float>& p, const Edges<float>& m) {
   Rect box = border;
   const auto shrink = [&](const Edges<float>& e, float sign) {
     box = {box.x + e.left * sign, box.y + e.top * sign, std::max(0.f, box.w - (e.left + e.right) * sign), std::max(0.f, box.h - (e.top + e.bottom) * sign)};
   };
+  for (const Term& t : termsOf(s, Prop::ClipPath)) {
+    if (t.isWord("padding-box") || t.isWord("content-box") || t.isWord("fill-box")) shrink(b, 1);
+    if (t.isWord("content-box") || t.isWord("fill-box")) shrink(p, 1);
+    if (t.isWord("margin-box")) shrink(m, -1);
+  }
+  return box;
+}
+
+std::optional<ClipShape> clipShapeOf(const ComputedStyle& s, const Rect& border, const Edges<float>& b, const Edges<float>& p, const Edges<float>& m) {
+  if (isInitial(s, Prop::ClipPath)) return std::nullopt;
+  const Rect box = clipBoxOf(s, border, b, p, m);
   const Terms& all = termsOf(s, Prop::ClipPath);
   const Term* shape = nullptr;
   bool hasBox = false;
   for (const Term& t : all) {
     if (t.is(Kind::Function)) shape = &t;
-    if (t.isWord("padding-box") || t.isWord("content-box") || t.isWord("fill-box")) shrink(b, 1);
-    if (t.isWord("content-box") || t.isWord("fill-box")) shrink(p, 1);
-    if (t.isWord("margin-box")) shrink(m, -1);
     hasBox |= t.is(Kind::Word);
   }
   if (!shape) {

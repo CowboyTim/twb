@@ -342,12 +342,20 @@ tests/  fuzz/  third_party/
 
 **What scripts cannot use yet** (each is simply not there, so that pages can
 tell): `Range` and `Selection`, custom elements and shadow DOM, streams,
-`MessageChannel` and `BroadcastChannel`, `FileReader`, Intersection- and
-ResizeObserver, XML parsing, synchronous `XMLHttpRequest`, import maps, clipboard
-events, and events for leaving a page. `alert()`, `confirm()` and `prompt()` only
+`MessageChannel` and `BroadcastChannel`, `FileReader`, synchronous
+`XMLHttpRequest`, import maps, clipboard events, and events for leaving a page. `alert()`, `confirm()` and `prompt()` only
 write to the console. `window.open()` opens a tab after the user has clicked, but
-the page gets no handle to it. Only the page as a whole scrolls, not single
-elements.
+the page gets no handle to it.
+
+**The sites of M7**, in a window of 1100 × 900. What is still wrong with them needs M7b:
+
+| Site | |
+|---|---|
+| Wikipedia, Arch Wiki, Hacker News, LWN, Debian, Python's documentation, belgium.be, DuckDuckGo (HTML) | right |
+| BBC, VRT NWS | right, with their cookie dialogs |
+| MDN | right, but its live examples and menus are custom elements |
+| GitHub | a repository is right, but the last commit of each file stays grey: custom elements |
+| Tweakers | the page is right, but the consent dialog over it does not appear |
 
 Dependencies are pinned by version and hash in `third_party/`. Memory safety
 comes from bounds-checked containers in all builds, GC handles, sanitizer runs
@@ -395,7 +403,7 @@ the measurements on a Raspberry Pi 5 are still missing. Each one ends with somet
 | **M6b** (investigate) | A window process that alone has the display connection; the GPU process draws off-screen | The GPU process has no connection to X11 or Wayland, and scrolling is as smooth as before |
 | **M6c** | Linux on ARM: seccomp filters, dependencies and CI for aarch64; budgets for start, memory, scrolling and disk writes, measured on a Raspberry Pi 5 | All tests pass on a Pi 5, and the numbers are in the repository |
 | **M7** | Flexbox, grid, tables, transforms, animations, `<canvas>` 2D, SVG, GIF, WebP, AVIF | A chosen list of real sites renders acceptably |
-| **M7b** | What most sites expect of the DOM: shadow DOM, custom elements, `Range` and editing, observers, streams; workers and service workers, `MessageChannel`, WebSocket, IndexedDB; downloads and uploads | The web apps on the list of sites work, if slowly |
+| **M7b** | What most sites expect of the DOM: shadow DOM, custom elements, `Range` and editing, streams; workers and service workers, `MessageChannel`, WebSocket, IndexedDB; downloads and uploads | The web apps on the list of sites work, if slowly |
 | **M8** | `<video>` and `<audio>` | MP4 and WebM play in sync, with seeking |
 | **M8b** | Microphone and camera through PipeWire and V4L2, with permissions | A page shows the camera and records sound after the user has allowed it, and cannot before |
 | **M9** | Cross-site iframes in their own processes | A cross-site embed has its own PID, with input and drawing working |

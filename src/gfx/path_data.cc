@@ -64,16 +64,21 @@ std::optional<bool> NumberReader::flag() {
   return c == '1';
 }
 
-Path parsePathData(std::string_view text, bool* isValid) {
-  Path path;
+std::optional<uint8_t> valuesOf(char command) {
+  switch (command | 0x20) {
+    case 'z': return uint8_t{0};
+    case 'h': case 'v': return uint8_t{1};
+    case 'm': case 'l': case 't': return uint8_t{2};
+    case 's': case 'q': return uint8_t{4};
+    case 'c': return uint8_t{6};
+    case 'a': return uint8_t{7};
+    default: return std::nullopt;
+  }
+}
+
+bool readPathData(std::string_view text, const std::function<void(const PathSegment&)>& then) {
   NumberReader in(text);
-  char command = 0, before = 0;  // before: which command the last control point is of
-  Point control;
-  if (isValid) *isValid = true;
-  const auto fail = [&] {
-    if (isValid) *isValid = false;
-    return path;
-  };
+  char command = 0;
   bool isFirst = true;  // of its command
   while (true) {
     if (command == 0 || isFirst) {
@@ -81,16 +86,15 @@ Path parsePathData(std::string_view text, bool* isValid) {
     } else {
       in.skipSpace();
     }
-    if (in.atEnd()) return path;
+    if (in.atEnd()) return true;
     const char c = in.peek();
     const bool isLetter = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
     if (isLetter) {
-      if (std::string_view("MmZzLlHhVvCcSsQqTtAa").find(c) == std::string_view::npos) return fail();
-      if (command == 0 && c != 'M' && c != 'm') return fail();
+      if (!valuesOf(c) || (command == 0 && c != 'M' && c != 'm')) return false;
       command = c;
       in.skip();
     } else if (command == 0 || command == 'Z' || command == 'z') {
-      return fail();
+      return false;
     } else if (command == 'M') {
       command = 'L';  // more points after the first one
     } else if (command == 'm') {
@@ -98,91 +102,73 @@ Path parsePathData(std::string_view text, bool* isValid) {
     }
     isFirst = false;
 
-    const bool isRelative = command >= 'a';
-    const Point now = path.current().value_or(Point());
-    const Point origin = isRelative ? now : Point();
-    bool isGood = true, isLater = false;
-    const auto number = [&] {
-      if (isLater) in.skipSpace();
-      isLater = true;
-      const std::optional<double> v = isGood ? in.number() : std::nullopt;
-      isGood = isGood && v;
-      return v.value_or(0);
-    };
-    const auto point = [&] {
-      const double x = number(), y = number();
-      return Point{x + origin.x, y + origin.y};
-    };
-    const Point reflected{2 * now.x - control.x, 2 * now.y - control.y};
-    const char kind = isRelative ? static_cast<char>(command - 'a' + 'A') : command;
-    char controlOf = 0;
-    switch (kind) {
-      case 'M': {
-        const Point p = point();
-        if (isGood) path.moveTo(p);
-        break;
+    PathSegment s;
+    s.command = command;
+    s.count = valuesOf(command).value_or(0);
+    for (uint8_t i = 0; i < s.count; ++i) {
+      if (i > 0) in.skipSpace();
+      if (s.count == 7 && (i == 3 || i == 4)) {
+        const auto flag = in.flag();
+        if (!flag) return false;
+        s.values[i] = *flag ? 1 : 0;
+      } else {
+        const auto n = in.number();
+        if (!n) return false;
+        s.values[i] = *n;
       }
-      case 'L': {
-        const Point p = point();
-        if (isGood) path.lineTo(p);
-        break;
-      }
-      case 'H': {
-        const double x = number() + origin.x;
-        if (isGood) path.lineTo({x, now.y});
-        break;
-      }
-      case 'V': {
-        const double y = number() + origin.y;
-        if (isGood) path.lineTo({now.x, y});
-        break;
-      }
-      case 'C': {
-        const Point a = point(), b = point(), p = point();
-        if (isGood) path.cubicTo(a, b, p);
-        control = b;
-        controlOf = 'C';
-        break;
-      }
-      case 'S': {
-        const Point a = before == 'C' ? reflected : now, b = point(), p = point();
-        if (isGood) path.cubicTo(a, b, p);
-        control = b;
-        controlOf = 'C';
-        break;
-      }
-      case 'Q': {
-        const Point a = point(), p = point();
-        if (isGood) path.quadTo(a, p);
-        control = a;
-        controlOf = 'Q';
-        break;
-      }
-      case 'T': {
-        const Point a = before == 'Q' ? reflected : now, p = point();
-        if (isGood) path.quadTo(a, p);
-        control = a;
-        controlOf = 'Q';
-        break;
-      }
-      case 'A': {
-        const double rx = number(), ry = number(), angle = number();
-        in.skipSpace();
-        const auto isLarge = in.flag();
-        in.skipSpace();
-        const auto isClockwise = in.flag();
-        isGood = isGood && isLarge && isClockwise;
-        const Point p = point();
-        if (isGood) path.arcTo(rx, ry, angle * std::numbers::pi / 180, *isLarge, *isClockwise, p);
-        break;
-      }
-      case 'Z': path.close(); break;
-      default: break;
     }
-    if (!isGood) return fail();
-    before = controlOf;
-    if (kind == 'Z') isFirst = true;
+    then(s);
+    if (s.count == 0) isFirst = true;
   }
+}
+
+void PathBuilder::add(const PathSegment& s) {
+  const auto& v = s.values;
+  const bool isRelative = s.command >= 'a';
+  const Point now = path_.current().value_or(Point());
+  const Point origin = isRelative ? now : Point();
+  const auto point = [&](size_t i) { return Point{v[i] + origin.x, v[i + 1] + origin.y}; };
+  const Point reflected{2 * now.x - control_.x, 2 * now.y - control_.y};
+  char controlOf = 0;
+  switch (isRelative ? static_cast<char>(s.command - 'a' + 'A') : s.command) {
+    case 'M': path_.moveTo(point(0)); break;
+    case 'L': path_.lineTo(point(0)); break;
+    case 'H': path_.lineTo({v[0] + origin.x, now.y}); break;
+    case 'V': path_.lineTo({now.x, v[0] + origin.y}); break;
+    case 'C':
+      path_.cubicTo(point(0), point(2), point(4));
+      control_ = point(2);
+      controlOf = 'C';
+      break;
+    case 'S':
+      path_.cubicTo(before_ == 'C' ? reflected : now, point(0), point(2));
+      control_ = point(0);
+      controlOf = 'C';
+      break;
+    case 'Q':
+      path_.quadTo(point(0), point(2));
+      control_ = point(0);
+      controlOf = 'Q';
+      break;
+    case 'T': {
+      const Point c = before_ == 'Q' ? reflected : now;
+      path_.quadTo(c, point(0));
+      control_ = c;
+      controlOf = 'Q';
+      break;
+    }
+    case 'A': path_.arcTo(v[0], v[1], v[2] * std::numbers::pi / 180, v[3] != 0, v[4] != 0, point(5)); break;
+    case 'Z': path_.close(); break;
+    default: break;
+  }
+  before_ = controlOf;
+}
+
+Path parsePathData(std::string_view text, bool* isValid) {
+  PathBuilder builder;
+  const bool isGood = readPathData(text, [&](const PathSegment& s) { builder.add(s); });
+  if (isValid) *isValid = isGood;
+  return builder.take();
 }
 
 }  // namespace twb::gfx

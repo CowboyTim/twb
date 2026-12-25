@@ -658,7 +658,7 @@ void Page::tellFonts() {
 
 css::Viewport Page::cssViewport() const {
   const float s = viewport_.scale > 0 ? viewport_.scale : 1;
-  return {static_cast<float>(viewport_.width) / s, static_cast<float>(viewport_.height) / s, s};
+  return {static_cast<float>(viewport_.width) / s, static_cast<float>(viewport_.height) / s, s, context_ && context_->runsScripts()};
 }
 
 void Page::resize(const ipc::Viewport& viewport) {
@@ -693,7 +693,8 @@ bool Page::mayLayOut() {
     });
   };
   if (fonts_.isWaiting()) return false;  // onFont() asks for a frame
-  if (now < nextLayout_) {
+  // Those that scripts asked for before must not keep the page from being shown.
+  if (isShown_ && needsLayout_ && now < nextLayout_) {
     retry(nextLayout_);
     return false;
   }
@@ -858,6 +859,13 @@ void Page::draw(gfx::Canvas& canvas) {
   images_.setPainting(false);
 }
 
+void Page::watchIntersections() {
+  if (context_ && layout_ && isShown_ && !isDraft_) context_->watchIntersections();
+  for (const auto& [e, child] : frames_) {
+    if (child->page()) child->page()->watchIntersections();
+  }
+}
+
 void Page::addNewImages(gfx::Frame& frame) {
   images_.addNewImages(frame);
   for (const auto& [e, child] : frames_) {
@@ -884,6 +892,10 @@ bool Page::prepare() {
       break;
     }
   }
+  if (context_ && layout_ && isShown_ && !isDraft_ && !needsLayout_) {
+    context_->watchSizes();
+    if (needsLayout_ && !fonts_.isWaiting() && mayLayOut()) layOut(false);
+  }
   planNextFrame();
   if (layout_ && isShown_ && !isDraft_) tellFonts();
   sweep();
@@ -894,6 +906,8 @@ bool Page::prepare() {
     c->updateSize();
     if (c->page()) c->page()->prepare();
   }
+  // Once everything has its place, as scripts may look at what is in other frames, and scrolling here matters there.
+  if (isOutermost()) watchIntersections();
   afterTask();
   return layout_ && isShown_ && !isDraft_;
 }

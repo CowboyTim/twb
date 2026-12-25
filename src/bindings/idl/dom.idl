@@ -405,3 +405,40 @@ interface DOMException {
   const unsigned short TIMEOUT_ERR = 23;
   const unsigned short DATA_CLONE_ERR = 25;
 };
+interface IntersectionObserver {
+  constructor(Function callback, optional any options);
+  readonly attribute Node? root;
+  readonly attribute DOMString rootMargin;
+  readonly attribute DOMString scrollMargin;
+  readonly attribute any thresholds;
+  undefined observe(Element target);
+  undefined unobserve(Element target);
+  undefined disconnect();
+  any takeRecords();
+};
+[Cpp=MutationRecord, Fields] interface IntersectionObserverEntry {
+  readonly attribute any time;
+  readonly attribute any rootBounds;
+  readonly attribute any boundingClientRect;
+  readonly attribute any intersectionRect;
+  readonly attribute any isIntersecting;
+  readonly attribute any intersectionRatio;
+  readonly attribute any target;
+};
+interface ResizeObserver {
+  constructor(Function callback);
+  undefined observe(Element target, optional any options);
+  undefined unobserve(Element target);
+  undefined disconnect();
+};
+[Cpp=MutationRecord, Fields] interface ResizeObserverEntry {
+  readonly attribute any target;
+  readonly attribute any contentRect;
+  readonly attribute any borderBoxSize;
+  readonly attribute any contentBoxSize;
+  readonly attribute any devicePixelContentBoxSize;
+};
+[Cpp=MutationRecord, Fields] interface ResizeObserverSize {
+  readonly attribute any inlineSize;
+  readonly attribute any blockSize;
+};

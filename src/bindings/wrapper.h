@@ -53,6 +53,7 @@ inline const Interface& info(Id id) { return kInterfaces[static_cast<size_t>(id)
 // ---- Objects ----
 
 // What all objects made here are. Created with Context::make() only.
+class SvgAnimated;
 class Wrapper : public js::Object {
  public:
   static constexpr js::ObjectClass kClass = js::ObjectClass::Host;
@@ -61,6 +62,10 @@ class Wrapper : public js::Object {
     const auto n = static_cast<uint16_t>(id);
     return n >= info(other).id && n <= info(other).last;
   }
+  // For those that are part of what an attribute of SVG says: what they are in, and at
+  // the end the object for the attribute.
+  virtual Wrapper* around() const { return nullptr; }
+  virtual SvgAnimated* attribute() { return nullptr; }
   const Id id;
 };
 
@@ -92,6 +97,8 @@ class Exotic : public Wrapper {
   // Value::empty() if there is none.
   virtual js::Value named(Context&, js::String*) { return js::Value::empty(); }
   virtual bool canSetNames() const { return false; }
+  // Setting one makes a property of the object that this is a prototype of.
+  virtual bool canHideNames() const { return false; }
   virtual void setNamed(Context&, js::String*, js::Value) {}
   virtual void removeNamed(Context&, js::String*) {}
   virtual bool canRemoveNames() const { return canSetNames(); }

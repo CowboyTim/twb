@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <optional>
 #include <vector>
 
@@ -29,6 +30,9 @@ std::vector<Shadow> shadowsOf(const css::ComputedStyle& style, css::Prop prop);
 
 // Of filter or backdrop-filter. Lengths become device pixels.
 std::vector<gfx::Filter> filtersOf(const css::ComputedStyle& style, css::Prop prop, float scale);
+// As matrices of gfx::Filter.
+std::array<float, 20> saturation(float amount);
+std::array<float, 20> hueRotation(double degrees);
 gfx::BlendMode blendModeOf(const css::Term& word);
 
 // For an area at (0, 0). Nothing if it is no gradient.
@@ -61,6 +65,9 @@ bool keepsDepth(const css::ComputedStyle& style);
 
 // ---- Shapes ----
 
+// What the lengths of clip-path refer to.
+gfx::Rect clipBoxOf(const css::ComputedStyle& style, const gfx::Rect& border, const css::Edges<float>& borderWidth,
+                    const css::Edges<float>& padding, const css::Edges<float>& margin);
 // Of clip-path, as far as it is a rounded rectangle.
 struct ClipShape {
   gfx::Rect rect;

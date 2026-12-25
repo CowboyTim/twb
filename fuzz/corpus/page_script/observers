@@ -1,0 +1,10 @@
+<div id=a style="overflow:auto;height:50px;width:40%"><p id=b>one</p><iframe srcdoc="<p id=c>two"></iframe></div>
+<script>
+const all = [];
+const o = new IntersectionObserver((l, me) => { all.push(l[0].rootBounds, l[0].intersectionRatio); b.remove(); me.unobserve(b) }, {root: a, rootMargin: "1px 2% -3px", scrollMargin: "5px", threshold: [0, .3, 1]});
+o.observe(b); o.observe(a);
+new IntersectionObserver(l => console.log(l), {root: document}).observe(a);
+const r = new ResizeObserver((l, me) => { a.style.width = l[0].contentRect.width + 9 + "px"; if (all.length > 9) me.disconnect(); all.push(l[0].devicePixelContentBoxSize[0].blockSize) });
+r.observe(a, {box: "border-box"}); r.observe(b, {box: "device-pixel-content-box"});
+a.scrollTop = 20; o.takeRecords();
+</script>

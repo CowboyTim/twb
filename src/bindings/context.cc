@@ -9,6 +9,7 @@
 #include "bindings/glue.h"
 #include "bindings/mutation.h"
 #include "bindings/objects.h"
+#include "bindings/observers.h"
 #include "bindings/scripts.h"
 #include "csp/sandbox.h"
 #include "dom/forms.h"
@@ -76,6 +77,7 @@ class WindowProperties final : public Exotic {
  public:
   WindowProperties(Shape* shape, Id i, Context& c) : Exotic(shape, i), c_(c) {}
   bool areNamesEnumerable() const override { return false; }
+  bool canHideNames() const override { return true; }
   uint32_t size(Context&) override { return static_cast<uint32_t>(c_.frame().children().size()); }
   Value at(Context&, uint32_t i) override { return c_.windowOf(*c_.frame().children()[i]); }
   Value named(Context&, String* name) override {
@@ -154,6 +156,7 @@ Context::Context(Client& client, dom::Document& document, const url::Url& url, S
       frame_(settings.frame ? std::move(settings.frame) : std::make_shared<Frame>()),
       keptWorld_(settings.world ? std::move(settings.world) : std::make_shared<World>()), world_(*keptWorld_), vm_(world_.vm_) {
   timeOrigin = wallTime();
+  watchers_ = std::make_unique<Watchers>();
   scripts_ = std::make_unique<Scripts>(*this);
   Realm* const before = vm_.realm();
   realm_ = vm_.createRealm();
@@ -381,6 +384,9 @@ void Context::install() {
     return c.wrap(e);
   }, 0, Id::HTMLOptionElement);
   global->setDirect(vm_, vm_.key("WebKitCSSMatrix"), constructors[static_cast<size_t>(Id::DOMMatrix)], kHidden);
+  for (const auto& [old, now] : {std::pair("SVGPoint", Id::DOMPoint), std::pair("SVGRect", Id::DOMRect), std::pair("SVGMatrix", Id::DOMMatrix)}) {
+    global->setDirect(vm_, vm_.key(old), constructors[static_cast<size_t>(now)], kHidden);
+  }
   global->setDirect(vm_, vm_.key("webkitURL"), constructors[static_cast<size_t>(Id::URL)], kHidden);
   installConsole(*this);
 }
@@ -399,6 +405,7 @@ void Context::trace(Tracer& t) {
   for (const auto& [id, f] : frames_) t.visit(f);
   for (const auto& [url, v] : objectUrls) t.visit(v);
   t.visitAll(rejections_);
+  watchers_->trace(t);
   t.visitAll(reported_);
   traceAnimations(t);
   world_.trace(t);

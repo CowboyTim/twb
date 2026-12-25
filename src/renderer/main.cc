@@ -29,7 +29,9 @@ class RendererProcess final : public renderer::PageHost {
             [this](BrowserToRenderer m) {
               std::visit([this](auto&& message) { on(std::move(message)); }, std::move(m));
             },
-            [](std::string_view) { ::_exit(0); }) {}
+            [](std::string_view) { ::_exit(0); }) {
+    browser_.waitWhenFull();  // a script can say a lot at once
+  }
 
   void run() { loop_.run(); }
 
@@ -50,6 +52,7 @@ class RendererProcess final : public renderer::PageHost {
             page_->onResponseEnd({id, "network process gone"});
           }
         });
+    network_->waitWhenFull();
     decoder_ = std::make_unique<Channel<DecoderToRenderer, RendererToDecoder>>(
         loop_, std::move(m.decoder),
         [this](DecoderToRenderer message) {
@@ -59,6 +62,7 @@ class RendererProcess final : public renderer::PageHost {
           TWB_LOG(Warning) << "decoder channel: " << reason;
           page_->onDecoderGone();
         });
+    decoder_->waitWhenFull();
     viewport_ = m.viewport;
     page_ = std::make_unique<renderer::Page>(*this, viewport_,
                                              renderer::PageOptions{.javascript = m.javascript,
@@ -82,6 +86,7 @@ class RendererProcess final : public renderer::PageHost {
         loop_, std::move(fd), [this](GpuToRenderer) { onFrameDone(); },
         // The browser sends a new one, or ends this process.
         [](std::string_view reason) { TWB_LOG(Info) << "GPU channel: " << reason; });
+    gpu_->waitWhenFull();
   }
   void on(Resize m) {
     viewport_ = m.viewport;

@@ -126,6 +126,13 @@ layout::ImageProvider::Pixels ImageStore::pixelsAt(const std::string& address, c
   return {bitmapOf(*image)};
 }
 
+layout::ImageProvider::Shapes ImageStore::shapesAt(const std::string& address) {
+  const auto url = url::Url::parse(address, base_ ? &*base_ : nullptr);
+  if (!url || !url->isHttp()) return {};
+  Image* const image = load({.kind = ipc::FetchKind::Image, .url = url->href(false), .mode = ipc::RequestMode::SameOrigin});
+  return image && image->svg ? image->svg->shapes() : layout::ImageProvider::Shapes{};
+}
+
 layout::ImageInfo ImageStore::pictureFor(const std::shared_ptr<const layout::SvgPicture>& picture, const gfx::Rect& area, int width, int height) {
   if (!painting_ || width <= 0 || height <= 0) return {};
   const auto known = std::find_if(drawings_.begin(), drawings_.end(), [&](const Drawing& d) {
@@ -173,6 +180,7 @@ layout::ImageInfo ImageStore::backgroundFor(const std::string& url) {
 
 ImageStore::Image* ImageStore::load(ipc::StartFetch request) {
   const std::string key = request.mode == ipc::RequestMode::NoCors             ? request.url
+                          : request.mode == ipc::RequestMode::SameOrigin     ? request.url + " ="
                           : request.credentials == ipc::Credentials::Include ? request.url + " +"
                                                                                : request.url + " -";
   auto it = images_.find(key);

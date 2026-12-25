@@ -95,7 +95,7 @@ target_link_libraries(twb_gfx PRIVATE "${TWB_DEPS}/lib/libharfbuzz.a"
   "${TWB_DEPS}/lib/libfreetype.a" "${TWB_DEPS}/lib/libz.a"
   "${TWB_DEPS}/lib/libbrotlidec.a" "${TWB_DEPS}/lib/libbrotlicommon.a")
 
-add_library(twb_layout STATIC src/layout/svg_build.cc src/layout/svg_paint.cc src/layout/svg_text.cc src/layout/block.cc src/layout/box_builder.cc
+add_library(twb_layout STATIC src/layout/svg_build.cc src/layout/svg_filter.cc src/layout/svg_paint.cc src/layout/svg_text.cc src/layout/block.cc src/layout/box_builder.cc
   src/layout/control_text.cc src/layout/flex.cc src/layout/grid.cc src/layout/inline.cc src/layout/layout.cc src/layout/paint.cc
   src/layout/decorate.cc src/layout/paint_values.cc src/layout/placed.cc src/layout/table.cc)
 target_link_libraries(twb_layout PUBLIC twb_css twb_dom twb_gfx PRIVATE icu)

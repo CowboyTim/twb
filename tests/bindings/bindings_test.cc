@@ -639,3 +639,48 @@ TEST(frames_that_are_gone) {
   }
   EXPECT_EQ(p.outer.eval("typeof kid"), "undefined");
 }
+
+TEST(svg_attributes_as_objects) {
+  Fake p("<svg id=s viewBox='0 0 10 20' preserveAspectRatio='xMinYMax slice'><rect id=r width=10 x='2cm' class='a b'/>"
+         "<text id=t x='1 2 3'></text><polygon id=o points='1,2 3,4'/><g id=g transform='translate(1 2) scale(3)'/><use id=u xlink:href='#r'/></svg>");
+  p.eval("for (const e of document.querySelectorAll('[id]')) globalThis[e.id] = e");
+  EXPECT_EQ(p.eval("[r, t, o, g, u, s].map((e) => e.constructor.name).join()"),
+            "SVGRectElement,SVGTextElement,SVGPolygonElement,SVGGElement,SVGUseElement,SVGSVGElement");
+  // They follow the attribute, and change it.
+  EXPECT_EQ(p.eval("const w = r.width; r.setAttribute('width', 25); [w === r.width, w.baseVal === r.width.baseVal, w.baseVal.value, r.height.baseVal.value].join()"),
+            "true,true,25,0");
+  EXPECT_EQ(p.eval("w.baseVal.value = 7; r.getAttribute('width')"), "7");
+  EXPECT_EQ(p.eval("w.baseVal.valueAsString = '3mm'; r.getAttribute('width') + w.baseVal.unitType"), "3mm7");
+  EXPECT_EQ(p.eval("try { w.baseVal.valueAsString = '3 mm' } catch (e) { e.name + r.getAttribute('width') }"), "SyntaxError3mm");
+  EXPECT_EQ(p.eval("try { w.animVal.value = 1 } catch (e) { e.name }"), "NoModificationAllowedError");
+  EXPECT_EQ(p.eval("[s.viewBox.baseVal.height, s.preserveAspectRatio.baseVal.align, s.preserveAspectRatio.baseVal.meetOrSlice].join()"), "20,8,2");
+  EXPECT_EQ(p.eval("s.viewBox.baseVal.x = 5; s.getAttribute('viewBox')"), "5 0 10 20");
+  EXPECT_EQ(p.eval("[u.href.baseVal, r.className.baseVal, r.classList.length].join()"), "#r,a b,2");
+  EXPECT_EQ(p.eval("u.href.baseVal = '#t'; u.getAttribute('xlink:href') + u.hasAttribute('href')"), "#tfalse");
+}
+
+TEST(svg_lists) {
+  Fake p("<svg id=s><text id=t x='1 2 3'></text><polygon id=o points='1,2 3,4'/><g id=g transform='translate(1 2) scale(3)'/></svg>");
+  p.eval("for (const e of document.querySelectorAll('[id]')) globalThis[e.id] = e");
+  EXPECT_EQ(p.eval("const l = t.x.baseVal; [l.numberOfItems, l.length, l[1].value, l.getItem(2).value, l[3]].join()"), "3,3,2,3,");
+  EXPECT_EQ(p.eval("l[0].value = 9; l.removeItem(1); t.getAttribute('x')"), "9 3");
+  EXPECT_EQ(p.eval("try { l.getItem(2) } catch (e) { e.name }"), "IndexSizeError");
+  // An item that was taken out belongs to nobody.
+  EXPECT_EQ(p.eval("const old = l.removeItem(0); old.value = 1; t.getAttribute('x') + old.value"), "31");
+  EXPECT_EQ(p.eval("const q = s.createSVGPoint(); q.x = 5; const added = o.points.appendItem(q); added.y = 6; o.getAttribute('points')"), "1 2 3 4 5 6");
+  EXPECT_EQ(p.eval("const m = g.transform.baseVal.consolidate().matrix; [m.a, m.e, m.f, g.transform.baseVal.length].join()"), "3,1,2,1");
+  EXPECT_EQ(p.eval("g.transform.baseVal[0].setRotate(90, 1, 2); g.getAttribute('transform')"), "rotate(90, 1, 2)");
+  EXPECT_EQ(p.eval("g.transform.baseVal.clear(); g.getAttribute('transform') + g.transform.baseVal.length"), "0");
+  p.context->vm().heap().collect();
+  EXPECT_EQ(p.eval("l[0].value + o.points[2].y"), "9");
+}
+
+TEST(svg_links_and_paths) {
+  Fake p("<svg><a id=a href='/x?y#z'></a><a id=b xlink:href='http://u:v@h:81/'></a><a id=n></a><path id=d d='M1 2h3v4z'/></svg>");
+  p.eval("for (const e of document.querySelectorAll('[id]')) globalThis[e.id] = e");
+  EXPECT_EQ(p.eval("[a.host, a.pathname, a.search, a.hash, a.href.baseVal, a.tabIndex, n.tabIndex].join()"), "example.com,/x,?y,#z,/x?y#z,0,-1");
+  EXPECT_EQ(p.eval("b.port = 82; b.hash = 'q'; b.getAttribute('xlink:href') + b.hasAttribute('href') + n.protocol"), "http://u:v@h:82/#qfalse:");
+  EXPECT_EQ(p.eval("d.getPathData().map((s) => s.type + s.values).join(' ')"), "M1,2 h3 v4 Z");
+  EXPECT_EQ(p.eval("d.getPathData({normalize: true}).map((s) => s.type + s.values).join(' ')"), "M1,2 L4,2 L4,6 Z");
+  EXPECT_EQ(p.eval("d.setPathData([{type: 'M', values: [0, 1]}, {type: 'L', values: [2, 3]}]); d.getAttribute('d')"), "M 0 1 L 2 3");
+}

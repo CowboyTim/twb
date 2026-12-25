@@ -38,7 +38,7 @@ Element* disabledAround(Element& e) {
   return closest(&e, [](const Element& p) { return dom::isListed(p) && !p.isHtml("fieldset") && dom::isDisabled(p); });
 }
 
-bool isLink(const Element& e) { return (e.isHtml("a") || e.isHtml("area")) && e.hasAttribute("href"); }
+bool isLink(const Element& e) { return dom::linkAddress(e) != nullptr; }
 
 // The one that opens and closes its <details>.
 bool isActiveSummary(const Element& e) {
@@ -599,7 +599,8 @@ void Page::afterClick(Element& e, bool isCancelled, bool isTrusted, float x, flo
 }
 
 void Page::follow(const Element& link, bool inNewTab) {
-  const auto target = url::Url::parse(link.attributeOrEmpty("href"), baseUrl_ ? &*baseUrl_ : nullptr);
+  const std::string* const address = dom::linkAddress(link);
+  const auto target = address ? url::Url::parse(*address, baseUrl_ ? &*baseUrl_ : nullptr) : std::nullopt;
   if (!target) return;
   const auto policy = hasWord(link.attributeOrEmpty("rel"), "noreferrer")
                           ? url::ReferrerPolicy::NoReferrer

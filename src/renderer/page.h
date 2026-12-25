@@ -187,6 +187,7 @@ class Page final : private bindings::Client, private bindings::Frame::Owner {
   void fontsCame();
   void tellFonts();
   void setViewport(const ipc::Viewport& v);
+  void watchIntersections();  // here and in all frames
   bool prepare();         // until it can be drawn; returns whether it can
   bool takeNeedsPaint();  // here or in a frame
   void draw(gfx::Canvas& canvas);
@@ -351,6 +352,7 @@ class Page final : private bindings::Client, private bindings::Frame::Owner {
   void closeDocument() override;
   bindings::Metrics metrics(const dom::Element& e) override;
   std::optional<css::ComputedStyle> style(const dom::Element& e, std::optional<css::PseudoElement> pseudo) override;
+  bindings::Overlap overlap(const dom::Element& target, const dom::Node* root, const bindings::Margins& margin, const bindings::Margins& ofScrollers) override;
   dom::Element* elementAt(float x, float y) override;
   std::vector<dom::Element*> elementsAt(float x, float y) override;
   void scrollTo(float x, float y) override;
@@ -374,6 +376,8 @@ class Page final : private bindings::Client, private bindings::Frame::Owner {
   }
   void canvasChanged() override;
   gfx::TextLine shapeText(const css::ComputedStyle& style, const std::string& text) override;
+  std::optional<bindings::SvgGeometry> svgGeometry(const dom::Element& e) override;
+  std::optional<bindings::SvgOutline> svgOutline(const dom::Element& shape, float width, float height) override;
   const gfx::Font* fontOf(const css::ComputedStyle& style) override;
   std::optional<std::vector<gfx::Filter>> filtersFrom(const std::string& text, const css::ComputedStyle& font) override;
   void metaChanged(dom::Element& meta, bool isNew) override;

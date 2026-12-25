@@ -1076,6 +1076,93 @@ TEST(svg_is_drawn) {
   EXPECT_EQ(pixel(b, 5, 55), 0u);
 }
 
+TEST(boxes_clipped_to_shapes) {
+  // What is left of a box, as a picture of it.
+  const std::string sheet = "div{width:100px;height:100px;background:red}#t{clip-path:polygon(0 0,100% 0,0 100%)}#p{clip-path:path(evenodd,'M0 0H60V60H0zM20 20H40V40H20z')}"
+                            "#c{clip-path:url(#k)}#o{clip-path:url(#u)}#m{-webkit-mask-image:url(#n);mask-image:url(#n)}#x{clip-path:url(#no)}";
+  const std::string svg = "<svg width=0 height=0 style='position:absolute'><clipPath id=k clipPathUnits=objectBoundingBox><rect x=.5 width=.5 height=1 /></clipPath>"
+                          "<clipPath id=u><circle cx=50 cy=50 r=20 /></clipPath><mask id=n><rect width=30 height=100 fill='#fff'/><rect x=30 width=30 height=100 /></mask></svg>";
+  const auto of = [&](const std::string& id) {
+    Page p(sheet, "<div id=" + id + "></div>" + svg);
+    return drawn(p);
+  };
+  const gfx::Bitmap t = of("t");
+  EXPECT_EQ(pixel(t, 20, 20), 0xffffffffu);
+  EXPECT_EQ(pixel(t, 80, 80), 0u);
+  const gfx::Bitmap p = of("p");
+  EXPECT_EQ(pixel(p, 10, 10), 0xffffffffu);
+  EXPECT_EQ(pixel(p, 30, 30), 0u);
+  EXPECT_EQ(pixel(p, 70, 10), 0u);
+  const gfx::Bitmap c = of("c");
+  EXPECT_EQ(pixel(c, 20, 50), 0u);
+  EXPECT_EQ(pixel(c, 80, 50), 0xffffffffu);
+  const gfx::Bitmap o = of("o");
+  EXPECT_EQ(pixel(o, 50, 50), 0xffffffffu);
+  EXPECT_EQ(pixel(o, 5, 5), 0u);
+  const gfx::Bitmap m = of("m");
+  EXPECT_EQ(pixel(m, 10, 50), 0xffffffffu);
+  EXPECT_EQ(pixel(m, 45, 50), 0u);
+  EXPECT_EQ(pixel(m, 80, 50), 0u);
+  Page none(sheet, "<div id=x></div>" + svg);
+  none.paint();
+  EXPECT(none.images().pictures.empty());
+
+  // They are drawn, and pointed at, as what is left.
+  Page all(sheet, "<div id=t></div><div id=o></div>" + svg);
+  int masks = 0;
+  for (const auto& item : all.paint()) masks += std::holds_alternative<gfx::BeginMask>(item);
+  EXPECT_EQ(masks, 2);
+  EXPECT_EQ(all.hit(20, 20), "t");
+  EXPECT_EQ(all.hit(80, 80), "");
+  EXPECT_EQ(all.hit(50, 150), "o");
+  EXPECT_EQ(all.hit(5, 105), "");
+}
+
+TEST(svg_filters) {
+  const auto of = [](const std::string& steps, const std::string& attributes = "") {
+    Page p("svg{display:block}", "<svg width=60 height=60><filter id=f color-interpolation-filters=sRGB x=0 y=0 width=60 height=60 filterUnits=userSpaceOnUse " + attributes + ">" + steps +
+                                     "</filter><rect x=20 y=20 width=20 height=20 fill='#f00' filter='url(#f)'/></svg>");
+    return drawn(p);
+  };
+  EXPECT_EQ(pixel(of("<feOffset dx=10 dy=0 />"), 45, 30), 0xffff0000u);
+  EXPECT_EQ(pixel(of("<feOffset dx=10 dy=0 />"), 25, 30), 0u);
+  EXPECT_EQ(pixel(of("<feOffset dx=.5 dy=0 />", "primitiveUnits=objectBoundingBox"), 45, 30), 0xffff0000u);
+  EXPECT_EQ(pixel(of("<feFlood flood-color='#0f0' x=0 width=10 />"), 5, 50), 0xff00ff00u);
+  EXPECT_EQ(pixel(of("<feFlood flood-color='#0f0' x=0 width=10 />"), 30, 30), 0u);
+  EXPECT_EQ(pixel(of("<feFlood flood-color='#00f' result=b /><feMerge><feMergeNode in=b /><feMergeNode in=SourceGraphic /></feMerge>"), 30, 30), 0xffff0000u);
+  EXPECT_EQ(pixel(of("<feFlood flood-color='#00f'/><feComposite in2=SourceGraphic operator=in />"), 30, 30), 0xff0000ffu);
+  EXPECT_EQ(pixel(of("<feFlood flood-color='#00f'/><feComposite in2=SourceAlpha operator=out />"), 30, 30), 0u);
+  EXPECT_EQ(pixel(of("<feFlood flood-color='#00f'/><feComposite in2=SourceGraphic operator=arithmetic k2=1 k3=1 />"), 30, 30), 0xffff00ffu);
+  EXPECT_EQ(pixel(of("<feFlood flood-color='#0ff'/><feBlend in2=SourceGraphic mode=multiply />"), 30, 30), 0xff000000u);
+  EXPECT_EQ(pixel(of("<feColorMatrix values='0 0 0 0 0 1 0 0 0 0 0 0 0 0 0 0 0 0 1 0'/>"), 30, 30), 0xff00ff00u);
+  EXPECT_EQ(pixel(of("<feComponentTransfer><feFuncR type=table tableValues='1 0'/><feFuncB type=linear intercept=1 /></feComponentTransfer>"), 30, 30), 0xff0000ffu);
+  EXPECT_EQ(pixel(of("<feMorphology operator=dilate radius=5 />"), 17, 30), 0xffff0000u);
+  EXPECT_EQ(pixel(of("<feMorphology radius=5 />"), 23, 30), 0u);
+  EXPECT_EQ(pixel(of("<feMorphology radius=5 />"), 30, 30), 0xffff0000u);
+  EXPECT_EQ(pixel(of("<feOffset x=20 y=20 width=10 height=10 /><feTile/>"), 55, 5), 0xffff0000u);
+  EXPECT_EQ(pixel(of("<feConvolveMatrix order=3 kernelMatrix='0 0 0 1 0 0 0 0 0' />"), 19, 30), 0xffff0000u);
+  EXPECT_EQ(pixel(of("<feConvolveMatrix order=3 kernelMatrix='0 0 0 1 0 0 0 0 0' />"), 39, 30), 0u);
+  EXPECT_EQ(pixel(of("<feConvolveMatrix order='3 1' kernelMatrix='0 0 1' targetX=0 />"), 20, 30), 0xffff0000u);
+  EXPECT_EQ(pixel(of("<feConvolveMatrix order='3 1' kernelMatrix='1 0 0' targetX=0 />"), 18, 30), 0xffff0000u);
+  EXPECT_EQ(pixel(of("<feConvolveMatrix order='3 1' kernelMatrix='1 0 0' targetX=0 />"), 38, 30), 0u);
+  EXPECT(pixel(of("<feGaussianBlur stdDeviation=4 />"), 16, 30) != 0u);
+  EXPECT_EQ(pixel(of("<feDropShadow dx=10 dy=10 stdDeviation=0 flood-color='#00f'/>"), 45, 45), 0xff0000ffu);
+  EXPECT(pixel(of("<feTurbulence baseFrequency=.1 />"), 7, 7) != pixel(of("<feTurbulence baseFrequency=.1 seed=5 />"), 7, 7));
+  EXPECT_EQ(pixel(of(""), 30, 30), 0u);
+
+  // On other boxes, as far as the GPU can do it.
+  const auto filters = [](const std::string& steps) {
+    std::string out;
+    for (const auto& item : Page("div{width:50px;height:50px;background:red;filter:url(#f)}", "<div></div><svg width=0 height=0><filter id=f>" + steps + "</filter></svg>").paint()) {
+      const auto* l = std::get_if<gfx::PushLayer>(&item);
+      for (size_t i = 0; l && i < l->filters.size(); ++i) out += std::to_string(static_cast<int>(l->filters[i].kind));
+    }
+    return out;
+  };
+  EXPECT_EQ(filters("<feColorMatrix type=saturate values=0 /><feGaussianBlur stdDeviation=3 />"), "01");
+  EXPECT_EQ(filters("<feGaussianBlur in=SourceAlpha stdDeviation=3 />"), "");
+}
+
 TEST(svg_that_refers_to_itself) {
   // Neither of these may run forever.
   Page p("", "<svg width=50 height=50><g id=a><use href='#b'/></g><g id=b><use href='#a'/><rect width=5 height=5 /></g>"

@@ -36,7 +36,6 @@ constexpr Fixed kFixed[] = {
     {"any-hover", "hover", true},
     {"pointer", "fine", true},
     {"any-pointer", "fine", true},
-    {"scripting", "none", false},
     {"update", "fast", true},
     {"display-mode", "browser", true},
     {"overflow-block", "scroll", true},
@@ -192,6 +191,18 @@ MediaCondition parseFeature(Tokens tokens) {
   const Tokens value = hasValue ? trimSpace(afterName.subspan(1)) : Tokens();
   if (hasValue && value.empty()) return unknown;
 
+  if (name == "scripting") {
+    MediaCondition scripting;
+    scripting.kind = Kind::Scripting;
+    if (!hasValue) return scripting;
+    if (value.size() != 1 || !value[0].is(TokenType::Ident)) return unknown;
+    if (isIdent(value[0], "enabled")) return scripting;
+    if (!isIdent(value[0], "none")) return isIdent(value[0], "initial-only") ? constant(false) : unknown;
+    MediaCondition none;
+    none.kind = Kind::Not;
+    none.operands.push_back(std::move(scripting));
+    return none;
+  }
   for (const Fixed& f : kFixed) {
     if (f.name != name) continue;
     if (!hasValue) return constant(f.inBooleanContext);
@@ -299,6 +310,7 @@ std::optional<bool> evaluate(const MediaCondition& c, const Viewport& viewport) 
   switch (c.kind) {
     case Kind::Unknown: return std::nullopt;
     case Kind::Constant: return c.constant;
+    case Kind::Scripting: return viewport.hasScripts;
     case Kind::Not: {
       const auto v = evaluate(c.operands[0], viewport);
       return v ? std::optional(!*v) : std::nullopt;

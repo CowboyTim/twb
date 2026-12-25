@@ -9,8 +9,10 @@
 #include "bindings/form_util.h"
 #include "bindings/glue.h"
 #include "csp/sandbox.h"
+#include "css/presentation.h"
 #include "css/font_face.h"
 #include "layout/paint_values.h"
+#include "layout/svg.h"
 #include "renderer/child_frame.h"
 #include "renderer/data_url.h"
 #include "renderer/page.h"
@@ -97,6 +99,7 @@ void Page::startScripts() {
                                                                              .sandbox = limits});
   context_->referrer = options_.referrer;
   context_->setState(options_.historyState);
+  styles_.setViewport(cssViewport());  // which says whether scripts run
 }
 
 void Page::pump() {
@@ -390,6 +393,7 @@ bindings::Metrics Page::metrics(const dom::Element& e) {
   if (!f) return {};
   bindings::Metrics m;
   m.hasBox = true;
+  m.isBlock = f->box->kind != layout::Box::Kind::Inline;
   m.border = f->isFixed ? f->rect : f->rect.translated(-scrollX_, -scrollY_);
   m.area = f->isFixed ? f->area : f->area.translated(-scrollX_, -scrollY_);
   const layout::Box& b = *f->box;
@@ -439,6 +443,38 @@ std::optional<css::ComputedStyle> Page::style(const dom::Element& e, std::option
     if (!isAnimated || std::exchange(isUpToDate, true)) return out;
     ensureLayout();
   }
+}
+
+bindings::Overlap Page::overlap(const dom::Element& target, const dom::Node* root, const bindings::Margins& margin, const bindings::Margins& ofScrollers) {
+  ensureLayout();
+  if (!layout_) return {};
+  const bool isFromParent = options_.holder && (!root || &root->document() != &document_);
+  const dom::Element* const own = isFromParent ? nullptr : dom::asElement(root);
+  const gfx::Rect all{0, 0, cssViewport().width, cssViewport().height};
+  // What is within a picture is not a box.
+  std::optional<gfx::Rect> shape;
+  if (target.ns() == dom::Namespace::Svg && !layout_->find(target)) {
+    const auto g = svgGeometry(target);
+    if (!g || !g->isShown) return {.root = gfx::Rect{}};
+    shape = layout::svg::mapped(g->box, g->onScreen);
+  }
+  const auto found = layout_->overlapOf(target, shape, own, all, scrollX_, scrollY_, isFromParent ? bindings::Margins{} : margin, ofScrollers);
+  bindings::Overlap out{found.isIntersecting, found.target, found.seen, found.root};
+  if (!isFromParent) return out;
+  // The frame may be cut off itself. Another site does not get to know what around it is like.
+  Page& parent = options_.holder->parent();
+  const bool isAlike = parent.origin() == origin() && origin() != "null";
+  const bindings::Overlap around = parent.overlap(options_.holder->element(), root, isAlike ? margin : bindings::Margins{}, isAlike ? ofScrollers : bindings::Margins{});
+  out.root = isAlike ? around.root : std::nullopt;
+  if (!out.isIntersecting) return out;
+  const gfx::Rect place = options_.holder->area();
+  const float s = parent.cssViewport().scale;
+  const gfx::Rect part = around.seen.translated(-place.x / s, -place.y / s);
+  const float left = std::max(part.x, out.seen.x), top = std::max(part.y, out.seen.y);
+  const float right = std::min(part.right(), out.seen.right()), bottom = std::min(part.bottom(), out.seen.bottom());
+  out.isIntersecting = around.isIntersecting && right >= left && bottom >= top;
+  if (out.isIntersecting) out.seen = {left, top, right - left, bottom - top};
+  return out;
 }
 
 dom::Element* Page::elementAt(float x, float y) {
@@ -654,6 +690,41 @@ void Page::onStorageChanged(const std::optional<std::u16string>& key, const std:
 void Page::canvasChanged() {
   if (std::exchange(needsPaint_, true)) return;
   host_.scheduleFrame();
+}
+
+std::optional<bindings::SvgGeometry> Page::svgGeometry(const dom::Element& e) {
+  using gfx::Affine;
+  ensureLayout();
+  if (!layout_) return std::nullopt;
+  // What draws nothing has no place of its own, but what is around it has one.
+  Affine within;
+  const layout::Layout::InPicture* f = nullptr;
+  const dom::Element* at = &e;
+  while (at && at->ns() == dom::Namespace::Svg && !(f = layout_->findInPicture(*at))) {
+    if (const auto t = css::readSvgTransform(at->attributeOrEmpty("transform"))) {
+      Affine own;
+      for (const css::SvgFunction& one : *t) own = own * one.matrix();
+      within = own * within;
+    }
+    at = at->parentElement();
+  }
+  if (!f) return std::nullopt;
+  bindings::SvgGeometry g;
+  g.isShown = at == &e;
+  if (g.isShown) g.box = f->box;
+  g.transform = f->toPicture * within;
+  Affine out = Affine::translation(static_cast<double>(f->x), static_cast<double>(f->y));
+  if (const gfx::Transform* const t = f->transform) out = Affine{t->a, t->b, t->c, t->d, t->e, t->f} * out;
+  if (!f->isFixed) out = Affine::translation(-static_cast<double>(scrollX_), -static_cast<double>(scrollY_)) * out;
+  g.onScreen = out * g.transform;
+  return g;
+}
+
+std::optional<bindings::SvgOutline> Page::svgOutline(const dom::Element& shape, float width, float height) {
+  const auto s = style(shape, std::nullopt);
+  if (!s) return std::nullopt;
+  layout::SvgOutline o = layout::outlineOf(shape, *s, width, height, cssViewport());
+  return bindings::SvgOutline{std::move(o.path), o.rule, std::move(o.line)};
 }
 
 gfx::TextLine Page::shapeText(const css::ComputedStyle& style, const std::string& text) {

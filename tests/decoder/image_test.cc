@@ -216,6 +216,13 @@ TEST(png_damaged) {
   Bytes badStart = file;
   badStart[41] ^= 0xFF;  // the zlib header
   EXPECT(!decodeImage(badStart));
+  // A single pixel of which both checksums are wrong.
+  test::PngSpec one;
+  one.sample = [](uint32_t, uint32_t, int) { return 255u; };
+  Bytes badSums = encodePng(one);
+  badSums[badSums.size() - 13] ^= 1;
+  badSums[badSums.size() - 17] ^= 1;
+  EXPECT_EQ(worst(decodeImage(badSums), 1, 1, [](uint32_t, uint32_t) { return Pixel{255, 255, 255, 255}; }), 0);
   // Any single change must leave the decoder standing.
   for (size_t i = 0; i < file.size(); ++i) {
     Bytes b = file;

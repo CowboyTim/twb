@@ -9,6 +9,7 @@
 #include "css/style.h"
 #include "css/style_engine.h"
 #include "dom/dom.h"
+#include "gfx/display_list.h"
 #include "gfx/font.h"
 #include "gfx/geometry.h"
 
@@ -175,6 +176,10 @@ struct Box {
 
   std::unique_ptr<TableGrid> table;
   std::shared_ptr<const SvgPicture> svg;  // what an <svg> shows
+  // What clip-path and mask leave of it, if they are more than a rounded rectangle or an
+  // image. As opaque as the box is to be shown there; from the border box.
+  std::shared_ptr<const SvgPicture> clipPicture, maskPicture;
+  std::vector<gfx::Filter> svgFilters;  // what a <filter> comes to
   // Of a grid: the style, but with the tracks that came out of it.
   std::shared_ptr<const css::GridContainer> usedGrid;
   // Of a table or cell whose borders are shared with others.

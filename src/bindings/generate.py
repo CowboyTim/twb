@@ -16,6 +16,9 @@ Extended attributes beyond those of WebIDL:
   [Trusted=HTML]       texts for which the policy of the page may want a TrustedHTML; also
                        Script and ScriptURL
   [Setlike]            on iterables with pairs: going through it gives the values only
+  [Svg], [Svg=name]    on attributes such as SVGAnimatedLength: what stands for that attribute of
+                       the element. With [Default=], [Values="a|b"], [Axis=x] for what percentages
+                       are of, and [Part=1] or [Part=2] of an attribute with two numbers
   [Fields]             on interfaces: attributes of the type `any` are what field() returns
 """
 
@@ -31,12 +34,12 @@ NODES = {"Node": "dom::Node", "Document": "dom::Document", "DocumentType": "dom:
          "DocumentFragment": "dom::DocumentFragment", "CharacterData": "dom::Node", "Text": "dom::Text",
          "Comment": "dom::Comment", "ProcessingInstruction": "dom::ProcessingInstruction", "Element": "dom::Element"}
 PLAIN = {"boolean": "bool", "long": "int32_t", "short": "int32_t", "unsigned long": "uint32_t",
-         "unsigned short": "uint32_t", "octet": "uint32_t", "double": "double", "unrestricted double": "double",
+         "unsigned short": "uint32_t", "octet": "uint32_t", "double": "double", "unrestricted double": "double", "float": "float",
          "long long": "double", "unsigned long long": "double", "DOMString": "std::string",
          "USVString": "std::string", "ByteString": "std::string"}
 CONVERT = {"boolean": "toBool", "long": "toLong", "short": "toShort", "unsigned long": "toUnsignedLong",
            "unsigned short": "toUnsignedShort", "octet": "toOctet", "double": "toFinite",
-           "unrestricted double": "toDouble", "long long": "toLongLong", "unsigned long long": "toLongLong",
+           "unrestricted double": "toDouble", "float": "toFloat", "long long": "toLongLong", "unsigned long long": "toLongLong",
            "DOMString": "toText", "USVString": "toText", "ByteString": "toByteText"}
 
 
@@ -443,6 +446,13 @@ class Generator:
                     call = f"static_cast<uint32_t>({call})"
             else:
                 call = f"self->attributeOrEmpty({q})"
+        elif "Svg" in m.ext:
+            kind = t.name.removeprefix("SVGAnimated")
+            name = m.name if m.ext["Svg"] is True else m.ext["Svg"]
+            axis = f"'{m.ext['Axis']}'" if "Axis" in m.ext else "0"
+            fields = [quoted("svg:" + m.name), quoted(name), quoted(m.ext.get("Default", "")), quoted(m.ext.get("Values", ""))]
+            lines.append(f"  static constexpr SvgSpec kSpec{{SvgSpec::Kind::{kind}, Id::{t.name}, {', '.join(fields)}, {axis}, {m.ext.get('Part', 0)}}};")
+            call = "svgAnimated(c, *self, kSpec)"
         elif t.name == "any" and "Fields" in i.ext:
             call = f"field(c{own}, {quoted(m.name)})"
         else:
@@ -576,7 +586,7 @@ class Generator:
                   "class Context;", "class BodyObject;"] + [f"class {f};" for f in forward] + [
                   "", "enum class Id : uint16_t {", "  None,"] + [f"  {i.name}," for i in order] + ["  kCount", "};", ""]
         header += self.header + ["", "}  // namespace twb::bindings", ""]
-        code = ["// Generated from the IDL files by generate.py.", '#include "bindings/canvas.h"', '#include "bindings/glue.h"', "",
+        code = ["// Generated from the IDL files by generate.py.", '#include "bindings/canvas.h"', '#include "bindings/glue.h"', '#include "bindings/observers.h"', '#include "bindings/svg.h"', "",
                 "namespace twb::bindings {", "namespace {", ""] + self.code + [""] + tables + ["", "}  // namespace", "",
                 "const Interface kInterfaces[] = {", '  {"", 0, 0, 0, nullptr, 0, nullptr, 0, nullptr, 0, kNoObject},',
                 "  " + ",\n  ".join(i.row for i in order) + "};", f"const size_t kInterfaceCount = {len(order) + 1};",
