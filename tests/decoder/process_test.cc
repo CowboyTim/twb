@@ -40,6 +40,8 @@ class Decoder {
   void send(ImageRequestId id, SharedBlob file) {
     channel_->send(DecodeImage{id, std::move(file)});
   }
+  void next(ImageRequestId id) { channel_->send(NextFrame{id}); }
+  void close(ImageRequestId id) { channel_->send(CloseImage{id}); }
   // Runs until there are that many answers in all, or the process has ended.
   void waitFor(size_t count) {
     wanted_ = count;
@@ -155,4 +157,29 @@ TEST(ends_with_its_renderer) {
   d.waitFor(1);
   d.hangUp();
   EXPECT_EQ(d.exit, "exit status 0");
+}
+
+TEST(animations_go_on_until_they_are_closed) {
+  // Two frames of one pixel each.
+  const Bytes gif{'G', 'I', 'F', '8', '9', 'a', 1, 0, 1, 0, 0x80, 0, 0, 255, 0, 0, 0, 255, 0,
+                  0x2C, 0, 0, 0, 0, 1, 0, 1, 0, 0, 2, 2, 0x44, 1, 0, 0x2C, 0, 0, 0, 0, 1, 0, 1, 0, 0, 2, 2, 0x4C, 1, 0, 0x3B};
+  Decoder d;
+  d.send(7, gif);
+  d.next(7);
+  d.next(7);
+  d.close(7);
+  d.next(7);
+  d.next(8);
+  d.waitFor(5);
+  EXPECT_EQ(d.exit, "");
+  EXPECT_EQ(d.answers.size(), size_t{5});
+  if (d.answers.size() != 5) return;
+  for (size_t i = 0; i < 3; ++i) {
+    EXPECT_EQ(d.answers[i].frame, static_cast<uint32_t>(i % 2));
+    EXPECT_EQ(d.answers[i].duration, 100u);
+    const auto pixels = d.answers[i].rgba.map(4);
+    EXPECT(pixels && pixels->bytes()[i % 2] == 255);
+  }
+  EXPECT_EQ(d.answers[3].width, 0u);
+  EXPECT_EQ(d.answers[4].width, 0u);
 }

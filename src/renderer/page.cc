@@ -345,6 +345,11 @@ bool Page::isComplete() const {
 }
 
 bool Page::takeImage(ipc::ImageDecoded& m) {
+  if (images_.isRunning(m.request)) {  // another frame, which changes nothing about the layout
+    images_.onDecoded(m);
+    planNextFrame();
+    return true;
+  }
   if (images_.onDecoded(m)) {
     changed();
     afterTask();
@@ -791,10 +796,13 @@ void Page::sendAnimationEvents() {
 void Page::planNextFrame() {
   if (animator_.hasEvents()) host_.scheduleFrame();  // from this frame's layout
   const auto quiet = animator_.quietFor();
-  if (!quiet) return;
+  const auto image = images_.nextFrameDue();
+  if (!quiet && !image) return;
   constexpr std::chrono::milliseconds kFrame = 16ms;
   constexpr double kLongest = 1e8;
-  const auto due = frameStart_ + std::max(kFrame, std::chrono::milliseconds(static_cast<int64_t>(std::ceil(std::min(*quiet, kLongest)))));
+  auto due = Clock::time_point::max();
+  if (quiet) due = frameStart_ + std::max(kFrame, std::chrono::milliseconds(static_cast<int64_t>(std::ceil(std::min(*quiet, kLongest)))));
+  if (image) due = std::min(due, *image);
   if (animationTimer_ && *animationTimer_ <= due && *animationTimer_ > frameStart_) return;
   animationTimer_ = due;
   const auto delay = std::max(0ms, std::chrono::duration_cast<std::chrono::milliseconds>(due - Clock::now()));
@@ -858,6 +866,7 @@ void Page::addNewImages(gfx::Frame& frame) {
 }
 
 bool Page::prepare() {
+  if (images_.advance(Clock::now())) needsPaint_ = true;
   const double time = animate();
   if (context_) context_->runFrameCallbacks(time);
   if (std::exchange(hoverIsOld_, false)) updateHover();

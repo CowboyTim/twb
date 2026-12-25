@@ -1,5 +1,6 @@
 #pragma once
 
+#include <chrono>
 #include <functional>
 #include <map>
 #include <optional>
@@ -51,7 +52,7 @@ class ImageStore final : public layout::ImageProvider {
   // Adds what was drawn since the last call and is not in the GPU process yet.
   void addNewImages(gfx::Frame& frame);
   // While on, images that are asked for count as drawn.
-  void setPainting(bool on) { painting_ = on; }
+  void setPainting(bool on);
 
   // These return whether the message was about an image of this store.
   bool onResponseStart(const ipc::ResponseStart& m);
@@ -63,9 +64,26 @@ class ImageStore final : public layout::ImageProvider {
   // The GPU process has lost all images.
   void surfaceLost();
 
+  using Clock = std::chrono::steady_clock;
+  // When an animation that is on the page has to go on. It does so in advance(), which
+  // returns whether there is something new to draw.
+  std::optional<Clock::time_point> nextFrameDue() const;
+  bool advance(Clock::time_point now);
+  // Whether it is an animation that the decoder has begun.
+  bool isRunning(ipc::ImageRequestId request) const { return animations_.contains(request); }
+
   bool isWaiting() const { return !fetching_.empty() || !decoding_.empty(); }
 
  private:
+  struct Animation {
+    uint32_t request = 0;   // what the decoder knows it by
+    uint32_t plays = 0;     // how often it is still to be shown; 0: again and again
+    uint32_t duration = 0;  // of the frame that is shown, in milliseconds
+    std::optional<Clock::time_point> due;  // when the next one takes its place
+    std::optional<ipc::ImageDecoded> next;
+    bool isAsked = false;  // for the next one
+    bool isSeen = false;   // it was drawn the last time
+  };
   struct Image {
     enum class State { Loading, Ready, Failed } state = State::Loading;
     gfx::ImageId id = 0;
@@ -74,6 +92,7 @@ class ImageStore final : public layout::ImageProvider {
     bool isDrawn = false, isSent = false;
     bool isClean = true;  // no other origin had a part in it
     std::shared_ptr<const gfx::Bitmap> bitmap = nullptr;  // for scripts, once they ask
+    std::unique_ptr<Animation> animation = nullptr;
     std::shared_ptr<SvgFile> svg = nullptr;  // instead of the pixels
   };
   // A <canvas> that has been drawn.
@@ -106,6 +125,8 @@ class ImageStore final : public layout::ImageProvider {
   std::shared_ptr<const gfx::Bitmap> bitmapOf(Image& image);
   layout::ImageInfo canvasFor(const dom::Element& canvas);
   // The type matters only for SVG, which nothing else in a file says for sure.
+  void stop(Image& image);  // leaves what is shown now
+  void onFrame(Image& image, ipc::ImageDecoded& m);
   void decode(Image& image, std::span<const uint8_t> file, std::string_view type, std::string_view charset = {});
   static layout::ImageInfo infoOfSvg(const Image& image);
 
@@ -121,6 +142,7 @@ class ImageStore final : public layout::ImageProvider {
   std::unordered_map<ipc::FetchId, Fetch> fetching_;
   std::unordered_map<ipc::ImageRequestId, Image*> decoding_;
   std::unordered_map<ipc::ImageRequestId, std::function<void(std::shared_ptr<const gfx::Bitmap>)>> decodingFor_;
+  std::unordered_map<ipc::ImageRequestId, Image*> animations_;
   std::unordered_map<const dom::Element*, CanvasImage> canvases_;
   std::vector<Drawing> drawings_;
   bool hasDecoder_ = true;

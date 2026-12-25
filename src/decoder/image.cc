@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <functional>
 #include <initializer_list>
 
 #include "decoder/codec.h"
@@ -110,21 +111,66 @@ DecodedImage orient(DecodedImage in, int orientation) {
   return out;
 }
 
+// Of formats that have just one frame.
+class Single final : public ImageReader {
+ public:
+  using Decode = std::function<std::optional<DecodedImage>(int& orientation)>;
+  explicit Single(Decode decode) : decode_(std::move(decode)) {}
+  std::optional<ImageFrame> next() override {
+    auto image = decode_(orientation);
+    if (!image) return std::nullopt;
+    return ImageFrame{std::move(*image)};
+  }
+
+ private:
+  const Decode decode_;
+};
+
+// Makes the frames upright, and no larger than they may be.
+class Fitted final : public ImageReader {
+ public:
+  Fitted(std::unique_ptr<ImageReader> source, uint32_t maxSide) : source_(std::move(source)), maxSide_(maxSide) {
+    isAnimated = source_->isAnimated;
+    plays = source_->plays;
+  }
+  std::optional<ImageFrame> next() override {
+    auto frame = source_->next();
+    if (!frame) return std::nullopt;
+    DecodedImage& image = frame->image;
+    if (std::max(image.width, image.height) > maxSide_) image = shrink(image, maxSide_);
+    image = orient(std::move(image), source_->orientation);
+    return frame;
+  }
+
+ private:
+  const std::unique_ptr<ImageReader> source_;
+  const uint32_t maxSide_;
+};
+
 }  // namespace
 
-std::optional<DecodedImage> decodeImage(std::span<const uint8_t> file, const ImageLimits& limits) {
-  std::optional<DecodedImage> image;
-  int orientation = 0;
+std::unique_ptr<ImageReader> openImage(std::span<const uint8_t> file, const ImageLimits& limits) {
+  std::unique_ptr<ImageReader> source;
   if (startsWith(file, {0x89, 'P', 'N', 'G', '\r', '\n', 0x1A, '\n'})) {
-    image = decodePng(file, limits);
+    source = std::make_unique<Single>([=](int&) { return decodePng(file, limits); });
   } else if (startsWith(file, {0xFF, 0xD8, 0xFF})) {
-    image = decodeJpeg(file, limits, orientation);
+    source = std::make_unique<Single>([=](int& orientation) { return decodeJpeg(file, limits, orientation); });
+  } else if (startsWith(file, {'G', 'I', 'F', '8'})) {
+    source = openGif(file, limits);
+  } else if (startsWith(file, {'R', 'I', 'F', 'F'}) && file.size() >= 12 && startsWith(file.subspan(8), {'W', 'E', 'B', 'P'})) {
+    source = openWebp(file, limits);
+  } else if (file.size() >= 12 && startsWith(file.subspan(4), {'f', 't', 'y', 'p'})) {
+    source = openAvif(file, limits);
   }
-  if (!image) return std::nullopt;
-  if (std::max(image->width, image->height) > limits.maxSide) {
-    image = shrink(*image, limits.maxSide);
-  }
-  return orient(std::move(*image), orientation);
+  if (!source) return nullptr;
+  return std::make_unique<Fitted>(std::move(source), limits.maxSide);
+}
+
+std::optional<DecodedImage> decodeImage(std::span<const uint8_t> file, const ImageLimits& limits) {
+  const auto reader = openImage(file, limits);
+  auto frame = reader ? reader->next() : std::nullopt;
+  if (!frame) return std::nullopt;
+  return std::move(frame->image);
 }
 
 }  // namespace twb::decoder

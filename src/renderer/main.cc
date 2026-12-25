@@ -171,6 +171,8 @@ class RendererProcess final : public renderer::PageHost {
   void decodeImage(uint32_t request, std::span<const uint8_t> file) override {
     decoder_->send(DecodeImage{request, SharedBlob::create(file)});
   }
+  void nextFrame(uint32_t request) override { decoder_->send(NextFrame{request}); }
+  void closeImage(uint32_t request) override { decoder_->send(CloseImage{request}); }
   void requestFont(RequestFont request) override { browser_.send(std::move(request)); }
   bool waitForFont() override {
     auto m = browser_.waitForAny<FontFound, FontMissing>();

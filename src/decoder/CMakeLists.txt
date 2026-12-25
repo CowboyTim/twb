@@ -1,8 +1,9 @@
-add_library(twb_decoder STATIC image.cc jpeg.cc png.cc)
+add_library(twb_decoder STATIC avif.cc gif.cc image.cc jpeg.cc png.cc webp.cc)
 target_link_libraries(twb_decoder PUBLIC twb_base)
 target_include_directories(twb_decoder SYSTEM PRIVATE "${TWB_DEPS}/include")
 target_link_libraries(twb_decoder PRIVATE "${TWB_DEPS}/lib/libpng16.a" "${TWB_DEPS}/lib/libjpeg.a"
-  "${TWB_DEPS}/lib/libz.a" m)
+  "${TWB_DEPS}/lib/libz.a" "${TWB_DEPS}/lib/libgif.a" "${TWB_DEPS}/lib/libwebpdemux.a" "${TWB_DEPS}/lib/libwebp.a"
+  "${TWB_DEPS}/lib/libsharpyuv.a" "${TWB_DEPS}/lib/libavif.a" "${TWB_DEPS}/lib/libdav1d.a" m)
 
 add_executable(twb-decoder main.cc)
 target_link_libraries(twb-decoder PRIVATE twb_decoder twb_ipc twb_sandbox)

@@ -35,6 +35,9 @@ class Host : public renderer::PageHost {
   std::vector<AddDocument> documents;
   std::vector<DocumentId> removed;
   std::vector<std::string> policies;
+  void nextFrame(uint32_t request) override { framesAsked.push_back(request); }
+  void closeImage(uint32_t request) override { closed.push_back(request); }
+  std::vector<uint32_t> framesAsked, closed;
   void decodeImage(uint32_t request, std::span<const uint8_t> file) override {
     decodes.emplace_back(request, std::string(file.begin(), file.end()));
   }
@@ -1621,4 +1624,45 @@ TEST(documents_that_are_svg) {
   h.end();
   h.settle();
   EXPECT_EQ(h.said(), "true true image/svg+xml");
+}
+
+TEST(images_that_move) {
+  Host h;
+  const auto frame = [&](uint32_t index, uint32_t plays) {
+    h.page.onImageDecoded({h.decodes[0].first, 9, 9, SharedBlob::create(std::vector<uint8_t>(9 * 9 * 4)), index, 20, plays});
+  };
+  const auto wait = [&] {
+    std::this_thread::sleep_for(std::chrono::milliseconds(60));
+    h.settle();
+  };
+  h.load("<img src=a.gif><div style='height:5000px'>");
+  h.respond(1, "image/gif", "GIF");
+  frame(0, 2);
+  h.page.resize({400, 300, 1});
+  h.settle();
+  EXPECT_EQ(h.uploads.size(), size_t{1});
+  EXPECT_EQ(h.framesAsked.size(), size_t{1});
+  // They take turns, and one is asked for once the last was shown.
+  frame(1, 2);
+  wait();
+  EXPECT_EQ(h.uploads.size(), size_t{2});
+  EXPECT_EQ(h.framesAsked.size(), size_t{2});
+  frame(0, 2);  // for the second time
+  wait();
+  EXPECT_EQ(h.uploads.size(), size_t{3});
+  // Out of sight it stands still.
+  frame(1, 2);
+  h.page.onKey({Key::End});
+  wait();
+  const size_t asked = h.framesAsked.size();
+  wait();
+  EXPECT_EQ(h.framesAsked.size(), asked);
+  h.page.onKey({Key::Home});
+  wait();
+  EXPECT_EQ(h.uploads.size(), size_t{4});
+  EXPECT_EQ(h.closed.size(), size_t{0});
+  frame(0, 2);  // It has been shown twice now.
+  wait();
+  EXPECT_EQ(h.uploads.size(), size_t{4});
+  EXPECT_EQ(h.closed.size(), size_t{1});
 }

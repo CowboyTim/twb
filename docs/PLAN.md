@@ -26,7 +26,7 @@ What TWB is to become, and how. [Milestones](#8-milestones) says how far it is.
 | Drawing | display lists, rasteriser, compositor on Vulkan | Vulkan loader |
 | Text | line layout, glyph atlas | FreeType, HarfBuzz, fontconfig; ICU for bidi and line breaking |
 | Network | fetch logic, cookies, HTTP cache, CORS, CSP | libcurl |
-| Images | animation scheduling, SVG | libpng, libjpeg-turbo, giflib, libwebp, libavif |
+| Images | animation scheduling, SVG | libpng, libjpeg-turbo, giflib, libwebp, libavif with dav1d |
 | Audio and video | media element, A/V sync | FFmpeg |
 | Window, input, clipboard, IME, audio out | | SDL3 |
 | Storage | file formats, quotas, partitioning | |

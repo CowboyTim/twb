@@ -2,7 +2,9 @@
 
 #include <unistd.h>
 
+#include <memory>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 
 #include "base/event_loop.h"
@@ -24,19 +26,44 @@ class DecoderProcess {
   DecoderProcess()
       : renderer_(
             loop_, UniqueFd(sandbox::kChannelFd),
-            [this](RendererToDecoder m) { on(std::get<DecodeImage>(std::move(m))); },
+            [this](RendererToDecoder m) { std::visit([this](auto&& one) { on(std::move(one)); }, std::move(m)); },
             [](std::string_view) { ::_exit(0); }) {}
 
   void run() { loop_.run(); }
 
  private:
   void on(DecodeImage m) {
-    std::optional<decoder::DecodedImage> image;
-    if (const auto file = m.file.map(kMaxFileSize)) image = decoder::decodeImage(file->bytes());
-    if (!image) image.emplace();
-    renderer_.send(
-        ImageDecoded{m.request, image->width, image->height, SharedBlob::create(image->rgba)});
+    Open open{.file = m.file.map(kMaxFileSize)};
+    if (open.file) open.reader = decoder::openImage(open.file->bytes());
+    answer(m.request, open.reader.get());
+    if (open.reader && open.reader->isAnimated && open_.size() < kMaxOpen) open_.emplace(m.request, std::move(open));
   }
+  void on(NextFrame m) {
+    const auto it = open_.find(m.request);
+    answer(m.request, it == open_.end() ? nullptr : it->second.reader.get());
+  }
+  void on(CloseImage m) { open_.erase(m.request); }
+
+  void answer(ImageRequestId request, decoder::ImageReader* reader) {
+    auto frame = reader ? reader->next() : std::nullopt;
+    if (!frame) frame.emplace();
+    const decoder::DecodedImage& image = frame->image;
+    ImageDecoded m{request, image.width, image.height, SharedBlob::create(image.rgba)};
+    if (reader && reader->isAnimated) {
+      m.frame = frame->index;
+      m.duration = frame->duration;
+      m.plays = reader->plays;
+    }
+    renderer_.send(std::move(m));
+  }
+
+  // An animation that may go on.
+  struct Open {
+    decltype(std::declval<SharedBlob&>().map(0)) file;
+    std::unique_ptr<decoder::ImageReader> reader;  // refers to the file
+  };
+  static constexpr size_t kMaxOpen = 200;
+  std::unordered_map<ImageRequestId, Open> open_;
 
   EventLoop loop_;
   Channel<RendererToDecoder, DecoderToRenderer> renderer_;

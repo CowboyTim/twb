@@ -66,9 +66,12 @@ TEST(xml_namespaces) {
 TEST(xml_errors) {
   for (const char* s : {"", "x", "<a>", "<a></b>", "<a/><b/>", "<a/>x", "<a b=c/>", "<a b/>", "<a b='1' b='2'/>", "<a b='<'/>", "<a>&x;</a>", "<a>&</a>",
                         "<a>]]></a>", "<a>&#0;</a>", "<a>&#xD800;</a>", "<a><!-- </a>", "<a/><!DOCTYPE a>", " <?xml version='1.0'?><a/>", "<a", "<a b='",
-                        "<!DOCTYPE a [", "<a>\x01</a>", "< a/>", "<a b='1'c='2'/>"}) {
+                        "<!DOCTYPE a [", "<a>\x01</a>", "< a/>", "<a b='1'c='2'/>",
+                        "<!DOCTYPE a PUBLIC '\"' ''><a/>", "<a xmlns:x='http://www.w3.org/2000/xmlns/'/>", "<a xmlns:x='http://www.w3.org/XML/1998/namespace'/>",
+                        "<a xmlns:xml='y'/>", "<a xmlns:xmlns='y'/>"}) {
     EXPECT(fails(s));
   }
+  EXPECT(!fails("<a xmlns:xml='http://www.w3.org/XML/1998/namespace'/>"));
   EXPECT(again("<a>\n <b></c>").starts_with("error 2:"));
   // What came before the error stays.
   dom::Document d;

@@ -36,6 +36,7 @@ bool looksLikeSvg(std::string_view file) {
 }  // namespace
 
 ImageStore::~ImageStore() {
+  for (const auto& [request, image] : animations_) tab_.host.closeImage(request);
   for (const auto& [url, image] : images_) {
     if (image.isSent) tab_.goneImages.push_back(image.id);
   }
@@ -198,7 +199,10 @@ layout::ImageInfo ImageStore::infoOf(Image* found) {
   Image& image = *found;
   if (image.state != Image::State::Ready) return {0, 0, 0, image.state == Image::State::Failed};
   if (image.svg) return infoOfSvg(image);
-  if (painting_) image.isDrawn = true;
+  if (painting_) {
+    image.isDrawn = true;
+    if (image.animation) image.animation->isSeen = true;
+  }
   return {image.id, static_cast<float>(image.width), static_cast<float>(image.height), false};
 }
 
@@ -250,6 +254,69 @@ void ImageStore::addNewImages(gfx::Frame& frame) {
     const auto bytes = pixels->bytes();
     frame.newImages.push_back({canvas.id, static_cast<uint32_t>(pixels->width()), static_cast<uint32_t>(pixels->height()), {bytes.begin(), bytes.end()}});
   }
+}
+
+void ImageStore::setPainting(bool on) {
+  painting_ = on;
+  if (on) {
+    for (const auto& [request, image] : animations_) image->animation->isSeen = false;
+    return;
+  }
+  for (const auto& [request, image] : animations_) {
+    Animation& a = *image->animation;
+    if (!a.isSeen) continue;
+    if (!a.due) a.due = Clock::now() + std::chrono::milliseconds(a.duration);
+    if (!a.next && !std::exchange(a.isAsked, true)) tab_.host.nextFrame(request);
+  }
+}
+
+std::optional<ImageStore::Clock::time_point> ImageStore::nextFrameDue() const {
+  std::optional<Clock::time_point> out;
+  for (const auto& [request, image] : animations_) {
+    const Animation& a = *image->animation;
+    if (a.isSeen && a.next && a.due && (!out || *a.due < *out)) out = a.due;
+  }
+  return out;
+}
+
+bool ImageStore::advance(Clock::time_point now) {
+  std::vector<Image*> late;
+  for (const auto& [request, image] : animations_) {
+    const Animation& a = *image->animation;
+    if (a.isSeen && a.next && a.due && *a.due <= now) late.push_back(image);
+  }
+  bool isNew = false;
+  for (Image* const image : late) {
+    Animation& a = *image->animation;
+    if (a.next->frame == 0 && a.plays > 0 && --a.plays == 0) {
+      stop(*image);
+      continue;
+    }
+    if (std::exchange(image->isSent, false)) tab_.goneImages.push_back(image->id);
+    image->id = ++tab_.lastImage;
+    image->rgba = std::move(a.next->rgba);
+    image->bitmap = nullptr;
+    a.duration = a.next->duration;
+    a.next.reset();
+    // Without trying to catch up, if it was out of sight.
+    a.due = std::max(*a.due + std::chrono::milliseconds(a.duration), now);
+    isNew = true;
+  }
+  return isNew;
+}
+
+void ImageStore::stop(Image& image) {
+  const uint32_t request = image.animation->request;
+  animations_.erase(request);
+  image.animation = nullptr;
+  tab_.host.closeImage(request);
+}
+
+void ImageStore::onFrame(Image& image, ipc::ImageDecoded& m) {
+  Animation& a = *image.animation;
+  const uint64_t size = uint64_t{m.width} * m.height * 4;
+  if (!std::exchange(a.isAsked, false) || m.width != image.width || m.height != image.height || m.rgba.size != size || m.duration == 0 || !m.rgba.map(size)) return stop(image);
+  a.next = std::move(m);
 }
 
 void ImageStore::surfaceLost() {
@@ -314,6 +381,10 @@ bool ImageStore::onDecoded(ipc::ImageDecoded& m) {
     then(std::move(bitmap));
     return true;
   }
+  if (const auto running = animations_.find(m.request); running != animations_.end()) {
+    onFrame(*running->second, m);
+    return true;
+  }
   const auto it = decoding_.find(m.request);
   if (it == decoding_.end()) return false;
   Image& image = *it->second;
@@ -332,6 +403,10 @@ bool ImageStore::onDecoded(ipc::ImageDecoded& m) {
   image.width = m.width;
   image.height = m.height;
   image.rgba = std::move(m.rgba);
+  if (m.duration > 0) {
+    image.animation = std::make_unique<Animation>(Animation{.request = m.request, .plays = m.plays, .duration = m.duration});
+    animations_[m.request] = &image;
+  }
   return true;
 }
 
@@ -339,6 +414,8 @@ void ImageStore::onDecoderGone() {
   hasDecoder_ = false;
   for (const auto& [request, image] : decoding_) image->state = Image::State::Failed;
   decoding_.clear();
+  for (const auto& [request, image] : animations_) image->animation = nullptr;
+  animations_.clear();
   for (auto& [request, then] : std::exchange(decodingFor_, {})) then(nullptr);
 }
 

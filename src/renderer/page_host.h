@@ -29,6 +29,9 @@ class PageHost {
   virtual void addDocument(const ipc::AddDocument& m) = 0;
   virtual void removeDocument(ipc::DocumentId document) = 0;
   virtual void decodeImage(uint32_t request, std::span<const uint8_t> file) = 0;
+  // For animations: asks for the frame after the last one, or says that it is over.
+  virtual void nextFrame(uint32_t request) = 0;
+  virtual void closeImage(uint32_t request) = 0;
   virtual void requestFont(ipc::RequestFont request) = 0;
   // Blocks until the answer to one of these is in. Returns false if none comes.
   virtual bool waitForFont() = 0;

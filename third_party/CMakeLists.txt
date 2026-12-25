@@ -195,3 +195,57 @@ ExternalProject_Add(icu
   BUILD_COMMAND make -j${TWB_DEPS_JOBS}
   INSTALL_COMMAND make install
   LOG_CONFIGURE ON LOG_BUILD ON LOG_INSTALL ON LOG_OUTPUT_ON_FAILURE ON)
+
+# Upstream signs this archive but publishes no checksum. The programs that come
+# with it are not built.
+ExternalProject_Add(giflib
+  URL https://downloads.sourceforge.net/project/giflib/giflib-6.x/giflib-6.1.3.tar.gz
+  URL_HASH SHA256=b65b66b99f0424b93525f987386f22fc5efb9da2bfc92ad4a532249aaffbab0e
+  DOWNLOAD_DIR ${CMAKE_SOURCE_DIR}/../.deps/download
+  DOWNLOAD_EXTRACT_TIMESTAMP ON
+  BUILD_IN_SOURCE ON
+  CONFIGURE_COMMAND ""
+  BUILD_COMMAND ${WITH_TOOLS} make -e -j${TWB_DEPS_JOBS} "CFLAGS=${HARDEN} -std=gnu99" libgif.a
+  INSTALL_COMMAND ${CMAKE_COMMAND} -E copy libgif.a ${PREFIX}/lib/libgif.a
+    COMMAND ${CMAKE_COMMAND} -E copy gif_lib.h ${PREFIX}/include/gif_lib.h
+  LOG_BUILD ON LOG_INSTALL ON LOG_OUTPUT_ON_FAILURE ON)
+
+# Upstream signs this archive but publishes no checksum.
+dep(webp
+  URL https://storage.googleapis.com/downloads.webmproject.org/releases/webp/libwebp-1.6.0.tar.gz
+  SHA256 e4ab7009bf0629fd11982d4c2aa83964cf244cffba7347ecd39019a9e38c4564
+  ARGS -DWEBP_BUILD_ANIM_UTILS=OFF -DWEBP_BUILD_CWEBP=OFF -DWEBP_BUILD_DWEBP=OFF
+    -DWEBP_BUILD_GIF2WEBP=OFF -DWEBP_BUILD_IMG2WEBP=OFF -DWEBP_BUILD_VWEBP=OFF
+    -DWEBP_BUILD_WEBPINFO=OFF -DWEBP_BUILD_LIBWEBPMUX=ON -DWEBP_BUILD_WEBPMUX=OFF
+    -DWEBP_BUILD_EXTRAS=OFF -DWEBP_USE_THREAD=OFF)
+
+# Decodes AV1, for AVIF now and for video later. scripts/deps.sh installs Meson.
+set(MESON_CROSS "")
+if(CMAKE_CROSSCOMPILING)
+  file(WRITE ${CMAKE_BINARY_DIR}/meson-cross.ini
+    "[binaries]\nc = '${CMAKE_C_COMPILER}'\nar = '${CMAKE_AR}'\nstrip = '${CMAKE_STRIP}'\n"
+    "[host_machine]\nsystem = 'linux'\ncpu_family = '${CMAKE_SYSTEM_PROCESSOR}'\n"
+    "cpu = '${CMAKE_SYSTEM_PROCESSOR}'\nendian = 'little'\n")
+  set(MESON_CROSS --cross-file ${CMAKE_BINARY_DIR}/meson-cross.ini)
+endif()
+set(MESON ${CMAKE_SOURCE_DIR}/../.deps/venv/bin/meson)
+ExternalProject_Add(dav1d
+  URL https://downloads.videolan.org/pub/videolan/dav1d/1.5.5/dav1d-1.5.5.tar.xz
+  URL_HASH SHA256=ca96b1d0ba3f01f55de7231d775892b64994ba061aaeeaaa4f662a390b3abf9e
+  DOWNLOAD_DIR ${CMAKE_SOURCE_DIR}/../.deps/download
+  DOWNLOAD_EXTRACT_TIMESTAMP ON
+  CONFIGURE_COMMAND ${MESON} setup --reconfigure ${MESON_CROSS} --prefix=${PREFIX} --libdir=lib
+    --buildtype=release --default-library=static -Db_staticpic=true
+    "-Dc_args=-g1 -fstack-protector-strong -D_FORTIFY_SOURCE=2"
+    -Denable_tools=false -Denable_tests=false -Dlogging=false <BINARY_DIR> <SOURCE_DIR>
+  BUILD_COMMAND ninja -C <BINARY_DIR> -j ${TWB_DEPS_JOBS}
+  INSTALL_COMMAND ${MESON} install -C <BINARY_DIR> --no-rebuild
+  LOG_CONFIGURE ON LOG_BUILD ON LOG_INSTALL ON LOG_OUTPUT_ON_FAILURE ON)
+
+# Upstream publishes no checksum for this archive.
+dep(avif
+  URL https://github.com/AOMediaCodec/libavif/archive/refs/tags/v1.4.2.tar.gz
+  SHA256 2b645287340ba5a631d268b551dc2d72bd73ac33335962dd36dcdb6d8366921d
+  DEPENDS dav1d
+  ARGS -DAVIF_CODEC_DAV1D=SYSTEM -DAVIF_LIBYUV=OFF -DAVIF_LIBSHARPYUV=OFF
+    -DAVIF_ZLIBPNG=OFF -DAVIF_JPEG=OFF -DAVIF_LIBXML2=OFF)

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <csetjmp>
+#include <memory>
 #include <type_traits>
 
 #include "decoder/image.h"
@@ -30,5 +31,9 @@ std::optional<DecodedImage> decodePng(std::span<const uint8_t> file, const Image
 // Stores the EXIF orientation, 1 to 8, which is yet to be applied, or 0.
 std::optional<DecodedImage> decodeJpeg(std::span<const uint8_t> file, const ImageLimits& limits,
                                        int& orientation);
+
+std::unique_ptr<ImageReader> openGif(std::span<const uint8_t> file, const ImageLimits& limits);
+std::unique_ptr<ImageReader> openWebp(std::span<const uint8_t> file, const ImageLimits& limits);
+std::unique_ptr<ImageReader> openAvif(std::span<const uint8_t> file, const ImageLimits& limits);
 
 }  // namespace twb::decoder

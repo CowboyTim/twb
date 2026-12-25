@@ -34,7 +34,16 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
   repairChecksums(file);
   // Small, both for speed and to reach the code that scales down.
   const twb::decoder::ImageLimits limits{.maxSide = 40, .maxPixels = 1 << 18};
-  if (const auto image = twb::decoder::decodeImage(file, limits)) {
+  const auto reader = twb::decoder::openImage(file, limits);
+  uint32_t w = 0, h = 0;
+  for (int n = 0; reader && n < (reader->isAnimated ? 6 : 1); ++n) {
+    const auto frame = reader->next();
+    if (!frame) break;
+    const twb::decoder::DecodedImage* const image = &frame->image;
+    TWB_CHECK(n == 0 || (image->width == w && image->height == h));
+    TWB_CHECK(!reader->isAnimated || frame->duration > 0);
+    w = image->width;
+    h = image->height;
     TWB_CHECK(image->width >= 1 && image->width <= limits.maxSide);
     TWB_CHECK(image->height >= 1 && image->height <= limits.maxSide);
     TWB_CHECK(image->rgba.size() == size_t{image->width} * image->height * 4);

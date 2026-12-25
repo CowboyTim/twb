@@ -18,14 +18,29 @@ struct DecodeImage {
   template <typename V> void visit(V& v) { v(request, file); }
 };
 
-using RendererToDecoder = std::variant<DecodeImage>;
+// Asks for another frame of an animation: the one after the last, or the first again.
+struct NextFrame {
+  ImageRequestId request = 0;
+  template <typename V> void visit(V& v) { v(request); }
+};
+// The animation is not needed any more.
+struct CloseImage {
+  ImageRequestId request = 0;
+  template <typename V> void visit(V& v) { v(request); }
+};
 
-// Answers come in the order of the requests.
+using RendererToDecoder = std::variant<DecodeImage, NextFrame, CloseImage>;
+
+// One for each DecodeImage and NextFrame, in their order.
 struct ImageDecoded {
   ImageRequestId request = 0;
   uint32_t width = 0, height = 0;  // both 0 if the file could not be decoded
   SharedBlob rgba;                 // premultiplied, 4 * width * height bytes
-  template <typename V> void visit(V& v) { v(request, width, height, rgba); }
+  // Of animations; for others the duration is 0.
+  uint32_t frame = 0;
+  uint32_t duration = 0;  // milliseconds
+  uint32_t plays = 0;     // how often it is shown; 0: again and again
+  template <typename V> void visit(V& v) { v(request, width, height, rgba, frame, duration, plays); }
 };
 
 using DecoderToRenderer = std::variant<ImageDecoded>;

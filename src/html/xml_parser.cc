@@ -313,6 +313,11 @@ struct XmlParser::Impl {
       const auto [prefix, local] = split(n);
       if (n == "xmlns" || prefix == "xmlns") {
         if (prefix == "xmlns" && value.empty()) return fail("a prefix has no namespace");
+        // These two belong to their own prefixes, and to nothing else.
+        const std::string_view own = prefix == "xmlns" ? std::string_view(local) : std::string_view();
+        if (value == dom::kXmlnsUri || own == "xmlns" || (value == dom::kXmlUri) != (own == "xml")) {
+          return fail("this namespace belongs to another prefix");
+        }
         bindings_.push_back({prefix.empty() ? std::string() : std::string(local), value});
       }
       attributes.emplace_back(n, std::move(value));
@@ -392,6 +397,9 @@ struct XmlParser::Impl {
         const auto s = quoted();
         if (!s) return false;
         publicId = *s;
+        constexpr std::string_view kAllowed =
+            " \r\nabcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-'()+,./:=?;!*#@$_%";
+        if (publicId.find_first_not_of(kAllowed) != std::string::npos) return fail("a public identifier has wrong characters");
         skipSpace();
       }
       const auto s = quoted();

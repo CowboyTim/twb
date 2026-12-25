@@ -3,6 +3,10 @@ target_include_directories(decoder_test SYSTEM PRIVATE "${TWB_DEPS}/include")
 target_link_libraries(decoder_test PRIVATE "${TWB_DEPS}/lib/libjpeg.a" "${TWB_DEPS}/lib/libz.a")
 add_test(NAME decoder COMMAND decoder_test)
 
+twb_test(animation_test twb_decoder animation_test.cc)
+target_compile_definitions(animation_test PRIVATE "TWB_SAMPLES=\"${CMAKE_SOURCE_DIR}/fuzz/corpus/image\"")
+add_test(NAME animation COMMAND animation_test)
+
 twb_test(decoder_process_test twb_ipc process_test.cc)
 target_include_directories(decoder_process_test SYSTEM PRIVATE "${TWB_DEPS}/include")
 target_link_libraries(decoder_process_test PRIVATE twb_sandbox "${TWB_DEPS}/lib/libjpeg.a"

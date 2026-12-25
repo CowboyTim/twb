@@ -203,7 +203,7 @@ std::vector<net::Header> Loader::requestHeaders() const {
                  {"Upgrade-Insecure-Requests", "1"}};
       break;
     case LoadKind::Image:
-      headers = {{"Accept", "image/png,image/jpeg,image/*;q=0.8,*/*;q=0.5"}};
+      headers = {{"Accept", "image/avif,image/webp,image/png,image/svg+xml,image/*;q=0.8,*/*;q=0.5"}};
       break;
     case LoadKind::Stylesheet:
       headers = {{"Accept", "text/css,*/*;q=0.1"}};

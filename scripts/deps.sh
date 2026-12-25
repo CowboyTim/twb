@@ -4,11 +4,12 @@
 set -eu
 cd "$(dirname "$0")/.."
 
-cmake -S third_party -B .deps/build -G Ninja
-cmake --build .deps/build -j 3
-
 [ -x .deps/venv/bin/python ] || python3 -m venv .deps/venv
 .deps/venv/bin/pip install --quiet --require-hashes -r tests/requirements.txt
+.deps/venv/bin/pip install --quiet --require-hashes -r third_party/requirements.txt
+
+cmake -S third_party -B .deps/build -G Ninja
+cmake --build .deps/build -j 3
 
 # The Web Platform Tests for URLs. To update, change the commit and the hashes.
 wpt=db49fbe837e09ba20962e232f6cd5c5085e5cde3
