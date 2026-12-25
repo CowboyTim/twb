@@ -329,10 +329,11 @@ void History_replaceState(Context& c, Plain&, Value data, const std::string&, co
 std::string Navigator_userAgent(Context&, Plain&) { return kUserAgent; }
 std::string Navigator_appCodeName(Context&, Plain&) { return "Mozilla"; }
 std::string Navigator_appName(Context&, Plain&) { return "Netscape"; }
-std::string Navigator_appVersion(Context&, Plain&) { return std::string(kUserAgent).substr(8); }
+std::string Navigator_appVersion(Context&, Plain&) { return "5.0 (X11)"; }  // as Firefox has it
 std::string Navigator_platform(Context&, Plain&) { return kPlatform; }
 std::string Navigator_product(Context&, Plain&) { return "Gecko"; }
-std::string Navigator_productSub(Context&, Plain&) { return "20030107"; }
+std::string Navigator_productSub(Context&, Plain&) { return "20100101"; }
+std::string Navigator_oscpu(Context&, Plain&) { return kPlatform; }
 std::string Navigator_vendor(Context&, Plain&) { return ""; }
 std::string Navigator_language(Context&, Plain&) { return "en-US"; }
 Value Navigator_languages(Context& c, Plain&) {

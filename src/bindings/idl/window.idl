@@ -106,6 +106,7 @@ interface Location {
   readonly attribute DOMString platform;
   readonly attribute DOMString product;
   readonly attribute DOMString productSub;
+  readonly attribute DOMString oscpu;
   readonly attribute DOMString vendor;
   readonly attribute DOMString language;
   readonly attribute any languages;
