@@ -58,15 +58,17 @@ void useLayout(Context& c, const dom::Element& e, css::ComputedStyle& s) {
   const Metrics m = c.client().metrics(e);
   if (!m.hasBox) return;
   if (m.grid) s.grid = m.grid;
-  float container = 0;
-  for (const dom::Element* p = e.parentElement(); p && container == 0; p = p->parentElement()) {
-    const Metrics outer = c.client().metrics(*p);
-    if (outer.hasBox) container = outer.clientWidth;
-  }
-  for (css::Length* l : {&s.padding.top, &s.padding.right, &s.padding.bottom, &s.padding.left, &s.margin.top, &s.margin.right,
-                         &s.margin.bottom, &s.margin.left}) {
-    if (!l->isAuto) *l = css::Length::pixels(l->resolve(container));
-  }
+  const auto use = [](css::Length& l, float px) {
+    if (!l.isAuto || px != 0) l = css::Length::pixels(px);
+  };
+  use(s.padding.top, m.padding.top);
+  use(s.padding.right, m.padding.right);
+  use(s.padding.bottom, m.padding.bottom);
+  use(s.padding.left, m.padding.left);
+  use(s.margin.top, m.margin.top);
+  use(s.margin.right, m.margin.right);
+  use(s.margin.bottom, m.margin.bottom);
+  use(s.margin.left, m.margin.left);
   float width = m.border.w, height = m.border.h;
   if (s.boxSizing == css::BoxSizing::ContentBox) {
     width -= s.border.left.width + s.border.right.width + s.padding.left.px + s.padding.right.px;

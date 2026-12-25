@@ -477,7 +477,7 @@ BlockLayout::Margins BlockLayout::layoutContents(Box& box, float containerHeight
   const size_t firstPending = pending_.size();
   const auto definite = definiteHeight(box, containerHeight);
   // Anonymous boxes are transparent for percentages.
-  const float innerHeight = definite        ? std::max(0.f, *definite - box.verticalEdges())
+  const float innerHeight = definite ? std::max(0.f, constrainHeight(box, *definite, containerHeight) - box.verticalEdges())
                             : box.anonymous && !box.isItem ? containerHeight
                                                            : kIndefinite;
   box.lines.clear();
@@ -678,7 +678,7 @@ void BlockLayout::placeFloat(Box& box, Box& container, Floats& floats, float ori
 // ---- Positioning ----
 
 void BlockLayout::addOutOfFlow(Box& box, Box& container, float staticX, float staticY) {
-  pending_.push_back({&box, &container, staticX, staticY, 0, 0});
+  pending_.push_back({&box, &container, staticX, staticY});
 }
 
 // Lays out the waiting boxes for which this one is the containing block.
@@ -711,7 +711,7 @@ void BlockLayout::layoutPositioned(Box& container, size_t firstPending) {
                    container.height - container.borderWidth.top - container.borderWidth.bottom};
     if (isRoot && (fixed || !container.isPositioned())) {
       area = {-container.x, -container.y, viewport_.width, viewport_.height};
-    } else if (item.area && item.container == &container) {
+    } else if (item.area) {
       area = *item.area;
     }
 

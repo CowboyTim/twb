@@ -67,6 +67,7 @@ struct Metrics {
   gfx::Rect border;
   float clientLeft = 0, clientTop = 0, clientWidth = 0, clientHeight = 0;
   float scrollWidth = 0, scrollHeight = 0;
+  css::Edges<float> margin, padding;  // as used
   std::shared_ptr<const css::GridContainer> grid;  // with the tracks as they are
 };
 struct ImageState {

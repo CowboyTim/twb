@@ -215,13 +215,15 @@ class GridLayout {
     bool isLeast = false;  // rather than the most that fits
     if (room < 0) {
       const auto limit = [&](const Length& l) -> std::optional<float> {
-        if (l.isAuto || l.percent != 0) return std::nullopt;
+        const float container = a == kColumns ? kIndefinite : containerHeight_;
+        if (l.isAuto || (l.percent != 0 && container < 0)) return std::nullopt;
         const float edges = a == kColumns ? box_.horizontalEdges() : box_.verticalEdges();
-        return std::max(0.f, l.px - (style_.boxSizing == BoxSizing::BorderBox ? edges : 0));
+        return std::max(0.f, l.resolve(container) - (style_.boxSizing == BoxSizing::BorderBox ? edges : 0));
       };
+      const auto least = limit(a == kColumns ? style_.minWidth : style_.minHeight);
       if (const auto most = limit(a == kColumns ? style_.maxWidth : style_.maxHeight)) {
-        room = *most;
-      } else if (const auto least = limit(a == kColumns ? style_.minWidth : style_.minHeight); least && *least > 0) {
+        room = std::max(*most, least.value_or(0));
+      } else if (least && *least > 0) {
         room = *least;
         isLeast = true;
       } else {
@@ -943,6 +945,7 @@ class GridLayout {
   }
 
   void finish() {
+    const size_t firstPending = layout_.pending_.size();
     for (Item& item : items_) {
       Box& b = *item.box;
       const float width = areaOf(kColumns, item), height = areaOf(kRows, item);
@@ -958,6 +961,17 @@ class GridLayout {
     for (const auto& child : box_.children) {
       if (child->isOutOfFlow()) placeOutOfFlow(*child);
     }
+    if (!box_.isPositioned()) return;
+    // Also those deeper inside are positioned by lines of this grid.
+    for (size_t i = firstPending; i < layout_.pending_.size(); ++i) layout_.pending_[i].area = areaFor(*layout_.pending_[i].box);
+  }
+
+  // What the box is positioned by, relative to the grid.
+  gfx::Rect areaFor(const Box& b) const {
+    auto [left, right] = between(kColumns, b);
+    const auto [top, bottom] = between(kRows, b);
+    if (isRtl_) std::tie(left, right) = std::pair(width_ - right, width_ - left);
+    return {box_.contentX() + left, box_.contentY() + top, std::max(0.f, right - left), std::max(0.f, bottom - top)};
   }
 
   // The part of the padding box between the lines that the style names.
@@ -994,14 +1008,9 @@ class GridLayout {
     float x = fractionOf(kColumns);
     const float y = fractionOf(kRows);
     if (isRtl_) x = 1 - x;
-    // Relative to the box, also where it is not what the box is positioned by.
-    auto [left, right] = between(kColumns, b);
-    const auto [top, bottom] = between(kRows, b);
-    if (isRtl_) std::tie(left, right) = std::pair(width_ - right, width_ - left);
-    const gfx::Rect area{box_.contentX() + left, box_.contentY() + top, std::max(0.f, right - left), std::max(0.f, bottom - top)};
-    const bool hasPlace = b.style->gridPlacement != nullptr;
-    const gfx::Rect at = hasPlace && box_.isPositioned() ? area : gfx::Rect{box_.contentX(), box_.contentY(), width_, height_};
-    layout_.pending_.push_back({&b, &box_, at.x + x * at.w, at.y + y * at.h, x, y, area});
+    const bool hasPlace = b.style->gridPlacement != nullptr && box_.isPositioned();
+    const gfx::Rect at = hasPlace ? areaFor(b) : gfx::Rect{box_.contentX(), box_.contentY(), width_, height_};
+    layout_.pending_.push_back({&b, &box_, at.x + x * at.w, at.y + y * at.h, x, y});
   }
 
   float offsetWithoutMargins(Axis a, const Item& item) const {
