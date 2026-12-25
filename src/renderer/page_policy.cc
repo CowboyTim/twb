@@ -14,6 +14,7 @@ csp::Load loadOf(ipc::FetchKind kind) {
   switch (kind) {
     case ipc::FetchKind::Image: return csp::Load::Image;
     case ipc::FetchKind::Stylesheet: return csp::Load::Style;
+    case ipc::FetchKind::Font: return csp::Load::Font;
     case ipc::FetchKind::Script:
     case ipc::FetchKind::Module: return csp::Load::Script;
     case ipc::FetchKind::Document: return csp::Load::Frame;

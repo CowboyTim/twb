@@ -27,7 +27,7 @@ struct Member {
   uint8_t flags;
   void (*pairs)(Context&, void* self, js::ValueList& keys, js::ValueList& values);
 };
-enum MemberFlags : uint8_t { kStatic = 1, kUnforgeable = 2, kOnlyIterator = 4 };
+enum MemberFlags : uint8_t { kStatic = 1, kUnforgeable = 2, kOnlyIterator = 4, kSetlike = 8 };
 struct Constant {
   const char* name;
   double value;

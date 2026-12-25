@@ -80,7 +80,7 @@ fi
 # The Web Platform Tests that tests/wpt/run.py runs in the browser. git checks
 # that the content fits the commit. After an update, also rewrite
 # tests/wpt/expected.txt with `run.py --update`.
-if [ "$(git -C .deps/wpt rev-parse HEAD 2>/dev/null)" != $wpt_html ] || [ ! -d .deps/wpt/css/css-grid ]; then
+if [ "$(git -C .deps/wpt rev-parse HEAD 2>/dev/null)" != $wpt_html ] || [ ! -d .deps/wpt/css/css-font-loading ]; then
   rm -rf .deps/wpt
   git init --quiet .deps/wpt
   (cd .deps/wpt
@@ -94,7 +94,10 @@ if [ "$(git -C .deps/wpt rev-parse HEAD 2>/dev/null)" != $wpt_html ] || [ ! -d .
       /mathml/support/ /reporting/resources/ /fonts/ /css/support/ /css/reference/ /css/CSS2/ /css/cssom-view/ \
       /css/css-align/ /css/css-animations/ /css/css-backgrounds/ /css/css-display/ /css/css-flexbox/ /css/css-fonts/ \
       /css/css-grid/ /css/css-images/ /css/css-overflow/ /css/css-position/ /css/css-sizing/ /css/css-tables/ \
-      /css/css-transforms/ /css/css-transitions/ /css/css-values/ /html/canvas/ /svg/ /web-animations/
+      /css/css-transforms/ /css/css-transitions/ /css/css-values/ /html/canvas/ /svg/ /web-animations/ \
+      /css/css-font-loading/ /css/css-cascade/ /css/css-color/ /css/css-conditional/ /css/css-easing/ /css/css-masking/ \
+      /css/css-text-decor/ /css/css-ui/ /css/css-variables/ /css/compositing/ /css/filter-effects/ /css/mediaqueries/ \
+      /css/selectors/ /css/geometry/
     git fetch --quiet --depth 1 --filter=blob:none origin $wpt_html
     git -c advice.detachedHead=false checkout --quiet FETCH_HEAD)
 fi

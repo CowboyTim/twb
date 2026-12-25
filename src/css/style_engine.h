@@ -38,6 +38,8 @@ class Stylesheet {
   std::unique_ptr<Rules> rules_;
 };
 
+struct FontFaceRule;  // see font_face.h
+
 struct AuthorSheet {
   std::shared_ptr<const Stylesheet> sheet;
   std::string media;  // from the media attribute or @import; empty for all
@@ -84,6 +86,9 @@ class StyleEngine {
   // Whether moving the pointer can change any style, so that a page without
   // :hover rules need not be laid out again.
   bool dependsOnHover() const;
+
+  // The @font-face rules that apply, in the order of the cascade.
+  std::vector<std::shared_ptr<const FontFaceRule>> fontFaces() const;
 
   // Evaluates a media query list, such as a <link>'s media attribute.
   bool matchesMedia(std::string_view query) const;

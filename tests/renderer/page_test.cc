@@ -4,6 +4,8 @@
 
 #include <algorithm>
 #include <deque>
+#include <fstream>
+#include <iterator>
 #include <thread>
 
 #include "dom/forms.h"
@@ -1396,4 +1398,105 @@ TEST(sending_a_form_twice) {
   h.settle();
   EXPECT_EQ(h.fetches.size(), 1u);
   EXPECT_EQ(h.fetches.back().url, "https://example.com/dir/x?n=1");
+}
+
+// ---- Fonts of pages ----
+
+namespace {
+
+// H is half as wide as the text is high, and has a hundred units on its left.
+std::string fontFile(const char* name) {
+  std::ifstream in(std::string(TWB_FONT_DIR "/") + name, std::ios::binary);
+  return {std::istreambuf_iterator<char>(in), {}};
+}
+
+std::string widthOf(WithScripts& h, const std::string& id) {
+  h.page.context()->runUrl("javascript:console.log(document.getElementById('" + id + "').getBoundingClientRect().width); void 0");
+  h.settle();
+  return h.said();
+}
+
+}  // namespace
+
+TEST(fonts_of_the_page) {
+  WithScripts h;
+  h.load("<!DOCTYPE html><style>@font-face{font-family:Own;src:url(own.xyz) format('new'),url(own.woff2) format('woff2')}"
+         "@font-face{font-family:Unused;src:url(unused.ttf)} span{font:100px Own}</style><span id=s>HH</span>"
+         "<script>onload=()=>console.log('load'); document.fonts.ready.then(()=>console.log('ready '+document.fonts.status))</script>");
+  EXPECT_EQ(h.fetches.size(), 1u);
+  EXPECT_EQ(h.fetches.at(0).url, "https://example.com/dir/own.woff2");
+  EXPECT(h.fetches.at(0).kind == FetchKind::Font);
+  EXPECT(h.glyphs() == 2);  // with another font in the meantime
+  EXPECT_EQ(h.said(), "");
+  EXPECT(widthOf(h, "s") != "100");
+  h.respond(1, "font/woff2", fontFile("variable.woff2"));
+  h.settle();
+  EXPECT_EQ(h.said(), "ready loaded|load");
+  EXPECT_EQ(widthOf(h, "s"), "100");
+}
+
+TEST(fonts_that_do_not_load) {
+  WithScripts h;
+  h.load("<!DOCTYPE html><style>@font-face{font-family:Own;src:url(a.ttf),url(b.ttf),url(c.ttf)} span{font:100px Own}</style><span id=s>HH</span>"
+         "<script>document.fonts.onloadingerror=e=>console.log('error '+e.fontfaces.length); onload=()=>console.log('load')</script>");
+  h.respond(1, "text/html", "missing", 404);
+  h.settle();
+  h.respond(2, "font/ttf", "this is no font at all");
+  h.settle();
+  EXPECT_EQ(h.fetches.size(), 3u);
+  h.page.onResponseEnd({3, "refused"});
+  h.settle();
+  EXPECT_EQ(h.fetches.size(), 3u);
+  const std::string said = h.said();
+  EXPECT(said == "load|error 1" || said == "error 1|load");
+}
+
+TEST(fonts_for_some_characters) {
+  WithScripts h;
+  h.load("<!DOCTYPE html><style>@font-face{font-family:Own;src:url(a.ttf);unicode-range:U+41-5A}"
+         "@font-face{font-family:Own;src:url(b.ttf);unicode-range:u+4??} span{font:100px Own}</style><span id=s>abc</span>");
+  EXPECT_EQ(h.fetches.size(), 0u);
+  h.page.context()->runUrl("javascript:document.getElementById('s').textContent = 'aHa'; void 0");
+  h.settle();
+  EXPECT_EQ(h.fetches.size(), 1u);
+  EXPECT_EQ(h.fetches.at(0).url, "https://example.com/dir/a.ttf");
+}
+
+TEST(fonts_within_urls_and_by_scripts) {
+  WithScripts h;
+  const std::string file = fontFile("variable.ttf");
+  std::string escaped, bytes;
+  for (const char c : file) {
+    char buffer[8];
+    std::snprintf(buffer, sizeof buffer, "%%%02x", static_cast<unsigned char>(c));
+    escaped += buffer;
+    bytes += std::to_string(static_cast<unsigned char>(c)) + ",";
+  }
+  h.load("<!DOCTYPE html><style>@font-face{font-family:Own;font-weight:100 900;src:url(data:font/ttf," + escaped + ")} span{font:100px Own}"
+         "#b{font-weight:900} #c{font-family:Made}</style><span id=a>H</span><span id=b>H</span><span id=c>HH</span>"
+         "<script>const f = new FontFace('Made', new Uint8Array([" + bytes + "]), {sizeAdjust: '200%'}); document.fonts.add(f);"
+         "f.loaded.then(x => console.log(x === f, f.status, document.fonts.size, document.fonts.check('10px Made', 'H')));"
+         "new FontFace('Bad', new ArrayBuffer(9)).loaded.catch(e => console.log(e.name)); </script>");
+  EXPECT_EQ(h.fetches.size(), 0u);
+  EXPECT_EQ(h.said(), "true loaded 2 true|SyntaxError");
+  EXPECT_EQ(widthOf(h, "a"), "50");
+  EXPECT_EQ(widthOf(h, "b"), "70");
+  EXPECT_EQ(widthOf(h, "c"), "200");
+}
+
+TEST(policies_for_fonts) {
+  WithScripts h;
+  h.load("<!DOCTYPE html><meta http-equiv=content-security-policy content=\"font-src 'self'\">"
+         "<style>@font-face{font-family:Own;src:url(https://other.org/a.ttf),url(b.ttf)} span{font:100px Own}</style><span>H</span>");
+  EXPECT_EQ(h.fetches.size(), 1u);
+  EXPECT_EQ(h.fetches.at(0).url, "https://example.com/dir/b.ttf");
+}
+
+TEST(descriptors_of_fonts) {
+  WithScripts h;
+  h.load("<!DOCTYPE html><script>const show = (d) => { try { const f = new FontFace('a', 'url(x)', d);"
+         "f.loaded.catch(() => 0); console.log(f.status == 'error' ? 'error' : Object.keys(d).map(k => f[k]).join(' ')) } catch (e) { console.log(e.name) } };"
+         "show({weight: '100 bold', style: 'oblique 10deg', unicodeRange: 'u+4??,U+0-0'}); show({weight: '0'}); show({ascentOverride: '-1%'});"
+         "show({display: 'swap', lineGapOverride: '50%'}); show({unicodeRange: 'U+110000'})</script>");
+  EXPECT_EQ(h.said(), "100 bold oblique 10deg U+400-4FF, U+0|error|error|swap 50%|error");
 }

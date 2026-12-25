@@ -9,29 +9,31 @@ constexpr size_t kMaxFamilyLength = 100;  // in bytes
 constexpr size_t kMaxNamedFonts = 500;    // per page
 }  // namespace
 
-const gfx::Font* FontSet::fontFor(const css::ComputedStyle& style, char32_t character) {
-  const Look look{style.fontWeight, style.italic};
-  Key key{style.fontFamilies, look};
-  auto it = byName_.find(key);
-  if (it == byName_.end()) {
-    if (byName_.size() >= kMaxNamedFonts) {
-      it = byName_.begin();
-    } else {
-      it = byName_.emplace(std::move(key), nullptr).first;
-      ipc::RequestFont r;
-      r.request = nextRequest_++;
-      for (const std::string& family : style.fontFamilies) {
-        if (family.size() <= kMaxFamilyLength && r.families.size() < kMaxFamilies) {
-          r.families.push_back(family);
-        }
-      }
-      r.weight = look.first;
-      r.italic = look.second;
-      pending_[r.request] = {look, &it->second, 0};
-      host_.requestFont(std::move(r));
-    }
+const gfx::Font* FontSet::byName(Key key) {
+  const auto it = byName_.find(key);
+  if (it != byName_.end()) return it->second;
+  if (byName_.size() >= kMaxNamedFonts) return key.isExact ? nullptr : byName_.begin()->second;
+  ipc::RequestFont r;
+  r.request = nextRequest_++;
+  for (const std::string& family : key.families) {
+    if (family.size() <= kMaxFamilyLength && r.families.size() < kMaxFamilies) r.families.push_back(family);
   }
-  const gfx::Font* font = it->second;
+  r.weight = key.look.first;
+  r.italic = key.look.second;
+  r.isExact = key.isExact;
+  const auto added = byName_.emplace(std::move(key), nullptr).first;
+  pending_[r.request] = {added->first.look, &added->second, 0, &added->first};
+  host_.requestFont(std::move(r));
+  return nullptr;
+}
+
+const gfx::Font* FontSet::installed(const std::vector<std::string>& families, uint16_t weight, bool italic, const gfx::FontOptions& changes) {
+  return byName({families, {weight, italic}, true, changes.sizeAdjust, changes.ascent, changes.descent, changes.lineGap});
+}
+
+const gfx::Font* FontSet::fontFor(const std::vector<std::string>& families, uint16_t weight, bool italic, char32_t character) {
+  const Look look{weight, italic};
+  const gfx::Font* font = byName({families, look, false, 1, {}, {}, {}});
   if (!font) return fonts_.empty() ? nullptr : fonts_.front().get();
   if (font->hasGlyph(character)) return font;
 
@@ -59,7 +61,7 @@ void FontSet::requestNext(const Look& look, Fallbacks& f) {
   r.codepoint = c;
   r.weight = look.first;
   r.italic = look.second;
-  pending_[r.request] = {look, nullptr, c};
+  pending_[r.request] = {look, nullptr, c, nullptr};
   host_.requestFont(std::move(r));
 }
 
@@ -69,6 +71,12 @@ void FontSet::onFont(uint32_t request, const UniqueFd& file, gfx::FontOptions op
   const Request r = it->second;
   pending_.erase(it);
   options.weight = r.look.first;
+  if (r.key) {
+    options.sizeAdjust = r.key->sizeAdjust;
+    options.ascent = r.key->ascent;
+    options.descent = r.key->descent;
+    options.lineGap = r.key->lineGap;
+  }
   std::unique_ptr<gfx::Font> font;
   if (file) font = gfx::Font::create(file, options);
   const gfx::Font* added = font.get();

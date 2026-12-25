@@ -88,6 +88,12 @@ Page::Page(PageHost& host, const ipc::Viewport& viewport, PageOptions options)
       sandbox_(options_.sandbox),
       viewport_(viewport),
       fonts_(tab_->fonts),
+      webFonts_(fonts_, [this](ipc::StartFetch m) { return load(std::move(m)); }, [this](const ipc::StartFetch& m) { return mayLoad(m); },
+                [this](const std::string& url) {
+                  const auto blob = context_ ? context_->blobAt(url) : std::nullopt;
+                  return blob ? blob->second : nullptr;
+                },
+                [this] { ensureLayout(); }, [this] { changed(); }),
       images_(*tab_, [this](ipc::StartFetch m) { return load(std::move(m)); }, [this](const ipc::StartFetch& m) { return mayLoad(m); },
               [this](const std::string& url) {
                 const auto blob = context_ ? context_->blobAt(url) : std::nullopt;
@@ -136,7 +142,7 @@ Page::~Page() {
 
 bool Page::onResponseStart(const ipc::ResponseStart& m) {
   if (m.fetch != 0) {
-    if (images_.onResponseStart(m)) return true;
+    if (images_.onResponseStart(m) || webFonts_.onResponseStart(m)) return true;
     if (const auto it = scriptFetches_.find(m.fetch); it != scriptFetches_.end()) {
       const auto handler = it->second;
       bindings::ResponseHead head{.url = m.url,
@@ -203,7 +209,7 @@ bool Page::onResponseStart(const ipc::ResponseStart& m) {
 
 bool Page::onResponseData(const ipc::ResponseData& m) {
   if (m.fetch != 0) {
-    if (images_.onResponseData(m.fetch, m.bytes)) return true;
+    if (images_.onResponseData(m.fetch, m.bytes) || webFonts_.onResponseData(m.fetch, m.bytes)) return true;
     if (const auto it = scriptFetches_.find(m.fetch); it != scriptFetches_.end()) {
       const auto handler = it->second;
       handler->onData(m.bytes);
@@ -232,6 +238,11 @@ bool Page::onResponseEnd(const ipc::ResponseEnd& m) {
   if (m.fetch != 0) {
     if (images_.onResponseEnd(m)) {
       changed();
+      afterTask();
+      return true;
+    }
+    if (webFonts_.onResponseEnd(m)) {
+      tellFonts();
       afterTask();
       return true;
     }
@@ -302,7 +313,7 @@ bool Page::isComplete() const {
     if (child->isLoading() || (child->page() && !child->page()->isComplete())) return false;
   }
   return isDocumentDone() && (!context_ || isLoadFired_) && sheetFetches_.empty() && !images_.isWaiting() && !fonts_.isWaiting() &&
-         !needsLayout_ && !needsPaint_ && layout_;
+         !webFonts_.isWaiting() &&         !needsLayout_ && !needsPaint_ && layout_;
 }
 
 bool Page::takeImage(ipc::ImageDecoded& m) {
@@ -332,6 +343,7 @@ void Page::onFont(uint32_t request, const UniqueFd& file, const gfx::FontOptions
 }
 
 void Page::fontsCame() {
+  webFonts_.systemChanged();
   changed();
   for (ChildFrame* c : children()) {
     if (c->page()) c->page()->fontsCame();
@@ -482,6 +494,12 @@ void Page::updateSheets() {
   }
   if (!context_) updateFrames();
   styles_.setAuthorSheets(std::move(sheets));
+  webFonts_.setRules(styles_.fontFaces());
+}
+
+// Tells scripts what has become of the fonts, once the layout is as it should be.
+void Page::tellFonts() {
+  if (context_ && sheetFetches_.empty()) context_->fontsChanged();
 }
 
 // ---- Layout and painting ----
@@ -500,6 +518,7 @@ void Page::resize(const ipc::Viewport& viewport) {
 void Page::setViewport(const ipc::Viewport& viewport) {
   viewport_ = viewport;
   styles_.setViewport(cssViewport());
+  webFonts_.setRules(styles_.fontFaces());
   nextLayout_ = {};
   changed();
   // Those in frames are told only if they have seen another size.
@@ -541,7 +560,7 @@ void Page::layOut(bool isForced) {
   if (overlay_.list && !overlay_.list->isConnected()) overlay_ = {};
   if (overlay_.control && !overlay_.control->isConnected()) overlay_ = {};
   const auto start = Clock::now();
-  auto next = layout::Layout::create(document_, styles_, cssViewport(), fonts_, images_, overlay_, scrollY_);
+  auto next = layout::Layout::create(document_, styles_, cssViewport(), webFonts_, images_, overlay_, scrollY_);
   const auto end = Clock::now();
   const bool isLoading = !documentDone_ || !sheetFetches_.empty() || images_.isWaiting();
   nextLayout_ = isLoading ? end + std::max<Clock::duration>(kMinLayoutInterval, 3 * (end - start))
@@ -638,6 +657,7 @@ bool Page::prepare() {
       break;
     }
   }
+  if (layout_ && isShown_ && !isDraft_) tellFonts();
   sweep();
   std::string title = document_.title();
   if (title != title_ && isOutermost()) host_.setTitle(title);

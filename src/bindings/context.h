@@ -16,6 +16,7 @@
 #include "bindings/frames.h"
 #include "bindings/wrapper.h"
 #include "csp/policy.h"
+#include "css/font_face.h"
 #include "css/style_engine.h"
 #include "dom/dom.h"
 #include "gfx/geometry.h"
@@ -86,6 +87,28 @@ class StorageArea {
   virtual void clear() = 0;
 };
 
+// The fonts that a page has brought, by rules of its stylesheets or by scripts.
+class FontBook {
+ public:
+  enum class State : uint8_t { Unloaded, Loading, Loaded, Failed };
+  virtual ~FontBook() = default;
+  // Those in use; the ones of stylesheets come first.
+  virtual std::vector<uint32_t> faces() = 0;
+  virtual const css::FontFaceRule* rule(uint32_t id) = 0;  // null if it is gone
+  virtual State state(uint32_t id) = 0;
+  virtual bool isFromSheet(uint32_t id) = 0;
+  // Nothing uses it at first. Without a file, its sources are loaded later. Returns 0
+  // if there are too many.
+  virtual uint32_t create(css::FontFaceRule rule, std::optional<std::string> file) = 0;
+  virtual void change(uint32_t id, css::FontFaceRule rule) = 0;
+  virtual void load(uint32_t id) = 0;
+  virtual void use(uint32_t id, bool isUsed) = 0;
+  // Those that this text would be shown with.
+  virtual std::vector<uint32_t> matching(const css::ComputedStyle& font, const std::string& text) = 0;
+  // Brings the layout up to date. False if that needs fonts which are under way.
+  virtual bool isSettled() = 0;
+};
+
 // What the page around the scripts has to provide.
 class Client {
  public:
@@ -121,6 +144,7 @@ class Client {
 
   virtual css::Viewport viewport() = 0;
   virtual bool matchesMedia(const std::string& query) = 0;
+  virtual FontBook* fonts() { return nullptr; }
   virtual ImageState imageState(const dom::Element& img) = 0;
   // An <img>, perhaps not in the document, has another source now.
   virtual void imageChanged(dom::Element& img) = 0;
@@ -356,6 +380,8 @@ class Context final : private dom::Observer {
   // The user has moved through the history to a state of this document.
   void popState(const std::string& state, const url::Url& oldUrl);
   void viewportChanged();
+  // Fonts of the page have come or failed, or new ones are wanted.
+  void fontsChanged();
   // Frees nodes that nobody can reach. Only when nothing else refers to nodes.
   void sweep(std::span<dom::Node* const> kept, const std::function<void(dom::Node&)>& onFree);
 

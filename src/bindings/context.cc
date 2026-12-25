@@ -310,10 +310,12 @@ void Context::install() {
           const Value which = static_cast<int32_t>(n);
           Object* entries = makeClosure(vm_, iteratePairs<ArrayIterator::Entries>, 0, {which});
           setFunctionName(vm_, entries, vm_.key("entries"));
-          o->setDirect(vm_, vm_.symbols.iterator, entries, kHidden);
+          Object* values = makeClosure(vm_, iteratePairs<ArrayIterator::Values>, 0, {which});
+          setFunctionName(vm_, values, vm_.key("values"));
+          o->setDirect(vm_, vm_.symbols.iterator, m.flags & kSetlike ? values : entries, kHidden);
           o->setDirect(vm_, vm_.key("entries"), entries, kDefault);
           o->setDirect(vm_, vm_.key("keys"), makeClosure(vm_, iteratePairs<ArrayIterator::Keys>, 0, {which}), kDefault);
-          o->setDirect(vm_, vm_.key("values"), makeClosure(vm_, iteratePairs<ArrayIterator::Values>, 0, {which}), kDefault);
+          o->setDirect(vm_, vm_.key("values"), values, kDefault);
           o->setDirect(vm_, vm_.key("forEach"), makeClosure(vm_, forEachPair, 1, {which}), kDefault);
           break;
         }

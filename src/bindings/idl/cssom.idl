@@ -16,3 +16,44 @@ interface MediaQueryList : EventTarget {
   undefined removeListener(any callback);
   attribute EventHandler onchange;
 };
+[NoObject] interface CSS {
+  static boolean supports(DOMString property, optional DOMString value);
+  static DOMString escape(DOMString text);
+};
+interface FontFace {
+  constructor(DOMString family, any source, optional any descriptors);
+  attribute DOMString family;
+  attribute DOMString style;
+  attribute DOMString weight;
+  attribute DOMString stretch;
+  attribute DOMString unicodeRange;
+  attribute DOMString featureSettings;
+  attribute DOMString variationSettings;
+  attribute DOMString display;
+  attribute DOMString ascentOverride;
+  attribute DOMString descentOverride;
+  attribute DOMString lineGapOverride;
+  attribute DOMString sizeAdjust;
+  readonly attribute DOMString status;
+  readonly attribute Promise<FontFace> loaded;
+  Promise<FontFace> load();
+};
+[NoObject] interface FontFaceSet : EventTarget {
+  readonly attribute unsigned long size;
+  FontFaceSet add(FontFace font);
+  boolean delete(FontFace font);
+  undefined clear();
+  boolean has(FontFace font);
+  [Setlike] iterable<FontFace, FontFace>;
+  attribute EventHandler onloading;
+  attribute EventHandler onloadingdone;
+  attribute EventHandler onloadingerror;
+  Promise<any> load(DOMString font, optional DOMString text = " ");
+  boolean check(DOMString font, optional DOMString text = " ");
+  readonly attribute Promise<FontFaceSet> ready;
+  readonly attribute DOMString status;
+};
+[Cpp=Event, Fields] interface FontFaceSetLoadEvent : Event {
+  constructor(DOMString type, optional any init);
+  readonly attribute any fontfaces;
+};

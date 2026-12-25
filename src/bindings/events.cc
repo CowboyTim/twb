@@ -17,6 +17,7 @@ struct FieldSpec {
 // What a constructor takes from its dictionary, and what is there otherwise.
 constexpr FieldSpec kFields[] = {
     {Id::CustomEvent, "detail", FieldSpec::Null},
+    {Id::FontFaceSetLoadEvent, "fontfaces", FieldSpec::Any},
     {Id::UIEvent, "view", FieldSpec::Null},
     {Id::UIEvent, "detail", FieldSpec::Integer},
     {Id::UIEvent, "which", FieldSpec::Integer},

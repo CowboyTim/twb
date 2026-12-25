@@ -90,7 +90,8 @@ target_link_libraries(twb_gfx PUBLIC twb_ipc)
 target_include_directories(twb_gfx SYSTEM PRIVATE "${TWB_DEPS}/include"
   "${TWB_DEPS}/include/freetype2" "${TWB_DEPS}/include/harfbuzz")
 target_link_libraries(twb_gfx PRIVATE "${TWB_DEPS}/lib/libharfbuzz.a"
-  "${TWB_DEPS}/lib/libfreetype.a" "${TWB_DEPS}/lib/libz.a")
+  "${TWB_DEPS}/lib/libfreetype.a" "${TWB_DEPS}/lib/libz.a"
+  "${TWB_DEPS}/lib/libbrotlidec.a" "${TWB_DEPS}/lib/libbrotlicommon.a")
 
 add_library(twb_layout STATIC src/layout/block.cc src/layout/box_builder.cc
   src/layout/control_text.cc src/layout/flex.cc src/layout/grid.cc src/layout/inline.cc src/layout/layout.cc src/layout/paint.cc src/layout/table.cc)
@@ -146,8 +147,8 @@ if(TWB_ALL_MODULES)
   target_link_libraries(twb PRIVATE twb_browser twb_sandbox)
   add_library(twb_page STATIC src/renderer/child_frame.cc src/renderer/data_url.cc src/renderer/font_set.cc
     src/renderer/image_store.cc src/renderer/page.cc src/renderer/page_input.cc src/renderer/page_policy.cc src/renderer/page_scripts.cc
-    src/renderer/storage_copy.cc src/renderer/text_edit.cc)
-  target_link_libraries(twb_page PUBLIC twb_bindings twb_css twb_html twb_layout twb_url)
+    src/renderer/storage_copy.cc src/renderer/text_edit.cc src/renderer/web_fonts.cc)
+  target_link_libraries(twb_page PUBLIC twb_bindings twb_css twb_html twb_layout twb_url PRIVATE icu)
   add_executable(twb-renderer src/renderer/main.cc)
   target_link_libraries(twb-renderer PRIVATE twb_page twb_sandbox)
   add_executable(twb-gpu src/gpu/main.cc)

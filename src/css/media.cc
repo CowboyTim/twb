@@ -421,6 +421,22 @@ bool evaluateSupports(Tokens tokens) {
   return condition && evaluate(*condition, {}).value_or(false);
 }
 
+bool supports(std::string_view condition) {
+  const TokenList list = tokenize(condition);
+  if (evaluateSupports(list.tokens)) return true;
+  // The parentheses around a single declaration may be missing.
+  const TokenList inside = tokenize("(" + std::string(condition) + ")");
+  return evaluateSupports(inside.tokens);
+}
+
+bool supports(std::string_view property, std::string_view value) {
+  const TokenList list = tokenize(value);
+  ParseContext context;
+  context.text = list.texts[0];
+  DeclarationBlock block;
+  return parseDeclaration(property, list.tokens, context, block) && !block.hasImportant;
+}
+
 std::optional<LayerName> parseLayerName(Tokens tokens) {
   tokens = trimSpace(tokens);
   LayerName name;

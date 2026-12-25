@@ -763,6 +763,24 @@ void StyleEngine::setAuthorSheets(std::vector<AuthorSheet> sheets) {
   }
 }
 
+std::vector<std::shared_ptr<const FontFaceRule>> StyleEngine::fontFaces() const {
+  std::vector<std::shared_ptr<const FontFaceRule>> out;
+  for (const Impl::Sheet& s : impl_->sheets) {
+    const Stylesheet::Rules& rules = s.sheet->rules();
+    if (rules.fontFaces.empty() || !s.conditions.supported || !s.conditions.media.matches(impl_->viewport)) continue;
+    const auto isActive = [&](int condition) {
+      for (; condition != kNoIndex; condition = rules.conditions[static_cast<size_t>(condition)].parent) {
+        if (!rules.conditions[static_cast<size_t>(condition)].media.matches(impl_->viewport)) return false;
+      }
+      return true;
+    };
+    for (const auto& f : rules.fontFaces) {
+      if (isActive(f.condition)) out.push_back(f.rule);
+    }
+  }
+  return out;
+}
+
 ComputedStyle StyleEngine::styleFor(const Element& element, const ComputedStyle* parent) const {
   const Index& index = impl_->currentIndex();
   impl_->collect(index.elements, element, index.quirks);

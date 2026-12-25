@@ -35,7 +35,13 @@ struct FontOptions {
   uint16_t weight = 400;
   // Imitate a bold or italic face with a font that is neither.
   bool syntheticBold = false, syntheticItalic = false;
+  // Glyphs and all sizes are this much larger.
+  float sizeAdjust = 1;
+  // Instead of what the font says, as a part of the font size.
+  std::optional<float> ascent, descent, lineGap;
 };
+
+using FontData = std::shared_ptr<const std::vector<uint8_t>>;
 
 // One face of a font file, shaped with HarfBuzz and rasterised with FreeType. Works on
 // data in memory, so it can be used inside the renderer sandbox.
@@ -45,6 +51,10 @@ class Font {
   // has no such face.
   static std::unique_ptr<Font> create(const UniqueFd& file, int faceIndex = 0);
   static std::unique_ptr<Font> create(const UniqueFd& file, const FontOptions& options);
+  static std::unique_ptr<Font> create(FontData data, const FontOptions& options);
+  // Fonts from the web may be packed as WOFF or WOFF2. Returns the font as it was
+  // before, or null if this is no font that create() can use.
+  static FontData unpack(std::vector<uint8_t> file);
   ~Font();
   Font(const Font&) = delete;
   Font& operator=(const Font&) = delete;
@@ -77,6 +87,7 @@ class Font {
  private:
   struct Impl;
   explicit Font(std::unique_ptr<Impl> impl);
+  static std::unique_ptr<Font> create(std::unique_ptr<Impl> impl, const FontOptions& options);
   std::unique_ptr<Impl> impl_;
   uint32_t id_;
 };

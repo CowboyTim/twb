@@ -17,7 +17,7 @@ namespace twb::network {
 // Longer URLs fail. They would not fit in a message.
 inline constexpr size_t kMaxUrlLength = 32 * 1024;
 
-enum class LoadKind { Navigation, Frame, Image, Stylesheet, Script, Module, Fetch, Report };
+enum class LoadKind { Navigation, Frame, Image, Stylesheet, Font, Script, Module, Fetch, Report };
 
 // Where a document would be shown.
 struct FrameTerms {

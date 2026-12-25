@@ -24,7 +24,7 @@ EXPECTED = os.path.join(HERE, "expected.txt")
 DIRECTORIES = ["dom", "domparsing", "webstorage", "html/webappapis", "html/semantics/forms", "html/browsers/history",
                "url", "fetch/api", "FileAPI", "trusted-types", "sanitizer-api", "content-security-policy", "subresource-integrity", "cors",
                "referrer-policy", "x-frame-options", "html/semantics/embedded-content/the-iframe-element", "css/css-flexbox", "css/css-grid",
-               "css/css-align", "css/css-sizing", "css/css-display", "css/css-tables"]
+               "css/css-align", "css/css-font-loading", "css/css-fonts", "css/css-conditional", "css/css-sizing", "css/css-display", "css/css-tables"]
 # Tests that need workers, certificates, a remote control, or a person; and
 # suggestions that are not in a standard.
 LEFT_OUT = re.compile(r"\.(https|tentative|serviceworker|sharedworker|worker)\.|-manual\.|/(resources|support|tools|crashtests)/|"

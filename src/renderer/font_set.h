@@ -17,7 +17,13 @@ class FontSet final : public layout::FontProvider {
  public:
   explicit FontSet(PageHost& host) : host_(host) {}
 
-  const gfx::Font* fontFor(const css::ComputedStyle& style, char32_t character) override;
+  const gfx::Font* fontFor(const css::ComputedStyle& style, char32_t character) override {
+    return fontFor(style.fontFamilies, style.fontWeight, style.italic, character);
+  }
+  const gfx::Font* fontFor(const std::vector<std::string>& families, uint16_t weight, bool italic, char32_t character);
+  // The first of these that is there. Null if there is none, or it is not here yet.
+  // Of `changes`, only the sizes count.
+  const gfx::Font* installed(const std::vector<std::string>& families, uint16_t weight, bool italic, const gfx::FontOptions& changes = {});
 
   // Fonts are under way, and layout has to be repeated once they are here.
   bool isWaiting() const { return !pending_.empty(); }
@@ -26,11 +32,19 @@ class FontSet final : public layout::FontProvider {
 
  private:
   using Look = std::pair<uint16_t, bool>;  // weight, italic
-  using Key = std::pair<std::vector<std::string>, Look>;
+  struct Key {
+    std::vector<std::string> families;
+    Look look;
+    bool isExact = false;
+    float sizeAdjust = 1;
+    std::optional<float> ascent, descent, lineGap;
+    auto operator<=>(const Key&) const = default;
+  };
   struct Request {
     Look look;
     const gfx::Font** slot = nullptr;  // for a font by name
     char32_t codepoint = 0;            // for a fallback
+    const Key* key = nullptr;
   };
   struct Fallbacks {
     std::vector<const gfx::Font*> fonts;
@@ -39,6 +53,7 @@ class FontSet final : public layout::FontProvider {
     size_t requests = 0;
   };
 
+  const gfx::Font* byName(Key key);
   void requestNext(const Look& look, Fallbacks& f);
 
   PageHost& host_;

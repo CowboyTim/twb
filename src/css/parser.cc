@@ -132,6 +132,7 @@ class SheetParser {
                                           hasBlock, scope);
     importsAllowed_ = false;
     if (!hasBlock || scope.depth >= kMaxRuleDepth) return;
+    if (name == "font-face") return fontFaceRule(blockContents(tokens, end), scope);
     Scope inner = scope;
     ++inner.depth;
     if (name == "media") {
@@ -148,6 +149,31 @@ class SheetParser {
       blockContent(content, scope);
     } else {
       ruleList(content, scope);
+    }
+  }
+
+  void fontFaceRule(Tokens content, const Scope& scope) {
+    FontFaceRule rule;
+    eachDeclaration(content, [&](std::string_view name, Tokens value) {
+      setDescriptor(rule, toAsciiLower(name), value, context_);
+    });
+    if (rule.family.empty() || rule.text("src").empty()) return;
+    rules_.fontFaces.push_back({std::make_shared<const FontFaceRule>(std::move(rule)), scope.condition});
+  }
+
+  // For rules that hold neither rules nor properties.
+  template <typename Use>
+  static void eachDeclaration(Tokens tokens, Use use) {
+    for (size_t i = 0; i < tokens.size();) {
+      size_t end = i;
+      while (end < tokens.size() && !tokens[end].is(TokenType::Semicolon)) end += tokens[end].skip;
+      Reader c(tokens.subspan(i, end - i));
+      if (!c.done() && c.peek()->is(TokenType::Ident)) {
+        const std::string_view name = c.peek()->text;
+        c.next();
+        if (c.consume(TokenType::Colon)) use(name, c.rest());
+      }
+      i = std::min(end + 1, tokens.size());
     }
   }
 

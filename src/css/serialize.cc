@@ -9,10 +9,6 @@
 
 namespace twb::css {
 
-namespace {
-
-std::string pixels(double v) { return serialize(v) + "px"; }
-
 std::string quoted(std::string_view s) {
   std::string out = "\"";
   for (const char c : s) {
@@ -25,6 +21,10 @@ std::string quoted(std::string_view s) {
   }
   return out + '"';
 }
+
+namespace {
+
+std::string pixels(double v) { return serialize(v) + "px"; }
 
 std::string families(const std::vector<std::string>& list) {
   std::string out;

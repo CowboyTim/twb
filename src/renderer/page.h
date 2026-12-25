@@ -18,6 +18,7 @@
 #include "renderer/image_store.h"
 #include "renderer/page_host.h"
 #include "renderer/tab.h"
+#include "renderer/web_fonts.h"
 
 namespace twb::renderer {
 
@@ -163,6 +164,7 @@ class Page final : private bindings::Client, private bindings::Frame::Owner {
   ipc::FetchId startFrame(ipc::StartFetch request);
   bool takeImage(ipc::ImageDecoded& m);
   void fontsCame();
+  void tellFonts();
   void setViewport(const ipc::Viewport& v);
   bool prepare();         // until it can be drawn; returns whether it can
   bool takeNeedsPaint();  // here or in a frame
@@ -313,6 +315,7 @@ class Page final : private bindings::Client, private bindings::Frame::Owner {
   std::pair<float, float> scrollPosition() override { return {scrollX_, scrollY_}; }
   css::Viewport viewport() override;
   bool matchesMedia(const std::string& query) override;
+  bindings::FontBook* fonts() override { return &webFonts_; }
   bindings::ImageState imageState(const dom::Element& img) override { return images_.stateOf(img); }
   void imageChanged(dom::Element& img) override;
   void metaChanged(dom::Element& meta, bool isNew) override;
@@ -370,6 +373,7 @@ class Page final : private bindings::Client, private bindings::Frame::Owner {
   std::string title_;
 
   FontSet& fonts_;
+  WebFonts webFonts_;
   ImageStore images_;
   css::StyleEngine styles_;
   std::map<std::string, LinkedSheet> linkedSheets_;  // by URL

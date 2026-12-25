@@ -4,6 +4,7 @@
 #include <string_view>
 #include <vector>
 
+#include "css/font_face.h"
 #include "css/media.h"
 #include "css/properties.h"
 #include "css/selector.h"
@@ -21,6 +22,10 @@ struct StyleRule {
 };
 
 struct Stylesheet::Rules {
+  struct FontFace {
+    std::shared_ptr<const FontFaceRule> rule;
+    int condition = kNoIndex;
+  };
   struct Condition {
     MediaQueryList media;
     int parent = kNoIndex;
@@ -38,6 +43,7 @@ struct Stylesheet::Rules {
   std::vector<Condition> conditions;
   std::vector<Layer> layers;
   std::vector<Import> imports;
+  std::vector<FontFace> fontFaces;
 };
 
 // Parses the built-in stylesheet, which has a few keywords of its own.

@@ -2,6 +2,7 @@
 
 #include "base/strings.h"
 #include "bindings/glue.h"
+#include "css/media.h"
 #include "css/serialize.h"
 
 namespace twb::bindings {
@@ -163,6 +164,33 @@ StyleDeclaration* Window_getComputedStyle(Context& c, EventTarget&, dom::Element
   if (pseudo && pseudo->ends_with(":before")) which = css::PseudoElement::Before;
   if (pseudo && pseudo->ends_with(":after")) which = css::PseudoElement::After;
   return c.make<StyleDeclaration>(Id::CSSStyleDeclaration, c.wrap(*element), true, which);
+}
+
+// ---- CSS ----
+
+bool CSS_supports(Context&, const std::string& property, const std::optional<std::string>& value) {
+  return value ? css::supports(property, *value) : css::supports(property);
+}
+std::string CSS_escape(Context&, const std::string& text) {
+  std::string out;
+  for (size_t i = 0; i < text.size(); ++i) {
+    const char ch = text[i];
+    const auto byte = static_cast<unsigned char>(ch);
+    const bool isDigit = isAsciiDigit(ch);
+    if (ch == 0) {
+      out += "\xEF\xBF\xBD";
+    } else if (byte < 0x20 || byte == 0x7F || (isDigit && (i == 0 || (i == 1 && text[0] == '-')))) {
+      char buffer[8];
+      std::snprintf(buffer, sizeof buffer, "\\%x ", byte);
+      out += buffer;
+    } else if (byte >= 0x80 || isDigit || ch == '_' || (ch == '-' && !(i == 0 && text.size() == 1)) || isAsciiAlnum(ch)) {
+      out += ch;
+    } else {
+      out += '\\';
+      out += ch;
+    }
+  }
+  return out;
 }
 
 // ---- Media queries ----

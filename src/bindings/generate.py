@@ -15,6 +15,7 @@ Extended attributes beyond those of WebIDL:
   [Values="a|b", Missing="a", Invalid="b"]   for texts that are one of a few
   [Trusted=HTML]       texts for which the policy of the page may want a TrustedHTML; also
                        Script and ScriptURL
+  [Setlike]            on iterables with pairs: going through it gives the values only
   [Fields]             on interfaces: attributes of the type `any` are what field() returns
 """
 
@@ -538,7 +539,7 @@ class Generator:
                         self.header.append(f"void {i.name}_pairs(Context& c, {self.cpp(i.name)}& self, js::ValueList& keys, js::ValueList& values);")
                         self.code += [f"void pairs_{i.name}(Context& c, void* self, js::ValueList& keys, js::ValueList& values) {{",
                                       f"  {i.name}_pairs(c, *static_cast<{self.cpp(i.name)}*>(self), keys, values);", "}"]
-                        rows.append(f"{{Member::Pairs, \"\", nullptr, nullptr, 0, 0, pairs_{i.name}}}")
+                        rows.append(f"{{Member::Pairs, \"\", nullptr, nullptr, 0, {'kSetlike' if 'Setlike' in m.ext else 0}, pairs_{i.name}}}")
                     else:
                         rows.append("{Member::Items, \"\", nullptr, nullptr, 0, %s, nullptr}" % ("kOnlyIterator" if "OnlyIterator" in m.ext else "0"))
                 elif m.kind == "attribute":

@@ -132,3 +132,32 @@ TEST(clusters_and_advances) {
   // The caller decides on the direction, not the script.
   EXPECT(f->shape("\u05D0\u05D1", 100).glyphs.at(0).cluster == 0);
 }
+
+TEST(packed_fonts) {
+  const auto read = [](const char* name) {
+    std::vector<uint8_t> out(10000);
+    const auto n = ::read(fixture(name).get(), out.data(), out.size());
+    out.resize(static_cast<size_t>(std::max<ssize_t>(n, 0)));
+    return out;
+  };
+  for (const char* name : {"variable.ttf", "variable.woff", "variable.woff2"}) {
+    const FontData data = Font::unpack(read(name));
+    const auto f = data ? Font::create(data, {.weight = 900}) : nullptr;
+    EXPECT(f != nullptr);
+    if (!f) continue;
+    EXPECT(near(f->shape("H", 100).width, 70));
+    EXPECT_EQ(boxOf(*f, "H"), (Box{10, -70, 30, 70}));
+    auto cut = read(name);
+    cut.resize(cut.size() / 2);
+    const FontData rest = Font::unpack(std::move(cut));
+    EXPECT(!rest || !Font::create(rest, FontOptions()));
+  }
+  EXPECT(!Font::unpack({}));
+}
+
+TEST(adjusted_metrics) {
+  const auto f = variable({.sizeAdjust = 2, .ascent = 0.5f, .descent = 0.25f});
+  if (!f) return;
+  EXPECT(near(f->shape("H", 100).width, 100));
+  EXPECT_EQ(boxOf(*f, "H"), (Box{20, -140, 20, 140}));
+}

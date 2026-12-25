@@ -208,6 +208,7 @@ std::vector<net::Header> Loader::requestHeaders() const {
     case LoadKind::Stylesheet:
       headers = {{"Accept", "text/css,*/*;q=0.1"}};
       break;
+    case LoadKind::Font:
     case LoadKind::Script:
     case LoadKind::Module:
     case LoadKind::Fetch:
@@ -259,6 +260,7 @@ void Loader::addContext(std::vector<net::Header>& headers) const {
       case LoadKind::Frame: destination = "iframe"; break;
       case LoadKind::Image: destination = "image"; break;
       case LoadKind::Stylesheet: destination = "style"; break;
+      case LoadKind::Font: destination = "font"; break;
       case LoadKind::Script:
       case LoadKind::Module: destination = "script"; break;
       case LoadKind::Report: destination = "report"; break;
@@ -318,6 +320,7 @@ bool Loader::isAllowedByPolicies() {
     case LoadKind::Frame: what = csp::Load::Frame; break;
     case LoadKind::Image: what = csp::Load::Image; break;
     case LoadKind::Stylesheet: what = csp::Load::Style; break;
+    case LoadKind::Font: what = csp::Load::Font; break;
     case LoadKind::Script:
     case LoadKind::Module: what = csp::Load::Script; break;
     case LoadKind::Fetch: break;
@@ -392,6 +395,7 @@ void Loader::onHead(const net::ResponseHead& head) {
     case LoadKind::Script:
       if (isNoScript(response_.mimeType, noSniff_, !response_.isOpaque)) return fail("blocked", "not a script");
       return respond();
+    case LoadKind::Font:
     case LoadKind::Module:
     case LoadKind::Fetch:
     case LoadKind::Report: return respond();

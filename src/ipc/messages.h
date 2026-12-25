@@ -371,7 +371,8 @@ struct RequestFont {
   uint32_t codepoint = 0;
   uint16_t weight = 400;
   bool italic = false;
-  template <typename V> void visit(V& v) { v(request, families, codepoint, weight, italic); }
+  bool isExact = false;  // nothing else will do
+  template <typename V> void visit(V& v) { v(request, families, codepoint, weight, italic, isExact); }
 };
 
 using RendererToBrowser =

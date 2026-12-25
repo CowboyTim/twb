@@ -127,6 +127,7 @@ using NetworkToBrowser =
 enum class FetchKind : uint8_t {
   Image,
   Stylesheet,
+  Font,
   Script,
   Module,
   Fetch,

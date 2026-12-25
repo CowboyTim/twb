@@ -22,6 +22,7 @@ namespace twb::gfx {
 namespace {
 
 constexpr float kMaxSize = 512;
+constexpr FT_ULong kMaxUnpacked = 100u << 20;
 constexpr int kBoldPerEm = 24;    // stems get 1/24 em wider, as in FreeType
 constexpr float kSlant = 0.25f;  // tan(14 degrees), as CSS has it for oblique
 
@@ -63,16 +64,21 @@ uint16_t setWeightAxis(FT_Face face, hb_font_t* hb, uint16_t weight) {
 }  // namespace
 
 struct Font::Impl {
-  void* data = MAP_FAILED;
+  void* mapped = MAP_FAILED;
+  FontData owned;  // or this
+  const uint8_t* data = nullptr;
   size_t size = 0;
+  float sizeAdjust = 1;
+  std::optional<float> ascent, descent, lineGap;
   FT_Face face = nullptr;
   hb_font_t* hb = nullptr;
   uint16_t weight = 400;
   bool syntheticBold = false, syntheticItalic = false;
 
+  float adjusted(float fontSize) const { return clampSize(fontSize * sizeAdjust); }
   // HarfBuzz works in font units here, so one hb_font_t serves every size.
   float scale(float fontSize) const {
-    return clampSize(fontSize) / static_cast<float>(hb_face_get_upem(hb_font_get_face(hb)));
+    return adjusted(fontSize) / static_cast<float>(hb_face_get_upem(hb_font_get_face(hb)));
   }
   float metric(hb_ot_metrics_tag_t tag, float fontSize) const {
     hb_position_t value = 0;
@@ -83,7 +89,7 @@ struct Font::Impl {
   ~Impl() {
     if (hb) hb_font_destroy(hb);
     if (face) FT_Done_Face(face);
-    if (data != MAP_FAILED) ::munmap(data, size);
+    if (mapped != MAP_FAILED) ::munmap(mapped, size);
   }
 };
 
@@ -101,22 +107,56 @@ std::unique_ptr<Font> Font::create(const UniqueFd& file, int faceIndex) {
 }
 
 std::unique_ptr<Font> Font::create(const UniqueFd& file, const FontOptions& options) {
-  // FreeType gives higher and negative numbers other meanings.
-  if (options.faceIndex < 0 || options.faceIndex > 0xFFFF) return nullptr;
   auto impl = std::make_unique<Impl>();
   const off_t size = ::lseek(file.get(), 0, SEEK_END);
   if (size <= 0) return nullptr;
   impl->size = static_cast<size_t>(size);
-  impl->data = ::mmap(nullptr, impl->size, PROT_READ, MAP_PRIVATE, file.get(), 0);
-  if (impl->data == MAP_FAILED) return nullptr;
+  impl->mapped = ::mmap(nullptr, impl->size, PROT_READ, MAP_PRIVATE, file.get(), 0);
+  if (impl->mapped == MAP_FAILED) return nullptr;
+  impl->data = static_cast<const uint8_t*>(impl->mapped);
+  return create(std::move(impl), options);
+}
 
-  if (FT_New_Memory_Face(library(), static_cast<const FT_Byte*>(impl->data),
-                         static_cast<FT_Long>(size), options.faceIndex, &impl->face) != 0 ||
+std::unique_ptr<Font> Font::create(FontData data, const FontOptions& options) {
+  if (!data || data->empty()) return nullptr;
+  auto impl = std::make_unique<Impl>();
+  impl->owned = std::move(data);
+  impl->data = impl->owned->data();
+  impl->size = impl->owned->size();
+  return create(std::move(impl), options);
+}
+
+FontData Font::unpack(std::vector<uint8_t> file) {
+  if (file.size() < 12) return nullptr;
+  const std::string_view signature(reinterpret_cast<const char*>(file.data()), 4);
+  if (signature != "wOFF" && signature != "wOF2") return std::make_shared<const std::vector<uint8_t>>(std::move(file));
+  FT_Face face = nullptr;
+  if (FT_New_Memory_Face(library(), file.data(), static_cast<FT_Long>(file.size()), 0, &face) != 0) return nullptr;
+  std::vector<uint8_t> out;
+  FT_ULong size = 0;
+  // Table 0 is all of the font, which FreeType has unpacked by now.
+  if (FT_Load_Sfnt_Table(face, 0, 0, nullptr, &size) == 0 && size > 0 && size <= kMaxUnpacked) {
+    out.resize(size);
+    if (FT_Load_Sfnt_Table(face, 0, 0, out.data(), &size) != 0) out.clear();
+  }
+  FT_Done_Face(face);
+  if (out.empty()) return nullptr;
+  return std::make_shared<const std::vector<uint8_t>>(std::move(out));
+}
+
+std::unique_ptr<Font> Font::create(std::unique_ptr<Impl> impl, const FontOptions& options) {
+  // FreeType gives higher and negative numbers other meanings.
+  if (options.faceIndex < 0 || options.faceIndex > 0xFFFF) return nullptr;
+  if (FT_New_Memory_Face(library(), impl->data, static_cast<FT_Long>(impl->size), options.faceIndex, &impl->face) != 0 ||
       !FT_IS_SCALABLE(impl->face) || !FT_IS_SFNT(impl->face) || impl->face->units_per_EM == 0) {
     return nullptr;
   }
-  hb_blob_t* blob = hb_blob_create(static_cast<const char*>(impl->data),
-                                   static_cast<unsigned>(size), HB_MEMORY_MODE_READONLY, nullptr,
+  impl->sizeAdjust = options.sizeAdjust;
+  impl->ascent = options.ascent;
+  impl->descent = options.descent;
+  impl->lineGap = options.lineGap;
+  hb_blob_t* blob = hb_blob_create(reinterpret_cast<const char*>(impl->data),
+                                   static_cast<unsigned>(impl->size), HB_MEMORY_MODE_READONLY, nullptr,
                                    nullptr);
   hb_face_t* face = hb_face_create(blob, static_cast<unsigned>(options.faceIndex));
   impl->hb = hb_font_create(face);
@@ -180,7 +220,7 @@ ShapedText Font::shape(std::string_view utf8, float size, bool rtl) const {
 
 std::optional<GlyphBitmap> Font::rasterize(uint32_t glyph, float size, float subpixel) const {
   FT_Face face = impl_->face;
-  const auto size26 = static_cast<FT_F26Dot6>(std::lround(clampSize(size) * 64));
+  const auto size26 = static_cast<FT_F26Dot6>(std::lround(impl_->adjusted(size) * 64));
   // No hinting: glyphs sit at fractional positions, and keep their shape.
   if (FT_Set_Char_Size(face, 0, size26, 72, 72) != 0 ||
       FT_Load_Glyph(face, glyph, FT_LOAD_NO_HINTING | FT_LOAD_NO_BITMAP) != 0 ||
@@ -210,18 +250,25 @@ std::optional<GlyphBitmap> Font::rasterize(uint32_t glyph, float size, float sub
 }
 
 float Font::ascent(float size) const {
-  return static_cast<float>(impl_->face->ascender) * clampSize(size) /
+  if (impl_->ascent) return *impl_->ascent * impl_->adjusted(size);
+  return static_cast<float>(impl_->face->ascender) * impl_->adjusted(size) /
          static_cast<float>(impl_->face->units_per_EM);
 }
 
 float Font::descent(float size) const {
-  return -static_cast<float>(impl_->face->descender) * clampSize(size) /
+  if (impl_->descent) return *impl_->descent * impl_->adjusted(size);
+  return -static_cast<float>(impl_->face->descender) * impl_->adjusted(size) /
          static_cast<float>(impl_->face->units_per_EM);
 }
 
 float Font::lineHeight(float size) const {
-  return static_cast<float>(impl_->face->height) * clampSize(size) /
-         static_cast<float>(impl_->face->units_per_EM);
+  const float height = static_cast<float>(impl_->face->height) * impl_->adjusted(size) /
+                       static_cast<float>(impl_->face->units_per_EM);
+  if (!impl_->ascent && !impl_->descent && !impl_->lineGap) return height;
+  const float own = static_cast<float>(impl_->face->ascender - impl_->face->descender) * impl_->adjusted(size) /
+                    static_cast<float>(impl_->face->units_per_EM);
+  const float gap = impl_->lineGap ? *impl_->lineGap * impl_->adjusted(size) : std::max(0.f, height - own);
+  return ascent(size) + descent(size) + gap;
 }
 
 float Font::xHeight(float size) const { return impl_->metric(HB_OT_METRICS_TAG_X_HEIGHT, size); }

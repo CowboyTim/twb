@@ -178,7 +178,7 @@ void Page::afterTask() {
 }
 
 void Page::fireLoad() {
-  if (isLoadFired_ || !documentDone_ || !wasLaidOutWhole_ || !sheetFetches_.empty() || images_.isWaiting() ||
+  if (isLoadFired_ || !documentDone_ || !wasLaidOutWhole_ || !sheetFetches_.empty() || images_.isWaiting() || webFonts_.isWaiting() ||
       imageEventsDue_ > 0 || (context_ && (context_->isRunning() || context_->scripts().isWaiting()))) {
     return;
   }

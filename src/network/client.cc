@@ -222,6 +222,10 @@ void Client::startWaiting() {
     switch (m.kind) {
       case ipc::FetchKind::Image: request.kind = LoadKind::Image; break;
       case ipc::FetchKind::Stylesheet: request.kind = LoadKind::Stylesheet; break;
+      case ipc::FetchKind::Font:
+        request.kind = LoadKind::Font;
+        request.mode = ipc::RequestMode::Cors;
+        break;
       case ipc::FetchKind::Script: request.kind = LoadKind::Script; break;
       case ipc::FetchKind::Module: request.kind = LoadKind::Module; break;
       case ipc::FetchKind::Document:

@@ -40,6 +40,9 @@ class MediaQueryList {
 
 // The condition of @supports.
 bool evaluateSupports(Tokens tokens);
+// As CSS.supports() has it.
+bool supports(std::string_view condition);
+bool supports(std::string_view property, std::string_view value);
 
 using LayerName = std::vector<Atom>;
 // Such as "a.b".

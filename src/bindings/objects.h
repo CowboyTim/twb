@@ -242,6 +242,33 @@ class MediaQueryList final : public EventTarget {
   bool matches;
 };
 
+class FontFace final : public Wrapper {
+ public:
+  FontFace(js::Shape* shape, Id i, uint32_t n) : Wrapper(shape, i), number(n) {}
+  void trace(js::Tracer& t) override {
+    Wrapper::trace(t);
+    t.visit(loaded);
+  }
+  const uint32_t number;  // that of the client; 0: it has never been valid
+  js::PromiseObject* loaded = nullptr;
+  FontBook::State known = FontBook::State::Unloaded;
+};
+class FontFaceSet final : public EventTarget {
+ public:
+  using EventTarget::EventTarget;
+  void trace(js::Tracer& t) override {
+    EventTarget::trace(t);
+    for (const auto& [number, face] : faces) t.visit(face);
+    t.visit(ready);
+  }
+  FontFace* face(Context& c, uint32_t number);
+  std::map<uint32_t, FontFace*> faces;  // those that scripts have seen
+  js::PromiseObject* ready = nullptr;
+  bool isReady = false, isLoading = false;
+  // Since the last time that all was done.
+  std::vector<uint32_t> loadingNow;
+};
+
 class ValidityState final : public Wrapper {
  public:
   ValidityState(js::Shape* shape, Id i, NodeWrapper* o) : Wrapper(shape, i), owner(o) {}

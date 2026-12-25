@@ -124,8 +124,10 @@ ExternalProject_Add_Step(curl check_features
 dep(freetype
   URL https://downloads.sourceforge.net/project/freetype/freetype2/2.15.0/freetype-2.15.0.tar.xz
   SHA256 93cd47eb719c325107f2d3cf087d06299e944c3b48a40b55537302304dea1dd5
+  DEPENDS brotli
   ARGS -DFT_DISABLE_ZLIB=ON -DFT_DISABLE_BZIP2=ON -DFT_DISABLE_PNG=ON
-    -DFT_DISABLE_HARFBUZZ=ON -DFT_DISABLE_BROTLI=ON)
+    -DFT_DISABLE_HARFBUZZ=ON -DFT_DISABLE_BROTLI=OFF -DFT_REQUIRE_BROTLI=ON
+    -DBROTLIDEC_INCLUDE_DIRS=${PREFIX}/include -DBROTLIDEC_LIBRARIES=${PREFIX}/lib/libbrotlidec.a)
 
 dep(harfbuzz
   URL https://github.com/harfbuzz/harfbuzz/releases/download/15.2.0/harfbuzz-15.2.0.tar.xz

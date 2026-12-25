@@ -429,7 +429,7 @@ void Tab::on(Page& page, RequestFont m) {
     for (const std::string& family : m.families) {
       if ((f = matcher.match(family, weight, m.italic))) break;
     }
-    if (!f) f = matcher.match("serif", weight, m.italic);
+    if (!f && !m.isExact) f = matcher.match("serif", weight, m.italic);
   }
   if (!f) return page.channel->send(FontMissing{m.request});
   page.channel->send(FontFound{m.request, std::move(f->fd), f->faceIndex, f->syntheticBold, f->syntheticItalic});

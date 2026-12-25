@@ -6,6 +6,8 @@
 #include <unicode/utf16.h>
 #include <unicode/utf8.h>
 
+#include <array>
+#include <bitset>
 #include <cmath>
 #include <map>
 
@@ -283,15 +285,30 @@ class Collector {
       start = end;
     };
     const ComputedStyle& s = *whole.box->style;
+    // Each character gets the first font that has it, also after one that needed
+    // another. The answers for the last ones are kept.
+    struct Known {
+      char32_t character;
+      const gfx::Font* font;
+    };
+    std::array<Known, 128> known;
+    std::bitset<128> isKnown;
+    const auto fontFor = [&](char32_t c) {
+      const size_t at = c % known.size();
+      if (!isKnown[at] || known[at].character != c) {
+        known[at] = {c, layout_.fonts().fontFor(s, c)};
+        isKnown[at] = true;
+      }
+      return known[at].font;
+    };
     for (auto i = static_cast<int32_t>(whole.begin); i < static_cast<int32_t>(whole.end);) {
       const auto at = static_cast<uint32_t>(i);
       UChar32 c;
       U8_NEXT_OR_FFFD(text.data(), i, static_cast<int32_t>(whole.end), c);
       if (at > start && (breaks[at] || (!levels.empty() && levels[at] != levels[at - 1]))) emit(at);
       const auto character = static_cast<char32_t>(c);
-      if (font && (isInvisible(character) || font->hasGlyph(character))) continue;
-      const gfx::Font* better =
-          layout_.fonts().fontFor(s, isInvisible(character) ? U'x' : character);
+      if (font && isInvisible(character)) continue;
+      const gfx::Font* better = fontFor(isInvisible(character) ? U'x' : character);
       if (font && better != font) emit(at);
       font = better;
     }
