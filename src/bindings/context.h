@@ -37,7 +37,10 @@ class AnimationObject;
 class CustomReactions;
 class CustomRegistry;
 class Scripts;
+class DataTransfer;
+class Editor;
 class MessagePort;
+struct EditMemory;
 struct Watchers;
 
 struct HttpHeader {
@@ -262,6 +265,13 @@ class Client {
   virtual bool requiresTrustedTypes() = 0;
   virtual bool allowsUntrusted(const std::string& sink, const std::string& source) = 0;
   virtual bool allowsTrustedTypePolicy(const std::string& name, bool isKnown) = 0;
+
+  // For execCommand(): changes the text of a control as the user would.
+  virtual bool editControl(dom::Element& /*control*/, const std::string& /*command*/, const std::string& /*text*/) { return false; }
+  virtual void showCaret() {}  // scrolls to it
+  // Whether the user has just done something that this could be the answer to.
+  virtual bool mayUseClipboard() { return false; }
+  virtual void setClipboard(const std::string& /*text*/) {}
 
   virtual void setFocus(dom::Element* e) = 0;  // null: none
   virtual dom::Element* focused() = 0;
@@ -490,6 +500,25 @@ class Context final : private dom::Observer {
                       const std::optional<std::u16string>& newValue, const std::string& url);
   // Something else is selected in a text control.
   void controlSelected(dom::Element& control);
+  // The user does something with what is editable. Pages hear of it before and after, and
+  // can object. Returns false if nothing editable is selected. `over` is changed instead of the
+  // selection.
+  bool edit(const std::string& command, const std::string& value, const std::string& inputType, DataTransfer* transfer = nullptr,
+            const std::optional<std::pair<dom::Position, dom::Position>>& over = std::nullopt);
+  // Tells the page, which may do it itself; then copies what is selected. Not for controls.
+  bool copy(bool isCut);
+  // For the text of a control, which copies it itself if that is allowed. Returns what the page wants instead.
+  std::optional<std::string> askToCopy(bool isCut, bool& isAllowed);
+  // Returns whether the text may go into the control.
+  bool paste(const std::string& text, bool isIntoControl);
+  // Sends "copy", "cut" or "paste". What it returns has what the page wants to be copied.
+  DataTransfer* sendClipboard(const char* type, const std::string& text, bool& isAllowed);
+  // The rest is for commands.cc.
+  EditMemory& editMemory();
+  bool sendInput(const char* type, dom::Element& target, const std::string& inputType, const std::string& data, DataTransfer* transfer,
+                 const dom::Position& from, const dom::Position& to);
+  bool goInHistory(bool isBack);
+  bool change(Editor& editor, const std::string& command, const std::string& value);
   // The user has moved through the history to a state of this document.
   void popState(const std::string& state, const url::Url& oldUrl);
   void viewportChanged();
@@ -612,6 +641,7 @@ class Context final : private dom::Observer {
     dom::Document* document;
     html::Parser parser;
   };
+  std::unique_ptr<EditMemory> editMemory_;  // once something was edited
   std::unique_ptr<Written> written_;  // the last one that was written to, while open
   std::unordered_set<std::string> handlerNames_;  // such as "onclick"
   bool isCompilingHandler_ = false;

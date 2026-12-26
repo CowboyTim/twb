@@ -8,6 +8,7 @@
 #include "base/strings.h"
 #include "bindings/form_util.h"
 #include "bindings/glue.h"
+#include "dom/editing.h"
 #include "renderer/child_frame.h"
 #include "renderer/page.h"
 #include "renderer/text_edit.h"
@@ -197,6 +198,7 @@ void Page::sendFocus(const char* type, Element& target, bool bubbles, Element* r
 // ---- Pointer ----
 
 const Element* Page::linkAround(const dom::Node* node) {
+  if (dom::isInEditing(node)) return nullptr;  // that is text to edit
   for (; node; node = node->flatParent()) {
     const Element* e = dom::asElement(node);
     if (e && isLink(*e)) return e;
@@ -276,6 +278,7 @@ void Page::pointerGone() {
 }
 
 void Page::onPointer(const ipc::PointerEvent& m) {
+  if (m.action == ipc::PointerAction::Press || m.action == ipc::PointerAction::Release) lastAction_ = Clock::now();
   // Until the button is released, all goes to where it was pressed.
   if (ChildFrame* c = childOf(framePressed_); c && m.action != ipc::PointerAction::Leave) {
     pointer_ = {m.x, m.y};
@@ -788,7 +791,7 @@ Element* Page::delegateOf(const Element& host) const {
 bool Page::isFocusable(const Element& e) const {
   if (!e.isConnected() || dom::isDisabled(e)) return false;
   const bool isMeantTo = tabIndexOf(e) || isLink(e) || e.isHtml("button") || e.isHtml("select") || e.isHtml("textarea") ||
-                         isActiveSummary(e) || childOf(&e) || (e.isHtml("input") && !dom::isInput(e, dom::InputType::Hidden));
+                         isActiveSummary(e) || childOf(&e) || dom::isEditingHost(&e) || (e.isHtml("input") && !dom::isInput(e, dom::InputType::Hidden));
   if (e.shadowRoot() && e.shadowRoot()->init().delegatesFocus) return layout_ && e.isConnected() && delegateOf(e);
   if (!isMeantTo || !layout_) return false;
   if (layout_->find(e)) return true;
@@ -824,7 +827,7 @@ void Page::focus(Element* e, bool byKeyboard, bool byScript) {
   interaction_.focus = e;
   // A script that moves the focus goes on with what the user has begun.
   const bool goesOn = byScript && (before ? interaction_.showsFocus : !wasPointerLast_);
-  interaction_.showsFocus = e && (byKeyboard || goesOn || dom::isTextControl(*e));
+  interaction_.showsFocus = e && (byKeyboard || goesOn || dom::isTextControl(*e) || dom::isEditingHost(e));
   styles_.setInteraction(interaction_);
   if (e && byKeyboard) {
     if (e->isHtml("input") && dom::isTextControl(*e)) TextEdit(*e).selectAll();
@@ -840,6 +843,7 @@ void Page::focus(Element* e, bool byKeyboard, bool byScript) {
     sendFocus("blur", *before, false, e);
     sendFocus("focusout", *before, true, e);
   }
+  if (context_ && e && (byKeyboard || byScript) && dom::isEditingHost(e)) startEditing(*e);
   if (e && focus_ == e) {
     sendFocus("focus", *e, false, before);
     sendFocus("focusin", *e, true, before);
@@ -957,6 +961,12 @@ std::pair<bool, gfx::Rect> Page::textInputPlace() {
     return inner;
   }
   if (!layout_) return {};
+  if (editedHost()) {
+    std::pair<bool, gfx::Rect> out{true, {}};
+    const float scale = cssViewport().scale;
+    if (const auto r = caretPlace(document_.selection().shownFocus())) out.second = {(r->x - scrollX_) * scale, (r->y - scrollY_) * scale, r->w * scale, r->h * scale};
+    return out;
+  }
   std::pair<bool, gfx::Rect> next{e && dom::isEditable(*e), {}};
   if (next.first) {
     const auto caret = layout_->caretRect(*e, TextEdit(*e).cursor());
@@ -968,8 +978,7 @@ std::pair<bool, gfx::Rect> Page::textInputPlace() {
 
 // ---- Text ----
 
-template <typename Edit>
-void Page::edit(Element& control, const char* inputType, const std::string& data, Edit change) {
+void Page::edit(Element& control, const char* inputType, const std::string& data, const std::function<bool(TextEdit&)>& change) {
   if (!sendInput("beforeinput", control, inputType, data) || !control.isConnected()) return;
   TextEdit text(control);
   cursorX_.reset();
@@ -1041,11 +1050,13 @@ bool Page::onEditKey(Element& control, const ipc::KeyPressed& m) {
       scheduleFrame();
       return true;
     }
+    if (m.character == 'z' || m.character == 'y') {
+      const bool isBack = m.character == 'z' && !m.shift;
+      if (isEditable) edit(control, isBack ? "historyUndo" : "historyRedo", "", [&](TextEdit& t) { return isBack ? t.undo() : t.redo(); });
+      return true;
+    }
     if (m.character != 'c' && m.character != 'x') return false;
-    const std::string copied = text.copiedText();
-    if (copied.empty()) return true;
-    host_.setClipboard(copied);
-    if (m.character == 'x' && isEditable) edit(control, "deleteByCut", "", [](TextEdit& t) { return t.erase(true, false); });
+    copyFrom(control, m.character == 'x');
     return true;
   }
   if (m.alt) return false;
@@ -1107,9 +1118,15 @@ void Page::onText(const std::string& text) {
     return afterTask();
   }
   if (dropsText_ || text.empty()) return;
+  lastAction_ = Clock::now();
   if (overlay_.control) closeOverlay();
   Element* e = focused();
   const bool isAllowed = sendKey("keypress", {}, text);
+  if (isAllowed && editedHost()) {
+    cursorX_.reset();
+    context_->edit("inserttext", text, "insertText");
+    return afterTask();
+  }
   if (isAllowed && e && e->isConnected() && e == focused()) {
     if (dom::isEditable(*e)) {
       edit(*e, "insertText", text, [&](TextEdit& t) { return t.insert(text); });
@@ -1140,7 +1157,12 @@ void Page::onPaste(const std::string& text) {
     if (c->page()) c->page()->onPaste(text);
     return afterTask();
   }
-  if (!dropsText_ && e && dom::isEditable(*e)) {
+  const bool isEditable = e && dom::isEditable(*e);
+  if (dropsText_) return afterTask();
+  lastAction_ = Clock::now();
+  cursorX_.reset();
+  if (context_ && !context_->paste(text, isEditable)) return afterTask();
+  if (isEditable && e->isConnected()) {
     edit(*e, "insertFromPaste", text, [&](TextEdit& t) { return t.insert(text); });
   }
   afterTask();
@@ -1210,12 +1232,15 @@ bool Page::onKey(const ipc::KeyPressed& m) {
     afterTask();
     return true;
   }
+  lastAction_ = Clock::now();
   dropsText_ = !sendKey("keydown", m);
   if (dropsText_) return afterTask(), true;
   if (overlay_.control) closeOverlay();
   Element* const e = focused();
   bool isDone = false;
-  if (e && !dom::isDisabled(*e)) {
+  if (Element* host = editedHost()) {
+    isDone = onEditableKey(*host, m);
+  } else if (e && !dom::isDisabled(*e)) {
     isDone = e->isHtml("select") ? onSelectKey(*e, m) : dom::isTextControl(*e) ? onEditKey(*e, m) : onControlKey(*e, m);
   }
   if (!isDone) isDone = onSelectionKey(m);

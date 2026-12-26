@@ -1,5 +1,6 @@
 #pragma once
 
+#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
@@ -23,6 +24,8 @@
 #include "renderer/web_fonts.h"
 
 namespace twb::renderer {
+
+class TextEdit;
 
 class ChildFrame;
 
@@ -323,6 +326,20 @@ class Page final : private bindings::Client, private bindings::Frame::Owner {
   dom::Position positionBeside(const dom::Position& from, bindings::TextUnit unit, bool isForwards) override;
   std::string textBetween(const dom::Position& from, const dom::Position& to) override;
 
+  // ---- Editable content; see page_edit.cc ----
+  dom::Element* editedHost();
+  static dom::Position positionOf(const layout::Layout::Spot& spot);
+  std::optional<layout::Layout::Spot> spotOf(const dom::Position& p);
+  std::optional<gfx::Rect> caretPlace(const dom::Position& p);
+  std::optional<std::pair<gfx::Rect, gfx::Color>> shownCaret();
+  void startEditing(dom::Element& host);
+  bool onEditableKey(dom::Element& host, const ipc::KeyPressed& m);
+  void showCaret() override;
+  bool editControl(dom::Element& control, const std::string& command, const std::string& text) override;
+  bool copyFrom(dom::Element& control, bool isCut);
+  bool mayUseClipboard() override;
+  void setClipboard(const std::string& text) override { host_.setClipboard(text); }
+
   // ---- Focus ----
   bool isFocusable(const dom::Element& e) const;
   dom::Element* delegateOf(const dom::Element& host) const;
@@ -332,8 +349,7 @@ class Page final : private bindings::Client, private bindings::Frame::Owner {
   void commitText();  // sends `change` if the text is another since the control got the focus
 
   // ---- Controls ----
-  template <typename Edit>
-  void edit(dom::Element& control, const char* inputType, const std::string& data, Edit change);
+  void edit(dom::Element& control, const char* inputType, const std::string& data, const std::function<bool(TextEdit&)>& change);
   bool onEditKey(dom::Element& control, const ipc::KeyPressed& m);
   void moveCursor(dom::Element& control, size_t to, bool select);
   std::optional<size_t> lineAbove(dom::Element& control, bool isBelow);
@@ -379,7 +395,10 @@ class Page final : private bindings::Client, private bindings::Frame::Owner {
   std::pair<float, float> scrollPosition() override { return {scrollX_, scrollY_}; }
   css::Viewport viewport() override;
   bool matchesMedia(const std::string& query) override;
-  bindings::FontBook* fonts() override { return &webFonts_; }
+  bindings::FontBook* fonts() override {
+    if (ownersChanges_ != changes_) updateSheets();
+    return &webFonts_;
+  }
   css::Animator* animator() override { return &animator_; }
   std::shared_ptr<css::SheetModel> sheetOf(const dom::Element& e) override;
   std::vector<dom::Element*> sheetOwners(const dom::DocumentFragment* shadow) override;
@@ -509,6 +528,7 @@ class Page final : private bindings::Client, private bindings::Frame::Owner {
   bool isFocusChecked_ = false;  // for `autofocus`
   std::string textAtFocus_;
   std::optional<float> cursorX_;  // where moving up and down started
+  std::optional<Clock::time_point> lastAction_;  // of the user
   bool dropsText_ = false;        // the key was handled by a script
   dom::Element* spacePressed_ = nullptr;
   std::set<dom::Element*> scrolledControls_;

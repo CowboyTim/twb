@@ -82,6 +82,13 @@ FontFace* make(Context& c, uint32_t number) {
   return f;
 }
 
+// Those that are being loaded. Some are there before anybody gets to look again.
+void noteLoading(FontFaceSet& s, FontBook& book) {
+  for (const uint32_t n : book.faces()) {
+    if (book.state(n) == State::Loading && std::find(s.loadingNow.begin(), s.loadingNow.end(), n) == s.loadingNow.end()) s.loadingNow.push_back(n);
+  }
+}
+
 Event* loadEvent(Context& c, const char* type, const std::vector<FontFace*>& faces) {
   Array* list = c.vm().array();
   for (FontFace* f : faces) list->push(f);
@@ -110,13 +117,9 @@ void Context::fontsChanged() {
     kept.push(f);
   }
   for (FontFace* f : all) look(*this, *f);
-  for (const uint32_t number : book->faces()) {
-    if (book->state(number) == State::Loading && std::find(s->loadingNow.begin(), s->loadingNow.end(), number) == s->loadingNow.end()) {
-      s->loadingNow.push_back(number);
-    }
-  }
+  noteLoading(*s, *book);
   const bool isLoading = std::any_of(s->loadingNow.begin(), s->loadingNow.end(), [&](uint32_t n) { return book->state(n) == State::Loading; });
-  if (isLoading && !s->isLoading) {
+  if (!s->loadingNow.empty() && !s->isLoading) {
     s->isLoading = true;
     if (std::exchange(s->isReady, false)) s->ready = newPromise(vm_);
     std::vector<FontFace*> faces;
@@ -205,6 +208,7 @@ Value FontFace_load(Context& c, FontFace& self) {
   if (FontBook* const book = c.client().fonts(); book && self.number) {
     book->load(self.number);
     look(c, self);
+    noteLoading(*setOf(c), *book);
     c.post([&c] { c.fontsChanged(); });
   }
   return self.loaded;
@@ -226,6 +230,7 @@ FontFaceSet* FontFaceSet_add(Context& c, FontFaceSet& self, FontFace* font) {
     return nullptr;
   }
   book->use(font->number, true);
+  noteLoading(self, *book);
   c.post([&c] { c.fontsChanged(); });
   return &self;
 }
@@ -269,6 +274,7 @@ Value FontFaceSet_load(Context& c, FontFaceSet& self, const std::string& font, c
     book->load(n);
     promises.push(self.face(c, n)->loaded);
   }
+  noteLoading(self, *book);
   c.post([&c] { c.fontsChanged(); });
   Object* const type = vm.intrinsic(Intrinsic::Promise);
   return call(vm, type->get(vm, vm.key("all")), type, {Value(vm.arrayFrom(promises))});

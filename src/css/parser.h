@@ -40,6 +40,7 @@ struct Stylesheet::Rules {
   struct FontFace {
     std::shared_ptr<const FontFaceRule> rule;
     int condition = kNoIndex;
+    int layer = kNoIndex;
   };
   struct Condition {
     MediaQueryList media;

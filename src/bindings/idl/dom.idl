@@ -144,7 +144,13 @@ interface Document : Node {
   any elementsFromPoint(double x, double y);
   static Document parseHTML(DOMString html, optional any options);
   static Document parseHTMLUnsafe([Trusted=HTML] DOMString html, optional any options);
-  boolean execCommand(DOMString command, optional boolean showUi = false, optional DOMString value = "");
+  attribute DOMString designMode;
+  boolean execCommand(DOMString command, optional boolean showUi = false, optional any value);
+  boolean queryCommandEnabled(DOMString command);
+  boolean queryCommandIndeterm(DOMString command);
+  boolean queryCommandState(DOMString command);
+  boolean queryCommandSupported(DOMString command);
+  DOMString queryCommandValue(DOMString command);
   attribute EventHandler onreadystatechange;
   attribute EventHandler onvisibilitychange;
   attribute EventHandler onselectionchange;

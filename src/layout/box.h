@@ -56,6 +56,7 @@ struct Line {
   uint32_t sourceBegin = 0, sourceEnd = 0;
   bool endsHard = false;  // with a line break
   bool hasMore = false;   // lines after it are not shown
+  const Box* loneBreak = nullptr;  // the <br> that is all there is on it
 };
 
 // A line along text, with what it looks like.

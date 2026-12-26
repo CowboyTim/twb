@@ -147,6 +147,10 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
     h.page.returnTo("https://example.com/#a", 0, 0, {reinterpret_cast<const char*>(data), size});
     h.page.onStorageChanged(u"key", std::nullopt, u"value", "https://example.com/");
     h.page.onText("text");
+    using ipc::Key;
+    for (const Key k : {Key::Enter, Key::Up, Key::Backspace, Key::Home, Key::Down, Key::Delete}) h.page.onKey({.key = k});
+    h.page.onPaste("one\ntwo");
+    for (const char c : {'b', 'z', 'a', 'x', 'z', 'y'}) h.page.onKey({.key = Key::Character, .character = static_cast<uint32_t>(c), .ctrl = true});
     h.settle();
   }
   h.paint();

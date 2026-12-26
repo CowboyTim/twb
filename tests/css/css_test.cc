@@ -341,6 +341,12 @@ TEST(layers) {
             "@layer a.b{p{color:blue}} @layer c{p{color:red}} @layer a{@layer b{#x{color:blue}}}"),
       kRed);
   EXPECT_EQ(color(kBody, "@layer {#x{color:blue}} @layer {p{color:red}}"), kRed);
+  // The strongest font comes last.
+  const Page fonts("<p id='x'></p>", "@layer a,b; @font-face{font-family:f;src:url(1)} @layer b{@font-face{font-family:f;src:url(2)}}"
+                                     "@layer a{@font-face{font-family:f;src:url(3)}} @media print{@font-face{font-family:f;src:url(4)}}");
+  std::string order;
+  for (const auto& f : fonts.engine.fontFaces()) order += f->text("src");
+  EXPECT_EQ(order, "url(\"http://t/3\")url(\"http://t/2\")url(\"http://t/1\")");
   // A layer in a @media that does not match does not take a place.
   EXPECT_EQ(color(kBody, "@media print{@layer b;} @layer a{#x{color:blue}} @layer b{p{color:red}}"),
             kRed);

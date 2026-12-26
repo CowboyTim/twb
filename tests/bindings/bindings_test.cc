@@ -886,6 +886,39 @@ TEST(selections) {
   EXPECT_EQ(p.eval("c = s.getComposedRanges()[0]; [c.startContainer.nodeName, c.startOffset, c.endOffset].join()"), "BODY,2,3");
 }
 
+TEST(commands) {
+  Fake p("<div id=a contenteditable>one two</div><p id=b>three</p>");
+  p.eval("var a = document.getElementById('a'), s = getSelection(), log = [];"
+         "a.addEventListener('input', e => log.push(e.inputType)); a.addEventListener('beforeinput', e => log.push('before'));"
+         "s.setBaseAndExtent(a.firstChild, 0, a.firstChild, 3)");
+  EXPECT_EQ(p.eval("[a.isContentEditable, document.queryCommandEnabled('bold'), document.queryCommandState('bold')].join()"), "true,true,false");
+  EXPECT_EQ(p.eval("document.execCommand('bold') + a.innerHTML + document.queryCommandState('Bold')"), "true<b>one</b> twotrue");
+  EXPECT_EQ(p.eval("document.execCommand('undo') + a.innerHTML"), "trueone two");
+  EXPECT_EQ(p.eval("document.execCommand('redo') + a.innerHTML"), "true<b>one</b> two");
+  EXPECT_EQ(p.eval("log.join()"), "formatBold,historyUndo,historyRedo");
+  EXPECT_EQ(p.eval("document.execCommand('insertHTML', false, '<i>x</i><img src=y>') + a.innerHTML"), "true<i>x</i><img src=\"y\">&nbsp;two");
+  // What cannot be edited goes as a whole.
+  EXPECT_EQ(p.eval("a.innerHTML = 'to <span contenteditable=false>@you</span>!'; s.collapse(a.lastChild, 0); document.execCommand('delete') + a.innerHTML"), "trueto !");
+  EXPECT_EQ(p.eval("a.innerHTML = 'to <span contenteditable=false>@you</span>!'; s.collapse(a.firstChild, 3); document.execCommand('forwardDelete') + a.innerHTML"), "trueto !");
+  // Not what cannot be edited, nor what nobody knows.
+  EXPECT_EQ(p.eval("s.selectAllChildren(document.getElementById('b')); [document.execCommand('delete'), document.execCommand('nothing'),"
+                   "document.queryCommandSupported('nothing'), document.queryCommandSupported('delete')].join()"), "false,false,false,true");
+  EXPECT_EQ(p.eval("document.execCommand('copy')"), "false");  // the user has not done anything
+  EXPECT_EQ(p.eval("document.designMode = 'on'; document.execCommand('delete') + document.getElementById('b').innerHTML"), "true<br>");
+}
+
+TEST(data_transfers) {
+  Fake p("");
+  p.eval("var d = new DataTransfer(); d.setData('Text', 'one'); d.setData('text/html', '<b>'); d.setData('URL', '# no\\r\\nhttp://a/\\r\\nhttp://b/');");
+  EXPECT_EQ(p.eval("[d.getData('text/plain'), d.getData('url'), d.types.join('+'), Object.isFrozen(d.types), d.items.length, d.items[1].type, d.items[1].kind].join()"),
+            "one,http://a/,text/plain+text/html+text/uri-list,true,3,text/html,string");
+  p.eval("d.items.add(new File(['x'], 'name', {type: 'a/b'})); d.clearData('text/html')");
+  EXPECT_EQ(p.eval("[d.files.length, d.files[0].name, d.types.join('+'), d.items[2].getAsFile().name, d.items === d.items].join()"),
+            "1,name,text/plain+text/uri-list+Files,name,true");
+  EXPECT_EQ(p.eval("var e = new ClipboardEvent('copy', {clipboardData: d}); e.clipboardData === d"), "true");
+  EXPECT_EQ(p.eval("new InputEvent('input').getTargetRanges().length"), "0");
+}
+
 TEST(node_iterators_stay_in_the_tree) {
   Fake p("<div id=d><p>a</p><p>b<b>c</b></p><p>d</p></div>");
   p.eval("var d = document.getElementById('d'), i = document.createNodeIterator(d, 1); i.nextNode(); i.nextNode(); i.nextNode(); i.nextNode()");

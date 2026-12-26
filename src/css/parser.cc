@@ -235,7 +235,7 @@ class SheetParser {
       setDescriptor(rule, toAsciiLower(name), value, context_);
     });
     if (rule.family.empty() || rule.text("src").empty()) return;
-    rules_.fontFaces.push_back({std::make_shared<const FontFaceRule>(std::move(rule)), scope.condition});
+    rules_.fontFaces.push_back({std::make_shared<const FontFaceRule>(std::move(rule)), scope.condition, scope.layer});
   }
 
   // For rules that hold neither rules nor properties.

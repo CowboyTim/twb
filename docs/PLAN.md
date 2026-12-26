@@ -341,12 +341,14 @@ tests/  fuzz/  third_party/
 ```
 
 **What scripts cannot use yet** (each is simply not there, so that pages can
-tell): `contenteditable`, workers, WebSocket, IndexedDB, synchronous
-`XMLHttpRequest`, `Intl.DurationFormat`, clipboard events, and events for leaving a page. `alert()`, `confirm()` and `prompt()` only
+tell): workers, WebSocket, IndexedDB, synchronous
+`XMLHttpRequest`, `Intl.DurationFormat`, `navigator.clipboard`, and events for leaving a page. `alert()`, `confirm()` and `prompt()` only
 write to the console. `window.open()` opens a tab after the user has clicked, but
 the page gets no handle to it. A stream that is uploaded is read to its end first, and
 `CompressionStream` does not know Brotli. A `Range` cannot be in an attribute, and moving
 a selection to the left or right goes by the order of the text, also in Arabic and Hebrew.
+Commands for the clipboard work only within five seconds of a click or a key. Pasting into an
+editor brings plain text, as the browser does not ask for other kinds yet.
 
 **The sites of M7**, in a window of 1100 × 900. What is still wrong with them needs M7b:
 

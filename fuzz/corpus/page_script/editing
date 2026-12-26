@@ -1,0 +1,8 @@
+<style>.p{white-space:pre-wrap}</style><body><div id=a contenteditable>one <b>two</b> <span contenteditable=false>x</span><ul><li>a<li>b<ul><li>c</ul></ul><table><td>t</table></div><div id=b class=p contenteditable=plaintext-only>q</div><input id=i value=v><script>
+const $=i=>document.getElementById(i),a=$('a'),b=$('b'),s=getSelection();let n=0;
+a.addEventListener('beforeinput',e=>{if(++n==9)a.innerHTML='<p>z</p>';if(n==15)e.preventDefault();e.getTargetRanges()});
+a.addEventListener('input',e=>{if(n==20)a.remove()});
+for(const h of [a,b,$('i')]){h.focus();for(const [c,v] of [['bold'],['insertText','w\nx'],['insertParagraph'],['insertLineBreak'],['italic'],['delete'],['forwardDelete'],['insertOrderedList'],['indent'],['outdent'],['insertUnorderedList'],['formatBlock','h1'],['foreColor','red'],['fontSize','5'],['createLink','u'],['unlink'],['justifyCenter'],['insertHTML','<ul><li>k</ul><i>l</i>'],['insertHorizontalRule'],['insertImage','j'],['removeFormat'],['undo'],['undo'],['redo'],['copy'],['selectAll'],['cut'],['paste']]){
+try{const l=document.createRange();document.execCommand(c,false,v);document.queryCommandValue(c);document.queryCommandState(c);if(h.lastChild&&n%3==0)s.setBaseAndExtent(h,0,h.lastChild,0);else s.modify('move','backward','word')}catch(e){}}}
+document.designMode='on';s.selectAllChildren(document.body);document.execCommand('bold');document.execCommand('delete')
+</script>

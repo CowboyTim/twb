@@ -95,6 +95,7 @@ void TextEdit::store() {
 }
 
 void TextEdit::moveTo(size_t at, bool select) {
+  control_.control().isTyping = false;
   cursor_ = aligned(at);
   if (!select) anchor_ = cursor_;
   store();
@@ -128,11 +129,48 @@ size_t TextEdit::previous(size_t at, bool word) const {
   return word && dom::isInput(control_, dom::InputType::Password) ? 0 : previousPlace(text_, at, word);
 }
 
-bool TextEdit::replace(size_t from, size_t to, std::string_view text) {
+// Before the text changes.
+void TextEdit::remember(bool isTyping) {
+  constexpr size_t kMaxSteps = 200, kMaxBytes = 4 << 20;
+  dom::ControlState& s = control_.control();
+  if (std::hash<std::string>()(text_) != s.textAfter) {
+    // A script has written something else since.
+    s.past.clear();
+    s.isTyping = false;
+  }
+  s.future.clear();
+  if (!std::exchange(s.isTyping, isTyping) || !isTyping || s.past.empty()) {
+    const auto [from, to] = selection();
+    s.past.push_back({text_, from, to});
+  }
+  while (s.past.size() > std::max<size_t>(1, std::min(kMaxSteps, kMaxBytes / (text_.size() + 1)))) s.past.erase(s.past.begin());
+}
+
+bool TextEdit::travel(bool isBack) {
+  dom::ControlState& s = control_.control();
+  auto &source = isBack ? s.past : s.future, &other = isBack ? s.future : s.past;
+  if (source.empty() || std::hash<std::string>()(text_) != s.textAfter) return false;
+  const auto [from, to] = selection();
+  other.push_back({text_, from, to});
+  const dom::ControlState::Past next = std::move(source.back());
+  source.pop_back();
+  s.isTyping = false;
+  text_ = next.text;
+  dom::setTypedText(control_, text_);
+  s.textAfter = std::hash<std::string>()(text_);
+  anchor_ = aligned(next.from);
+  cursor_ = aligned(next.to);
+  store();
+  return true;
+}
+
+bool TextEdit::replace(size_t from, size_t to, std::string_view text, bool isTyping) {
   const bool isChanged = std::string_view(text_).substr(from, to - from) != text;
   if (isChanged) {
+    remember(isTyping);
     text_.replace(from, to - from, text);
     dom::setTypedText(control_, text_);
+    control_.control().textAfter = std::hash<std::string>()(text_);
   }
   cursor_ = anchor_ = from + text.size();
   store();
@@ -158,7 +196,8 @@ bool TextEdit::insert(std::string_view text) {
     if (end == 0 && !clean.empty()) return false;
     clean.resize(end);
   }
-  return replace(from, to, clean);
+  constexpr size_t kOneKey = 4;
+  return replace(from, to, clean, from == to && clean.size() <= kOneKey && clean != "\n");
 }
 
 bool TextEdit::erase(bool forwards, bool word) {

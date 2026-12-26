@@ -166,6 +166,14 @@ struct ControlState {
   float scrollX = 0, scrollY = 0;  // CSS pixels, of the text within the control
   bool isOpen = false;             // the list of a <select>
   std::string customError;
+  // What the user can take back, and do again: whole texts with what was selected.
+  struct Past {
+    std::string text;
+    size_t from = 0, to = 0;
+  };
+  std::vector<Past> past, future;
+  size_t textAfter = 0;    // a hash of what the last change has left
+  bool isTyping = false;   // that was one of several that count as one
   // The form that the parser was in, which may not be an ancestor.
   Element* parserForm = nullptr;
 };
@@ -489,8 +497,11 @@ class Document final : public Node {
   std::string encoding = "UTF-8";
   bool isHtml = true;  // rather than XML
   bool isXmlDocument = false;  // scripts see an XMLDocument
+  bool isInDesignMode = false;  // all of it can be edited
   Observer* observer = nullptr;
   Selection& selection() const { return *selection_; }
+  // Moves the node there, together with the positions in and right around it.
+  void moveKeepingRanges(Node& node, Node& parent, Node* before);
 
  private:
   friend class Node;

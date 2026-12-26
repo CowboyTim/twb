@@ -5,6 +5,7 @@
 
 #include "base/strings.h"
 #include "bindings/shown_text.h"
+#include "dom/editing.h"
 #include "dom/forms.h"
 #include "renderer/page.h"
 #include "renderer/text_edit.h"
@@ -17,13 +18,20 @@ using dom::Position;
 
 namespace {
 
-constexpr auto kNoLimit = nullptr;
-
-Position positionOf(const layout::Layout::Spot& spot) {
-  return {const_cast<dom::Text*>(spot.text), static_cast<uint32_t>(toUtf16Offset(spot.text->data, spot.offset))};
+// How much text there is; none in a <br>.
+size_t sizeOf(const dom::Node& n) { return n.characterData() ? n.characterData()->size() : 0; }
+const std::string& dataOf(const dom::Node& n) {
+  static const std::string kNone;
+  return n.characterData() ? *n.characterData() : kNone;
 }
 
 }  // namespace
+
+Position Page::positionOf(const layout::Layout::Spot& spot) {
+  auto* const n = const_cast<dom::Node*>(spot.text);
+  if (!n->characterData()) return {n->parent(), dom::indexOf(*n)};
+  return {n, static_cast<uint32_t>(toUtf16Offset(*n->characterData(), spot.offset))};
+}
 
 const dom::Between* Page::selectedNodes() {
   const dom::Selection& s = document_.selection();
@@ -48,8 +56,8 @@ std::vector<gfx::Rect> Page::rectsBetween(const Position& from, const Position& 
   if (!layout_ || !from.node || !from.node->isConnected()) return out;
   const auto add = [&](const layout::Layout::TextRect& r) { out.push_back(r.isFixed ? r.rect : r.rect.translated(-scrollX_, -scrollY_)); };
   if (from == to) {
-    const dom::Text* const t = dom::asText(from.node);
-    const auto r = t ? layout_->caretAt(*t, dom::byteOffset(from)) : std::nullopt;
+    const auto spot = spotOf(from);
+    const auto r = spot && spot->text->characterData() ? layout_->caretAt(*spot->text, spot->offset) : std::nullopt;
     if (r) add(*r);
     return out;
   }
@@ -74,8 +82,11 @@ std::vector<gfx::Rect> Page::rectsBetween(const Position& from, const Position& 
 Position Page::positionAt(float x, float y) {
   ensureLayout();
   if (!layout_ || x < 0 || y < 0 || x > cssViewport().width || y > cssViewport().height) return {};
-  if (const auto spot = layout_->spotAt(x + scrollX_, y + scrollY_, scrollX_, scrollY_, kNoLimit)) return positionOf(*spot);
   auto* const hit = const_cast<dom::Node*>(layout_->nodeAt(x + scrollX_, y + scrollY_, scrollX_, scrollY_).node);
+  // What can be edited is entered even if it is empty.
+  Element* const host = hit && !(dom::asElement(hit) && dom::isTextControl(*dom::asElement(hit))) ? dom::editingHostOf(hit) : nullptr;
+  if (const auto spot = layout_->spotAt(x + scrollX_, y + scrollY_, scrollX_, scrollY_, host)) return positionOf(*spot);
+  if (host) return {hit, 0};
   return {hit, 0};
 }
 
@@ -88,35 +99,35 @@ Position Page::positionBeside(const Position& from, TextUnit unit, bool isForwar
   ensureLayout();
   if (!layout_ || !from.node) return from;
   // To some text first.
-  const dom::Text* text = dom::asText(from.node);
+  const dom::Node* text = nullptr;
   size_t at = 0;
-  if (text && layout_->shows(*text)) {
-    at = dom::byteOffset(from);
+  if (const auto spot = spotOf(from)) {
+    std::tie(text, at) = std::pair(spot->text, spot->offset);
   } else {
     dom::Node* n = from.node->characterData() ? nullptr : from.node->firstChild();
     for (uint32_t i = 0; n && i < from.offset; ++i) n = n->nextSibling();
     if (!n) n = from.node->characterData() ? from.node : from.node->nextSkippingChildren(nullptr);
     text = nullptr;
     for (; n && !text; n = n->nextWithShadows(nullptr)) {
-      if (const dom::Text* t = dom::asText(n); t && layout_->shows(*t)) text = t;
+      if (layout_->shows(*n)) text = n;
     }
     if (!text) return from;
   }
   const auto here = [&] { return positionOf({text, at}); };
   const auto edge = [&](const auto& isOver) {
-    while (const dom::Text* beside = layout_->textBeside(text, isForwards)) {
+    while (const dom::Node* beside = layout_->textBeside(text, isForwards)) {
       if (isOver(*beside)) break;
       text = beside;
     }
-    at = isForwards ? text->data.size() : 0;
+    at = isForwards ? sizeOf(*text) : 0;
     return here();
   };
   const auto cross = [&] {
-    const dom::Text* const beside = layout_->textBeside(text, isForwards);
+    const dom::Node* const beside = layout_->textBeside(text, isForwards);
     if (!beside) return false;
     const bool isSameLine = layout_->blockAround(*beside) == layout_->blockAround(*text);
     text = beside;
-    at = isForwards ? 0 : text->data.size();
+    at = isForwards ? 0 : sizeOf(*text);
     return isSameLine;
   };
   switch (unit) {
@@ -128,9 +139,10 @@ Position Page::positionBeside(const Position& from, TextUnit unit, bool isForwar
       const auto before = place();
       // White space that is not shown is no step.
       for (;;) {
-        const size_t next = isForwards ? nextPlace(text->data, at, false) : previousPlace(text->data, at, false);
+        const size_t next = isForwards ? nextPlace(dataOf(*text), at, false) : previousPlace(dataOf(*text), at, false);
         if (next == at) {
-          if (!cross()) return here();
+          const dom::Node* const old = text;
+          if (!cross() || text == old || (!text->characterData() && place() != before)) return here();
           continue;
         }
         at = next;
@@ -139,12 +151,12 @@ Position Page::positionBeside(const Position& from, TextUnit unit, bool isForwar
     }
     case TextUnit::Word: {
       for (;;) {
-        const size_t next = isForwards ? nextPlace(text->data, at, true) : previousPlace(text->data, at, true);
+        const size_t next = isForwards ? nextPlace(dataOf(*text), at, true) : previousPlace(dataOf(*text), at, true);
         if (next != at) {
           at = next;
           return here();
         }
-        const dom::Text* const old = text;
+        const dom::Node* const old = text;
         cross();
         if (text == old) return here();
       }
@@ -156,11 +168,11 @@ Position Page::positionBeside(const Position& from, TextUnit unit, bool isForwar
       const float x = *cursorX_ + (caret->isFixed ? scrollX_ : 0), top = caret->rect.y + (caret->isFixed ? scrollY_ : 0), height = std::max(1.f, caret->rect.h);
       // There may be room between this line and the next.
       for (float by = height / 2; by < 40 * height; by += height / 2) {
-        const auto spot = layout_->spotAt(x, isForwards ? top + height + by : top - by, scrollX_, scrollY_, kNoLimit);
+        const auto spot = layout_->spotAt(x, isForwards ? top + height + by : top - by, scrollX_, scrollY_, dom::editingHostOf(from.node));
         const auto there = spot ? layout_->caretAt(*spot->text, spot->offset) : std::nullopt;
         if (there && (isForwards ? there->rect.y > caret->rect.y + 0.5f : there->rect.y < caret->rect.y - 0.5f)) return positionOf(*spot);
       }
-      return edge([](const dom::Text&) { return false; });
+      return edge([](const dom::Node&) { return false; });
     }
     case TextUnit::LineBoundary: {
       const auto line = layout_->lineAround(*text, at);
@@ -172,10 +184,10 @@ Position Page::positionBeside(const Position& from, TextUnit unit, bool isForwar
     case TextUnit::SentenceBoundary:
     case TextUnit::ParagraphBoundary: {
       const layout::Box* const block = layout_->blockAround(*text);
-      if ((unit == TextUnit::Paragraph || unit == TextUnit::Sentence) && at == (isForwards ? text->data.size() : 0) && cross()) return here();
-      return edge([&](const dom::Text& t) { return layout_->blockAround(t) != block; });
+      if ((unit == TextUnit::Paragraph || unit == TextUnit::Sentence) && at == (isForwards ? sizeOf(*text) : 0) && cross()) return here();
+      return edge([&](const dom::Node& t) { return layout_->blockAround(t) != block; });
     }
-    case TextUnit::DocumentBoundary: return edge([](const dom::Text&) { return false; });
+    case TextUnit::DocumentBoundary: return edge([](const dom::Node&) { return false; });
   }
   return from;
 }
@@ -254,7 +266,11 @@ bool Page::onSelectionKey(const ipc::KeyPressed& m) {
   dom::Selection& s = document_.selection();
   if (m.ctrl && m.key == Key::Character) {
     if (m.character == 'c') {
-      if (const std::string text = selectedText(); !text.empty()) host_.setClipboard(text);
+      if (context_) {
+        context_->copy(false);
+      } else if (const std::string text = selectedText(); !text.empty()) {
+        host_.setClipboard(text);
+      }
       return true;
     }
     Element* const all = document_.body() ? document_.body() : document_.documentElement();

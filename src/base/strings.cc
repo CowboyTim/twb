@@ -85,6 +85,17 @@ size_t toByteOffset(std::string_view s, size_t utf16) {
   return std::min(at, s.size());
 }
 
+size_t utf8Before(std::string_view s, size_t at) {
+  if (at > 0) --at;
+  while (at > 0 && (static_cast<uint8_t>(s[at]) & 0xC0) == 0x80) --at;
+  return at;
+}
+size_t utf8After(std::string_view s, size_t at) {
+  if (at < s.size()) ++at;
+  while (at < s.size() && (static_cast<uint8_t>(s[at]) & 0xC0) == 0x80) ++at;
+  return at;
+}
+
 std::string encodeBase64(std::string_view bytes) {
   static constexpr char kDigits[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
   std::string out;

@@ -67,7 +67,7 @@ target_compile_definitions(icu INTERFACE U_STATIC_IMPLEMENTATION)
 target_link_libraries(icu INTERFACE "${TWB_DEPS}/lib/libicui18n.a" "${TWB_DEPS}/lib/libicuuc.a"
   "${TWB_DEPS}/lib/libicudata.a" Threads::Threads ${CMAKE_DL_LIBS})
 
-add_library(twb_dom STATIC src/dom/dom.cc src/dom/forms.cc src/dom/range.cc)
+add_library(twb_dom STATIC src/dom/dom.cc src/dom/editing.cc src/dom/forms.cc src/dom/range.cc)
 target_link_libraries(twb_dom PUBLIC twb_base)
 
 add_library(twb_ipc STATIC src/ipc/channel.cc src/ipc/shared_blob.cc)
@@ -149,7 +149,7 @@ if(TWB_ALL_MODULES)
     src/browser/window.cc)
   target_link_libraries(twb PRIVATE twb_browser twb_sandbox)
   add_library(twb_page STATIC src/renderer/child_frame.cc src/renderer/data_url.cc src/renderer/font_set.cc
-    src/renderer/image_store.cc src/renderer/svg_file.cc src/renderer/page.cc src/renderer/page_input.cc src/renderer/page_policy.cc src/renderer/page_scroll.cc src/renderer/page_scripts.cc src/renderer/page_select.cc
+    src/renderer/image_store.cc src/renderer/svg_file.cc src/renderer/page.cc src/renderer/page_edit.cc src/renderer/page_input.cc src/renderer/page_policy.cc src/renderer/page_scroll.cc src/renderer/page_scripts.cc src/renderer/page_select.cc
     src/renderer/storage_copy.cc src/renderer/text_edit.cc src/renderer/web_fonts.cc)
   target_link_libraries(twb_page PUBLIC twb_bindings twb_css twb_html twb_layout twb_url PRIVATE icu)
   add_executable(twb-renderer src/renderer/main.cc)

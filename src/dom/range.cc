@@ -247,6 +247,35 @@ void Document::movePosition(const Position& from, const Position& to) {
   }
 }
 
+void Document::moveKeepingRanges(Node& node, Node& parent, Node* before) {
+  if (before == &node) before = node.nextSibling();
+  Node* const old = node.parent();
+  if (!old) {
+    parent.insertBefore(node, before);
+    return;
+  }
+  // Without the node, as if it had been taken out already.
+  const uint32_t from = indexOf(node), gap = before ? indexOf(*before) : lengthOf(parent);
+  const uint32_t to = old == &parent && gap > from ? gap - 1 : gap;
+  std::vector<std::pair<LiveRange*, std::pair<Position, Position>>> after;
+  for (LiveRange* const r : ranges_) {
+    const auto moved = [&](Position p) {
+      if (p.node == old && (p.offset == from || p.offset == from + 1)) return Position{&parent, to + p.offset - from};
+      if (p.node == old && p.offset > from) --p.offset;
+      if (p.node == &parent && p.offset > to) ++p.offset;
+      return p;
+    };
+    after.emplace_back(r, std::pair(moved(r->start_), moved(r->end_)));
+  }
+  parent.insertBefore(node, before);
+  for (const auto& [r, positions] : after) {
+    if (std::find(ranges_.begin(), ranges_.end(), r) == ranges_.end()) continue;
+    const auto& [a, b] = positions;
+    if (&a.node->root() != &b.node->root() || a.offset > lengthOf(*a.node) || b.offset > lengthOf(*b.node)) continue;
+    if (compare(a, b) <= 0) r->set(a, b);
+  }
+}
+
 Text& Text::split(size_t at) {
   Document& d = document();
   Text& t = d.createText(data.substr(at));

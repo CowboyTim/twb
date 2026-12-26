@@ -684,7 +684,6 @@ Value elementsFromPoint(Context& c, Node& from, double x, double y) {
   return out;
 }
 Value Document_elementsFromPoint(Context& c, dom::Document& self, double x, double y) { return elementsFromPoint(c, self, x, y); }
-bool Document_execCommand(Context&, dom::Document&, const std::string&, bool, const std::string&) { return false; }
 
 // ---- Other documents ----
 

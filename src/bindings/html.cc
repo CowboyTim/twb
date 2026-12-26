@@ -7,6 +7,7 @@
 #include "bindings/shown_text.h"
 #include "bindings/scripts.h"
 #include "bindings/svg.h"
+#include "dom/editing.h"
 #include "dom/forms.h"
 
 namespace twb::bindings {
@@ -116,8 +117,7 @@ void HTMLElement_set_contentEditable(Context& c, Element& self, const std::strin
   }
   domError(c, "SyntaxError", "'" + value + "' is not allowed here");
 }
-// Nothing but form controls can be edited so far.
-bool HTMLElement_isContentEditable(Context&, Element&) { return false; }
+bool HTMLElement_isContentEditable(Context&, Element& self) { return dom::isEditingHost(&self) || dom::isInEditing(&self); }
 
 // ---- innerText ----
 

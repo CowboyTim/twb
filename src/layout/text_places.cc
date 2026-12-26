@@ -52,13 +52,17 @@ void Layout::indexText() const {
         textsOf_[t].push_back(texts_.size());
         texts_.push_back({t, &line, &f, p, seen.transform, seen.isFixed});
       }
+      if (line.loneBreak && line.loneBreak->node) {
+        textsOf_[line.loneBreak->node].push_back(texts_.size());
+        texts_.push_back({line.loneBreak->node, &line, nullptr, p, seen.transform, seen.isFixed});
+      }
     }
     eachPlaced(box, [&](const Box& child) { collect(p.child(child), seen); });
   };
   collect({root_.get(), root_->x, root_->y}, {});
 }
 
-bool Layout::shows(const dom::Text& text) const {
+bool Layout::shows(const dom::Node& text) const {
   indexText();
   return textsOf_.contains(&text);
 }
@@ -76,31 +80,31 @@ std::vector<Layout::TextRect> Layout::rectsOf(const dom::Text& text, size_t from
   if (it == textsOf_.end()) return out;
   for (const size_t i : it->second) {
     const TextPart& part = texts_[i];
-    const size_t a = std::max<size_t>(from, part.fragment->sourceBegin()), b = std::min<size_t>(to, part.fragment->sourceEnd());
+    const size_t a = std::max(from, part.begin()), b = std::min(to, part.end());
     if (a < b) out.push_back({rectIn(part, a, b), part.isFixed});
   }
   return out;
 }
 
-const Layout::TextPart* Layout::partAt(const dom::Text& text, size_t offset, bool prefersBefore) const {
+const Layout::TextPart* Layout::partAt(const dom::Node& text, size_t offset, bool prefersBefore) const {
   indexText();
   const auto it = textsOf_.find(&text);
   if (it == textsOf_.end()) return nullptr;
   const TextPart* best = nullptr;
   for (const size_t i : it->second) {
     const TextPart& part = texts_[i];
-    if (best && (prefersBefore ? part.fragment->sourceBegin() >= offset : part.fragment->sourceBegin() > offset)) break;
+    if (best && (prefersBefore ? part.begin() >= offset : part.begin() > offset)) break;
     best = &part;
   }
   return best;
 }
 
-std::optional<Layout::TextRect> Layout::caretAt(const dom::Text& text, size_t offset) const {
+std::optional<Layout::TextRect> Layout::caretAt(const dom::Node& text, size_t offset) const {
   const TextPart* const part = partAt(text, offset, false);
   if (!part) return std::nullopt;
-  const Fragment& f = *part->fragment;
-  const float x = distanceTo(f, static_cast<uint32_t>(std::clamp<size_t>(offset, f.sourceBegin(), f.sourceEnd())));
-  return TextRect{mapped({part->block.x + f.rect.x + x, part->block.y + f.rect.y, 0, f.rect.h}, part->transform), part->isFixed};
+  const float x = part->fragment ? distanceTo(*part->fragment, static_cast<uint32_t>(std::clamp(offset, part->begin(), part->end()))) : 0;
+  const Rect r = part->rect();
+  return TextRect{mapped({part->block.x + r.x + x, part->block.y + r.y, 0, r.h}, part->transform), part->isFixed};
 }
 
 std::optional<Layout::Spot> Layout::spotAt(float x, float y, float scrollX, float scrollY, const dom::Node* within) const {
@@ -125,13 +129,13 @@ std::optional<Layout::Spot> Layout::spotAt(float x, float y, float scrollX, floa
     for (const TextPart& part : texts_) {
       if (around && !isAmong(around, part.block.box)) continue;
       if (within && !dom::containsWithShadows(*within, *part.text)) continue;
-      if (!isSelectable(*part.fragment->box)) continue;
+      if (!isSelectable(part.fragment ? *part.fragment->box : *part.line->loneBreak)) continue;
       float px = x - (part.isFixed ? scrollX : 0), py = y - (part.isFixed ? scrollY : 0);
       if (part.transform) {
         const auto back = part.transform->inverse();
         if (!back || !back->map(px, py, px, py)) continue;
       }
-      const Rect r = part.fragment->rect.translated(part.block.x, part.block.y);
+      const Rect r = part.rect().translated(part.block.x, part.block.y);
       const float top = part.block.y + part.line->top, bottom = top + part.line->height;
       const float dy = py < top ? top - py : py >= bottom ? py - bottom : 0;
       const float dx = px < r.x ? r.x - px : px >= r.right() ? px - r.right() : 0;
@@ -141,35 +145,35 @@ std::optional<Layout::Spot> Layout::spotAt(float x, float y, float scrollX, floa
       best = &part;
       bestX = px - r.x;
     }
-    if (best) return Spot{best->text, sourceNear(*best->fragment, bestX)};
+    if (best) return Spot{best->text, best->fragment ? sourceNear(*best->fragment, bestX) : 0};
     if (!around) return std::nullopt;
     if (!around->parent) return std::nullopt;
   }
 }
 
-std::optional<std::pair<Layout::Spot, Layout::Spot>> Layout::lineAround(const dom::Text& text, size_t offset) const {
+std::optional<std::pair<Layout::Spot, Layout::Spot>> Layout::lineAround(const dom::Node& text, size_t offset) const {
   const TextPart* const at = partAt(text, offset, false);
   if (!at) return std::nullopt;
   std::optional<std::pair<Spot, Spot>> out;
   for (const TextPart& part : texts_) {
     if (part.line != at->line) continue;
-    if (!out) out.emplace(Spot{part.text, part.fragment->sourceBegin()}, Spot());
-    out->second = {part.text, part.fragment->sourceEnd()};
+    if (!out) out.emplace(Spot{part.text, part.begin()}, Spot());
+    out->second = {part.text, part.end()};
   }
   return out;
 }
 
-const Box* Layout::blockAround(const dom::Text& text) const {
+const Box* Layout::blockAround(const dom::Node& text) const {
   const TextPart* const part = partAt(text, 0, false);
   return part ? part->block.box : nullptr;
 }
 
-const dom::Text* Layout::textBeside(const dom::Text* text, bool isAfter) const {
+const dom::Node* Layout::textBeside(const dom::Node* text, bool isAfter) const {
   indexText();
   const auto it = textsOf_.find(text);
   if (it == textsOf_.end()) return nullptr;
   // In the order of the document, which is not always that of the boxes.
-  for (dom::Node* n = const_cast<dom::Text*>(text);;) {
+  for (dom::Node* n = const_cast<dom::Node*>(text);;) {
     if (isAfter) {
       n = n->nextWithShadows(nullptr);
     } else {
@@ -177,7 +181,7 @@ const dom::Text* Layout::textBeside(const dom::Text* text, bool isAfter) const {
       n = before ? before : n->parentOrHost();
     }
     if (!n) return nullptr;
-    if (const dom::Text* t = dom::asText(n); t && textsOf_.contains(t)) return t;
+    if (textsOf_.contains(n)) return n;
   }
 }
 

@@ -889,7 +889,13 @@ bool Page::takeNeedsPaint() {
 void Page::draw(gfx::Canvas& canvas) {
   if (!layout_ || !isShown_) return;
   images_.setPainting(true);
-  layout_->paint(canvas, scrollX_, scrollY_, images_, {.element = hasFocus() ? focused() : nullptr, .selected = selectedNodes()}, isOutermost());
+  const auto caret = shownCaret();
+  layout_->paint(canvas, scrollX_, scrollY_, images_,
+                 {.element = hasFocus() ? focused() : nullptr,
+                  .selected = selectedNodes(),
+                  .caret = caret ? std::optional(caret->first) : std::nullopt,
+                  .caretColor = caret ? caret->second : gfx::Color()},
+                 isOutermost());
   images_.setPainting(false);
 }
 

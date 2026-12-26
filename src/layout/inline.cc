@@ -45,6 +45,15 @@ struct FontMetrics {
   float ascent = 0, descent = 0, lineHeight = 0;
 };
 
+FontMetrics metricsOf(BlockLayout& layout, const ComputedStyle& s) {
+  FontMetrics m;
+  const gfx::Font* f = layout.fonts().fontFor(s, FontProvider::kAnyCharacter);
+  if (f && s.fontSize > 0) m = {f->ascent(s.fontSize), f->descent(s.fontSize), f->lineHeight(s.fontSize)};
+  if (s.lineHeight.kind == LineHeight::Kind::Number) m.lineHeight = s.lineHeight.value * s.fontSize;
+  if (s.lineHeight.kind == LineHeight::Kind::Pixels) m.lineHeight = s.lineHeight.value;
+  return m;
+}
+
 bool collapsesSpaces(WhiteSpace w) {
   return w == WhiteSpace::Normal || w == WhiteSpace::Nowrap || w == WhiteSpace::PreLine;
 }
@@ -612,16 +621,7 @@ class LineBuilder {
 
   // ---- Vertical metrics ----
 
-  FontMetrics metrics(const ComputedStyle& s) {
-    FontMetrics m;
-    const gfx::Font* f = layout_.fonts().fontFor(s, FontProvider::kAnyCharacter);
-    if (f && s.fontSize > 0) {
-      m = {f->ascent(s.fontSize), f->descent(s.fontSize), f->lineHeight(s.fontSize)};
-    }
-    if (s.lineHeight.kind == LineHeight::Kind::Number) m.lineHeight = s.lineHeight.value * s.fontSize;
-    if (s.lineHeight.kind == LineHeight::Kind::Pixels) m.lineHeight = s.lineHeight.value;
-    return m;
-  }
+  FontMetrics metrics(const ComputedStyle& s) { return metricsOf(layout_, s); }
 
   // How far down a box's baseline is from that of the line.
   float baselineShift(const Box& box) {
@@ -758,6 +758,12 @@ class LineBuilder {
       x += pieces_[i].width;
     }
     setSource(line, begin, end);
+    if (pieces_[end - 1].kind == Piece::Kind::Break) {
+      const bool isAlone = std::none_of(pieces_.begin() + static_cast<ptrdiff_t>(begin), pieces_.begin() + static_cast<ptrdiff_t>(end), [](const Piece& p) {
+        return p.kind == Piece::Kind::Atomic || (p.kind == Piece::Kind::Text && p.width > 0);
+      });
+      if (isAlone) line.loneBreak = pieces_[end - 1].box;
+    }
     addInlineBoxes(line, begin, end, continued, positions);
     for (size_t i = begin; i < end; ++i) addFragment(line, pieces_[i], positions[i - begin]);
     y_ += line.height;
@@ -986,6 +992,8 @@ float layoutLines(BlockLayout& layout, Box& block, float innerHeight, Floats& fl
                   float originY) {
   return LineBuilder(layout, block, innerHeight, floats, originX, originY).run();
 }
+
+float emptyLineHeight(BlockLayout& layout, const ComputedStyle& style) { return metricsOf(layout, style).lineHeight; }
 
 ContentSizes inlineContentSizes(BlockLayout& layout, Box& block) {
   ContentSizes out;

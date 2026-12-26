@@ -137,6 +137,7 @@ struct Index {
     uint32_t level = 0;
   };
   std::unordered_map<std::string, Keyframes> keyframes;
+  std::vector<std::shared_ptr<const FontFaceRule>> fontFaces;  // the strongest last
   struct Property {
     std::shared_ptr<const PropertyRule> rule;
     uint32_t level = 0;
@@ -270,6 +271,7 @@ void Scope::buildIndex(bool quirks, const Viewport& viewport) const {
   uint32_t level = 0;
   tree.assignLevels(0, level);
 
+  std::vector<std::pair<uint32_t, std::shared_ptr<const FontFaceRule>>> fontFaces;
   result = 0;
   for (size_t i = 0; i < sheets.size(); ++i) {
     const Stylesheet::Rules& rules = sheets[i].sheet->rules();
@@ -288,6 +290,11 @@ void Scope::buildIndex(bool quirks, const Viewport& viewport) const {
       Index::Keyframes& known = out->keyframes[k.rule->name];
       if (!known.rule || tree.nodes[node].level >= known.level) known = {k.rule, tree.nodes[node].level};
     }
+    for (const auto& f : rules.fontFaces) {
+      if (f.condition != kNoIndex && !active[i][static_cast<size_t>(f.condition)]) continue;
+      const size_t node = f.layer == kNoIndex ? sheetNodes[i] : layerNodes[i][static_cast<size_t>(f.layer)];
+      fontFaces.emplace_back(tree.nodes[node].level, f.rule);
+    }
     for (const auto& p : rules.properties) {
       if (p.condition != kNoIndex && !active[i][static_cast<size_t>(p.condition)]) continue;
       const size_t node = p.layer == kNoIndex ? sheetNodes[i] : layerNodes[i][static_cast<size_t>(p.layer)];
@@ -295,6 +302,8 @@ void Scope::buildIndex(bool quirks, const Viewport& viewport) const {
       if (!known.rule || tree.nodes[node].level >= known.level) known = {p.rule, tree.nodes[node].level};
     }
   }
+  std::stable_sort(fontFaces.begin(), fontFaces.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+  for (auto& f : fontFaces) out->fontFaces.push_back(std::move(f.second));
   index = std::move(out);
 }
 
@@ -1111,21 +1120,8 @@ bool StyleEngine::registerProperty(std::shared_ptr<const PropertyRule> rule) {
 }
 
 std::vector<std::shared_ptr<const FontFaceRule>> StyleEngine::fontFaces() const {
-  std::vector<std::shared_ptr<const FontFaceRule>> out;
-  for (const Scope::Sheet& s : impl_->author->sheets) {
-    const Stylesheet::Rules& rules = s.sheet->rules();
-    if (rules.fontFaces.empty() || !s.conditions.supported || !s.conditions.media.matches(impl_->viewport)) continue;
-    const auto isActive = [&](int condition) {
-      for (; condition != kNoIndex; condition = rules.conditions[static_cast<size_t>(condition)].parent) {
-        if (!rules.conditions[static_cast<size_t>(condition)].media.matches(impl_->viewport)) return false;
-      }
-      return true;
-    };
-    for (const auto& f : rules.fontFaces) {
-      if (isActive(f.condition)) out.push_back(f.rule);
-    }
-  }
-  return out;
+  const Index* const index = impl_->indexOf(nullptr);
+  return index ? index->fontFaces : std::vector<std::shared_ptr<const FontFaceRule>>();
 }
 
 ComputedStyle StyleEngine::styleFor(const Element& element, const ComputedStyle* parent) const {

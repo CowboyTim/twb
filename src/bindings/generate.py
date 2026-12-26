@@ -600,7 +600,7 @@ class Generator:
                   "class Context;", "class BodyObject;"] + [f"class {f};" for f in forward] + [
                   "", "enum class Id : uint16_t {", "  None,"] + [f"  {i.name}," for i in order] + ["  kCount", "};", ""]
         header += self.header + ["", "}  // namespace twb::bindings", ""]
-        code = ["// Generated from the IDL files by generate.py.", '#include "bindings/canvas.h"', '#include "bindings/custom_elements.h"', '#include "bindings/glue.h"', '#include "bindings/messages.h"', '#include "bindings/observers.h"', '#include "bindings/range.h"', '#include "bindings/streams.h"', '#include "bindings/svg.h"', "",
+        code = ["// Generated from the IDL files by generate.py.", '#include "bindings/canvas.h"', '#include "bindings/custom_elements.h"', '#include "bindings/glue.h"', '#include "bindings/messages.h"', '#include "bindings/observers.h"', '#include "bindings/range.h"', '#include "bindings/streams.h"', '#include "bindings/svg.h"', '#include "bindings/transfer.h"', "",
                 "namespace twb::bindings {", "namespace {", ""] + self.code + [""] + tables + ["", "}  // namespace", "",
                 "const Interface kInterfaces[] = {", '  {"", 0, 0, 0, nullptr, 0, nullptr, 0, nullptr, 0, kNoObject},',
                 "  " + ",\n  ".join(i.row for i in order) + "};", f"const size_t kInterfaceCount = {len(order) + 1};",

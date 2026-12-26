@@ -59,6 +59,13 @@ class PagePainter {
 
   void scrollbar(const Rect& thumb) { pen_.fill(thumb.translated(visible_.x, visible_.y), 3.5f, {0, 0, 0, 110}); }
 
+
+  void paintCaretAt(const Rect& r, Color c) {
+    Rect d = pen_.device(r);
+    d.w = std::max(1.f, std::round(pen_.scale()));
+    pen_.fillDevice(d, 0, c);
+  }
+
  private:
   static Decorator::Area areaOf(const Box& box, const Rect& r) { return {r, box.borderWidth, box.padding}; }
 
@@ -309,10 +316,7 @@ class PagePainter {
   void paintCaret(const Placed& box, const dom::Element& e) {
     const dom::ControlState* s = e.controlState();
     if (!dom::isEditable(e) || (s && s->selectionStart != s->selectionEnd)) return;
-    const Rect r = caretIn(box, s ? s->selectionEnd : 0);
-    Rect d = pen_.device(r);
-    d.w = std::max(1.f, std::round(pen_.scale()));
-    pen_.fillDevice(d, 0, colorOf(*box.box->style, Prop::CaretColor, box.box->style->color));
+    paintCaretAt(caretIn(box, s ? s->selectionEnd : 0), colorOf(*box.box->style, Prop::CaretColor, box.box->style->color));
   }
 
   static Color colorOf(const ComputedStyle& s, Prop prop, Color otherwise) {
@@ -695,6 +699,7 @@ void Layout::paint(gfx::Canvas& canvas, float scrollX, float scrollY, ImageProvi
   }
   PagePainter painter(canvas, viewport_, scrollX, scrollY, canvasBox_, images, focus);
   if (root_) painter.run(*root_);
+  if (focus.caret) painter.paintCaretAt(*focus.caret, focus.caretColor);
   if (overlay_) painter.overlay(*overlay_, maxListScroll_);
   if (const auto thumb = pageThumb(scrollY)) painter.scrollbar(*thumb);
 }

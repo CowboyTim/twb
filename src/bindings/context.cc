@@ -7,6 +7,7 @@
 #include "base/log.h"
 #include "base/strings.h"
 #include "bindings/custom_elements.h"
+#include "bindings/editor.h"
 #include "bindings/glue.h"
 #include "bindings/messages.h"
 #include "bindings/mutation.h"
@@ -527,6 +528,7 @@ dom::Document& Context::createDocument() {
 void Context::sweep(std::span<dom::Node* const> kept, const std::function<void(dom::Node&)>& onFree) {
   std::vector<dom::Node*> all(kept.begin(), kept.end());
   scripts_->keep(all);
+  if (editMemory_) editMemory_->keep(all);
   document_.sweep(all, [&](dom::Node& n) {
     forget(n);
     onFree(n);
@@ -903,6 +905,7 @@ void Context::childrenChanged(const Children& change) {
   observers().childrenChanged(*this, change);
   customReactions_->childrenChanged(change);
   if (&change.parent.document() != &document_) return;
+  if (editMemory_ && editMemory_->recording) editMemory_->recording->add(change);
   if (change.parent.isConnected()) {
     const bool hidesNonces = client_->hidesNonces();
     for (dom::Node* a : change.added) {
@@ -941,6 +944,7 @@ void Context::attributeChanged(dom::Element& element, const dom::Attribute& attr
   observers().attributeChanged(*this, element, attribute, oldValue);
   customReactions_->attributeChanged(element, attribute, oldValue);
   if (&element.document() != &document_) return;
+  if (editMemory_ && editMemory_->recording) editMemory_->recording->add(element, attribute, oldValue);
   const std::string& name = attribute.name.str();
   if (name.starts_with("on")) {
     // In the contents of a template it is looked at once it is to run.
@@ -970,7 +974,9 @@ void Context::attributeChanged(dom::Element& element, const dom::Attribute& attr
 
 void Context::characterDataChanged(dom::Node& node, const std::string& oldValue) {
   observers().characterDataChanged(*this, node, oldValue);
-  if (&node.document() == &document_) client_->documentChanged();
+  if (&node.document() != &document_) return;
+  if (editMemory_ && editMemory_->recording) editMemory_->recording->add(node, oldValue);
+  client_->documentChanged();
 }
 
 void Context::slotChanged(dom::Element& slot) {

@@ -41,10 +41,14 @@ class TextEdit {
   bool insert(std::string_view text);
   // Deletes the selection, or else what is before or after the cursor.
   bool erase(bool forwards, bool word);
+  bool undo() { return travel(true); }
+  bool redo() { return travel(false); }
 
  private:
   size_t aligned(size_t at) const;
-  bool replace(size_t from, size_t to, std::string_view text);
+  void remember(bool isTyping);
+  bool travel(bool isBack);
+  bool replace(size_t from, size_t to, std::string_view text, bool isTyping = false);
   void store();
 
   dom::Element& control_;

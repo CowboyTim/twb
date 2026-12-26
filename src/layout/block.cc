@@ -2,6 +2,7 @@
 #include <cmath>
 #include <limits>
 
+#include "dom/editing.h"
 #include "dom/forms.h"
 #include "layout/control_text.h"
 #include "css/properties.h"
@@ -373,6 +374,9 @@ bool BlockLayout::collapsesWithFirstChild(const Box& b) {
   return !b.isFormattingRoot() && b.borderWidth.top == 0 && b.padding.top == 0;
 }
 
+// A block that is edited has a line even while nothing is in it.
+bool BlockLayout::holdsEditing(const Box& b) { return !b.anonymous && b.inside == Box::Inside::Flow && dom::isEditingHost(b.node); }
+
 bool BlockLayout::collapsesWithLastChild(const Box& b) {
   return !b.isFormattingRoot() && b.borderWidth.bottom == 0 && b.padding.bottom == 0 &&
          (b.anonymous || (b.style->height.isAuto && hasNoLeast(*b.style)));
@@ -380,7 +384,7 @@ bool BlockLayout::collapsesWithLastChild(const Box& b) {
 
 // Whether the margins above and below meet because there is nothing between.
 bool BlockLayout::isCollapsedThrough(const Box& b) const {
-  if (b.kind != Box::Kind::Block || b.isFormattingRoot() || hasInlineContent(b)) return false;
+  if (b.kind != Box::Kind::Block || b.isFormattingRoot() || hasInlineContent(b) || holdsEditing(b)) return false;
   if (!b.anonymous) {
     const ComputedStyle& s = *b.style;
     const bool noHeight = s.height.isAuto || (s.height.px == 0 && s.height.percent == 0);
@@ -527,6 +531,8 @@ BlockLayout::Margins BlockLayout::layoutContents(Box& box, float containerHeight
   } else {
     below = layoutBlockChildren(box, innerHeight, floats, originX, originY, bottom);
   }
+  // There is room for what will be written.
+  if (bottom == box.contentY() && holdsEditing(box)) bottom += emptyLineHeight(*this, *box.style);
   if (!collapsesWithLastChild(box)) {
     bottom += below.sum();
     below = {};

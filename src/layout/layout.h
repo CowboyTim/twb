@@ -101,6 +101,7 @@ struct Focus {
   const dom::Between* selected = nullptr;
   // Where text would be put, in what can be edited.
   std::optional<gfx::Rect> caret = std::nullopt;
+  gfx::Color caretColor = {};
 };
 
 // Whether users may select this text; see `user-select`.
@@ -217,22 +218,23 @@ class Layout {
     gfx::Rect rect;
     bool isFixed = false;
   };
-  bool shows(const dom::Text& text) const;
+  // These also know each <br> that is alone on its line, with the offset 0.
+  bool shows(const dom::Node& text) const;
   // One for each part of a line.
   std::vector<TextRect> rectsOf(const dom::Text& text, size_t from, size_t to) const;
-  std::optional<TextRect> caretAt(const dom::Text& text, size_t offset) const;
+  std::optional<TextRect> caretAt(const dom::Node& text, size_t offset) const;
   struct Spot {
-    const dom::Text* text = nullptr;
+    const dom::Node* text = nullptr;
     size_t offset = 0;
   };
   // What is nearest to a point of the page, perhaps only in a part of the document.
   std::optional<Spot> spotAt(float x, float y, float scrollX, float scrollY, const dom::Node* within = nullptr) const;
   // Where the line begins and ends that this is on.
-  std::optional<std::pair<Spot, Spot>> lineAround(const dom::Text& text, size_t offset) const;
+  std::optional<std::pair<Spot, Spot>> lineAround(const dom::Node& text, size_t offset) const;
   // The box with that line and those around it, such as a paragraph.
-  const Box* blockAround(const dom::Text& text) const;
+  const Box* blockAround(const dom::Node& text) const;
   // The next or previous one that is shown, in the order of the document.
-  const dom::Text* textBeside(const dom::Text* text, bool isAfter) const;
+  const dom::Node* textBeside(const dom::Node* text, bool isAfter) const;
 
   // ---- Text in form controls ----
 
@@ -252,15 +254,18 @@ class Layout {
   Layout();
   void index() const;
   struct TextPart {
-    const dom::Text* text;
+    const dom::Node* text;
     const Line* line;
-    const Fragment* fragment;
+    const Fragment* fragment;  // null for a <br>
+    size_t begin() const { return fragment ? fragment->sourceBegin() : 0; }
+    size_t end() const { return fragment ? fragment->sourceEnd() : 0; }
+    gfx::Rect rect() const { return fragment ? fragment->rect : gfx::Rect{line->startX, line->top, 0, line->height}; }
     Placed block;
     const gfx::Transform* transform;
     bool isFixed;
   };
   void indexText() const;
-  const TextPart* partAt(const dom::Text& text, size_t offset, bool prefersBefore) const;
+  const TextPart* partAt(const dom::Node& text, size_t offset, bool prefersBefore) const;
   static gfx::Rect rectIn(const TextPart& part, size_t from, size_t to);
   void finish();
   void measureAgain(std::map<uint32_t, Box*, std::greater<>> stale);  // by order
@@ -277,7 +282,7 @@ class Layout {
   mutable std::deque<gfx::Transform> transforms_;                // that are used there
   mutable bool isIndexed_ = false, isTextIndexed_ = false;
   mutable std::vector<TextPart> texts_;  // likewise
-  mutable std::unordered_map<const dom::Text*, std::vector<size_t>> textsOf_;
+  mutable std::unordered_map<const dom::Node*, std::vector<size_t>> textsOf_;
   std::vector<Box*> sticky_;
   std::vector<Box*> pictures_;  // made of SVG
   std::vector<Box*> shaped_;    // of which a part is shown, as pictures say
@@ -423,6 +428,7 @@ class BlockLayout {
   Margins marginsAtTop(const Box& box, float containerWidth) const;
   bool isCollapsedThrough(const Box& box) const;
   static bool collapsesWithFirstChild(const Box& box);
+  static bool holdsEditing(const Box& box);
   static bool collapsesWithLastChild(const Box& box);
 
   css::Viewport viewport_;
@@ -437,6 +443,7 @@ class BlockLayout {
 float layoutLines(BlockLayout& layout, Box& block, float innerHeight, Floats& floats, float originX,
                   float originY);
 ContentSizes inlineContentSizes(BlockLayout& layout, Box& block);
+float emptyLineHeight(BlockLayout& layout, const css::ComputedStyle& style);
 bool hasInlineContent(const Box& block);  // anything that creates a line
 
 // How much goes before the first of `n` things, and between them, to use up the free space.

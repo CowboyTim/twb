@@ -1,5 +1,6 @@
 // Drives a page as the renderer process does, with the other processes faked.
 
+#include "html/serialize.h"
 #include "renderer/page.h"
 
 #include <algorithm>
@@ -607,6 +608,76 @@ TEST(selecting_text) {
   // This one is followed instead.
   drag(5, 70, 15, 70);
   EXPECT_EQ(h.links.size(), 1u);
+}
+
+TEST(editing_a_part_of_the_page) {
+  Host h({400, 300, 1}, true);
+  h.load("<!DOCTYPE html><style>body { margin: 0; font: 16px/20px sans-serif } div { height: 200px; caret-color: #ff0001 }</style>"
+         "<div id=a contenteditable></div><script>const log = []; for (const t of ['beforeinput', 'input', 'paste', 'copy', 'cut']) "
+         "a.addEventListener(t, e => log.push(t + ':' + (e.inputType || '') + ':' + (e.data || ''))); </script>");
+  const auto text = [&] { return html::serialize(h.element("a"), false); };
+  h.click(50, 100);
+  EXPECT(h.shows(0xFF0001));
+  h.type("one");
+  EXPECT_EQ(text(), "one");
+  h.key(Key::Enter);
+  EXPECT_EQ(text(), "<div>one</div><div><br></div>");
+  EXPECT(h.shows(0xFF0001));
+  h.type("two");
+  EXPECT_EQ(text(), "<div>one</div><div>two</div>");
+  h.key(Key::Up);
+  h.key(Key::Home);
+  h.type("0");
+  h.key(Key::Right, true, true);
+  h.key(Key::Character, false, true, 'b');
+  EXPECT_EQ(text(), "<div>0<b>one</b></div><div>two</div>");
+  h.key(Key::Character, false, true, 'z');
+  EXPECT_EQ(text(), "<div>0one</div><div>two</div>");
+  h.key(Key::Character, true, true, 'z');
+  EXPECT_EQ(text(), "<div>0<b>one</b></div><div>two</div>");
+  h.key(Key::Character, false, true, 'z');
+  // The start of a paragraph goes to the end of the one before.
+  h.key(Key::Down);
+  h.key(Key::Home);
+  h.key(Key::Backspace);
+  EXPECT_EQ(text(), "<div>0onetwo</div>");
+  h.key(Key::Character, false, true, 'a');
+  h.key(Key::Character, false, true, 'x');
+  EXPECT_EQ(h.clipboard, "0onetwo");
+  h.page.onPaste("pasted");
+  h.settle();
+  EXPECT(text().find("pasted") != std::string::npos);
+  h.key(Key::Backspace, false, true);
+  EXPECT(text().find("pasted") == std::string::npos);
+  // What has the focus somewhere else is left alone.
+  h.page.onKey({.key = Key::Tab});
+  h.settle();
+}
+
+TEST(an_empty_editor_has_a_line) {
+  Host h({400, 300, 1}, true);
+  h.load("<!DOCTYPE html><style>div { font: 16px/20px sans-serif } b { float: left; height: 5px }</style><div id=a contenteditable></div>"
+         "<div id=b></div><div id=c contenteditable><b></b></div><div id=d contenteditable>x</div>"
+         "<script>console.log([a, b, c, d].map(e => e.offsetHeight).join())</script>");
+  EXPECT_EQ(h.said(), "20,0,20,20");
+}
+
+TEST(taking_back_what_was_typed) {
+  Host h;
+  h.load("<!DOCTYPE html><style>body{margin:0}input{width:300px;height:50px}</style><input id=a value=old>");
+  h.click(50, 25);
+  h.key(Key::End);
+  h.type("er");
+  h.key(Key::Backspace);
+  EXPECT_EQ(h.value("a"), "olde");
+  h.key(Key::Character, false, true, 'z');
+  EXPECT_EQ(h.value("a"), "older");
+  h.key(Key::Character, false, true, 'z');
+  EXPECT_EQ(h.value("a"), "old");
+  h.key(Key::Character, false, true, 'z');
+  EXPECT_EQ(h.value("a"), "old");
+  h.key(Key::Character, false, true, 'y');
+  EXPECT_EQ(h.value("a"), "older");
 }
 
 TEST(lines_in_a_textarea) {

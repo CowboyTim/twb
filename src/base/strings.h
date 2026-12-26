@@ -31,6 +31,10 @@ size_t utf16Length(std::string_view utf8);
 size_t toByteOffset(std::string_view utf8, size_t utf16);
 inline size_t toUtf16Offset(std::string_view utf8, size_t bytes) { return utf16Length(utf8.substr(0, bytes)); }
 
+// Where the character before or after this place begins or ends, in bytes.
+size_t utf8Before(std::string_view s, size_t at);
+size_t utf8After(std::string_view s, size_t at);
+
 std::string encodeBase64(std::string_view bytes);
 
 // RFC 9110 token: a method or header field name.
