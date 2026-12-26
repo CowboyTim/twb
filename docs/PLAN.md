@@ -342,9 +342,17 @@ src/browser   windows, tabs, internal pages, bookmarks, history, settings, profi
 tests/  fuzz/  third_party/
 ```
 
+**Workers** are threads of the renderer process, each with an engine, a heap and an event loop of its
+own (`src/renderer/worker_thread.cc`). Nothing that scripts can see is shared between threads: messages are
+copied, and what is handed over leaves its old place. Only the thread of the page talks to other
+processes, so a worker asks that one for what it loads. The network process knows each worker as a
+document, with the address and the policies that its script came with. A worker that does not stop
+is ended from outside, as the engine looks for that in every loop; a page that goes waits for its workers.
+Threads give no protection from each other, which does not matter here: a worker is always of the same site as its page.
+
 **What scripts cannot use yet** (each is simply not there, so that pages can
-tell): workers, IndexedDB, synchronous
-`XMLHttpRequest`, `Intl.DurationFormat`, `navigator.clipboard`, and events for leaving a page. `alert()`, `confirm()` and `prompt()` only
+tell): shared and service workers, IndexedDB, synchronous
+`XMLHttpRequest` in pages, `FontFace` in workers, `Intl.DurationFormat`, `navigator.clipboard`, and events for leaving a page. `alert()`, `confirm()` and `prompt()` only
 write to the console. `window.open()` opens a tab after the user has clicked, but
 the page gets no handle to it. A stream that is uploaded is read to its end first, and
 `CompressionStream` does not know Brotli. A `Range` cannot be in an attribute, and moving
@@ -381,7 +389,7 @@ in CI, and a fuzz target required with every parser and IPC interface.
   that these tests bring along. `tests/wpt/expected.txt` lists
   what fails; tests that pass although they are in there fail the build, too, so the
   list stays true. Pages that wait for something that never comes, such as a
-  worker or a second window, are not run.
+  second window, are not run. Tests that can run in a worker do so, too.
 - `tests/xss/vectors.txt` lists attacks that work on a page without protection, and
   some that only worked elsewhere. `xss_test.py` tries each of them in the real browser against
   every way to keep them out: nonces, hashes, `strict-dynamic`, `sandbox`, `setHTML()`
@@ -392,8 +400,15 @@ in CI, and a fuzz target required with every parser and IPC interface.
 
 ## 8. Milestones
 
-M0 to M6 are done, and M6c is under way: TWB builds for ARM64 and is tested in an emulator;
-the measurements on a Raspberry Pi 5 are still missing. Each one ends with something that runs.
+M0 to M7 are done, except for M6b, which is still to be investigated, and M6c: TWB builds for ARM64 and
+is tested in an emulator, but the measurements on a Raspberry Pi 5 are on hold. M7b is under way:
+
+- Done: shadow DOM, custom elements, import maps, `Range`, selection and editing, streams,
+  `MessageChannel`, WebSocket, and workers on threads of their own.
+- Next: IndexedDB, in a file format of its own and without SQLite; then downloads and uploads.
+- After that: shared and service workers, `FontFace` in workers, and events for leaving a page.
+
+Each milestone ends with something that runs.
 
 | | Deliverable | Done when |
 |---|---|---|

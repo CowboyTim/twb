@@ -1,5 +1,6 @@
 #pragma once
 
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -33,7 +34,13 @@ struct CanvasBuffer {
 
  private:
   std::shared_ptr<gfx::Bitmap> bitmap;  // once something needs it
-  size_t counted_ = 0;                  // for the garbage collector
+  std::ptrdiff_t counted_ = 0;          // for the garbage collector
+};
+
+// How the pixels of an OffscreenCanvas get to the <canvas> that shows them, which may be in
+// another window or on another thread.
+struct CanvasLink {
+  std::function<void(std::shared_ptr<const gfx::Bitmap> pixels, double width, double height, bool isClean)> show;
 };
 
 // Something that a script can draw.
@@ -44,6 +51,8 @@ struct Picture {
   bool isClean = true;
 };
 Picture pictureFrom(Context& c, js::Value image);
+
+std::shared_ptr<const CanvasLink> linkTo(Context& c, NodeWrapper* canvas);
 
 class PathHolder : public Wrapper {
  public:
@@ -158,6 +167,8 @@ class CanvasObject final : public EventTarget {  // OffscreenCanvas
   js::Object* context = nullptr;
   NodeWrapper* shownBy = nullptr;  // the <canvas> that has given it away
   bool isGone = false;             // handed over to somebody else
+  std::shared_ptr<const CanvasLink> link;  // likewise, for one from elsewhere
+  bool isShowDue = false;
 };
 // What a <canvas> has once it is used; one of the parts of its wrapper.
 class CanvasPart final : public Wrapper {

@@ -8,6 +8,7 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
 option(TWB_SANITIZE "Build with AddressSanitizer and UBSan" OFF)
+option(TWB_TSAN "Build with ThreadSanitizer, for what workers and pages have together" OFF)
 option(TWB_FUZZ "Build fuzz targets with libFuzzer (needs Clang)" OFF)
 option(TWB_WERROR "Treat warnings as errors" ON)
 set(TWB_DEPS "${CMAKE_SOURCE_DIR}/.deps/prefix" CACHE PATH "Prefix built from third_party/")
@@ -28,7 +29,7 @@ target_compile_options(twb_flags INTERFACE
   -fno-exceptions -fstack-protector-strong
   # On ARM it would be unsigned.
   -fsigned-char
-  $<$<AND:$<CONFIG:Release,RelWithDebInfo>,$<NOT:$<BOOL:${TWB_SANITIZE}>>>:-U_FORTIFY_SOURCE;-D_FORTIFY_SOURCE=2>)
+  $<$<AND:$<CONFIG:Release,RelWithDebInfo>,$<NOT:$<BOOL:${TWB_SANITIZE}>>,$<NOT:$<BOOL:${TWB_TSAN}>>>:-U_FORTIFY_SOURCE;-D_FORTIFY_SOURCE=2>)
 # Bounds checks in span, vector and string_view, in every build type.
 target_compile_definitions(twb_flags INTERFACE _GLIBCXX_ASSERTIONS)
 target_link_options(twb_flags INTERFACE -Wl,-z,relro,-z,now)
@@ -38,6 +39,11 @@ if(TWB_SANITIZE OR TWB_FUZZ)
     -fno-omit-frame-pointer)
   target_compile_options(twb_flags INTERFACE ${san})
   target_link_options(twb_flags INTERFACE ${san})
+endif()
+if(TWB_TSAN)
+  # GCC warns about fences, which it does not know. There are none in what threads share.
+  target_compile_options(twb_flags INTERFACE -fsanitize=thread -fno-omit-frame-pointer $<$<CXX_COMPILER_ID:GNU>:-Wno-tsan>)
+  target_link_options(twb_flags INTERFACE -fsanitize=thread)
 endif()
 target_compile_options(twb_flags INTERFACE -fno-rtti)
 if(TWB_FUZZ)
@@ -149,7 +155,7 @@ if(TWB_ALL_MODULES)
     src/browser/window.cc)
   target_link_libraries(twb PRIVATE twb_browser twb_sandbox)
   add_library(twb_page STATIC src/renderer/child_frame.cc src/renderer/data_url.cc src/renderer/font_set.cc
-    src/renderer/image_store.cc src/renderer/svg_file.cc src/renderer/page.cc src/renderer/page_edit.cc src/renderer/page_input.cc src/renderer/page_policy.cc src/renderer/page_scroll.cc src/renderer/page_scripts.cc src/renderer/page_select.cc
+    src/renderer/image_store.cc src/renderer/svg_file.cc src/renderer/page.cc src/renderer/page_edit.cc src/renderer/page_input.cc src/renderer/page_policy.cc src/renderer/page_scroll.cc src/renderer/page_scripts.cc src/renderer/page_select.cc src/renderer/page_workers.cc src/renderer/script_fetch.cc src/renderer/violations.cc src/renderer/worker_thread.cc
     src/renderer/storage_copy.cc src/renderer/text_edit.cc src/renderer/web_fonts.cc)
   target_link_libraries(twb_page PUBLIC twb_bindings twb_css twb_html twb_layout twb_url PRIVATE icu)
   add_executable(twb-renderer src/renderer/main.cc)

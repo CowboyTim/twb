@@ -212,6 +212,7 @@ std::vector<net::Header> Loader::requestHeaders() const {
     case LoadKind::Font:
     case LoadKind::Script:
     case LoadKind::Module:
+    case LoadKind::Worker:
     case LoadKind::Fetch:
     case LoadKind::Report: break;
   }
@@ -264,6 +265,7 @@ void Loader::addContext(std::vector<net::Header>& headers) const {
       case LoadKind::Font: destination = "font"; break;
       case LoadKind::Script:
       case LoadKind::Module: destination = "script"; break;
+      case LoadKind::Worker: destination = "worker"; break;
       case LoadKind::Report: destination = "report"; break;
       case LoadKind::Fetch: break;
     }
@@ -324,6 +326,7 @@ bool Loader::isAllowedByPolicies() {
     case LoadKind::Font: what = csp::Load::Font; break;
     case LoadKind::Script:
     case LoadKind::Module: what = csp::Load::Script; break;
+    case LoadKind::Worker: what = csp::Load::Worker; break;
     case LoadKind::Fetch: break;
   }
   if (policies_->upgradesRequests() && url_.scheme() == "http") url_ = upgradeToHttps(url_);
@@ -367,7 +370,7 @@ void Loader::onHead(const net::ResponseHead& head) {
     if (!alive.expired()) delegate_->onEnd("", "");
     return;
   }
-  if (isForScripts()) {
+  if (isForScripts() && kind_ != LoadKind::Worker) {
     size_t size = 0;
     const ExposedHeaders exposed(head, withCredentials());
     for (const net::Header& h : head.headers) {
@@ -378,7 +381,7 @@ void Loader::onHead(const net::ResponseHead& head) {
       response_.headers.push_back(h);
     }
   }
-  if (isDocument() && !takePolicies(head)) return fail("bad response", "the headers are too long");
+  if ((isDocument() || kind_ == LoadKind::Worker) && !takePolicies(head)) return fail("bad response", "the headers are too long");
   if (frame_ && !mayBeFramed(head)) return fail("refused", "the page does not allow to be shown in this frame");
   const std::string* options = head.find("X-Content-Type-Options");
   noSniff_ = options && equalsIgnoreAsciiCase(trimHttpSpace(*options), "nosniff");
@@ -398,6 +401,7 @@ void Loader::onHead(const net::ResponseHead& head) {
       return respond();
     case LoadKind::Font:
     case LoadKind::Module:
+    case LoadKind::Worker:
     case LoadKind::Fetch:
     case LoadKind::Report: return respond();
     case LoadKind::Image:
@@ -409,7 +413,7 @@ void Loader::onHead(const net::ResponseHead& head) {
   }
 }
 
-// The renderer needs those that restrict the page. It must not go without one.
+// The renderer needs those that restrict the page or worker. It must not go without one.
 bool Loader::takePolicies(const net::ResponseHead& head) {
   size_t size = 0;
   for (const char* name : {"Content-Security-Policy", "Content-Security-Policy-Report-Only", "Referrer-Policy", "X-Frame-Options"}) {

@@ -1,4 +1,5 @@
 #include "renderer/page.h"
+#include "renderer/script_fetch.h"
 
 #include <algorithm>
 #include <cmath>
@@ -115,6 +116,7 @@ Page::Page(PageHost& host, const ipc::Viewport& viewport, PageOptions options)
 Page::~Page() {
   std::erase_if(tab_->plannedSubmits, [this](const Tab::Submit& one) { return one.page == this; });
   frames_.clear();
+  endWorkers();
   if (isOutermost()) {
     tab_->dig();
     frame_->close();
@@ -138,17 +140,15 @@ bool Page::onResponseStart(const ipc::ResponseStart& m) {
     if (images_.onResponseStart(m) || webFonts_.onResponseStart(m)) return true;
     if (const auto it = scriptFetches_.find(m.fetch); it != scriptFetches_.end()) {
       const auto handler = it->second;
-      bindings::ResponseHead head{.url = m.url,
-                                  .status = m.status,
-                                  .statusText = m.statusText,
-                                  .mimeType = m.mimeType,
-                                  .charset = m.charset,
-                                  .isRedirected = m.isRedirected,
-                                  .isOpaque = m.isOpaque,
-                                  .isCors = m.isCors};
-      for (const ipc::HttpHeader& h : m.headers) head.headers.push_back({h.name, h.value});
+      bindings::ResponseHead head = headFrom(m);
+      head.document = takeWorkerDocument(m.fetch);
       handler->onStart(head);
       afterTask();
+      return true;
+    }
+    if (const auto it = workerFetches_.find(m.fetch); it != workerFetches_.end()) {
+      const auto handler = it->second;
+      if (handler->onStart) handler->onStart(m, takeWorkerDocument(m.fetch));
       return true;
     }
     if (const auto it = sheetFetches_.find(m.fetch); it != sheetFetches_.end()) {
@@ -212,6 +212,11 @@ bool Page::onResponseData(const ipc::ResponseData& m) {
       afterTask();
       return true;
     }
+    if (const auto it = workerFetches_.find(m.fetch); it != workerFetches_.end()) {
+      const auto handler = it->second;
+      if (handler->onData) handler->onData(m.bytes);
+      return true;
+    }
     if (const auto it = sheetFetches_.find(m.fetch); it != sheetFetches_.end()) {
       std::string& bytes = it->second->bytes;
       if (bytes.size() + m.bytes.size() <= kMaxSheetBytes) bytes.append(m.bytes.begin(), m.bytes.end());
@@ -231,6 +236,7 @@ bool Page::onResponseData(const ipc::ResponseData& m) {
 
 bool Page::onResponseEnd(const ipc::ResponseEnd& m) {
   checkEnd(m);
+  dropWorkerDocument(m.fetch);
   if (m.fetch != 0) {
     if (images_.onResponseEnd(m)) {
       changed();
@@ -245,6 +251,10 @@ bool Page::onResponseEnd(const ipc::ResponseEnd& m) {
     if (const auto handler = scriptFetches_.extract(m.fetch)) {
       handler.mapped()->onEnd(m.error);
       afterTask();
+      return true;
+    }
+    if (const auto handler = workerFetches_.extract(m.fetch)) {
+      handler.mapped()->onEnd(m);
       return true;
     }
     if (const auto it = sheetFetches_.find(m.fetch); it != sheetFetches_.end()) {

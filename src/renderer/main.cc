@@ -165,7 +165,7 @@ class RendererProcess final : public renderer::PageHost {
     size_t size = request.url.size() + request.method.size() + request.nonce.size() + request.integrity.size();
     for (const HttpHeader& h : request.headers) size += h.name.size() + h.value.size() + 8;
     openFetches_.insert(id);
-    if (request.kind == FetchKind::Document && size < kMaxMessageSize / 2) lastDocument_ = request.frame;
+    if ((request.kind == FetchKind::Document || request.kind == FetchKind::Worker) && size < kMaxMessageSize / 2) lastDocument_ = request.frame;
     if (size < kMaxMessageSize / 2) {
       network_->send(std::move(request));
     } else {
@@ -250,6 +250,9 @@ class RendererProcess final : public renderer::PageHost {
   void setCursor(Cursor cursor) override { browser_.send(SetCursor{cursor}); }
   void runAfter(std::chrono::milliseconds delay, std::function<void()> task) override {
     loop_.addTimer(delay, std::move(task));
+  }
+  bindings::Poster poster() override {
+    return [this](std::function<void()> task) { loop_.post(std::move(task)); };
   }
 
   // Only one frame at a time is under way, so whatever happens meanwhile ends

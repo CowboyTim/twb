@@ -22,6 +22,7 @@
 #include "renderer/page_host.h"
 #include "renderer/tab.h"
 #include "renderer/web_fonts.h"
+#include "renderer/worker_thread.h"
 
 namespace twb::renderer {
 
@@ -58,7 +59,7 @@ std::string escapedHtml(std::string_view text);
 // One document: loads it, lays it out, draws it, runs its scripts and reacts to
 // the user. Everything that the user can do with links and forms works without
 // scripts, too.
-class Page final : private bindings::Client, private bindings::Frame::Owner {
+class Page final : private bindings::Client, private bindings::Frame::Owner, private WorkerServices {
  public:
   Page(PageHost& host, const ipc::Viewport& viewport, PageOptions options = {});
   ~Page() override;
@@ -379,6 +380,31 @@ class Page final : private bindings::Client, private bindings::Frame::Owner {
   void closeSocket(uint32_t id, uint16_t code, const std::string& reason) override;
   void runAfter(std::chrono::milliseconds delay, std::function<void()> task) override;
   void console(const std::string& level, const std::string& text) override { host_.console(level, text); }
+
+  // ---- Workers; see page_workers.cc ----
+  bindings::Poster poster() override;
+  uint32_t startWorker(bindings::WorkerSetup setup, bindings::WorkerHandler handler) override;
+  void stopWorker(uint32_t id) override;
+  bindings::PolicySet policies() override { return {policies_, selfUrl(), referrerPolicy_}; }
+  std::shared_ptr<PageLink> workerLink();
+  BroadcastHub& hub();  // to the workers of all documents that share this world
+  void endWorkers();
+  ipc::FetchId fetchForWorker(ipc::StartFetch request, WorkerServices::Fetch fetch) override;
+  void cancelForWorker(ipc::FetchId id) override;
+  ipc::SocketId openSocketForWorker(ipc::OpenSocket request, bindings::SocketHandler handler) override;
+  void sendForWorker(ipc::SocketId id, bool isText, std::string message) override { sendToSocket(id, isText, std::move(message)); }
+  void closeSocketForWorker(ipc::SocketId id, uint16_t code, const std::string& reason) override { closeSocket(id, code, reason); }
+  void decodeForWorker(const std::string& file, std::function<void(std::shared_ptr<const gfx::Bitmap>)> then) override { decodeImage(file, std::move(then)); }
+  void sayForWorker(const std::string& level, const std::string& text) override { console(level, text); }
+  void broadcastFromWorker(const std::string& name, const std::string& message) override;
+  ipc::DocumentId ownDocument() const override { return options_.document; }
+  ipc::DocumentId addWorkerDocument(std::optional<ipc::DocumentId> creator, bool isOpaque) override;
+  void removeWorkerDocument(ipc::DocumentId id) override;
+  // The document that comes with such a fetch. Null if it had none.
+  WorkerDocumentPtr takeWorkerDocument(ipc::FetchId fetch);
+  // The fetch has ended or is not wanted.
+  void dropWorkerDocument(ipc::FetchId fetch);
+
   void documentChanged() override { changed(); }
   void scheduleFrame() override { host_.scheduleFrame(); }
   bool hasPendingSheets() override;
@@ -475,6 +501,11 @@ class Page final : private bindings::Client, private bindings::Frame::Owner {
   size_t sweepAt_ = 2000;         // nodes
   std::unordered_map<ipc::FetchId, std::shared_ptr<bindings::FetchHandler>> scriptFetches_;
   std::unordered_map<ipc::SocketId, std::shared_ptr<bindings::SocketHandler>> sockets_;
+  std::shared_ptr<PageLink> workerLink_;  // null: there were no workers yet
+  std::unique_ptr<WorkerSet> workers_;
+  std::map<ipc::DocumentId, ipc::DocumentId> workerDocuments_;      // with who has made them
+  std::unordered_map<ipc::FetchId, ipc::DocumentId> madeByFetch_;  // until the response is there
+  std::unordered_map<ipc::FetchId, std::shared_ptr<WorkerServices::Fetch>> workerFetches_;
   template <typename Message, typename Use>
   bool withSocket(const Message& m, Use use);
   std::unordered_map<const dom::Element*, WatchedImage> watchedImages_;

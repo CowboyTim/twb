@@ -64,20 +64,36 @@ Thrown syntaxError(VM& vm, const ParseError& e, const std::string& name) {
   return vm.throwSyntaxError(e.message + " (" + name + ":" + std::to_string(e.line) + ":" + std::to_string(e.column) + ")");
 }
 
-CodeBlock* compileText(VM& vm, std::u16string text, const std::string& name, ProgramKind kind, const EvalContext& context) {
-  auto* source = vm.heap().make<Source>(std::move(text), name);
-  ParseError error;
-  const auto program = parseProgram(vm, source->text, kind, context, error);
-  if (!program) return syntaxError(vm, error, name);
-  return compile(vm, *program, source, nullptr, nullptr, nullptr);
+// What import() is relative to in code that comes from a string.
+std::string baseOfCaller(VM& vm) {
+  const Frame* const f = vm.topFrame();
+  return f && f->code ? f->code->source->base : "";
 }
 
 }  // namespace
 
 Value VM::runScript(std::u16string text, const std::string& name) {
-  CodeBlock* code = compileText(*this, std::move(text), name, ProgramKind::Script, {});
-  if (hasException_) return {};
-  return runCode(code, nullptr, realm_->global);
+  Cell* const code = compileScript(std::move(text), name);
+  return code ? runCompiled(code) : Value();
+}
+
+Cell* VM::compileScript(std::u16string text, const std::string& name) {
+  auto* source = heap_.make<Source>(std::move(text), name);
+  ParseError error;
+  const auto program = parseProgram(*this, source->text, ProgramKind::Script, {}, error);
+  if (!program) return throwSyntaxErrorAt(error.message, name, error.line, error.column), nullptr;
+  CodeBlock* const code = compile(*this, *program, source, nullptr, nullptr, nullptr);
+  return hasException_ ? nullptr : code;
+}
+
+Value VM::runCompiled(Cell* script) { return runCode(static_cast<CodeBlock*>(script), nullptr, realm_->global); }
+
+Thrown VM::throwSyntaxErrorAt(const std::string& message, const std::string& name, uint32_t line, uint32_t column) {
+  const std::string place = name + ":" + std::to_string(line) + ":" + std::to_string(column);
+  Object* const e = makeError(ErrorType::SyntaxError, message + " (" + place + ")");
+  const std::string rest = stackTrace();
+  if (e) e->setDirect(*this, names.stack, string("    at " + place + (rest.empty() ? "" : "\n") + rest), kHidden);
+  return throwValue(e);
 }
 
 Value VM::runScriptUtf8(std::string_view text, const std::string& name) { return runScript(fromUtf8(text), name); }
@@ -105,7 +121,11 @@ Value evaluate(VM& vm, Value text, bool isDirect, bool isStrictCaller, Environme
       context.forbidArguments = info->functionKind == FunctionKind::FieldInit;
     }
   }
-  TRY(CodeBlock* code, compileText(vm, std::move(source), "eval", ProgramKind::Eval, context));
+  auto* const all = vm.heap().make<Source>(std::move(source), "eval", baseOfCaller(vm));
+  ParseError error;
+  const auto program = parseProgram(vm, all->text, ProgramKind::Eval, context, error);
+  if (!program) return syntaxError(vm, error, "eval");
+  TRY(CodeBlock* code, compile(vm, *program, all, nullptr, nullptr, nullptr));
   return vm.runCode(code, isDirect ? env : nullptr, thisValue);
 }
 
@@ -133,7 +153,7 @@ Value functionFromText(VM& vm, Args& args, bool isAsync, bool isGenerator) {
   if (isGenerator) text += u'*';
   text += u" anonymous(" + parameterText + u"\n) {" + bodyText + u"}";
   if (!vm.host().allowsCode(vm, {text, true, isTrusted})) return {};
-  auto* source = vm.heap().make<Source>(std::move(text), "anonymous");
+  auto* source = vm.heap().make<Source>(std::move(text), "anonymous", baseOfCaller(vm));
   ParseError error;
   const auto program = parseFunction(vm, source->text, parameterText, bodyText, isAsync, isGenerator, error);
   if (!program) return syntaxError(vm, error, "anonymous");

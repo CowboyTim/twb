@@ -62,6 +62,26 @@ Context* Frame::context() {
   return context_;
 }
 
+// ---- Blobs ----
+
+void BlobUrls::add(const std::string& url, Entry entry, const void* owner) {
+  const std::lock_guard lock(mutex_);
+  entries_[url] = {std::move(entry), owner};
+}
+std::optional<BlobUrls::Entry> BlobUrls::find(const std::string& url) const {
+  const std::lock_guard lock(mutex_);
+  const auto it = entries_.find(url);
+  return it == entries_.end() ? std::nullopt : std::optional(it->second.first);
+}
+void BlobUrls::remove(const std::string& url) {
+  const std::lock_guard lock(mutex_);
+  entries_.erase(url);
+}
+void BlobUrls::removeOf(const void* owner) {
+  const std::lock_guard lock(mutex_);
+  std::erase_if(entries_, [&](const auto& e) { return e.second.second == owner; });
+}
+
 // ---- World ----
 
 World::World() : vm_(this), observers_(std::make_unique<Observers>()) { vm_.heap().setLimit(Heap::defaultLimit()); }

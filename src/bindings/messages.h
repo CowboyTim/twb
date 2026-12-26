@@ -1,19 +1,24 @@
 #pragma once
 
 #include <deque>
+#include <functional>
 #include <memory>
 #include <set>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "bindings/wrapper.h"
 
 // Messages from one script to another, and the ports of a MessageChannel. The other
-// one may be in a page of another origin, with an engine of its own.
+// one may be in a page of another origin or in a worker, with an engine of its own and
+// perhaps on another thread.
 namespace twb::bindings {
 
 struct CanvasBuffer;
+struct CanvasLink;
 class MessagePort;
+class World;
 struct PortEnd;
 
 // The copy of a value on its way, as bytes that clone.cc understands, and what has
@@ -23,6 +28,7 @@ struct Message {
   struct Given {
     std::shared_ptr<PortEnd> port;
     std::shared_ptr<CanvasBuffer> canvas;
+    std::shared_ptr<const CanvasLink> link;  // where the canvas is shown
     // Streams stay where they are. What is done with the new one goes through ports.
     std::shared_ptr<PortEnd> readable, writable;
   };
@@ -33,10 +39,16 @@ struct Message {
 // One end of a channel. It belongs to the object that scripts have, or to the message
 // that brings it to another window. Once nobody has it, the channel is closed.
 struct PortEnd {
-  std::weak_ptr<PortEnd> other;
-  std::deque<Message> waiting;  // for this end
-  MessagePort* object = nullptr;
+  std::weak_ptr<PortEnd> other;  // stays the same
+  // The rest only with the lock of messages.cc, as either thread may look at it.
+  std::deque<Message> waiting;   // for this end
+  bool isStarted = false;
+  MessagePort* object = nullptr;  // only its own thread may follow this
+  const World* world = nullptr;   // that of the object
+  std::thread::id thread;
+  std::function<void(std::function<void()>)> post;  // runs something there
 };
+std::pair<std::shared_ptr<PortEnd>, std::shared_ptr<PortEnd>> makeChannel();
 
 // Gets what arrives at a port instead of scripts.
 class PortListener : public js::Cell {
@@ -57,6 +69,7 @@ class MessagePort final : public EventTarget {
   // Whether something can still arrive that no object of this engine leads to.
   bool isAwaited() const;
   void start();
+  void stop();  // until it is started again
   // Delivers the next message, soon.
   void deliverSoon();
   void deliver();
@@ -65,8 +78,8 @@ class MessagePort final : public EventTarget {
 
   Context& context;
   PortListener* listener = nullptr;
-  std::shared_ptr<PortEnd> end;  // null after it has been closed or handed over
-  bool isStarted = false;
+  EventTarget* target = nullptr;  // who gets the events, if not the port itself
+  std::shared_ptr<PortEnd> end;   // null after it has been closed or handed over
 
  private:
   std::shared_ptr<std::set<MessagePort*>> all_;  // of the context

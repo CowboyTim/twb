@@ -15,6 +15,7 @@
       "cacheVariables": { "CMAKE_C_COMPILER": "clang", "CMAKE_CXX_COMPILER": "clang++" }
     },
     { "name": "asan", "inherits": "debug", "cacheVariables": { "TWB_SANITIZE": "ON" } },
+    { "name": "tsan", "inherits": "clang", "cacheVariables": { "TWB_TSAN": "ON" } },
     { "name": "fuzz", "inherits": "clang", "cacheVariables": { "TWB_FUZZ": "ON" } }
   ],
   "buildPresets": [
@@ -22,6 +23,7 @@
     { "name": "release", "configurePreset": "release" },
     { "name": "clang", "configurePreset": "clang" },
     { "name": "asan", "configurePreset": "asan" },
+    { "name": "tsan", "configurePreset": "tsan" },
     { "name": "fuzz", "configurePreset": "fuzz" }
   ],
   "testPresets": [
@@ -30,6 +32,7 @@
     { "name": "release", "inherits": "base", "configurePreset": "release" },
     { "name": "clang", "inherits": "base", "configurePreset": "clang" },
     { "name": "asan", "inherits": "base", "configurePreset": "asan" },
+    { "name": "tsan", "inherits": "base", "configurePreset": "tsan" },
     { "name": "fuzz", "inherits": "base", "configurePreset": "fuzz" }
   ]
 }

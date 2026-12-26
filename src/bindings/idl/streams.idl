@@ -1,5 +1,5 @@
 // https://streams.spec.whatwg.org
-interface ReadableStream {
+[Exposed=Worker] interface ReadableStream {
   constructor(optional any source, optional any strategy);
   static ReadableStream from(any iterable);
   readonly attribute boolean locked;
@@ -10,49 +10,49 @@ interface ReadableStream {
   any tee();
 };
 // Has a prototype of its own.
-[NoObject] interface ReadableStreamAsyncIterator {};
+[NoObject, Exposed=Worker] interface ReadableStreamAsyncIterator {};
 [Cpp=ReadableStreamReader] interface mixin ReadableStreamGenericReader {
   readonly attribute Promise<undefined> closed;
   Promise<undefined> cancel(optional any reason);
 };
-[Cpp=ReadableStreamReader] interface ReadableStreamDefaultReader {
+[Cpp=ReadableStreamReader, Exposed=Worker] interface ReadableStreamDefaultReader {
   constructor(ReadableStream stream);
   Promise<any> read();
   undefined releaseLock();
 };
 ReadableStreamDefaultReader includes ReadableStreamGenericReader;
-[Cpp=ReadableStreamReader] interface ReadableStreamBYOBReader {
+[Cpp=ReadableStreamReader, Exposed=Worker] interface ReadableStreamBYOBReader {
   constructor(ReadableStream stream);
   Promise<any> read(any view, optional any options);
   undefined releaseLock();
 };
 ReadableStreamBYOBReader includes ReadableStreamGenericReader;
-[Cpp=DefaultController] interface ReadableStreamDefaultController {
+[Cpp=DefaultController, Exposed=Worker] interface ReadableStreamDefaultController {
   readonly attribute unrestricted double? desiredSize;
   undefined close();
   undefined enqueue(optional any chunk);
   undefined error(optional any e);
 };
-[Cpp=ByteController] interface ReadableByteStreamController {
+[Cpp=ByteController, Exposed=Worker] interface ReadableByteStreamController {
   readonly attribute ReadableStreamBYOBRequest? byobRequest;
   readonly attribute unrestricted double? desiredSize;
   undefined close();
   undefined enqueue(any chunk);
   undefined error(optional any e);
 };
-interface ReadableStreamBYOBRequest {
+[Exposed=Worker] interface ReadableStreamBYOBRequest {
   readonly attribute any view;
   undefined respond([EnforceRange] unsigned long long bytesWritten);
   undefined respondWithNewView(any view);
 };
-interface WritableStream {
+[Exposed=Worker] interface WritableStream {
   constructor(optional any sink, optional any strategy);
   readonly attribute boolean locked;
   Promise<undefined> abort(optional any reason);
   Promise<undefined> close();
   WritableStreamDefaultWriter getWriter();
 };
-interface WritableStreamDefaultWriter {
+[Exposed=Worker] interface WritableStreamDefaultWriter {
   constructor(WritableStream stream);
   readonly attribute Promise<undefined> closed;
   readonly attribute unrestricted double? desiredSize;
@@ -62,27 +62,27 @@ interface WritableStreamDefaultWriter {
   undefined releaseLock();
   Promise<undefined> write(optional any chunk);
 };
-interface WritableStreamDefaultController {
+[Exposed=Worker] interface WritableStreamDefaultController {
   readonly attribute AbortSignal signal;
   undefined error(optional any e);
 };
-interface TransformStream {
+[Exposed=Worker] interface TransformStream {
   constructor(optional any transformer, optional any writableStrategy, optional any readableStrategy);
   readonly attribute ReadableStream readable;
   readonly attribute WritableStream writable;
 };
-interface TransformStreamDefaultController {
+[Exposed=Worker] interface TransformStreamDefaultController {
   readonly attribute unrestricted double? desiredSize;
   undefined enqueue(optional any chunk);
   undefined error(optional any reason);
   undefined terminate();
 };
-[Cpp=QueuingStrategy] interface ByteLengthQueuingStrategy {
+[Cpp=QueuingStrategy, Exposed=Worker] interface ByteLengthQueuingStrategy {
   constructor(any init);
   readonly attribute unrestricted double highWaterMark;
   readonly attribute any size;
 };
-[Cpp=QueuingStrategy] interface CountQueuingStrategy {
+[Cpp=QueuingStrategy, Exposed=Worker] interface CountQueuingStrategy {
   constructor(any init);
   readonly attribute unrestricted double highWaterMark;
   readonly attribute any size;
@@ -92,23 +92,23 @@ interface TransformStreamDefaultController {
   readonly attribute ReadableStream readable;
   readonly attribute WritableStream writable;
 };
-[Cpp=TransformStream] interface TextDecoderStream {
+[Cpp=TransformStream, Exposed=Worker] interface TextDecoderStream {
   constructor(optional DOMString label = "utf-8", optional any options);
   readonly attribute DOMString encoding;
   readonly attribute boolean fatal;
   readonly attribute boolean ignoreBOM;
 };
 TextDecoderStream includes GenericTransformStream;
-[Cpp=TransformStream] interface TextEncoderStream {
+[Cpp=TransformStream, Exposed=Worker] interface TextEncoderStream {
   constructor();
   readonly attribute DOMString encoding;
 };
 TextEncoderStream includes GenericTransformStream;
-[Cpp=TransformStream] interface CompressionStream {
+[Cpp=TransformStream, Exposed=Worker] interface CompressionStream {
   constructor(DOMString format);
 };
 CompressionStream includes GenericTransformStream;
-[Cpp=TransformStream] interface DecompressionStream {
+[Cpp=TransformStream, Exposed=Worker] interface DecompressionStream {
   constructor(DOMString format);
 };
 DecompressionStream includes GenericTransformStream;

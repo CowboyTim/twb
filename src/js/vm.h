@@ -183,6 +183,11 @@ class VM {
 
   // Runs a script in the current realm. After an exception, returns undefined.
   Value runScript(std::u16string source, const std::string& name);
+  // The same in two steps. The first returns null if it is no script.
+  Cell* compileScript(std::u16string source, const std::string& name);
+  Value runCompiled(Cell* script);
+  // Its stack begins where the error is.
+  Thrown throwSyntaxErrorAt(const std::string& message, const std::string& name, uint32_t line, uint32_t column);
   Value runScriptUtf8(std::string_view source, const std::string& name);
   // Runs jobs, such as reactions to promises, until there are none.
   void runJobs();
@@ -192,7 +197,12 @@ class VM {
   // thread. No script can catch it.
   void terminate() { interrupt_.store(true, std::memory_order_relaxed); }
   bool isTerminating() const { return isTerminating_; }
-  // Allows scripts to run again after that.
+  // The same, but nothing can run after that, ever.
+  void terminateForGood() {
+    isOver_ = true;
+    interrupt_ = true;
+  }
+  // Allows scripts to run again after terminate().
   void resetTermination();
   // For loops in native code and jumps backwards: throws if the script has to end.
   bool checkLimits();
@@ -315,7 +325,7 @@ class VM {
   Value exception_;
   bool hasException_ = false;
   bool isTerminating_ = false;
-  std::atomic<bool> interrupt_ = false;
+  std::atomic<bool> interrupt_ = false, isOver_ = false;
   uint32_t prototypeEpoch_ = 1;
   uintptr_t stackLimit_ = 0;
 

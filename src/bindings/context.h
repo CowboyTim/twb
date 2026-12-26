@@ -41,6 +41,7 @@ class DataTransfer;
 class Editor;
 class MessagePort;
 struct EditMemory;
+struct PortEnd;
 struct Watchers;
 
 struct HttpHeader {
@@ -49,7 +50,7 @@ struct HttpHeader {
 
 // A request, as scripts make it.
 struct FetchRequest {
-  enum class Kind : uint8_t { Script, Module, Fetch } kind = Kind::Fetch;
+  enum class Kind : uint8_t { Script, Module, Worker, Fetch } kind = Kind::Fetch;
   std::string method = "GET";
   std::string url;
   std::vector<HttpHeader> headers;
@@ -62,6 +63,7 @@ struct FetchRequest {
   enum class Cache : uint8_t { Default, NoStore, Reload, NoCache, ForceCache } cache = Cache::Default;
   csp::Credentials policy = {};
   bool isKeptAlive = false;  // even if the document is gone
+  bool isForOwner = false;   // it counts as one of whoever has started this worker, with their policies
 };
 struct ResponseHead {
   std::string url;
@@ -72,6 +74,7 @@ struct ResponseHead {
   // Of another origin, which must not learn anything about it.
   bool isOpaque = false;
   bool isCors = false;  // of another origin, which has allowed this
+  std::shared_ptr<const void> document = nullptr;  // for WorkerSetup
 };
 struct FetchHandler {
   std::function<void(const ResponseHead&)> onStart;
@@ -89,6 +92,47 @@ struct SocketHandler {
   std::function<void(uint64_t bytes)> onSent;  // so many are on their way
   std::function<void(uint16_t code, const std::string& reason, bool isClean)> onClosed;
 };
+
+// All of a response, for those who can wait for it.
+struct FetchResult {
+  ResponseHead head;
+  std::string body, error;  // the latter empty if nothing is wrong
+};
+
+// The policies that something runs with, and the URL that 'self' is about.
+struct PolicySet {
+  csp::Policies policies = {};
+  url::Url self;
+  url::ReferrerPolicy referrerPolicy = url::ReferrerPolicy::Default;
+};
+
+// An error that no script has taken care of.
+struct ScriptError {
+  std::string message, file;
+  int line = 0, column = 0;
+};
+
+// All that a worker begins with. It goes to another thread.
+struct WorkerSetup {
+  std::string source;  // UTF-8
+  url::Url url;
+  std::string origin, name;
+  bool isModule = false;
+  FetchRequest::Credentials credentials = FetchRequest::Credentials::SameOrigin;
+  PolicySet policies, ofOwner;
+  std::shared_ptr<PortEnd> end;  // for what is posted to the worker itself
+  std::shared_ptr<BlobUrls> blobs;
+  std::shared_ptr<const void> document = nullptr;  // what the client knows it by, if it was loaded
+};
+// Called on the thread of the one who has started it.
+struct WorkerHandler {
+  std::function<void()> onFailed;  // something that it needs could not be loaded
+  std::function<void(const ScriptError&)> onError;
+  std::function<void()> onEnd;  // unless it was stopped
+};
+// How something can be run on the thread of a page or worker, from any other. Once
+// that is gone, nothing happens.
+using Poster = std::function<void(std::function<void()>)>;
 
 // Where an element is, in CSS pixels from the top left of the viewport.
 enum class ScrollTo : uint8_t { Start, Center, End, Nearest };
@@ -189,7 +233,22 @@ class Client {
   virtual uint32_t openSocket(SocketRequest /*request*/, SocketHandler /*handler*/) { return 0; }
   virtual void sendToSocket(uint32_t /*id*/, bool /*isText*/, std::string /*message*/) {}
   virtual void closeSocket(uint32_t /*id*/, uint16_t /*code*/, const std::string& /*reason*/) {}
+  // Waits for the answer. Only for workers, as it would stop a page. The result has an
+  // error if that is not possible.
+  virtual FetchResult fetchNow(FetchRequest /*request*/) { return {.error = "this has to wait"}; }
   virtual void runAfter(std::chrono::milliseconds delay, std::function<void()> task) = 0;
+  // Empty: there are no other threads.
+  virtual Poster poster() { return {}; }
+
+  // Runs it on a thread of its own, until it is stopped or closes itself. Returns 0 if there cannot
+  // be any (more).
+  virtual uint32_t startWorker(WorkerSetup /*setup*/, WorkerHandler /*handler*/) { return 0; }
+  virtual void stopWorker(uint32_t /*id*/) {}
+  // For the worker itself. It ends after what is running now.
+  virtual void closeWorker(bool /*hasFailed*/) {}
+  virtual PolicySet policies() { return {}; }
+  // No listener has taken care of it.
+  virtual void scriptFailed(const ScriptError& /*error*/) {}
   virtual void console(const std::string& level, const std::string& text) = 0;
 
   // The tree or something about it is different.
@@ -334,6 +393,7 @@ class Context final : private dom::Observer {
     std::string origin = {};                 // empty: that of the URL; "null" is only like itself
     std::optional<url::Url> base = {};       // for relative URLs, if not the URL
     uint32_t sandbox = 0;                    // see csp::Sandbox
+    bool isWorker = false;                   // then the document is only there because something has to be
   };
   Context(Client& client, dom::Document& document, const url::Url& url) : Context(client, document, url, Settings()) {}
   Context(Client& client, dom::Document& document, const url::Url& url, Settings settings);
@@ -364,6 +424,15 @@ class Context final : private dom::Observer {
   js::Realm* realm() const { return realm_; }
 
   const url::Url& url() const { return url_; }
+  bool isWorker() const { return isWorker_; }
+  // Only in a worker.
+  struct WorkerSide {
+    std::string name;
+    bool isModule = false, isClosing = false;
+    MessagePort* port = nullptr;  // to the one who has started it
+  };
+  WorkerSide worker;
+  bool isReporting = false;  // an error, to the listeners for that
   std::string origin() const { return origin_.empty() ? url_.origin() : origin_; }
   // Those that are like no other are only like themselves.
   bool isSameOrigin(const Context& other) const { return &other.world() == &world_; }
@@ -444,6 +513,9 @@ class Context final : private dom::Observer {
   bool isRunning() const { return world_.depth_ > 0; }
   void reportException();  // the one that the VM has, if any
   void report(js::Value error, bool isRejection = false);
+  // Tells the listeners of the window or worker. Returns whether one of them has taken care of it.
+  bool tell(const ScriptError& e, js::Value error);
+  ScriptError describe(js::Value error);
   // Whether an attribute with this name is code, such as "onclick".
   bool isHandlerName(const std::string& name) const { return handlerNames_.contains(name); }
   const std::unordered_set<std::string>& handlerNames() const { return handlerNames_; }
@@ -451,6 +523,9 @@ class Context final : private dom::Observer {
   std::tuple<std::string, int, int> position() const;
   // Expires with this.
   std::weak_ptr<int> alive() const { return alive_; }
+  // For a <canvas> that others draw, which have only this number.
+  uint32_t linkCanvas(NodeWrapper* canvas);
+  void showCanvas(uint32_t link, std::shared_ptr<const gfx::Bitmap> pixels, double width, double height, bool isClean);
   // The pixels of a <canvas>, once a script has used it.
   std::shared_ptr<CanvasBuffer> canvasBuffer(const dom::Element& canvas);
   // Runs it soon, as a task of its own.
@@ -462,6 +537,8 @@ class Context final : private dom::Observer {
   uint32_t fetch(FetchRequest request, FetchHandler handler);
   void cancelFetch(uint32_t id);
   uint32_t openSocket(SocketRequest request, SocketHandler handler);
+  uint32_t startWorker(WorkerSetup setup, WorkerHandler handler);
+  void stopWorker(uint32_t id);
 
   // Called after every function of the platform that a script has used.
   void afterOperation() {
@@ -579,7 +656,6 @@ class Context final : private dom::Observer {
   }
   std::string readyState = "loading", referrer;
   double timeOrigin = 0;
-  std::unordered_map<std::string, js::Value> objectUrls;
   // Type and content of what a blob: URL of this document is for.
   std::optional<std::pair<std::string, std::shared_ptr<const std::string>>> blobAt(const std::string& url);
   // For the console.
@@ -637,7 +713,7 @@ class Context final : private dom::Observer {
   const std::string origin_;
   const std::optional<url::Url> base_;
   const uint32_t sandbox_;
-  const bool runsScripts_;
+  const bool runsScripts_, isWorker_;
   const std::shared_ptr<Frame> frame_;
   bool isRetired_ = false;
   bool isCollected_ = false;  // nothing can reach it any more
@@ -692,6 +768,8 @@ class Context final : private dom::Observer {
   std::unordered_map<uint32_t, std::shared_ptr<Fetch>> fetches_;
   uint32_t lastFetch_ = 0;
   std::vector<std::shared_ptr<SocketHandler>> sockets_;
+  std::vector<std::pair<uint32_t, std::shared_ptr<WorkerHandler>>> workers_;
+  std::vector<NodeWrapper*> linkedCanvases_;
   std::shared_ptr<int> alive_ = std::make_shared<int>(0);
 };
 

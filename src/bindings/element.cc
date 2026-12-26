@@ -33,7 +33,7 @@ std::vector<std::string> splitSpaces(std::string_view s) {
 namespace {
 
 std::shared_ptr<const css::SelectorList> parseSelectors(Context& c, const std::string& text) {
-  static std::unordered_map<std::string, std::shared_ptr<const css::SelectorList>> cache;
+  static thread_local std::unordered_map<std::string, std::shared_ptr<const css::SelectorList>> cache;
   const auto it = cache.find(text);
   if (it != cache.end()) return it->second;
   const css::TokenList tokens = css::tokenize(text);

@@ -37,8 +37,8 @@ cmake --build --preset debug
 ctest --preset debug
 ```
 
-Other presets are `release` (use this one to browse), `clang`, `asan` (sanitizers) and `fuzz`
-(libFuzzer). `scripts/check.sh` builds and tests everything CI does. On Debian 13 and
+Other presets are `release` (use this one to browse), `clang`, `asan` (sanitizers), `tsan` (which finds
+what threads do to each other; for `page_test`) and `fuzz` (libFuzzer). `scripts/check.sh` builds and tests everything CI does. On Debian 13 and
 Raspberry Pi OS 13 (older ones have a CMake that is too old), take `libclang-rt-dev`, without the
 version. With less than 8 GB of memory, build with
 fewer jobs: `cmake --build --preset release -j 2`.
@@ -65,7 +65,7 @@ The scripts of web pages run, unless the settings page or `--no-javascript` says
 otherwise. Frames work if they are of the same site as the page; others need processes of
 their own (milestone M9). Text of a page can be selected with the mouse or the keyboard and copied
 with Ctrl+C. What a page makes editable can be edited, with Ctrl+B, Ctrl+I, Ctrl+U and Ctrl+Z as usual.
-There are no workers yet, among others.
+Workers run on threads of their own. There are no shared or service workers yet, and no IndexedDB, among others.
 
 The profile is in `~/.local/share/twb` and the cache in `~/.cache/twb`, or where the
 XDG variables say. `--profile DIR` keeps both in another directory, and `--incognito`

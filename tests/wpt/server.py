@@ -22,13 +22,27 @@ HOST, OTHER_HOST = "wpt.localhost", "not-wpt.localhost"
 
 def wrapper(source, script):
     """The page around a test that is only a script."""
-    meta = re.findall(r"^// META: (\w+)=(.*)$", source, re.M)
+    meta = re.findall(r"^//\s*META: (\w+)=(.*)$", source, re.M)
     head = "".join(f"<title>{v}</title>" for k, v in meta if k == "title")
     scripts = "".join(f'<script src="{v}"></script>' for k, v in meta if k == "script")
     self = "<script>self.GLOBAL = { isWindow: () => true, isWorker: () => false, isShadowRealm: () => false }</script>"
     return (f'<!doctype html><meta charset=utf-8>{head}{self}<script src=/resources/testharness.js></script>'
             f'<script src=/resources/testharnessreport.js></script>{scripts}<div id=log></div>'
             f'<script src="{script}"></script>')
+
+
+def worker_page(script):
+    """The page for a test that runs in a worker, and tells the page how it went."""
+    return (f'<!doctype html><meta charset=utf-8><script src=/resources/testharness.js></script>'
+            f'<script src=/resources/testharnessreport.js></script><div id=log></div>'
+            f'<script>fetch_tests_from_worker(new Worker("{script}" + location.search))</script>')
+
+
+def worker_wrapper(source, script):
+    """What the worker for a test begins with that can run anywhere."""
+    scripts = "".join(f'importScripts("{v}");\n' for v in re.findall(r"^//\s*META: script=(.*)$", source, re.M))
+    return ("self.GLOBAL = { isWindow: () => false, isWorker: () => true, isShadowRealm: () => false };\n"
+            f'importScripts("/resources/testharness.js");\n{scripts}importScripts("{script}");\ndone();\n')
 
 
 def on_free_port(make):
@@ -58,9 +72,23 @@ class Servers:
             with open(file, encoding="utf-8") as f:
                 return [("Content-Type", "text/html"), *handlers.load_headers(request, file)], wrapper(f.read(), os.path.basename(file))
 
+        def send_worker(request, response):
+            """x.any.worker.html and .js are made from x.any.js, and x.worker.html is for x.worker.js."""
+            path, kind = os.path.splitext(os.path.join(WPT, request.url_parts.path.lstrip("/")))
+            file = (path[:-len(".worker")] if path.endswith(".any.worker") else path) + ".js"
+            if not os.path.isfile(file):
+                return 404, [], "there is no such test"
+            headers = handlers.load_headers(request, file)
+            if kind == ".html":
+                return [("Content-Type", "text/html"), *headers], worker_page(os.path.basename(path) + ".js")
+            with open(file, encoding="utf-8") as f:
+                return [("Content-Type", "text/javascript"), *headers], worker_wrapper(f.read(), os.path.basename(file))
+
         routes = [("GET", "/resources/testharnessreport.js", handlers.handler(send_report)),
                   ("GET", "*.any.html", handlers.handler(send_wrapper)),
                   ("GET", "*.window.html", handlers.handler(send_wrapper)),
+                  ("GET", "*.any.worker.js", handlers.handler(send_worker)),
+                  ("GET", "*.worker.html", handlers.handler(send_worker)),
                   ("*", "/tools/*", handlers.ErrorHandler(404)),
                   ("*", "*.py", handlers.python_script_handler),
                   ("GET", "*.asis", handlers.as_is_handler),

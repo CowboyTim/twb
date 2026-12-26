@@ -8,7 +8,8 @@
 namespace twb {
 
 // An interned string: copying and comparing cost no more than for a pointer.
-// Used for names (elements, attributes, classes). Never freed. Main thread only.
+// Used for names (elements, attributes, classes). Never freed. Any thread may make and
+// compare them.
 class Atom {
  public:
   Atom() : text_(intern({})) {}

@@ -15,7 +15,7 @@ Node::Node(Document& document, NodeType type) : document_(&document), type_(type
 namespace {
 // The slot that a script has chosen for a node.
 std::unordered_map<const Node*, Element*>& manualSlots() {
-  static std::unordered_map<const Node*, Element*> slots;
+  static thread_local std::unordered_map<const Node*, Element*> slots;
   return slots;
 }
 }  // namespace

@@ -342,11 +342,11 @@ class GrammarParser {
 };
 
 const Node& compiled(std::string_view grammar) {
-  static auto* const all = new std::unordered_map<std::string_view, Node>();
-  const auto it = all->find(grammar);
-  if (it != all->end()) return it->second;
+  static thread_local std::unordered_map<std::string_view, Node> all;
+  const auto it = all.find(grammar);
+  if (it != all.end()) return it->second;
   Node n = GrammarParser(grammar).parse();
-  return all->emplace(grammar, std::move(n)).first->second;
+  return all.emplace(grammar, std::move(n)).first->second;
 }
 
 const Node& production(std::string_view name) {
@@ -449,9 +449,9 @@ class Matcher {
   static std::string_view lower(std::string_view s) {
     // Only a few names in the grammars have capitals.
     if (std::none_of(s.begin(), s.end(), [](char c) { return c >= 'A' && c <= 'Z'; })) return s;
-    static auto* const all = new std::unordered_map<std::string_view, std::string>();
-    const auto it = all->find(s);
-    return it != all->end() ? it->second : all->emplace(s, toAsciiLower(s)).first->second;
+    static thread_local std::unordered_map<std::string_view, std::string> all;
+    const auto it = all.find(s);
+    return it != all.end() ? it->second : all.emplace(s, toAsciiLower(s)).first->second;
   }
 
   bool number(Reader& c, unsigned flags, Term::Kind kind, Terms& out) {
@@ -1170,8 +1170,8 @@ std::vector<std::span<const Term>> layersOf(std::span<const Term> terms) {
 }
 
 const Terms& initialTerms(Prop prop) {
-  static auto* const all = new std::array<const Terms*, kPhysicalCount>{};
-  const Terms*& t = (*all)[static_cast<size_t>(prop)];
+  static thread_local std::array<std::unique_ptr<const Terms>, kPhysicalCount> all;
+  std::unique_ptr<const Terms>& t = all[static_cast<size_t>(prop)];
   if (t) return *t;
   const Spec* s = specOf(prop);
   TWB_CHECK(s) << static_cast<int>(prop);
@@ -1181,7 +1181,7 @@ const Terms& initialTerms(Prop prop) {
   Terms specified;
   const bool ok = parseSpec(*s, false, c, context, specified) && c.done();
   TWB_CHECK(ok) << s->initial;
-  t = new Terms(computeTerms(prop, specified, {}));
+  t = std::make_unique<const Terms>(computeTerms(prop, specified, {}));
   return *t;
 }
 

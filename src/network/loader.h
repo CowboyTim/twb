@@ -17,7 +17,7 @@ namespace twb::network {
 // Longer URLs fail. They would not fit in a message.
 inline constexpr size_t kMaxUrlLength = 32 * 1024;
 
-enum class LoadKind { Navigation, Frame, Image, Stylesheet, Font, Script, Module, Fetch, Report };
+enum class LoadKind { Navigation, Frame, Image, Stylesheet, Font, Script, Module, Worker, Fetch, Report };
 
 // Where a document would be shown.
 struct FrameTerms {
@@ -119,7 +119,7 @@ class Loader final : private net::TransportClient {
   std::vector<net::Header> requestHeaders() const;
   void followRedirect(int status, std::string_view location);
   void addContext(std::vector<net::Header>& headers) const;  // who asks, and for what
-  bool isForScripts() const { return kind_ == LoadKind::Module || kind_ == LoadKind::Fetch; }
+  bool isForScripts() const { return kind_ == LoadKind::Module || kind_ == LoadKind::Worker || kind_ == LoadKind::Fetch; }
   // Whether another origin has a say in it.
   bool isCors() const { return mode_ == ipc::RequestMode::Cors && distance_ != Relation::SameOrigin; }
   bool withCredentials() const {

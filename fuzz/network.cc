@@ -166,8 +166,9 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
           renderer.send(ipc::encode(ipc::RendererToNetwork(ipc::OpenSocket{++lastSocket, text, what >> 3 & 3, {}})), {});
           break;
         }
-        if (text.starts_with("/")) {  // something in a frame, with small numbers that may be wrong
-          ipc::StartFetch m{.fetch = ++lastFetch, .kind = ipc::FetchKind::Document, .url = "https://www.example.com" + text};
+        if (text.starts_with("/")) {  // something in a frame or a worker, with small numbers that may be wrong
+          ipc::StartFetch m{.fetch = ++lastFetch, .kind = text.starts_with("/w") ? ipc::FetchKind::Worker : ipc::FetchKind::Document,
+                            .url = "https://www.example.com" + text};
           m.document = what >> 3 & 3;
           m.parent = what >> 5 & 3;
           m.frame = ++lastDocument;

@@ -63,6 +63,8 @@ class PageHost {
   // Leads to one call of Page::paint() soon.
   virtual void scheduleFrame() = 0;
   virtual void runAfter(std::chrono::milliseconds delay, std::function<void()> task) = 0;
+  // What other threads can call to run something on this one. Empty: there cannot be any.
+  virtual bindings::Poster poster() { return {}; }
 };
 
 }  // namespace twb::renderer

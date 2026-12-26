@@ -7,6 +7,7 @@
 #include <deque>
 #include <fstream>
 #include <iterator>
+#include <mutex>
 #include <thread>
 
 #include "dom/forms.h"
@@ -92,6 +93,43 @@ class Host : public renderer::PageHost {
     lastDelay = delay;
   }
   std::chrono::milliseconds lastDelay{0};
+  bindings::Poster poster() override {
+    return [p = std::shared_ptr<Posted>(posted_)](std::function<void()> task) {
+      const std::lock_guard lock(p->mutex);
+      if (!p->isClosed) p->tasks.push_back(std::move(task));
+    };
+  }
+  void runPosted() {
+    for (;;) {
+      std::function<void()> task;
+      {
+        const std::lock_guard lock(posted_->mutex);
+        if (posted_->tasks.empty()) return;
+        task = std::move(posted_->tasks.front());
+        posted_->tasks.pop_front();
+      }
+      task();
+    }
+  }
+  // Until the scripts have written so many lines, or for long enough.
+  std::string hear(size_t lines) {
+    for (int i = 0; i < 2000; ++i) {
+      runPosted();
+      settle();
+      if (!console_.empty() && static_cast<size_t>(std::count(console_.begin(), console_.end(), '|')) + 1 >= lines) break;
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    return said();
+  }
+  // Until a worker asks for the next thing.
+  bool waitForFetches(size_t count) {
+    for (int i = 0; i < 2000 && fetches.size() < count; ++i) {
+      runPosted();
+      settle();
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    return fetches.size() >= count;
+  }
 
   void start(const std::string& url = "https://example.com/dir/page", const std::string& type = "text/html") {
     page.onResponseStart({0, url, 200, type, "utf-8"});
@@ -177,6 +215,22 @@ class Host : public renderer::PageHost {
   size_t atlasUpdates = 0;
   int frames = 0, fontsServed = 0;
   bool wantsFrame = false;
+  // What other threads want to have done on this one.
+  struct Posted {
+    std::mutex mutex;
+    std::deque<std::function<void()>> tasks;
+    bool isClosed = false;
+  };
+  // Goes after the page. What is left refers to the queue itself.
+  struct Queue : std::shared_ptr<Posted> {
+    Queue() : std::shared_ptr<Posted>(std::make_shared<Posted>()) {}
+    ~Queue() {
+      std::deque<std::function<void()>> left;
+      const std::lock_guard lock((*this)->mutex);
+      (*this)->isClosed = true;
+      std::swap(left, (*this)->tasks);
+    }
+  } posted_;
   Page page;
 };
 
@@ -1902,4 +1956,186 @@ TEST(styles_of_a_frame_are_its_own) {
   std::this_thread::sleep_for(std::chrono::milliseconds(60));
   h.settle();
   EXPECT_EQ(h.said(), "7px");
+}
+
+// ---- Workers ----
+
+namespace {
+// A page that has started a worker with this script, from a file.
+void startWorker(Host& h, const std::string& page, const std::string& script, const std::string& type = "text/javascript") {
+  h.load("<script>" + page + "</script>");
+  if (h.waitForFetches(1)) h.respond(static_cast<FetchId>(h.fetches.size()), type, script);
+}
+// The same without a file, for several lines.
+std::string blobWorker(const std::string& script) {
+  return "var w = new Worker(URL.createObjectURL(new Blob([`" + script + "`]))); w.onmessage = e => console.log(e.data); w.onerror = e => console.log('error ' + e.message);";
+}
+}  // namespace
+
+TEST(worker_answers) {
+  Host h({400, 300, 1}, true);
+  startWorker(h, "var w = new Worker('w.js#x', {name: 'me'}); w.onmessage = e => console.log(JSON.stringify(e.data)); w.postMessage({a: [1, 2]});",
+              "onmessage = e => postMessage({got: e.data, name, at: location.href, w: typeof window, d: typeof document, self: self === globalThis,"
+              " kind: self.constructor.name, is: self instanceof WorkerGlobalScope, s: isSecureContext, o: origin});");
+  EXPECT_EQ(h.fetches.at(0).url, "https://example.com/dir/w.js");
+  EXPECT(h.fetches.at(0).kind == FetchKind::Worker && h.fetches.at(0).frame == 1);
+  EXPECT_EQ(h.hear(1), R"({"got":{"a":[1,2]},"name":"me","at":"https://example.com/dir/w.js#x","w":"undefined","d":"undefined","self":true,)"
+                       R"("kind":"DedicatedWorkerGlobalScope","is":true,"s":true,"o":"https://example.com"})");
+}
+
+TEST(worker_needs_a_script) {
+  {
+    Host h({400, 300, 1}, true);
+    startWorker(h, "var w = new Worker('w.js'); w.onerror = e => console.log(e.type, e.constructor.name);", "postMessage(1)", "text/html");
+    EXPECT(h.hear(2).ends_with("error Event"));
+    EXPECT(h.removed == std::vector<DocumentId>{1});
+  }
+  Host h({400, 300, 1}, true);
+  h.load("<script>for (const u of ['https://other.example/w.js', 'https://:x']) { try { new Worker(u).onerror = () => console.log('error'); } catch (e) { console.log(e.name) } }"
+         "try { new Worker('x', {type: 'x'}) } catch (e) { console.log(e.name) }</script>");
+  EXPECT_EQ(h.hear(3), "SyntaxError|TypeError|error");
+  EXPECT(h.fetches.empty());
+}
+
+TEST(worker_errors_come_to_the_page) {
+  Host h({400, 300, 1}, true);
+  startWorker(h, "var w = new Worker('w.js'); w.onerror = e => { console.log(e.message, e.filename, e.lineno); e.preventDefault() }; w.postMessage(1); w.postMessage(2);",
+              "onerror = m => m.includes('quiet');\nonmessage = e => {\n if (e.data == 1) throw Error('quiet');\n throw Error('loud') };");
+  EXPECT_EQ(h.hear(2), "Uncaught Error: loud https://example.com/dir/w.js 4|error: Uncaught Error: loud\n    at onmessage (https://example.com/dir/w.js:4:8)");
+}
+
+TEST(worker_can_be_ended) {
+  Host h({400, 300, 1}, true);
+  h.load("<script>" + blobWorker("postMessage('there'); for (;;);") + "</script>");
+  EXPECT_EQ(h.hear(1), "there");
+  h.page.context()->runUrl("javascript:w.terminate(); w.postMessage(1);" + blobWorker("onmessage = () => { postMessage('a'); close(); postMessage('b'); setTimeout(() => postMessage('c')) }") + "w.postMessage(1); w.postMessage(2); void 0");
+  EXPECT_EQ(h.hear(2), "a|b");
+  std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  EXPECT_EQ(h.hear(0), "");
+}
+
+// Also while it does something that never ends, or waits.
+TEST(worker_goes_with_the_page) {
+  for (const char* script : {"postMessage(1); for (;;);", "postMessage(1); (function f() { Promise.resolve().then(f) })();", "postMessage(1); importScripts('https://example.com/x.js')",
+                             "new Worker(URL.createObjectURL(new Blob(['postMessage(1); for (;;);']))).onmessage = e => postMessage(1)"}) {
+    Host h({400, 300, 1}, true);
+    h.load("<script>" + blobWorker(script) + "</script>");
+    EXPECT_EQ(h.hear(1), "1");
+  }
+}
+
+TEST(worker_imports_scripts) {
+  Host h({400, 300, 1}, true);
+  startWorker(h, "var w = new Worker('w.js'); w.onmessage = e => console.log(e.data);",
+              "try { importScripts('a.js', 'https://cdn.example/b.js'); postMessage(a + b); importScripts('c.js') } catch (e) { postMessage(e.name) }");
+  EXPECT(h.waitForFetches(2));
+  EXPECT_EQ(h.fetches.at(1).url, "https://example.com/dir/a.js");
+  EXPECT(h.fetches.at(1).document == 1 && h.fetches.at(1).kind == FetchKind::Script);
+  h.respond(2, "text/javascript", "var a = 1;");
+  EXPECT(h.waitForFetches(3));
+  h.respond(3, "text/javascript", "var b = 2;");
+  EXPECT_EQ(h.hear(1), "3");
+  EXPECT(h.waitForFetches(4));
+  h.respond(4, "text/html", "");
+  EXPECT_EQ(h.hear(1), "NetworkError");
+}
+
+TEST(worker_module) {
+  Host h({400, 300, 1}, true);
+  startWorker(h, "var w = new Worker('w.js', {type: 'module'}); w.onmessage = e => console.log(e.data); w.postMessage(1);",
+              "import {a} from './a.js'; onmessage = e => postMessage(a + e.data + import.meta.url); try { importScripts() } catch (e) { postMessage(e.name) }");
+  EXPECT(h.waitForFetches(2));
+  EXPECT(h.fetches.at(1).kind == FetchKind::Module);
+  h.respond(2, "text/javascript", "export const a = 1;");
+  EXPECT_EQ(h.hear(2), "TypeError|2https://example.com/dir/w.js");
+}
+
+TEST(worker_loads_things) {
+  Host h({400, 300, 1}, true);
+  startWorker(h, "var w = new Worker('w.js'); w.onmessage = e => console.log(e.data);",
+              "fetch('data').then(r => r.json()).then(j => { postMessage(j.a); const x = new XMLHttpRequest; x.open('GET', 'sync', false); x.send();"
+              " postMessage(x.status + x.responseText); return new FileReaderSync().readAsText(new Blob(['blob'])) }).then(postMessage)");
+  EXPECT(h.waitForFetches(2));
+  h.respond(2, "application/json", R"({"a": 5})");
+  EXPECT(h.waitForFetches(3));
+  EXPECT_EQ(h.fetches.at(2).url, "https://example.com/dir/sync");
+  h.respond(3, "text/plain", "text");
+  EXPECT_EQ(h.hear(3), "5|200text|blob");
+}
+
+TEST(worker_channels_and_broadcasts) {
+  Host h({400, 300, 1}, true);
+  h.load("<script>const b = new BroadcastChannel('b'), m = new MessageChannel; b.onmessage = e => { console.log(e.data); b.postMessage('back') };" +
+         blobWorker("const b = new BroadcastChannel('b'); b.onmessage = e => postMessage('worker heard ' + e.data);"
+                    "onmessage = e => { e.data.postMessage(['by port', e.ports.length]); b.postMessage('to all') }") +
+         "m.port1.onmessage = e => console.log(e.data.join()); w.postMessage(m.port2, [m.port2]);</script>");
+  const std::string said = h.hear(3);
+  EXPECT(said.find("by port,1") != std::string::npos);
+  EXPECT(said.find("to all") != std::string::npos);
+  EXPECT(said.find("worker heard back") != std::string::npos);
+  EXPECT_EQ(h.broadcasts.size(), 2u);
+}
+
+TEST(worker_in_worker) {
+  Host h({400, 300, 1}, true);
+  h.load("<script>" + blobWorker("const w = new Worker(URL.createObjectURL(new Blob(['onmessage = e => { postMessage(e.data + 1); close() }'])));"
+                                 "w.onmessage = e => postMessage(e.data + 1); w.postMessage(1);") + "</script>");
+  EXPECT_EQ(h.hear(1), "3");
+  EXPECT_EQ(h.documents.size(), 2u);
+  EXPECT(h.documents.at(1).creator == h.documents.at(0).document);
+}
+
+TEST(worker_of_a_data_url_is_a_stranger) {
+  Host h({400, 300, 1}, true);
+  h.load("<script>const w = new Worker('data:text/javascript,postMessage(origin)'); w.onmessage = e => console.log(e.data, e.origin === '');</script>");
+  EXPECT_EQ(h.hear(1), "null true");
+  EXPECT(h.documents.at(0).isOpaque);
+}
+
+TEST(worker_has_the_policy_of_its_file) {
+  Host h({400, 300, 1}, true);
+  h.load("<script>var w = new Worker('w.js'); w.onmessage = e => console.log(e.data);</script>");
+  h.page.onResponseStart({.fetch = 1, .url = h.fetches.at(0).url, .status = 200, .mimeType = "text/javascript", .charset = "",
+                          .headers = {{"Content-Security-Policy", "connect-src 'none'; script-src 'self'"}}});
+  h.send("addEventListener('securitypolicyviolation', e => postMessage(e.effectiveDirective)); try { eval('1') } catch (e) { postMessage(e.name) }"
+         "fetch('x').catch(e => postMessage(e.name))", 1);
+  h.end(1);
+  const std::string said = h.hear(6);
+  EXPECT(said.find("|EvalError") != std::string::npos || said.starts_with("EvalError"));
+  EXPECT(said.find("connect-src") != std::string::npos);
+  EXPECT(said.find("TypeError") != std::string::npos);
+  EXPECT_EQ(h.fetches.size(), 1u);
+}
+
+TEST(worker_may_be_forbidden) {
+  Host h({400, 300, 1}, true);
+  h.load("<meta http-equiv=content-security-policy content=\"worker-src 'none'\"><script>new Worker('w.js').onerror = () => console.log('no')</script>");
+  EXPECT(h.hear(3).ends_with("no"));
+  EXPECT(h.fetches.empty());
+}
+
+TEST(worker_draws) {
+  Host h({400, 300, 1}, true);
+  h.load("<canvas id=c width=4 height=4></canvas><script>const o = c.transferControlToOffscreen();" +
+         blobWorker("onmessage = e => { const x = e.data.getContext('2d'); x.fillStyle = '#f00'; x.fillRect(0, 0, 4, 4); postMessage(e.data.width);"
+                    "requestAnimationFrame(() => { const i = new OffscreenCanvas(2, 2); i.getContext('2d').fillRect(0, 0, 2, 2); postMessage(i.transferToImageBitmap()) }) }") +
+         "w.onmessage = e => console.log(e.data.width || e.data); w.postMessage(o, [o]);</script>");
+  EXPECT_EQ(h.hear(2), "4|2");
+  h.runPosted();
+  h.settle();
+  h.page.context()->runUrl("javascript:const t = new OffscreenCanvas(4, 4).getContext('2d'); t.drawImage(c, 0, 0); console.log(t.getImageData(1, 1, 1, 1).data.join())");
+  EXPECT_EQ(h.hear(1), "255,0,0,255");
+}
+
+// Threads that come and go while others talk to them; for ThreadSanitizer more than for the answers.
+TEST(worker_crowd) {
+  Host h({400, 300, 1}, true);
+  h.load("<script>let left = 40, n = 0; const b = new BroadcastChannel('x'); b.onmessage = () => ++n;"
+         "const url = URL.createObjectURL(new Blob([`const b = new BroadcastChannel('x'); b.postMessage(1);"
+         "  const u = URL.createObjectURL(new Blob(['postMessage(1)'])), w = new Worker(u);"
+         "  onmessage = e => { e.data[0].postMessage([new Date(2020, 1).toLocaleDateString('en'), /a(b)/.exec('ab')[1], crypto.randomUUID().length].join(), []); if (e.data[1] % 3 == 1) close(); else if (e.data[1] % 3 == 2) for (;;); };`]));"
+         "function next() { if (left-- <= 0) return left == -5 && console.log('done'); const i = left, c = new MessageChannel, w = new Worker(url); c.port1.onmessage = e => {"
+         "  if (e.data != '2/1/2020,b,36') console.log(e.data); if (i % 2) w.terminate(); c.port1.close(); next() }; w.postMessage([c.port2, i], [c.port2]) }"
+         "for (let i = 0; i < 5; ++i) next();</script>");
+  EXPECT_EQ(h.hear(1), "done");
 }

@@ -109,7 +109,8 @@ enum class ResumeMode : uint8_t { Next, Throw, Return };
 // positions in stack traces.
 class Source final : public Cell {
  public:
-  Source(std::u16string t, std::string n) : Cell(CellKind::Other), text(std::move(t)), name(std::move(n)) {
+  Source(std::u16string t, std::string n) : Source(std::move(t), n, n) {}
+  Source(std::u16string t, std::string n, std::string b) : Cell(CellKind::Other), text(std::move(t)), name(std::move(n)), base(std::move(b)) {
     Heap::addExternal(static_cast<std::ptrdiff_t>(text.size() * 2));
   }
   ~Source() override { Heap::addExternal(-static_cast<std::ptrdiff_t>(text.size() * 2)); }
@@ -117,6 +118,7 @@ class Source final : public Cell {
 
   const std::u16string text;
   const std::string name;
+  const std::string base;  // what import() is relative to; for eval() the script with it
 
  private:
   std::vector<uint32_t> lines_;

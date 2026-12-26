@@ -1,11 +1,11 @@
-interface EventTarget {
+[Exposed=Worker] interface EventTarget {
   constructor();
   undefined addEventListener(DOMString type, any callback, optional any options);
   undefined removeEventListener(DOMString type, any callback, optional any options);
   boolean dispatchEvent(Event event);
 };
 
-interface Event {
+[Exposed=Worker] interface Event {
   constructor(DOMString type, optional any init);
   readonly attribute DOMString type;
   readonly attribute EventTarget? target;
@@ -32,7 +32,7 @@ interface Event {
 };
 
 // All others keep what their constructor was given; see field() in events.cc.
-[Cpp=Event, Fields] interface CustomEvent : Event {
+[Cpp=Event, Fields, Exposed=Worker] interface CustomEvent : Event {
   constructor(DOMString type, optional any init);
   readonly attribute any detail;
   undefined initCustomEvent(DOMString type, optional boolean bubbles = false, optional boolean cancelable = false, optional any detail);
@@ -143,7 +143,7 @@ interface DataTransferItem {
   undefined getAsString(any callback);
   any getAsFile();
 };
-interface FileList {
+[Exposed=Worker] interface FileList {
   readonly attribute unsigned long length;
   any item(unsigned long index);
   [OnlyIterator] iterable<File>;
@@ -172,7 +172,7 @@ interface FileList {
   readonly attribute any url;
   readonly attribute any storageArea;
 };
-[Cpp=Event, Fields] interface MessageEvent : Event {
+[Cpp=Event, Fields, Exposed=Worker] interface MessageEvent : Event {
   constructor(DOMString type, optional any init);
   readonly attribute any data;
   readonly attribute any origin;
@@ -185,7 +185,7 @@ interface FileList {
   constructor(DOMString type, optional any init);
   readonly attribute any state;
 };
-[Cpp=Event, Fields] interface CloseEvent : Event {
+[Cpp=Event, Fields, Exposed=Worker] interface CloseEvent : Event {
   constructor(DOMString type, optional any init);
   readonly attribute any wasClean;
   readonly attribute any code;
@@ -196,7 +196,7 @@ interface FileList {
   readonly attribute any oldURL;
   readonly attribute any newURL;
 };
-[Cpp=Event, Fields] interface SecurityPolicyViolationEvent : Event {
+[Cpp=Event, Fields, Exposed=Worker] interface SecurityPolicyViolationEvent : Event {
   constructor(DOMString type, optional any init);
   readonly attribute any documentURI;
   readonly attribute any referrer;
@@ -220,13 +220,13 @@ interface FileList {
   constructor(DOMString type, optional any init);
   readonly attribute any persisted;
 };
-[Cpp=Event, Fields] interface ProgressEvent : Event {
+[Cpp=Event, Fields, Exposed=Worker] interface ProgressEvent : Event {
   constructor(DOMString type, optional any init);
   readonly attribute any lengthComputable;
   readonly attribute any loaded;
   readonly attribute any total;
 };
-[Cpp=Event, Fields] interface ErrorEvent : Event {
+[Cpp=Event, Fields, Exposed=Worker] interface ErrorEvent : Event {
   constructor(DOMString type, optional any init);
   readonly attribute any message;
   readonly attribute any filename;
@@ -234,18 +234,18 @@ interface FileList {
   readonly attribute any colno;
   readonly attribute any error;
 };
-[Cpp=Event, Fields] interface PromiseRejectionEvent : Event {
+[Cpp=Event, Fields, Exposed=Worker] interface PromiseRejectionEvent : Event {
   constructor(DOMString type, any init);
   readonly attribute any promise;
   readonly attribute any reason;
 };
 
-interface AbortController {
+[Exposed=Worker] interface AbortController {
   constructor();
   readonly attribute AbortSignal signal;
   undefined abort(optional any reason);
 };
-interface AbortSignal : EventTarget {
+[Exposed=Worker] interface AbortSignal : EventTarget {
   static AbortSignal abort(optional any reason);
   static AbortSignal timeout(unsigned long long milliseconds);
   static AbortSignal any(any signals);

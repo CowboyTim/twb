@@ -1,4 +1,4 @@
-[Cpp=UrlObject] interface URL {
+[Cpp=UrlObject, Exposed=Worker] interface URL {
   constructor(USVString url, optional USVString base);
   static URL? parse(USVString url, optional USVString base);
   static boolean canParse(USVString url, optional USVString base);
@@ -18,7 +18,7 @@
   attribute USVString hash;
   USVString toJSON();
 };
-interface URLSearchParams {
+[Exposed=Worker] interface URLSearchParams {
   constructor(optional any init);
   readonly attribute unsigned long size;
   undefined append(USVString name, USVString value);
@@ -31,7 +31,7 @@ interface URLSearchParams {
   USVString toString();
   iterable<USVString, USVString>;
 };
-interface Headers {
+[Exposed=Worker] interface Headers {
   constructor(optional any init);
   undefined append(ByteString name, ByteString value);
   undefined delete(ByteString name);
@@ -52,7 +52,7 @@ interface Headers {
   Promise<USVString> text();
   ReadableStream textStream();
 };
-interface Request {
+[Exposed=Worker] interface Request {
   constructor(any input, optional any init);
   readonly attribute ByteString method;
   readonly attribute USVString url;
@@ -71,7 +71,7 @@ interface Request {
   Request clone();
 };
 Request includes Body;
-interface Response {
+[Exposed=Worker] interface Response {
   constructor(optional any body, optional any init);
   static Response error();
   static Response redirect(USVString url, optional unsigned short status = 302);
@@ -86,7 +86,7 @@ interface Response {
   Response clone();
 };
 Response includes Body;
-interface Blob {
+[Exposed=Worker] interface Blob {
   constructor(optional any parts, optional any options);
   readonly attribute unsigned long long size;
   readonly attribute DOMString type;
@@ -97,12 +97,12 @@ interface Blob {
   Promise<ArrayBuffer> arrayBuffer();
   Promise<Uint8Array> bytes();
 };
-[Cpp=Blob] interface File : Blob {
+[Cpp=Blob, Exposed=Worker] interface File : Blob {
   constructor(any parts, USVString name, optional any options);
   readonly attribute DOMString name;
   readonly attribute long long lastModified;
 };
-interface FormData {
+[Exposed=Worker] interface FormData {
   constructor(optional HTMLFormElement form, optional HTMLElement? submitter);
   undefined append(USVString name, any value, optional USVString fileName);
   undefined delete(USVString name);
@@ -112,7 +112,7 @@ interface FormData {
   undefined set(USVString name, any value, optional USVString fileName);
   iterable<USVString, any>;
 };
-[NoObject] interface XMLHttpRequestEventTarget : EventTarget {
+[Exposed=Worker] interface XMLHttpRequestEventTarget : EventTarget {
   attribute EventHandler onloadstart;
   attribute EventHandler onprogress;
   attribute EventHandler onabort;
@@ -121,7 +121,7 @@ interface FormData {
   attribute EventHandler ontimeout;
   attribute EventHandler onloadend;
 };
-interface FileReader : EventTarget {
+[Exposed=Worker] interface FileReader : EventTarget {
   constructor();
   undefined readAsArrayBuffer(Blob blob);
   undefined readAsBinaryString(Blob blob);
@@ -141,7 +141,7 @@ interface FileReader : EventTarget {
   attribute EventHandler onerror;
   attribute EventHandler onloadend;
 };
-interface WebSocket : EventTarget {
+[Exposed=Worker] interface WebSocket : EventTarget {
   constructor(USVString url, optional any protocols);
   readonly attribute USVString url;
   const unsigned short CONNECTING = 0;
@@ -160,8 +160,8 @@ interface WebSocket : EventTarget {
   attribute DOMString binaryType;
   undefined send(any data);
 };
-[Cpp=XhrUpload] interface XMLHttpRequestUpload : XMLHttpRequestEventTarget {};
-[Cpp=Xhr] interface XMLHttpRequest : XMLHttpRequestEventTarget {
+[Cpp=XhrUpload, Exposed=Worker] interface XMLHttpRequestUpload : XMLHttpRequestEventTarget {};
+[Cpp=Xhr, Exposed=Worker] interface XMLHttpRequest : XMLHttpRequestEventTarget {
   constructor();
   attribute EventHandler onreadystatechange;
   const unsigned short UNSENT = 0;
@@ -186,15 +186,15 @@ interface WebSocket : EventTarget {
   attribute DOMString responseType;
   readonly attribute any response;
   readonly attribute USVString responseText;
-  readonly attribute Document? responseXML;
+  [Exposed=Window] readonly attribute Document? responseXML;
 };
-[Cpp=Plain] interface TextEncoder {
+[Cpp=Plain, Exposed=Worker] interface TextEncoder {
   constructor();
   readonly attribute DOMString encoding;
   any encode(optional USVString text = "");
   any encodeInto(USVString text, object into);
 };
-interface TextDecoder {
+[Exposed=Worker] interface TextDecoder {
   constructor(optional DOMString label = "utf-8", optional any options);
   readonly attribute DOMString encoding;
   readonly attribute boolean fatal;

@@ -169,7 +169,7 @@ double wallTime() {
 
 Context::Context(Client& client, dom::Document& document, const url::Url& url, Settings settings)
     : client_(&client), document_(document), url_(url), origin_(std::move(settings.origin)), base_(std::move(settings.base)),
-      sandbox_(settings.sandbox), runsScripts_(!(sandbox_ & csp::kNoScripts)),
+      sandbox_(settings.sandbox), runsScripts_(!(sandbox_ & csp::kNoScripts)), isWorker_(settings.isWorker),
       frame_(settings.frame ? std::move(settings.frame) : std::make_shared<Frame>()),
       keptWorld_(settings.world ? std::move(settings.world) : std::make_shared<World>()), world_(*keptWorld_), vm_(world_.vm_) {
   timeOrigin = wallTime();
@@ -219,6 +219,8 @@ void Context::cancelFetches() {
   for (const auto& [id, f] : fetches_) {
     if (!f->isKeptAlive) client_->cancelFetch(f->id);
   }
+  for (const auto& [id, w] : std::exchange(workers_, {})) client_->stopWorker(id);
+  world_.blobs->removeOf(this);
 }
 
 void Context::release() {
@@ -276,6 +278,10 @@ void Context::install() {
     const Id id = static_cast<Id>(n);
     Object* parent = i.parent ? prototypes_[i.parent] : vm_.intrinsic(Intrinsic::ObjectPrototype);
     if (id == Id::DOMException) parent = vm_.intrinsic(Intrinsic::ErrorPrototype);
+    if (isWorker_ ? !(i.flags & (kInWorker | kOnlyInWorker)) : (i.flags & kOnlyInWorker) != 0) {
+      prototypes_[n] = vm_.objectWith(parent);  // for the platform itself
+      continue;
+    }
     if (id == Id::Window) {
       auto* names = vm_.heap().make<WindowProperties>(vm_.rootShape(parent), Id::EventTarget, *this);
       defineTag(vm_, names, "WindowProperties");
@@ -300,6 +306,7 @@ void Context::install() {
     }
     for (size_t k = 0; k < i.memberCount; ++k) {
       const Member& m = i.members[k];
+      if (isWorker_ && m.flags & kNotInWorker) continue;
       // What cannot be changed would have to be on each object. Only those of the
       // window, of which there is one, are.
       Object* const o = m.flags & kStatic ? statics : i.flags & kGlobal ? global : p;
@@ -370,7 +377,8 @@ void Context::install() {
       }
     }
   }
-  global->setPrototype(vm_, prototype(Id::Window));
+  const Id own = isWorker_ ? Id::DedicatedWorkerGlobalScope : Id::Window;
+  global->setPrototype(vm_, prototype(own));
   installStreams(*this, prototype(Id::ReadableStream));
   // What the platform uses itself.
   const Value json = global->get(vm_, vm_.key("JSON"));
@@ -378,7 +386,10 @@ void Context::install() {
   singles_["JSON.stringify"] = member(vm_, json, "stringify").asObject();
   singles_["Date"] = global->get(vm_, vm_.key("Date")).asObject();
   singles_["getTime"] = member(vm_, vm_.intrinsic(Intrinsic::DatePrototype), "getTime").asObject();
-  window_ = make<WindowTarget>(Id::Window, *this);
+  window_ = make<WindowTarget>(own, *this);
+  global->setDirect(vm_, vm_.key("webkitURL"), constructors[static_cast<size_t>(Id::URL)], kHidden);
+  installConsole(*this);
+  if (isWorker_) return;
 
   // Constructors with a name of their own.
   const auto element = [&](const char* name, NativeCode code, int length, Id id) {
@@ -430,8 +441,6 @@ void Context::install() {
   for (const auto& [old, now] : {std::pair("SVGPoint", Id::DOMPoint), std::pair("SVGRect", Id::DOMRect), std::pair("SVGMatrix", Id::DOMMatrix)}) {
     global->setDirect(vm_, vm_.key(old), constructors[static_cast<size_t>(now)], kHidden);
   }
-  global->setDirect(vm_, vm_.key("webkitURL"), constructors[static_cast<size_t>(Id::URL)], kHidden);
-  installConsole(*this);
 }
 
 void Context::trace(Tracer& t) {
@@ -446,7 +455,8 @@ void Context::trace(Tracer& t) {
     t.visitAll(timer.args);
   }
   for (const auto& [id, f] : frames_) t.visit(f);
-  for (const auto& [url, v] : objectUrls) t.visit(v);
+  t.visit(worker.port);
+  t.visitAll(linkedCanvases_);
   t.visitAll(rejections_);
   t.visitAll(selectedControls_);
   watchers_->trace(t);
@@ -669,6 +679,29 @@ uint32_t Context::openSocket(SocketRequest request, SocketHandler handler) {
                                                   }});
 }
 
+uint32_t Context::startWorker(WorkerSetup setup, WorkerHandler handler) {
+  const auto known = std::make_shared<WorkerHandler>(std::move(handler));
+  // As with those of a socket.
+  const auto with = [this, weak = std::weak_ptr(known)](const auto& use) {
+    const auto h = weak.lock();
+    if (!h) return;
+    const Entry entry(*this);
+    use(*h);
+  };
+  const auto forget = [this, weak = std::weak_ptr(known)] {
+    std::erase_if(workers_, [&](const auto& w) { return w.second == weak.lock(); });
+  };
+  const uint32_t id = client_->startWorker(std::move(setup), {.onFailed = [with, forget] { with([&](WorkerHandler& h) { forget(); h.onFailed(); }); },
+                                                              .onError = [with](const ScriptError& e) { with([&](WorkerHandler& h) { h.onError(e); }); },
+                                                              .onEnd = [with, forget] { with([&](WorkerHandler& h) { forget(); h.onEnd(); }); }});
+  if (id != 0) workers_.emplace_back(id, known);
+  return id;
+}
+
+void Context::stopWorker(uint32_t id) {
+  if (std::erase_if(workers_, [&](const auto& w) { return w.first == id; })) client_->stopWorker(id);
+}
+
 Value Context::callback(Value function, Value thisValue, std::span<const Value> args) {
   Value result;
   {
@@ -699,26 +732,29 @@ void Context::reportException() {
 
 void Context::report(Value error, bool isRejection) {
   VM& vm = vm_;
-  std::string message = inspect(*this, error);
+  const std::string message = inspect(*this, error);
   if (!isRejection) {
-    // As much as an ErrorEvent says.
-    std::string first = text(*this, error);
-    static int nested = 0;  // a listener that throws leads here again
-    if (nested < 3) {
-      ++nested;
-      Event* e = event(Id::ErrorEvent, "error", false, true,
-                       {{"message", vm.string("Uncaught " + first)}, {"filename", vm.string(url_.href())}, {"lineno", 0}, {"colno", 0}, {"error", error}});
-      const bool wantsMore = dispatch(*e, *window_);
-      --nested;
-      if (!wantsMore) return;
-    }
+    // tell() leaves out what the listeners themselves throw.
+    const ScriptError e = describe(error);
+    if (vm.hasException() || tell(e, error)) return;
+    client_->scriptFailed(e);
   }
   client_->console("error", (isRejection ? "Uncaught (in promise) " : "Uncaught ") + message);
 }
 
-std::tuple<std::string, int, int> Context::position() const {
-  // The first line with an address, as in "at name (https://…:12:34)".
-  const std::string trace = vm_.stackTrace();
+bool Context::tell(const ScriptError& e, Value error) {
+  if (std::exchange(isReporting, true)) return false;
+  VM& vm = vm_;
+  const bool wantsMore = dispatch(*event(Id::ErrorEvent, "error", false, true,
+                                         {{"message", vm.string(e.message)}, {"filename", vm.string(e.file)}, {"lineno", e.line}, {"colno", e.column}, {"error", error}}),
+                                  *window_);
+  isReporting = false;
+  return !wantsMore;
+}
+
+namespace {
+// Where the first line of a stack is, as in "at name (https://…:12:34)".
+std::tuple<std::string, int, int> placeIn(const std::string& trace) {
   std::string line = trace.substr(0, trace.find('\n'));
   if (line.ends_with(')')) line = line.substr(line.rfind('(') + 1, line.size() - line.rfind('(') - 2);
   if (const size_t at = line.find("at "); at != std::string::npos && line.starts_with(' ')) line.erase(0, at + 3);
@@ -727,6 +763,23 @@ std::tuple<std::string, int, int> Context::position() const {
   if (first == std::string::npos) return {};
   const auto number = [](const std::string& s) { return static_cast<int>(std::strtol(s.c_str(), nullptr, 10)); };
   return {line.substr(0, first), number(line.substr(first + 1)), number(line.substr(second + 1))};
+}
+}  // namespace
+
+std::tuple<std::string, int, int> Context::position() const { return placeIn(vm_.stackTrace()); }
+
+ScriptError Context::describe(Value error) {
+  ScriptError e{.message = "Uncaught " + text(*this, error), .file = url_.href()};
+  // Not with a getter, which would run now.
+  PropertyDescriptor stack;
+  Object* const o = error.isObject() ? error.asObject() : nullptr;
+  if (!o || (o->objectClass() != ObjectClass::Error && !native(*this, error, Id::DOMException)) || !o->getOwnProperty(vm_, vm_.names.stack, stack) || !stack.value.isString()) return e;
+  auto [file, line, column] = placeIn(stack.value.asString()->toUtf8());
+  if (file.empty()) return e;
+  e.file = std::move(file);
+  e.line = line;
+  e.column = column;
+  return e;
 }
 
 String* Context::codeOf(Value v) {

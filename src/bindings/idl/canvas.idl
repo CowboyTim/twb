@@ -79,12 +79,12 @@
 };
 CanvasRenderingContext2D includes Canvas2D;
 CanvasRenderingContext2D includes CanvasPath;
-[Cpp=CanvasContext] interface OffscreenCanvasRenderingContext2D {
+[Cpp=CanvasContext, Exposed=Worker] interface OffscreenCanvasRenderingContext2D {
   readonly attribute OffscreenCanvas? canvas;
 };
 OffscreenCanvasRenderingContext2D includes Canvas2D;
 OffscreenCanvasRenderingContext2D includes CanvasPath;
-[Cpp=CanvasObject] interface OffscreenCanvas : EventTarget {
+[Cpp=CanvasObject, Exposed=Worker] interface OffscreenCanvas : EventTarget {
   constructor(any width, any height);
   attribute any width;
   attribute any height;
@@ -94,17 +94,17 @@ OffscreenCanvasRenderingContext2D includes CanvasPath;
   attribute EventHandler oncontextlost;
   attribute EventHandler oncontextrestored;
 };
-[Cpp=BitmapContext] interface ImageBitmapRenderingContext {
+[Cpp=BitmapContext, Exposed=Worker] interface ImageBitmapRenderingContext {
   readonly attribute any canvas;
   undefined transferFromImageBitmap(ImageBitmap? bitmap);
 };
-[Cpp=GradientObject] interface CanvasGradient {
+[Cpp=GradientObject, Exposed=Worker] interface CanvasGradient {
   undefined addColorStop(double offset, DOMString color);
 };
-[Cpp=PatternObject] interface CanvasPattern {
+[Cpp=PatternObject, Exposed=Worker] interface CanvasPattern {
   undefined setTransform(optional any matrix);
 };
-interface TextMetrics {
+[Exposed=Worker] interface TextMetrics {
   readonly attribute double width;
   readonly attribute double actualBoundingBoxLeft;
   readonly attribute double actualBoundingBoxRight;
@@ -118,7 +118,7 @@ interface TextMetrics {
   readonly attribute double alphabeticBaseline;
   readonly attribute double ideographicBaseline;
 };
-interface ImageData {
+[Exposed=Worker] interface ImageData {
   constructor(any first, any second, optional any third, optional any settings);
   readonly attribute unsigned long width;
   readonly attribute unsigned long height;
@@ -126,12 +126,12 @@ interface ImageData {
   readonly attribute DOMString colorSpace;
   readonly attribute DOMString pixelFormat;
 };
-interface Path2D {
+[Exposed=Worker] interface Path2D {
   constructor(optional any path);
   undefined addPath(Path2D path, optional any transform);
 };
 Path2D includes CanvasPath;
-interface ImageBitmap {
+[Exposed=Worker] interface ImageBitmap {
   readonly attribute unsigned long width;
   readonly attribute unsigned long height;
   undefined close();

@@ -19,6 +19,8 @@ Extended attributes beyond those of WebIDL:
   [Svg], [Svg=name]    on attributes such as SVGAnimatedLength: what stands for that attribute of
                        the element. With [Default=], [Values="a|b"], [Axis=x] for what percentages
                        are of, and [Part=1] or [Part=2] of an attribute with two numbers
+  [Exposed=Worker]     on interfaces: workers have it too, and with OnlyWorker nobody else has it;
+                       [Exposed=Window] on members that workers do not have
   [Fields]             on interfaces: attributes of the type `any` are what field() returns
 """
 
@@ -331,7 +333,7 @@ class Generator:
     def begin(self, m, i, symbol):
         lines = [f"Value {symbol}(VM& vm, Args& args) {{"]
         # Nodes and windows may be of another document than the function.
-        own = "Context::of(*self)" if self.is_node(i.name) else "static_cast<WindowTarget*>(self)->context" if i.name == "Window" else None
+        own = "Context::of(*self)" if self.is_node(i.name) else "static_cast<WindowTarget*>(self)->context" if "Global" in i.ext else None
         if m.static or m.kind == "constructor":
             return lines + ["  Context& c = Context::of(vm);", "  static_cast<void>(args);"]
         lines.append(f"  Context& {'realm' if own else 'c'} = Context::of(vm);")
@@ -396,6 +398,7 @@ class Generator:
         required = sum(1 for a in m.args if not a.optional and not a.variadic)
         if required:
             lines.append(f'  if (args.count < {required}) return tooFew(vm, {quoted(i.name)}, {required});')
+        self.sink = f"{i.name} constructor"
         values, parameters = [], []
         for index, a in enumerate(m.args):
             if a.variadic:
@@ -557,6 +560,8 @@ class Generator:
                     flags.append("kStatic")
                 if "Unforgeable" in m.ext:
                     flags.append("kUnforgeable")
+                if m.ext.get("Exposed") == "Window":
+                    flags.append("kNotInWorker")
                 shown = " | ".join(flags) or "0"
                 if m.kind == "constructor":
                     construct = self.constructor(m, i)
@@ -592,6 +597,7 @@ class Generator:
                 tables.append(f"constexpr Constant {consts}[] = {{" + ", ".join(constants) + "};")
             parent = self.all[i.parent].id if i.parent else 0
             flags = [f for e, f in (("Global", "kGlobal"), ("NoObject", "kNoObject"), ("Namespace", "kNamespace")) if e in i.ext]
+            flags += {"Worker": ["kInWorker"], "OnlyWorker": ["kOnlyInWorker"]}.get(i.ext.get("Exposed"), [])
             i.row = (f"{{{quoted(i.name)}, {i.id}, {i.last}, {parent}, {table}, {len(rows)}, {consts}, {len(constants)}, "
                      f"{construct[0]}, {construct[1]}, {' | '.join(flags) or '0'}}}")
         header = ["// Generated from the IDL files by generate.py.", "#pragma once", "",
@@ -600,7 +606,7 @@ class Generator:
                   "class Context;", "class BodyObject;"] + [f"class {f};" for f in forward] + [
                   "", "enum class Id : uint16_t {", "  None,"] + [f"  {i.name}," for i in order] + ["  kCount", "};", ""]
         header += self.header + ["", "}  // namespace twb::bindings", ""]
-        code = ["// Generated from the IDL files by generate.py.", '#include "bindings/canvas.h"', '#include "bindings/custom_elements.h"', '#include "bindings/glue.h"', '#include "bindings/messages.h"', '#include "bindings/observers.h"', '#include "bindings/range.h"', '#include "bindings/streams.h"', '#include "bindings/svg.h"', '#include "bindings/transfer.h"', '#include "bindings/web_socket.h"', "",
+        code = ["// Generated from the IDL files by generate.py.", '#include "bindings/canvas.h"', '#include "bindings/custom_elements.h"', '#include "bindings/glue.h"', '#include "bindings/messages.h"', '#include "bindings/observers.h"', '#include "bindings/range.h"', '#include "bindings/streams.h"', '#include "bindings/svg.h"', '#include "bindings/transfer.h"', '#include "bindings/web_socket.h"', '#include "bindings/worker.h"', "",
                 "namespace twb::bindings {", "namespace {", ""] + self.code + [""] + tables + ["", "}  // namespace", "",
                 "const Interface kInterfaces[] = {", '  {"", 0, 0, 0, nullptr, 0, nullptr, 0, nullptr, 0, kNoObject},',
                 "  " + ",\n  ".join(i.row for i in order) + "};", f"const size_t kInterfaceCount = {len(order) + 1};",

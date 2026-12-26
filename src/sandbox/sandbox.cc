@@ -332,8 +332,14 @@ void restrictRenderer() {
         SYS_clock_gettime, SYS_clock_getres, SYS_gettimeofday, SYS_nanosleep,
         SYS_clock_nanosleep, SYS_getrandom, SYS_getpid, SYS_gettid, SYS_tgkill,
         SYS_rt_sigreturn, SYS_rt_sigprocmask, SYS_rt_sigaction, SYS_sigaltstack,
-        SYS_exit, SYS_exit_group},
+        SYS_exit, SYS_exit_group,
+        SYS_set_robust_list, SYS_rseq, SYS_sched_getaffinity},
        kAllow);
+  // Threads, for the workers of a page, but no processes. What asks for a thread with
+  // clone3 has its flags behind a pointer, out of reach here. libc falls back to clone.
+  f.onNoBits(SYS_clone, 0, CLONE_THREAD, kTrap);
+  f.on({SYS_clone}, kAllow);
+  f.on({SYS_clone3}, fail(ENOSYS));
 #ifdef __x86_64__
   f.on({SYS_epoll_wait, SYS_poll, SYS_time}, kAllow);
   f.on({SYS_open, SYS_access, SYS_stat, SYS_lstat, SYS_readlink}, fail(EACCES));

@@ -1,6 +1,7 @@
 #include "bindings/messages.h"
 
 #include <algorithm>
+#include <mutex>
 
 #include "bindings/glue.h"
 #include "bindings/node_util.h"
@@ -12,55 +13,144 @@ using namespace js;
 
 // ---- The two ends ----
 
+namespace {
+
+// One for all channels. Nothing else is done while it is held.
+std::mutex& portMutex() {
+  static std::mutex mutex;
+  return mutex;
+}
+
+// Puts a message where the other end finds it, whatever thread that is on.
+void sendTo(const std::shared_ptr<PortEnd>& to, Message m) {
+  std::function<void(std::function<void()>)> post;
+  MessagePort* here = nullptr;
+  {
+    const std::lock_guard lock(portMutex());
+    to->waiting.push_back(std::move(m));
+    if (!to->object || !to->isStarted) return;
+    if (to->thread == std::this_thread::get_id()) {
+      here = to->object;
+    } else {
+      post = to->post;
+    }
+  }
+  if (here) return here->deliverSoon();
+  if (!post) return;
+  post([weak = std::weak_ptr(to)] {
+    const auto e = weak.lock();
+    MessagePort* port = nullptr;
+    if (e) {
+      // If it was handed over meanwhile, whoever has it now finds the message.
+      const std::lock_guard lock(portMutex());
+      if (e->thread == std::this_thread::get_id()) port = e->object;
+    }
+    if (!port) return;
+    // Now, as this is a task already, and the end of a worker may be the next one.
+    const Context::Entry entry(port->context);
+    port->deliver();
+  });
+}
+
+}  // namespace
+
+std::pair<std::shared_ptr<PortEnd>, std::shared_ptr<PortEnd>> makeChannel() {
+  const auto one = std::make_shared<PortEnd>(), two = std::make_shared<PortEnd>();
+  one->other = two;
+  two->other = one;
+  return {one, two};
+}
+
 MessagePort::MessagePort(Shape* shape, Id i, Context& c, std::shared_ptr<PortEnd> e)
     : EventTarget(shape, i), context(c), end(std::move(e)), all_(c.ports) {
-  end->object = this;
+  auto post = c.client().poster();
+  {
+    const std::lock_guard lock(portMutex());
+    end->object = this;
+    end->world = &c.world();
+    end->thread = std::this_thread::get_id();
+    end->post = std::move(post);
+  }
   all_->insert(this);
 }
 
 MessagePort::~MessagePort() {
   all_->erase(this);
-  if (end) end->object = nullptr;
+  release();
 }
 
 void MessagePort::trace(Tracer& t) {
   EventTarget::trace(t);
   t.visit(listener);
+  t.visit(target);
   // Whoever can reach one end can send something to the other.
   const auto o = end ? end->other.lock() : nullptr;
-  if (o && o->object && &o->object->context.world() == &context.world()) t.visit(o->object);
+  if (!o) return;
+  MessagePort* there = nullptr;
+  {
+    const std::lock_guard lock(portMutex());
+    if (o->world == &context.world()) there = o->object;
+  }
+  t.visit(there);
 }
 
 bool MessagePort::isAwaited() const {
-  if (!end || !isStarted) return false;
-  if (!end->waiting.empty()) return true;
+  if (!end) return false;
   const auto o = end->other.lock();
-  return o && (!o->object || &o->object->context.world() != &context.world());
+  const std::lock_guard lock(portMutex());
+  if (!end->isStarted) return false;
+  if (!end->waiting.empty()) return true;
+  return o && (!o->object || o->world != &context.world());
 }
 
 std::shared_ptr<PortEnd> MessagePort::release() {
-  if (end) end->object = nullptr;
-  isStarted = false;
+  if (end) {
+    const std::lock_guard lock(portMutex());
+    end->object = nullptr;
+    end->world = nullptr;
+    end->post = nullptr;
+    end->isStarted = false;
+  }
   return std::exchange(end, nullptr);
 }
 
 void MessagePort::start() {
-  if (!end || std::exchange(isStarted, true)) return;
-  for (size_t i = 0; i < end->waiting.size(); ++i) deliverSoon();
+  if (!end) return;
+  size_t waiting = 0;
+  {
+    const std::lock_guard lock(portMutex());
+    if (std::exchange(end->isStarted, true)) return;
+    waiting = end->waiting.size();
+  }
+  for (size_t i = 0; i < waiting; ++i) deliverSoon();
+}
+
+void MessagePort::stop() {
+  const std::lock_guard lock(portMutex());
+  if (end) end->isStarted = false;
 }
 
 void MessagePort::deliverSoon() {
-  context.post([e = std::weak_ptr(end)] {
-    // By now it may have been handed over.
-    const auto here = e.lock();
-    if (here && here->object) here->object->deliver();
+  context.post([this, weak = std::weak_ptr(end)] {
+    // By now it may have been handed over, and this object be gone.
+    const auto here = weak.lock();
+    if (!here) return;
+    {
+      const std::lock_guard lock(portMutex());
+      if (here->object != this) return;
+    }
+    deliver();
   });
 }
 
 void MessagePort::deliver() {
-  if (!isStarted || end->waiting.empty()) return;
-  Message m = std::move(end->waiting.front());
-  end->waiting.pop_front();
+  Message m;
+  {
+    const std::lock_guard lock(portMutex());
+    if (!end->isStarted || end->waiting.empty()) return;
+    m = std::move(end->waiting.front());
+    end->waiting.pop_front();
+  }
   if (listener) {
     const Context::Entry entry(context);
     VM& vm = context.vm();
@@ -71,16 +161,13 @@ void MessagePort::deliver() {
     }
     return listener->receive(context, v);
   }
-  deliverMessage(context, *this, std::move(m), "", Value::null());
+  deliverMessage(context, target ? *target : *this, std::move(m), "", Value::null());
 }
 
 void MessagePort::send(Value message) {
   Message m;
   if (!pack(context, message, ValueList(context.vm()), m)) return;
-  const auto other = end ? end->other.lock() : nullptr;
-  if (!other) return;
-  other->waiting.push_back(std::move(m));
-  if (other->object && other->object->isStarted) other->object->deliverSoon();
+  if (const auto other = end ? end->other.lock() : nullptr) sendTo(other, std::move(m));
 }
 
 // ---- What is handed over ----
@@ -126,9 +213,7 @@ void MessageChannel::trace(Tracer& t) {
 }
 
 std::pair<MessagePort*, MessagePort*> makePorts(Context& c) {
-  const auto one = std::make_shared<PortEnd>(), two = std::make_shared<PortEnd>();
-  one->other = two;
-  two->other = one;
+  const auto [one, two] = makeChannel();
   auto* const first = c.make<MessagePort>(Id::MessagePort, c, one);
   return {first, c.make<MessagePort>(Id::MessagePort, c, two)};
 }
@@ -145,17 +230,21 @@ void MessagePort_postMessage(Context& c, MessagePort& self, Value message, Value
   ValueList transfer(vm);
   if (!readTransfer(c, options, transfer)) return;
   const auto other = self.end ? self.end->other.lock() : nullptr;
+  MessagePort* there = nullptr;
+  if (other) {
+    const std::lock_guard lock(portMutex());
+    if (other->world == &c.world()) there = other->object;
+  }
   bool isDoomed = false;
   for (size_t i = 0; i < transfer.size(); ++i) {
     if (transfer[i] == Value(&self)) return domError(c, "DataCloneError", "a port cannot be sent through itself");
-    isDoomed |= other && other->object && transfer[i] == Value(other->object);
+    isDoomed |= there && transfer[i] == Value(there);
   }
   Message m;
   if (!pack(c, message, transfer, m)) return;
   if (isDoomed) return c.client().console("warning", "A port was sent to itself, so the message and the channel are lost");
   if (!other || self.context.frame().isClosed()) return;
-  other->waiting.push_back(std::move(m));
-  if (other->object && other->object->isStarted) other->object->deliverSoon();
+  sendTo(other, std::move(m));
 }
 void MessagePort_start(Context&, MessagePort& self) { self.start(); }
 void MessagePort_close(Context&, MessagePort& self) { self.release(); }
@@ -192,7 +281,7 @@ void World::broadcast(const std::string& name, const std::string& bytes, const s
   }
 }
 
-Value Window_structuredClone(Context& c, EventTarget&, Value value, Value options) {
+Value WindowOrWorker_structuredClone(Context& c, EventTarget&, Value value, Value options) {
   VM& vm = c.vm();
   if (!options.isNullish() && !options.isObject()) return vm.throwTypeError("the second argument is not an object");
   ValueList transfer(vm);

@@ -4,6 +4,7 @@
 #include "bindings/canvas.h"
 
 #include <algorithm>
+#include <thread>
 #include <cmath>
 
 #include "base/strings.h"
@@ -41,15 +42,15 @@ gfx::Path rectPath(double x, double y, double w, double h) {
 // ---- The pixels ----
 
 CanvasBuffer::CanvasBuffer(double w, double h) : width(w), height(h) {}
-CanvasBuffer::~CanvasBuffer() { Heap::addExternal(-static_cast<std::ptrdiff_t>(counted_)); }
+CanvasBuffer::~CanvasBuffer() { Heap::addExternal(-counted_); }
 
 gfx::Bitmap* CanvasBuffer::writable() {
   if (!isUsable()) return nullptr;
   if (!bitmap) {
     bitmap = std::make_shared<gfx::Bitmap>(static_cast<int>(width), static_cast<int>(height));
     if (isOpaque) std::fill(bitmap->pixels().begin(), bitmap->pixels().end(), gfx::Pixel{0, 0, 0, 255});
-    const size_t size = bitmap->bytes().size();
-    Heap::addExternal(static_cast<std::ptrdiff_t>(size) - static_cast<std::ptrdiff_t>(std::exchange(counted_, size)));
+    const auto size = static_cast<std::ptrdiff_t>(bitmap->bytes().size());
+    Heap::addExternal(size - std::exchange(counted_, size));
   } else if (bitmap.use_count() > 1) {
     bitmap = std::make_shared<gfx::Bitmap>(*bitmap);
   }
@@ -62,8 +63,8 @@ void CanvasBuffer::replace(std::shared_ptr<const gfx::Bitmap> by) {
   if (!bitmap) return;
   width = bitmap->width();
   height = bitmap->height();
-  const size_t size = bitmap->bytes().size();
-  Heap::addExternal(static_cast<std::ptrdiff_t>(size) - static_cast<std::ptrdiff_t>(std::exchange(counted_, size)));
+  const auto size = static_cast<std::ptrdiff_t>(bitmap->bytes().size());
+  Heap::addExternal(size - std::exchange(counted_, size));
 }
 
 CanvasPart* canvasPart(Context& c, Element& canvas) {
@@ -98,7 +99,48 @@ void Context::canvasResized(Element& canvas) {
 }
 
 void canvasChanged(Context& c, Object* owner) {
-  if (static_cast<Wrapper*>(owner)->isA(Id::HTMLCanvasElement) || static_cast<CanvasObject*>(owner)->shownBy) c.client().canvasChanged();
+  if (static_cast<Wrapper*>(owner)->isA(Id::HTMLCanvasElement) || static_cast<CanvasObject*>(owner)->shownBy) return c.client().canvasChanged();
+  auto* const canvas = static_cast<CanvasObject*>(owner);
+  if (!canvas->link || std::exchange(canvas->isShowDue, true)) return;
+  c.post([own = std::make_shared<Handle<CanvasObject>>(c.vm(), canvas)] {
+    CanvasObject& self = *own->get();
+    self.isShowDue = false;
+    const auto pixels = self.buffer->pixels();
+    // A copy, as the other one may be on another thread.
+    self.link->show(pixels ? std::make_shared<const gfx::Bitmap>(*pixels) : nullptr, self.buffer->width, self.buffer->height, self.buffer->isClean);
+  });
+}
+
+std::shared_ptr<const CanvasLink> linkTo(Context& c, NodeWrapper* canvas) {
+  const auto link = std::make_shared<CanvasLink>();
+  link->show = [&c, alive = c.alive(), thread = std::this_thread::get_id(), post = c.client().poster(), number = c.linkCanvas(canvas)](
+                   std::shared_ptr<const gfx::Bitmap> pixels, double width, double height, bool isClean) {
+    const auto show = [&c, alive, number, pixels = std::move(pixels), width, height, isClean] {
+      if (!alive.expired()) c.showCanvas(number, pixels, width, height, isClean);
+    };
+    if (thread == std::this_thread::get_id()) {
+      show();
+    } else if (post) {
+      post(show);
+    }
+  };
+  return link;
+}
+
+uint32_t Context::linkCanvas(NodeWrapper* canvas) {
+  const auto known = std::find(linkedCanvases_.begin(), linkedCanvases_.end(), canvas);
+  const auto number = static_cast<uint32_t>(known - linkedCanvases_.begin());
+  if (known == linkedCanvases_.end()) linkedCanvases_.push_back(canvas);
+  return number;
+}
+
+void Context::showCanvas(uint32_t link, std::shared_ptr<const gfx::Bitmap> pixels, double width, double height, bool isClean) {
+  CanvasBuffer& b = *canvasPart(*this, *static_cast<Element*>(linkedCanvases_.at(link)->node))->buffer;
+  b.replace(std::move(pixels));
+  b.width = width;
+  b.height = height;
+  b.isClean = isClean;
+  client_->canvasChanged();
 }
 
 namespace {

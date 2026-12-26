@@ -1,6 +1,8 @@
 #pragma once
 
 #include <memory>
+#include <mutex>
+#include <optional>
 #include <set>
 #include <string>
 #include <unordered_map>
@@ -18,6 +20,25 @@ namespace twb::bindings {
 
 class BroadcastChannel;
 class Context;
+
+// What the blob: URLs of one origin stand for, in all windows and workers of a tab. Any
+// thread may ask.
+class BlobUrls {
+ public:
+  struct Entry {
+    std::string type;
+    std::shared_ptr<const std::string> bytes;
+  };
+  void add(const std::string& url, Entry entry, const void* owner);
+  std::optional<Entry> find(const std::string& url) const;
+  void remove(const std::string& url);
+  void removeOf(const void* owner);
+
+ private:
+  mutable std::mutex mutex_;
+  std::unordered_map<std::string, std::pair<Entry, const void*>> entries_;
+};
+
 class WindowProxy;
 struct Observers;  // see mutation.cc
 
@@ -86,6 +107,8 @@ class World final : public std::enable_shared_from_this<World>, private js::Host
   bool hasCustomElements = false;  // any, by now
   // Those that are open, in the order in which they were made.
   std::shared_ptr<std::vector<BroadcastChannel*>> broadcasts = std::make_shared<std::vector<BroadcastChannel*>>();
+  std::shared_ptr<BlobUrls> blobs = std::make_shared<BlobUrls>();
+  std::shared_ptr<void> ofClient;  // for whatever that needs
   std::shared_ptr<std::set<Walker*>> iterators = std::make_shared<std::set<Walker*>>();
   // A message, as clone.cc makes it, for all of them with this name but one.
   void broadcast(const std::string& name, const std::string& bytes, const std::string& origin, const BroadcastChannel* from = nullptr);

@@ -94,7 +94,8 @@ int32_t startTimer(Context& c, Value handler, Value timeout, std::span<const Val
   Context::Timer t;
   if (!isCallable(handler)) {
     if (!c.runsScripts()) return 0;
-    TRY(const std::string code, trusted(c, handler, TrustedKind::Script, isRepeated ? "Window setInterval" : "Window setTimeout"));
+    TRY(const std::string code, trusted(c, handler, TrustedKind::Script,
+                                         (std::string(c.isWorker() ? "WorkerGlobalScope" : "Window") + (isRepeated ? " setInterval" : " setTimeout")).c_str()));
     if (!c.client().allowsEval(code)) return 0;
     handler = vm.string(code);
   }
@@ -106,23 +107,23 @@ int32_t startTimer(Context& c, Value handler, Value timeout, std::span<const Val
   return c.setTimer(std::move(t));
 }
 }  // namespace
-int32_t Window_setTimeout(Context& c, EventTarget&, Value handler, Value timeout, std::span<const Value> arguments) {
+int32_t WindowOrWorker_setTimeout(Context& c, EventTarget&, Value handler, Value timeout, std::span<const Value> arguments) {
   return startTimer(c, handler, timeout, arguments, false);
 }
-int32_t Window_setInterval(Context& c, EventTarget&, Value handler, Value timeout, std::span<const Value> arguments) {
+int32_t WindowOrWorker_setInterval(Context& c, EventTarget&, Value handler, Value timeout, std::span<const Value> arguments) {
   return startTimer(c, handler, timeout, arguments, true);
 }
-void Window_clearTimeout(Context& c, EventTarget&, int32_t id) { c.clearTimer(id); }
-void Window_clearInterval(Context& c, EventTarget&, int32_t id) { c.clearTimer(id); }
-void Window_queueMicrotask(Context& c, EventTarget&, Value callback) {
+void WindowOrWorker_clearTimeout(Context& c, EventTarget&, int32_t id) { c.clearTimer(id); }
+void WindowOrWorker_clearInterval(Context& c, EventTarget&, int32_t id) { c.clearTimer(id); }
+void WindowOrWorker_queueMicrotask(Context& c, EventTarget&, Value callback) {
   c.vm().enqueue({VM::JobKind::Native, c.realm(), callback, {}, {}, {}, [](VM& vm, Args& args) -> Value {
                     Context::of(vm).callback(args[0], {}, {});
                     return {};
                   }});
 }
-void Window_reportError(Context& c, EventTarget&, Value error) { c.report(error); }
-uint32_t Window_requestAnimationFrame(Context& c, EventTarget&, Value callback) { return c.requestFrame(callback); }
-void Window_cancelAnimationFrame(Context& c, EventTarget&, uint32_t id) { c.cancelFrame(id); }
+void WindowOrWorker_reportError(Context& c, EventTarget&, Value error) { c.report(error); }
+uint32_t AnimationFrames_requestAnimationFrame(Context& c, EventTarget&, Value callback) { return c.requestFrame(callback); }
+void AnimationFrames_cancelAnimationFrame(Context& c, EventTarget&, uint32_t id) { c.cancelFrame(id); }
 uint32_t Window_requestIdleCallback(Context& c, EventTarget&, Value callback, Value) {
   VM& vm = c.vm();
   Object* deadline = vm.object();
@@ -138,7 +139,7 @@ void Window_cancelIdleCallback(Context& c, EventTarget&, uint32_t id) { c.clearT
 
 // ---- Base64 ----
 
-std::string Window_btoa(Context& c, EventTarget&, Value data) {
+std::string WindowOrWorker_btoa(Context& c, EventTarget&, Value data) {
   VM& vm = c.vm();
   TRY(const String* s, js::toString(vm, data));
   const Chars in = s->chars();
@@ -150,7 +151,7 @@ std::string Window_btoa(Context& c, EventTarget&, Value data) {
   return encodeBase64(bytes);
 }
 
-std::string Window_atob(Context& c, EventTarget&, Value data) {
+std::string WindowOrWorker_atob(Context& c, EventTarget&, Value data) {
   VM& vm = c.vm();
   TRY(const std::string s, toText(vm, data));
   std::string in;
@@ -194,19 +195,22 @@ Storage* storage(Context& c, const char* name, bool isSession) {
 }  // namespace
 Storage* Window_localStorage(Context& c, EventTarget&) { return storage(c, "localStorage", false); }
 Storage* Window_sessionStorage(Context& c, EventTarget&) { return storage(c, "sessionStorage", true); }
-Performance* Window_performance(Context& c, EventTarget&) {
+Performance* WindowOrWorker_performance(Context& c, EventTarget&) {
   return c.single("performance", [&] { return c.make<Performance>(Id::Performance); });
 }
-Plain* Window_crypto(Context& c, EventTarget&) {
+Plain* WindowOrWorker_crypto(Context& c, EventTarget&) {
   return c.single("crypto", [&] { return c.make<Plain>(Id::Crypto); });
 }
-std::string Window_origin(Context& c, EventTarget&) { return c.origin(); }
-bool Window_isSecureContext(Context& c, EventTarget&) {
-  const std::string host = c.url().host();
-  return c.url().scheme() == "https" || host == "localhost" || host.ends_with(".localhost") || host == "[::1]" ||
+std::string WindowOrWorker_origin(Context& c, EventTarget&) { return c.origin(); }
+bool WindowOrWorker_isSecureContext(Context& c, EventTarget&) {
+  // A worker may come from a blob: or data: URL, which says nothing by itself.
+  const auto own = c.isWorker() ? url::Url::parse(c.origin()) : std::optional(c.url());
+  if (!own) return false;
+  const std::string host = own->host();
+  return own->scheme() == "https" || host == "localhost" || host.ends_with(".localhost") || host == "[::1]" ||
          (host.starts_with("127.") && host.find_first_not_of("0123456789.") == std::string::npos);
 }
-bool Window_crossOriginIsolated(Context&, EventTarget&) { return false; }
+bool WindowOrWorker_crossOriginIsolated(Context&, EventTarget&) { return false; }
 Plain* Window_screen(Context& c, EventTarget&) {
   return c.single("screen", [&] { return c.make<Plain>(Id::Screen); });
 }
@@ -328,27 +332,27 @@ void History_replaceState(Context& c, Plain&, Value data, const std::string&, co
 // ---- Navigator and Screen ----
 
 // As the network process says it.
-std::string Navigator_userAgent(Context&, Plain&) { return kUserAgent; }
-std::string Navigator_appCodeName(Context&, Plain&) { return "Mozilla"; }
-std::string Navigator_appName(Context&, Plain&) { return "Netscape"; }
-std::string Navigator_appVersion(Context&, Plain&) { return "5.0 (X11)"; }  // as Firefox has it
-std::string Navigator_platform(Context&, Plain&) { return kPlatform; }
-std::string Navigator_product(Context&, Plain&) { return "Gecko"; }
+std::string NavigatorBase_userAgent(Context&, Plain&) { return kUserAgent; }
+std::string NavigatorBase_appCodeName(Context&, Plain&) { return "Mozilla"; }
+std::string NavigatorBase_appName(Context&, Plain&) { return "Netscape"; }
+std::string NavigatorBase_appVersion(Context&, Plain&) { return "5.0 (X11)"; }  // as Firefox has it
+std::string NavigatorBase_platform(Context&, Plain&) { return kPlatform; }
+std::string NavigatorBase_product(Context&, Plain&) { return "Gecko"; }
 std::string Navigator_productSub(Context&, Plain&) { return "20100101"; }
 std::string Navigator_oscpu(Context&, Plain&) { return kPlatform; }
 std::string Navigator_vendor(Context&, Plain&) { return ""; }
-std::string Navigator_language(Context&, Plain&) { return "en-US"; }
-Value Navigator_languages(Context& c, Plain&) {
+std::string NavigatorBase_language(Context&, Plain&) { return "en-US"; }
+Value NavigatorBase_languages(Context& c, Plain&) {
   return c.single("languages", [&] {
     Array* a = toArray(c, {"en-US", "en"});
     setIntegrity(c.vm(), a, true);
     return a;
   });
 }
-bool Navigator_onLine(Context&, Plain&) { return true; }
+bool NavigatorBase_onLine(Context&, Plain&) { return true; }
 bool Navigator_cookieEnabled(Context&, Plain&) { return true; }
 // The same for everybody, as it would only help to recognise the user.
-uint32_t Navigator_hardwareConcurrency(Context&, Plain&) { return 4; }
+uint32_t NavigatorBase_hardwareConcurrency(Context&, Plain&) { return 4; }
 uint32_t Navigator_maxTouchPoints(Context&, Plain&) { return 0; }
 bool Navigator_webdriver(Context&, Plain&) { return false; }
 bool Navigator_pdfViewerEnabled(Context&, Plain&) { return false; }

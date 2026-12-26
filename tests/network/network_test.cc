@@ -1333,6 +1333,33 @@ TEST(frames_and_the_policy_around_them) {
   EXPECT_EQ(*f.frame(*r, https("/redirect-to?url=" + escape(https("/hello"))), inner).error, "");
 }
 
+// They are asked for like documents, and count as such from then on.
+TEST(workers_have_a_policy_of_their_own) {
+  Frames f;
+  const auto r = f.open(https(withHeaders("content-security-policy: worker-src 'self'")));
+  const auto worker = [&](const std::string& url, DocumentId from = 0) {
+    StartFetch m = request(url);
+    m.kind = FetchKind::Worker;
+    m.document = from;
+    m.frame = ++f.last;
+    return f.finish(*r, r->start(std::move(m)));
+  };
+  EXPECT_EQ(*worker(https(withHeaders("content-security-policy: connect-src 'none'"))).error, "");
+  const DocumentId own = f.last;
+  StartFetch m = request(https("/redirect-to?url=" + escape(https("/hello"))));
+  m.document = own;
+  EXPECT_EQ(f.finish(*r, r->start(std::move(m))).forbiddenBy, uint64_t{1});
+  EXPECT_EQ(*f.finish(*r, r->start(request(https("/redirect-to?url=" + escape(https("/hello")))))).error, "");
+  // One from it belongs to it.
+  EXPECT_EQ(*worker(https("/hello"), own).error, "");
+  r->channel.send(RemoveDocument{f.last});
+  r->channel.send(RemoveDocument{own});
+  // Never those of others, whatever these say.
+  EXPECT(!worker(elsewhere(https("/cors"))).error->empty());
+  EXPECT(!worker(https("/redirect-to?url=") + escape(elsewhere(https("/cors")))).error->empty());
+  EXPECT(f.misbehaved.empty());
+}
+
 TEST(documents_without_an_origin) {
   Frames f;
   const auto r = f.open(https(withHeaders("set-cookie: a=1")));

@@ -626,7 +626,8 @@ class Xhr final : public EventTarget {
   FetchRequest request;
   ResponseHead head;
   std::string body, responseType, overrideType, error;
-  bool isSent = false, isAsync = true, isWithCredentials = false;
+  bool isSent = false, isWithCredentials = false;
+  bool isSync = false;  // only in workers
   uint32_t fetch = 0, timeout = 0;
   uint32_t run = 0;  // grows with every open(), so that old answers are ignored
   double lastProgress = 0;

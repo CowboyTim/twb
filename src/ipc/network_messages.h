@@ -134,6 +134,7 @@ enum class FetchKind : uint8_t {
   Font,
   Script,
   Module,
+  Worker,  // what a worker begins with
   Fetch,
   Report,    // of a violation of the policy; the body is JSON, and nobody hears of the answer
   Document,  // for a frame

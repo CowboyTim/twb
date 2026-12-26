@@ -2,47 +2,10 @@
 // does not.
 
 #include "bindings/objects.h"
-#include "ipc/shared_blob.h"
 #include "renderer/page.h"
+#include "renderer/violations.h"
 
 namespace twb::renderer {
-namespace {
-
-constexpr int kMaxReports = 100;  // sent for one page
-
-csp::Load loadOf(ipc::FetchKind kind) {
-  switch (kind) {
-    case ipc::FetchKind::Image: return csp::Load::Image;
-    case ipc::FetchKind::Stylesheet: return csp::Load::Style;
-    case ipc::FetchKind::Font: return csp::Load::Font;
-    case ipc::FetchKind::Script:
-    case ipc::FetchKind::Module: return csp::Load::Script;
-    case ipc::FetchKind::Document: return csp::Load::Frame;
-    case ipc::FetchKind::Fetch:
-    case ipc::FetchKind::Report: break;
-  }
-  return csp::Load::Connect;
-}
-
-std::string json(const std::string& s) {
-  std::string out = "\"";
-  for (const char c : s) {
-    if (c == '"' || c == '\\') {
-      out += '\\';
-      out += c;
-    } else if (static_cast<uint8_t>(c) < 0x20) {
-      out += "\\u00";
-      out += "0123456789abcdef"[c >> 4];
-      out += "0123456789abcdef"[c & 15];
-    } else {
-      out += c;
-    }
-  }
-  return out + '"';
-}
-
-}  // namespace
-
 void Page::takePolicies(const std::vector<ipc::HttpHeader>& headers) {
   if (options_.inherited) {
     policies_ = options_.inherited->policies;
@@ -77,7 +40,20 @@ bool Page::mayLoad(const ipc::StartFetch& request) {
 ipc::FetchId Page::load(ipc::StartFetch request) {
   request.referrerPolicy = effective(request.referrerPolicy);
   request.document = options_.document;
-  if (policies_.isEmpty()) return host_.fetch(std::move(request));
+  // Of the page itself; see fetchForWorker() for the others.
+  const bool isWorker = request.kind == ipc::FetchKind::Worker;
+  const auto start = [&] {
+    if (isWorker) {
+      request.parent = options_.document;
+      request.frame = ++tab_->lastDocument;
+      workerDocuments_[request.frame] = request.parent;
+    }
+    const ipc::DocumentId made = request.frame;
+    const ipc::FetchId id = host_.fetch(std::move(request));
+    if (isWorker) madeByFetch_[id] = made;
+    return id;
+  };
+  if (policies_.isEmpty()) return start();
   if (request.url.starts_with("http:") && policies_.upgradesRequests()) request.url.insert(4, 1, 's');
   if (!mayLoad(request)) {
     const ipc::FetchId id = ++tab_->lastLocalFetch;
@@ -86,7 +62,7 @@ ipc::FetchId Page::load(ipc::StartFetch request) {
   }
   const csp::Load what = loadOf(request.kind);
   const std::string address = request.url;
-  const ipc::FetchId id = host_.fetch(std::move(request));
+  const ipc::FetchId id = start();
   policyFetches_[id] = {what, address};
   return id;
 }
@@ -167,72 +143,23 @@ bool Page::allowsBase(const url::Url& base) {
 
 // ---- Violations ----
 
-namespace {
-// The address of a script, without what is nobody else's business.
-std::string forReport(const std::string& source) {
-  auto url = url::Url::parse(source);
-  if (!url) return "";
-  if (!url->isHttp() && url->scheme() != "ws" && url->scheme() != "wss") return url->scheme();
-  std::string s = url->href(false);
-  s.erase(std::min(s.find('?'), s.size()));
-  const size_t host = s.find("//") + 2;
-  if (const size_t at = s.find('@'); at != std::string::npos && at < s.find('/', host)) s.erase(host, at + 1 - host);
-  return s;
-}
-}  // namespace
-
 void Page::report(const std::vector<csp::Violation>& violations, dom::Element* element) {
+  if (violations.empty()) return;
+  ViolationPlace place{.page = url_ ? url_->href(false) : "", .referrer = options_.referrer, .status = status_};
+  place.setScript(context_.get());
   for (const csp::Violation& v : violations) {
-    host_.console("error", "The policy of the page " + std::string(v.isReportOnly ? "would forbid" : "forbids") + " this (" + v.directive +
-                               "): " + v.blocked + (v.sample.empty() ? "" : ": " + v.sample));
-    const std::string page = url_ ? url_->href(false) : "";
-    auto [source, line, column] = context_ ? context_->position() : std::tuple<std::string, int, int>{};
-    source = forReport(source);
-    const std::string disposition = v.isReportOnly ? "report" : "enforce";
+    host_.console("error", violationText(v));
     if (context_) {
       auto target = std::make_shared<js::Handle<bindings::NodeWrapper>>(context_->vm(), context_->wrap(element ? *element : static_cast<dom::Node&>(document_)));
-      context_->post([this, v, page, target, disposition, source, line, column] {
+      context_->post([this, v, place, target] {
         // One that is gone by now cannot tell anyone.
         const bool isThere = target->get()->node->isConnected() && &target->get()->node->document() == &document_;
-        js::VM& vm = context_->vm();
-        const auto text = [&](const std::string& s) { return js::Value(vm.string(s)); };
-        bindings::Event* e = context_->event(bindings::Id::SecurityPolicyViolationEvent, "securitypolicyviolation", true, false,
-                                             {{"documentURI", text(page)},
-                                              {"referrer", text(options_.referrer)},
-                                              {"blockedURI", text(v.blocked)},
-                                              {"violatedDirective", text(v.directive)},
-                                              {"effectiveDirective", text(v.directive)},
-                                              {"originalPolicy", text(v.policy)},
-                                              {"sourceFile", text(source)},
-                                              {"sample", text(v.sample)},
-                                              {"disposition", text(disposition)},
-                                              {"statusCode", status_},
-                                              {"lineNumber", line},
-                                              {"columnNumber", column}});
-        e->composed = true;
-        context_->dispatch(*e, isThere ? *target->get() : *context_->wrap(document_));
+        context_->dispatch(*violationEvent(*context_, v, place), isThere ? *target->get() : *context_->wrap(document_));
       });
     }
-    if (v.reportTo.empty() || reports_ >= kMaxReports) continue;
-    std::string body = "{\"csp-report\":{\"document-uri\":" + json(page) + ",\"referrer\":" + json(options_.referrer) +
-                       ",\"violated-directive\":" + json(v.directive) + ",\"effective-directive\":" + json(v.directive) +
-                       ",\"original-policy\":" + json(v.policy) + ",\"disposition\":" + json(disposition) +
-                       ",\"blocked-uri\":" + json(v.blocked) + ",\"status-code\":" + std::to_string(status_) +
-                       ",\"script-sample\":" + json(v.sample);
-    if (!source.empty()) {
-      body += ",\"source-file\":" + json(source) + ",\"line-number\":" + std::to_string(line) + ",\"column-number\":" + std::to_string(column);
-    }
-    body += "}}";
-    for (const std::string& to : v.reportTo) {
-      const auto target = url::Url::parse(to, url_ ? &*url_ : nullptr);
-      if (!target || !target->isHttp() || ++reports_ > kMaxReports) continue;
-      ipc::StartFetch m{.kind = ipc::FetchKind::Report,
-                        .url = target->href(false),
-                        .document = options_.document,
-                        .credentials = ipc::Credentials::SameOrigin,
-                        .referrerPolicy = effective(url::ReferrerPolicy::Default),
-                        .method = "POST"};
-      m.body.push_back(ipc::SharedBlob::create({reinterpret_cast<const uint8_t*>(body.data()), body.size()}));
+    for (ipc::StartFetch& m : violationReports(v, place, reports_)) {
+      m.document = options_.document;
+      m.referrerPolicy = effective(url::ReferrerPolicy::Default);
       host_.fetch(std::move(m));
     }
   }

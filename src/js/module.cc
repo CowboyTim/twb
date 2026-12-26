@@ -37,7 +37,7 @@ Module* Module::parse(VM& vm, std::u16string text, const std::string& name) {
   ParseError error;
   const auto program = parseProgram(vm, source->text, ProgramKind::Module, {}, error);
   if (!program) {
-    return vm.throwSyntaxError(error.message + " (" + name + ":" + std::to_string(error.line) + ":" + std::to_string(error.column) + ")");
+    return vm.throwSyntaxErrorAt(error.message, name, error.line, error.column);
   }
   auto* m = vm.heap().make<Module>();
   m->name = name;
@@ -242,7 +242,7 @@ PromiseObject* Module::evaluate(VM& vm) {
   return m->promise_;
 }
 
-static uint32_t nextAsyncOrder = 1;
+static thread_local uint32_t nextAsyncOrder = 1;
 
 bool Module::evaluateIn(VM& vm, std::vector<Module*>& stack, uint32_t& index) {
   if (status_ == Status::EvaluatingAsync || status_ == Status::Evaluated) {

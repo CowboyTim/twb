@@ -1,24 +1,24 @@
 // Trusted Types, and the Sanitizer API.
 
-[Cpp=TrustedText] interface TrustedHTML {
+[Cpp=TrustedText, Exposed=Worker] interface TrustedHTML {
   DOMString toString();
   DOMString toJSON();
 };
-[Cpp=TrustedText] interface TrustedScript {
+[Cpp=TrustedText, Exposed=Worker] interface TrustedScript {
   DOMString toString();
   DOMString toJSON();
 };
-[Cpp=TrustedText] interface TrustedScriptURL {
+[Cpp=TrustedText, Exposed=Worker] interface TrustedScriptURL {
   DOMString toString();
   DOMString toJSON();
 };
-interface TrustedTypePolicy {
+[Exposed=Worker] interface TrustedTypePolicy {
   readonly attribute DOMString name;
   TrustedHTML createHTML(DOMString input, any... more);
   TrustedScript createScript(DOMString input, any... more);
   TrustedScriptURL createScriptURL(DOMString input, any... more);
 };
-interface TrustedTypePolicyFactory {
+[Exposed=Worker] interface TrustedTypePolicyFactory {
   TrustedTypePolicy createPolicy(DOMString name, optional any options);
   boolean isHTML(any value);
   boolean isScript(any value);

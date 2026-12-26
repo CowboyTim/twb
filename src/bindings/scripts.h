@@ -50,6 +50,9 @@ class Scripts {
     return importMap_.resolve(base, name, problem);
   }
   std::string urlOf(const js::Module* m) const { return m->name; }
+  // Runs what a worker consists of. The errors of scripts are reported as always. The answer, which
+  // may come later, is false if something was missing or is no module.
+  void runWorker(const std::string& source, const std::string& url, bool isModule, FetchRequest::Credentials credentials, std::function<void(bool)> then);
   // Elements that must not be freed.
   void keep(std::vector<dom::Node*>& out) const;
   void trace(js::Tracer& t);
@@ -61,6 +64,7 @@ class Scripts {
     FetchRequest::Credentials credentials = FetchRequest::Credentials::Include;
     url::ReferrerPolicy referrerPolicy = url::ReferrerPolicy::Default;
     csp::Credentials policy = {};
+    bool isForOwner = false;  // see FetchRequest
   };
 
   struct Script {
@@ -90,6 +94,7 @@ class Scripts {
   void ready(const ScriptPtr& s);
   void execute(const ScriptPtr& s);
   bool canRun(const Script& s) const;
+  void runModule(js::Module* m);
   void runBlocking();
   void runDeferred();
   void runInOrder();

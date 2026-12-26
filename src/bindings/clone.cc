@@ -542,7 +542,12 @@ bool pack(Context& c, Value v, const ValueList& transfer, Message& out) {
     } else if (auto* image = objectOf<ImageBitmap>(c, transfer[i], Id::ImageBitmap)) {
       image->bitmap = nullptr;
     } else if (auto* canvas = objectOf<CanvasObject>(c, transfer[i], Id::OffscreenCanvas)) {
-      given.canvas = std::exchange(canvas->buffer, std::make_shared<CanvasBuffer>(0, 0));
+      // Nothing was drawn on it, and the one of a <canvas> stays with that.
+      given.canvas = std::make_shared<CanvasBuffer>(canvas->buffer->width, canvas->buffer->height);
+      given.link = canvas->shownBy ? linkTo(c, canvas->shownBy) : canvas->link;
+      canvas->buffer = std::make_shared<CanvasBuffer>(0, 0);
+      canvas->shownBy = nullptr;
+      canvas->link = nullptr;
       canvas->isGone = true;
     } else if (auto* r = objectOf<ReadableStream>(c, transfer[i], Id::ReadableStream)) {
       given.readable = handOver(c, *r);
@@ -565,7 +570,9 @@ Value unpack(Context& c, Message m, ValueList* ports) {
       v = c.make<MessagePort>(Id::MessagePort, c, std::move(g.port));
       if (ports) ports->push(v);
     } else if (g.canvas) {
-      v = c.make<CanvasObject>(Id::OffscreenCanvas, std::move(g.canvas));
+      auto* const canvas = c.make<CanvasObject>(Id::OffscreenCanvas, std::move(g.canvas));
+      canvas->link = std::move(g.link);
+      v = canvas;
     } else if (g.readable || g.writable) {
       const auto port = [&c](std::shared_ptr<PortEnd> end) -> MessagePort& { return *c.make<MessagePort>(Id::MessagePort, c, std::move(end)); };
       ReadableStream* const r = g.readable ? readableFrom(c, port(std::move(g.readable))) : nullptr;

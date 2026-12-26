@@ -407,17 +407,7 @@ void Scripts::execute(const ScriptPtr& s) {
   if (!s->error.isUndefined()) {
     c_.report(s->error);
   } else if (s->isModule) {
-    if (s->module->link(vm)) {
-      PromiseObject* p = s->module->evaluate(vm);
-      if (p) {
-        const NativeCode nothing = [](VM&, Args&) -> Value { return {}; };
-        thenNative(vm, p, nothing, [](VM& v, Args& args) -> Value {
-          Context::of(v).report(args[0]);
-          return {};
-        }, {});
-      }
-    }
-    c_.reportException();
+    runModule(s->module);
   } else {
     vm.runScript(fromUtf8(s->source), s->url);
     if (s->isMuted && vm.hasException() && !vm.isTerminating()) {
@@ -431,6 +421,57 @@ void Scripts::execute(const ScriptPtr& s) {
   if (s->isExternal) c_.fire(e, "load");
   c_.world().checkpointBetweenScripts();
   done();
+}
+
+void Scripts::runModule(Module* m) {
+  VM& vm = c_.vm();
+  if (m->link(vm)) {
+    if (PromiseObject* p = m->evaluate(vm)) {
+      const NativeCode nothing = [](VM&, Args&) -> Value { return {}; };
+      thenNative(vm, p, nothing, [](VM& v, Args& args) -> Value {
+        Context::of(v).report(args[0]);
+        return {};
+      }, {});
+    }
+  }
+  c_.reportException();
+}
+
+void Scripts::runWorker(const std::string& source, const std::string& url, bool isModule, FetchRequest::Credentials credentials,
+                        std::function<void(bool)> then) {
+  VM& vm = c_.vm();
+  const Terms terms{.mode = isModule ? FetchRequest::Mode::Cors : FetchRequest::Mode::NoCors, .credentials = credentials, .policy = {.isParserInserted = false}, .isForOwner = isModule};
+  const Context::Entry entry(c_);
+  if (!isModule) {
+    scriptTerms_[url] = terms;
+    js::Cell* const script = vm.compileScript(fromUtf8(source), url);
+    if (!script) {
+      complain(vm.takeException());
+      return then(false);
+    }
+    vm.runCompiled(script);
+    c_.reportException();
+    return then(true);
+  }
+  Module* const m = Module::parse(vm, fromUtf8(source), url);
+  if (!m) {
+    complain(vm.takeException());
+    return then(false);
+  }
+  // Others may import it, too.
+  auto& slot = modules_[" " + url];
+  slot = std::make_unique<Entry>();
+  slot->module = m;
+  slot->isLoading = false;
+  slot->terms = terms_[m] = terms;
+  loadGraph(m, [this, m, then = std::move(then)](bool ok, Value error, bool) {
+    if (ok) {
+      runModule(m);
+    } else {
+      complain(error);
+    }
+    then(ok);
+  });
 }
 
 // ---- Modules ----
@@ -454,16 +495,17 @@ Scripts::Entry& Scripts::entry(const std::string& url, const std::string& type, 
   request.credentials = terms.credentials;
   request.referrerPolicy = terms.referrerPolicy;
   request.policy = terms.policy;
+  request.isForOwner = terms.isForOwner;
   request.url = url;
   const auto bytes = std::make_shared<std::string>();
   const auto problem = std::make_shared<std::string>();
   const auto name = std::make_shared<std::string>(url);
   FetchHandler h;
-  h.onStart = [problem, name, type](const ResponseHead& head) {
+  h.onStart = [problem, name, type, fragment = url.substr(std::min(url.find('#'), url.size()))](const ResponseHead& head) {
     const bool isJson = head.mimeType == "application/json" || head.mimeType == "text/json" || head.mimeType.ends_with("+json");
     if (head.status < 200 || head.status > 299) *problem = "the server answered with " + std::to_string(head.status);
     if (type == "json" ? !isJson : !isJavaScriptType(head.mimeType)) *problem = "'" + head.mimeType + "' is not the type of a module";
-    if (!head.url.empty()) *name = head.url;
+    if (!head.url.empty()) *name = head.url + (head.url.find('#') == std::string::npos ? fragment : "");
   };
   h.onData = [bytes](std::span<const uint8_t> data) {
     if (bytes->size() <= kMaxScript) bytes->append(reinterpret_cast<const char*>(data.data()), data.size());
@@ -574,6 +616,10 @@ void Scripts::visitModule(const std::shared_ptr<Graph>& g, Module* start) {
 void Scripts::importModule(Module* referrer, const std::string& from, const std::string& specifier, const std::string& type, uint32_t token) {
   VM& vm = c_.vm();
   std::string problem;
+  if (!referrer) {  // eval() in a module
+    const auto in = std::find_if(modules_.begin(), modules_.end(), [&](const auto& m) { return m.second->module && m.second->module->name == from; });
+    if (in != modules_.end() && !scriptTerms_.contains(from)) referrer = in->second->module;
+  }
   const auto script = referrer ? scriptTerms_.end() : scriptTerms_.find(from);
   const bool isKnown = script != scriptTerms_.end();
   const auto url = resolveModule(referrer ? referrer->name : isKnown && from != c_.url().href() ? from : c_.baseUrl().href(), specifier, problem);
@@ -584,6 +630,7 @@ void Scripts::importModule(Module* referrer, const std::string& from, const std:
   if (!url) return fail(vm.makeError(ErrorType::TypeError, problem));
   // Code that may run decides itself what else it needs.
   Terms terms = termsOfModule(referrer);
+  terms.isForOwner = false;
   if (isKnown) {
     // What such a script was loaded without can't be left out here.
     if (script->second.mode == FetchRequest::Mode::Cors) terms.credentials = script->second.credentials;

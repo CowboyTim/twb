@@ -29,12 +29,15 @@ constexpr size_t kMaxCookieText = 48 * 1024;
 constexpr size_t kMaxDocuments = 2000;
 constexpr size_t kMaxSockets = 255;
 
+// Workers count as documents, too: they have an address and policies of their own.
+bool makesDocument(const ipc::StartFetch& m) { return m.kind == ipc::FetchKind::Document || m.kind == ipc::FetchKind::Worker; }
+
 }  // namespace
 
 class Client::Fetch final : public Loader::Delegate {
  public:
   Fetch(Client& client, const ipc::StartFetch& m) : client_(client), id_(m.fetch), document_(m.document) {
-    if (m.kind == ipc::FetchKind::Document) frame_ = {m.frame, m.parent, m.isOpaque};
+    if (makesDocument(m)) frame_ = {m.frame, m.parent, m.isOpaque};
     isKeptAlive_ = m.isKeptAlive && m.kind == ipc::FetchKind::Fetch;
   }
   // A document outlives the one with the link that led to it.
@@ -139,7 +142,7 @@ class Client::Fetch final : public Loader::Delegate {
     ipc::DocumentId id, parent;
     bool isOpaque;
   };
-  std::optional<Frame> frame_;  // for a document
+  std::optional<Frame> frame_;  // for a document or worker
   bool isKeptAlive_ = false, isStarted_ = true;
   std::unique_ptr<Loader> loader_;  // null once it has ended
   size_t outstanding_ = 0;
@@ -256,7 +259,8 @@ void Client::on(ipc::StartFetch m) {
     return channel_.send(ipc::ResponseEnd{m.fetch, "too many requests"});
   }
   if (m.body.size() > 1) return misbehave("a request with several bodies");
-  if (m.kind == ipc::FetchKind::Document && !takeNumber(m.frame)) return misbehave("a document id out of order");
+  if (m.kind == ipc::FetchKind::Worker) m.parent = m.document;
+  if (makesDocument(m) && !takeNumber(m.frame)) return misbehave("a document id out of order");
   // Nothing can be shown before the stylesheets are there, and scripts hold up
   // the page.
   if (m.kind != ipc::FetchKind::Image) {
@@ -296,6 +300,10 @@ void Client::startWaiting() {
         break;
       case ipc::FetchKind::Script: request.kind = LoadKind::Script; break;
       case ipc::FetchKind::Module: request.kind = LoadKind::Module; break;
+      case ipc::FetchKind::Worker:
+        request.kind = LoadKind::Worker;
+        request.mode = ipc::RequestMode::SameOrigin;
+        break;
       case ipc::FetchKind::Document:
         prepareFrame(m, request);
         if (!m.body.empty()) {
@@ -387,10 +395,10 @@ void Client::on(ipc::RemoveDocument m) {
   std::erase_if(sockets_, [&](const auto& s) { return s.second->document == m.document; });
   std::vector<ipc::FetchId> ended;
   for (const ipc::StartFetch& w : waiting_) {
-    if (w.document != m.document && w.parent != m.document && !(w.kind == ipc::FetchKind::Document && w.frame == m.document)) continue;
+    if (w.document != m.document && w.parent != m.document && !(makesDocument(w) && w.frame == m.document)) continue;
     ended.push_back(w.fetch);
     // Nobody would tell the frame otherwise.
-    if (w.kind == ipc::FetchKind::Document && w.parent != m.document && w.frame != m.document) {
+    if (makesDocument(w) && w.parent != m.document && w.frame != m.document) {
       channel_.send(ipc::ResponseEnd{w.fetch, "the page that wanted it is gone"});
     }
   }

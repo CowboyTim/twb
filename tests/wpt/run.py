@@ -26,23 +26,24 @@ DIRECTORIES = ["dom", "domparsing", "webstorage", "html/webappapis", "html/seman
                "referrer-policy", "x-frame-options", "html/semantics/embedded-content/the-iframe-element", "css/css-flexbox", "css/css-grid",
                "css/css-align", "css/css-font-loading", "css/css-fonts", "css/css-conditional", "css/css-sizing", "css/css-display", "css/css-tables",
                "css/css-backgrounds", "css/css-masking", "css/filter-effects", "css/compositing", "css/css-images", "css/css-transforms",
-               "css/geometry", "html/canvas/element", "html/canvas/offscreen/manual",
+               "css/geometry", "html/canvas/element", "html/canvas/offscreen",
                "css/css-text-decor", "css/css-ui", "css/css-overflow", "css/css-position", "css/css-properties-values-api", "css/css-values", "css/css-color", "css/css-easing",
                "css/css-variables", "css/css-cascade", "css/selectors", "css/mediaqueries", "css/cssom-view", "css/geometry",
                "css/css-transitions", "css/css-animations", "css/cssom", "css/css-nesting", "css/css-syntax", "svg", "intersection-observer", "resize-observer",
                "shadow-dom", "custom-elements", "css/css-shadow", "import-maps", "webmessaging",
-               "html/infrastructure/safe-passing-of-structured-data", "streams", "compression", "encoding", "selection", "editing", "websockets"]
+               "html/infrastructure/safe-passing-of-structured-data", "streams", "compression", "encoding", "selection", "editing", "websockets", "workers"]
 # The tests of old encodings in forms and links are by the ten thousand, and TWB sends UTF-8 always.
-# Tests that need workers, certificates, a remote control, or a person; and
+# Tests that need shared or service workers, certificates, a remote control, or a person; and
 # suggestions that are not in a standard. Registries for one shadow tree are not there yet.
-LEFT_OUT = re.compile(r"/intersection-observer/v2/|/encoding/legacy-mb-|/resize-observer/fragments|/custom-elements/registries/|/editing/edit-context/|\.(https|tentative|serviceworker|sharedworker|worker)\.|-manual\.|/(resources|support|tools|crashtests)/|"
+LEFT_OUT = re.compile(r"/intersection-observer/v2/|/encoding/legacy-mb-|/resize-observer/fragments|/custom-elements/registries/|/editing/edit-context/|\.(https|tentative|serviceworker|sharedworker)\.|-manual\.|/(resources|support|tools|crashtests)/|"
                       r"/tentative/|/(grid-lanes|stream-html|all-stream-methods|idlharness|customizable-select|customizable-combobox|parts|moveBefore)|\.tentative/|"
-                      r"(Dedicated|Shared|Service)Worker|/gen/.*worker|/README\.html")
+                      r"(Shared|Service)Worker|/gen/.*(shared|service)-?worker|worklet|/README\.html")
 # Made by a program, by the thousand and all alike: one in so many is enough.
-GENERATED, ONE_IN = re.compile(r"/gen/"), 4
+GENERATED, ONE_IN = re.compile(r"/gen/|/html/canvas/offscreen/"), 4
 # Lines of text that run from top to bottom are not supported, which would fail all of these.
 VERTICAL = re.compile(r"writing-mode|vertical-(lr|rl)|sideways-|vertWM|-vert\b|wmvert|orthogonal")
-NEEDS = re.compile(r"testdriver\.js|importScripts|META: global=(?!.*window)")
+NEEDS = re.compile(r"testdriver\.js|new SharedWorker|serviceWorker\.")
+GLOBAL = re.compile(r"^//\s*META:\s*global=(.*)$", re.M)
 REPORT = """
 const here = location.pathname + location.search  // tests may change it
 setup({ output: false, explicit_timeout: true })
@@ -62,7 +63,7 @@ def find_tests():
         for root, _, files in os.walk(os.path.join(WPT, directory)):
             for name in files:
                 path = "/" + os.path.relpath(os.path.join(root, name), WPT)
-                script = re.search(r"\.(any|window)\.js$", name)
+                script = re.search(r"\.(any|window|worker)\.js$", name)
                 if LEFT_OUT.search(path) or not (script or name.endswith((".html", ".htm"))):
                     continue
                 with open(os.path.join(root, name), encoding="utf-8", errors="replace") as f:
@@ -74,7 +75,16 @@ def find_tests():
                 variants = re.findall(r"""<meta name=["']?variant["']? content=["']([^"']*)["']""", source) or [""]
                 if directory == "websockets":  # with certificates, and over HTTP/2 and 3
                     variants = [v for v in variants if not re.search("wss|h2|h3", v)]
-                out += [(path[:-3] + ".html" if script else path) + v for v in variants]
+                pages = [path]
+                if script:
+                    pages = [path[:-3] + ".html"]
+                    if name.endswith(".any.js"):
+                        where = GLOBAL.search(source)
+                        kinds = re.split(r"[,\s]+", where[1].strip()) if where else ["window", "dedicatedworker"]
+                        pages = pages if "window" in kinds else []
+                        if "worker" in kinds or "dedicatedworker" in kinds:
+                            pages.append(path[:-3] + ".worker.html")
+                out += [p + v for p in pages for v in variants]
     out.sort()
     generated = [t for t in out if GENERATED.search(t)]
     left_out = set(generated) - set(generated[::ONE_IN])

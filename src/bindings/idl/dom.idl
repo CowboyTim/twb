@@ -446,7 +446,7 @@ interface NodeFilter {
   DOMString serializeToString(Node root);
 };
 
-interface DOMException {
+[Exposed=Worker] interface DOMException {
   constructor(optional DOMString message = "", optional DOMString name = "Error");
   readonly attribute DOMString name;
   readonly attribute DOMString message;

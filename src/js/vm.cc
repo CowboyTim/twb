@@ -96,7 +96,7 @@ bool VM::checkStack() {
 bool VM::checkLimits() {
   // This calls terminate() if it does not help.
   if (heap_.isOverLimit()) heap_.collect();
-  if (interrupt_.exchange(false, std::memory_order_relaxed)) isTerminating_ = true;
+  if (interrupt_.exchange(false)) isTerminating_ = true;
   if (!isTerminating_) return true;
   throwValue(string(std::string("the script has been ended")));
   return false;
@@ -105,6 +105,7 @@ bool VM::checkLimits() {
 void VM::resetTermination() {
   isTerminating_ = false;
   interrupt_ = false;
+  if (isOver_) interrupt_ = true;
   if (hasException_) takeException();
 }
 

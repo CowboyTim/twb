@@ -1,0 +1,53 @@
+[Exposed=Worker] interface Worker : EventTarget {
+  constructor([Trusted=ScriptURL] USVString url, optional any options);
+  undefined postMessage(any message, optional any options);
+  undefined terminate();
+  attribute EventHandler onmessage;
+  attribute EventHandler onmessageerror;
+  attribute EventHandler onerror;
+};
+
+// ---- What only workers have ----
+
+[Global, Cpp=EventTarget, Exposed=OnlyWorker] interface WorkerGlobalScope : EventTarget {
+  readonly attribute any self;
+  readonly attribute WorkerLocation location;
+  readonly attribute WorkerNavigator navigator;
+  undefined importScripts(any... urls);
+  attribute EventHandler onerror;
+  attribute EventHandler onlanguagechange;
+  attribute EventHandler onoffline;
+  attribute EventHandler ononline;
+  attribute EventHandler onrejectionhandled;
+  attribute EventHandler onunhandledrejection;
+};
+WorkerGlobalScope includes WindowOrWorker;
+[Global, Cpp=EventTarget, Exposed=OnlyWorker] interface DedicatedWorkerGlobalScope : WorkerGlobalScope {
+  [Replaceable] readonly attribute DOMString name;
+  undefined postMessage(any message, optional any options);
+  undefined close();
+  attribute EventHandler onmessage;
+  attribute EventHandler onmessageerror;
+};
+DedicatedWorkerGlobalScope includes AnimationFrames;
+[Cpp=Plain, Exposed=OnlyWorker] interface WorkerLocation {
+  stringifier readonly attribute USVString href;
+  readonly attribute USVString origin;
+  readonly attribute USVString protocol;
+  readonly attribute USVString host;
+  readonly attribute USVString hostname;
+  readonly attribute USVString port;
+  readonly attribute USVString pathname;
+  readonly attribute USVString search;
+  readonly attribute USVString hash;
+};
+[Cpp=Plain, Exposed=OnlyWorker] interface WorkerNavigator {
+};
+WorkerNavigator includes NavigatorBase;
+[Cpp=Plain, Exposed=OnlyWorker] interface FileReaderSync {
+  constructor();
+  any readAsArrayBuffer(Blob blob);
+  DOMString readAsBinaryString(Blob blob);
+  DOMString readAsText(Blob blob, optional DOMString encoding);
+  DOMString readAsDataURL(Blob blob);
+};

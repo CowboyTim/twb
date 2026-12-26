@@ -142,6 +142,18 @@ TEST(renderer_abort_still_works) {
   EXPECT(aborts(Policy::Renderer));
 }
 
+// For workers. The threads are in the same sandbox.
+TEST(renderer_can_have_threads) {
+  EXPECT_EQ(inSandbox(Policy::Renderer, [] {
+    bool ran = false;
+    std::thread([&] {
+      pthread_attr_t attributes;
+      ran = ::pthread_getattr_np(::pthread_self(), &attributes) == 0 && !canOpen("/etc/passwd", O_RDONLY);
+    }).join();
+    return ran;
+  }), Allowed);
+}
+
 TEST(gpu_can_use_libraries_and_threads) {
   EXPECT_EQ(inSandbox(Policy::Gpu, [] { return canOpen("/usr/bin/env", O_RDONLY); }), Allowed);
   EXPECT_EQ(inSandbox(Policy::Gpu, [] { return canSocket(AF_UNIX, SOCK_STREAM); }), Allowed);

@@ -502,8 +502,11 @@ Request* Request_new(Context& c, Value input, Value init) {
   if (from) r->blob = from->blob;
   if (!from && r->url.starts_with("blob:")) {
     // It stays, even if the URL is revoked.
-    const auto it = c.objectUrls.find(r->url.substr(0, r->url.find('#')));
-    if (it != c.objectUrls.end()) r->blob = objectOf<Blob>(c, it->second, Id::Blob);
+    if (const auto known = c.blobAt(r->url.substr(0, r->url.find('#')))) {
+      auto* const blob = c.make<Blob>(Id::Blob, "", known->first);
+      blob->bytes = known->second;
+      r->blob = blob;
+    }
   }
   r->headers = c.make<Headers>(Id::Headers);
   r->headers->guard = r->mode == "no-cors" ? Headers::Guard::NoCors : Headers::Guard::Request;
@@ -786,7 +789,7 @@ void thenAll(Context& c, Request& r, std::function<void(const FetchRequest&)> se
 }
 }  // namespace
 
-Value Window_fetch(Context& c, EventTarget&, Value input, Value init) {
+Value WindowOrWorker_fetch(Context& c, EventTarget&, Value input, Value init) {
   VM& vm = c.vm();
   TRY(Request* request, Request_new(c, input, init));
   PromiseObject* p = newPromise(vm);
@@ -1129,6 +1132,20 @@ void read(Context& c, FileReader& self, const Blob& blob, std::function<Value(Co
 
 }  // namespace
 
+// The same for those who can wait, although there is nothing to wait for.
+Plain* FileReaderSync_new(Context& c) { return c.make<Plain>(Id::FileReaderSync); }
+Value FileReaderSync_readAsArrayBuffer(Context& c, Plain&, Blob* blob) { return bufferFrom(c, *blob->bytes); }
+std::string FileReaderSync_readAsBinaryString(Context&, Plain&, Blob* blob) {
+  return Chars(blob->bytes->data(), static_cast<uint32_t>(blob->bytes->size()), false).toUtf8();
+}
+std::string FileReaderSync_readAsText(Context&, Plain&, Blob* blob, const std::optional<std::string>& encoding) {
+  const std::string label = encoding.value_or("");
+  return html::decodeText(asBytes(*blob->bytes), html::encodingFromLabel(label) ? label : parameter(blob->type, "charset").value_or(""));
+}
+std::string FileReaderSync_readAsDataURL(Context&, Plain&, Blob* blob) {
+  return "data:" + (blob->type.empty() ? "application/octet-stream" : blob->type) + ";base64," + encodeBase64(*blob->bytes);
+}
+
 FileReader* FileReader_new(Context& c) { return c.make<FileReader>(Id::FileReader); }
 void FileReader_readAsArrayBuffer(Context& c, FileReader& self, Blob* blob) {
   read(c, self, *blob, [](Context& x, const std::string& b) -> Value { return bufferFrom(x, b); });
@@ -1232,6 +1249,7 @@ std::string textOf(const Xhr& x) { return html::decodeText(asBytes(x.body), para
 
 // Null if there is none.
 dom::Document* documentOf(Context& c, const Xhr& x) {
+  if (c.isWorker()) return nullptr;
   std::string type = toAsciiLower(mimeOf(x));
   type.erase(std::min(type.find(';'), type.size()));
   while (type.ends_with(' ')) type.pop_back();
@@ -1266,7 +1284,8 @@ void XMLHttpRequest_open(Context& c, Xhr& self, const std::string& method, const
   const auto u = c.resolve(url);
   if (!u) return domError(c, "SyntaxError", "'" + url + "' is no valid URL");
   // They would stop the whole page.
-  if (!async) return domError(c, "InvalidAccessError", "requests that block the page are not supported");
+  if (!async && !c.isWorker()) return domError(c, "InvalidAccessError", "requests that block the page are not supported");
+  self.isSync = !async;
   if (self.isSent) c.cancelFetch(self.fetch);
   ++self.run;
   self.isSent = false;
@@ -1315,6 +1334,23 @@ void XMLHttpRequest_send(Context& c, Xhr& self, Value body) {
   self.isSent = true;
   self.error.clear();
   const uint32_t run = self.run;
+  self.request.credentials = self.isWithCredentials ? FetchRequest::Credentials::Include : FetchRequest::Credentials::SameOrigin;
+  if (self.isSync) {
+    FetchResult r = c.client().fetchNow(self.request);
+    self.isSent = false;
+    self.state = kDone;
+    if (!r.error.empty()) {
+      self.error = "error";
+      return domError(c, "NetworkError", "the request has failed: " + r.error);
+    }
+    self.head = std::move(r.head);
+    self.body = std::move(r.body);
+    c.fire(self, "readystatechange");
+    const auto size = static_cast<double>(self.body.size());
+    if (self.run == run) progress(c, self, "load", size, totalOf(self));
+    if (self.run == run) progress(c, self, "loadend", size, totalOf(self));
+    return;
+  }
   const auto sent = static_cast<double>(self.request.body.size());
   progress(c, self, "loadstart", 0, 0);
   if (self.request.hasBody && self.run == run) progress(c, *self.upload, "loadstart", 0, sent);
@@ -1359,7 +1395,6 @@ void XMLHttpRequest_send(Context& c, Xhr& self, Value body) {
     if (xhr.run == now) progress(c, xhr, "load", size, totalOf(xhr));
     if (xhr.run == now) progress(c, xhr, "loadend", size, totalOf(xhr));
   };
-  self.request.credentials = self.isWithCredentials ? FetchRequest::Credentials::Include : FetchRequest::Credentials::SameOrigin;
   self.fetch = c.fetch(self.request, std::move(h));
   if (self.timeout == 0) return;
   c.postAfter(std::chrono::milliseconds(self.timeout), [&c, x, isCurrent] {
@@ -1396,7 +1431,7 @@ std::string XMLHttpRequest_responseType(Context&, Xhr& self) { return self.respo
 void XMLHttpRequest_set_responseType(Context& c, Xhr& self, const std::string& value) {
   if (self.state >= kLoading) return domError(c, "InvalidStateError", "the response is there already");
   for (const char* known : {"", "arraybuffer", "blob", "document", "json", "text"}) {
-    if (value == known) self.responseType = value;
+    if (value == known && !(c.isWorker() && value == "document")) self.responseType = value;
   }
 }
 Value XMLHttpRequest_response(Context& c, Xhr& self) {

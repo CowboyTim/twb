@@ -1,4 +1,4 @@
-[Cpp=DOMPoint] interface DOMPointReadOnly {
+[Cpp=DOMPoint, Exposed=Worker] interface DOMPointReadOnly {
   constructor(optional unrestricted double x = 0, optional unrestricted double y = 0, optional unrestricted double z = 0, optional unrestricted double w = 1);
   static DOMPointReadOnly fromPoint(optional any other);
   readonly attribute unrestricted double x;
@@ -8,7 +8,7 @@
   DOMPoint matrixTransform(optional any matrix);
   any toJSON();
 };
-interface DOMPoint : DOMPointReadOnly {
+[Exposed=Worker] interface DOMPoint : DOMPointReadOnly {
   constructor(optional unrestricted double x = 0, optional unrestricted double y = 0, optional unrestricted double z = 0, optional unrestricted double w = 1);
   static DOMPoint fromPoint(optional any other);
   inherit attribute unrestricted double x;
@@ -16,7 +16,7 @@ interface DOMPoint : DOMPointReadOnly {
   inherit attribute unrestricted double z;
   inherit attribute unrestricted double w;
 };
-[Cpp=DOMRect] interface DOMRectReadOnly {
+[Cpp=DOMRect, Exposed=Worker] interface DOMRectReadOnly {
   constructor(optional unrestricted double x = 0, optional unrestricted double y = 0, optional unrestricted double width = 0, optional unrestricted double height = 0);
   static DOMRectReadOnly fromRect(optional any other);
   readonly attribute unrestricted double x;
@@ -29,7 +29,7 @@ interface DOMPoint : DOMPointReadOnly {
   readonly attribute unrestricted double left;
   any toJSON();
 };
-interface DOMRect : DOMRectReadOnly {
+[Exposed=Worker] interface DOMRect : DOMRectReadOnly {
   constructor(optional unrestricted double x = 0, optional unrestricted double y = 0, optional unrestricted double width = 0, optional unrestricted double height = 0);
   static DOMRect fromRect(optional any other);
   inherit attribute unrestricted double x;
@@ -42,7 +42,7 @@ interface DOMRect : DOMRectReadOnly {
   DOMRect? item(unsigned long index);
   [OnlyIterator] iterable<DOMRect>;
 };
-interface DOMQuad {
+[Exposed=Worker] interface DOMQuad {
   constructor(optional any p1, optional any p2, optional any p3, optional any p4);
   static DOMQuad fromRect(optional any other);
   static DOMQuad fromQuad(optional any other);
@@ -53,7 +53,7 @@ interface DOMQuad {
   DOMRect getBounds();
   any toJSON();
 };
-[Cpp=DOMMatrix] interface DOMMatrixReadOnly {
+[Cpp=DOMMatrix, Exposed=Worker] interface DOMMatrixReadOnly {
   constructor(optional any init);
   static DOMMatrixReadOnly fromMatrix(optional any other);
   static DOMMatrixReadOnly fromFloat32Array(object array32);
@@ -101,7 +101,7 @@ interface DOMQuad {
   DOMString toString();
   any toJSON();
 };
-interface DOMMatrix : DOMMatrixReadOnly {
+[Exposed=Worker] interface DOMMatrix : DOMMatrixReadOnly {
   constructor(optional any init);
   static DOMMatrix fromMatrix(optional any other);
   static DOMMatrix fromFloat32Array(object array32);

@@ -237,7 +237,7 @@ std::shared_ptr<const gfx::Bitmap> cut(const std::shared_ptr<const gfx::Bitmap>&
 
 }  // namespace
 
-Value Window_createImageBitmap(Context& c, EventTarget&, Value image, std::span<const Value> more) {
+Value WindowOrWorker_createImageBitmap(Context& c, EventTarget&, Value image, std::span<const Value> more) {
   VM& vm = c.vm();
   PromiseObject* p = newPromise(vm);
   BitmapOptions options;

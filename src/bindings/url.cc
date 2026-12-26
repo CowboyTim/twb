@@ -169,17 +169,17 @@ UrlObject* URL_parse(Context& c, const std::string& url, const std::optional<std
 }
 bool URL_canParse(Context&, const std::string& url, const std::optional<std::string>& base) { return parsed(url, base).has_value(); }
 std::string URL_createObjectURL(Context& c, Value object) {
-  if (!objectOf<Blob>(c, object, Id::Blob)) return typeError(c, "only a Blob can have a URL"), "";
+  const auto* const blob = objectOf<Blob>(c, object, Id::Blob);
+  if (!blob) return typeError(c, "only a Blob can have a URL"), "";
   const std::string url = "blob:" + c.origin() + "/" + randomUuid();
-  c.objectUrls[url] = object;
+  c.world().blobs->add(url, {blob->type, blob->bytes}, &c);
   return url;
 }
 std::optional<std::pair<std::string, std::shared_ptr<const std::string>>> Context::blobAt(const std::string& url) {
-  const auto it = objectUrls.find(url);
-  const auto* blob = it == objectUrls.end() ? nullptr : objectOf<Blob>(*this, it->second, Id::Blob);
+  const auto blob = world_.blobs->find(url);
   return blob ? std::optional(std::pair(blob->type, blob->bytes)) : std::nullopt;
 }
-void URL_revokeObjectURL(Context& c, const std::string& url) { c.objectUrls.erase(url); }
+void URL_revokeObjectURL(Context& c, const std::string& url) { c.world().blobs->remove(url); }
 std::string URL_href(Context&, UrlObject& self) { return self.url.href(); }
 void URL_set_href(Context& c, UrlObject& self, const std::string& value) {
   auto u = Url::parse(value);

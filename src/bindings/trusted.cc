@@ -98,7 +98,7 @@ std::string trustedAttribute(Context& c, const dom::Element& e, std::string_view
 
 // ---- What scripts see ----
 
-TrustedTypePolicyFactory* Window_trustedTypes(Context& c, EventTarget&) { return factory(c); }
+TrustedTypePolicyFactory* WindowOrWorker_trustedTypes(Context& c, EventTarget&) { return factory(c); }
 
 std::string TrustedHTML_toString(Context&, TrustedText& self) { return self.text; }
 std::string TrustedHTML_toJSON(Context&, TrustedText& self) { return self.text; }

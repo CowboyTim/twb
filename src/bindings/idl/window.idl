@@ -1,16 +1,16 @@
-interface MessageChannel {
+[Exposed=Worker] interface MessageChannel {
   constructor();
   readonly attribute MessagePort port1;
   readonly attribute MessagePort port2;
 };
-interface MessagePort : EventTarget {
+[Exposed=Worker] interface MessagePort : EventTarget {
   undefined postMessage(any message, optional any options);
   undefined start();
   undefined close();
   attribute EventHandler onmessage;
   attribute EventHandler onmessageerror;
 };
-interface BroadcastChannel : EventTarget {
+[Exposed=Worker] interface BroadcastChannel : EventTarget {
   constructor(DOMString name);
   readonly attribute DOMString name;
   undefined postMessage(any message);
@@ -50,30 +50,11 @@ interface BroadcastChannel : EventTarget {
   undefined postMessage(any message, optional any options, optional any transfer);
   [Replaceable] readonly attribute any event;
 
-  long setTimeout(any handler, optional any timeout, any... arguments);
-  undefined clearTimeout(optional long id = 0);
-  long setInterval(any handler, optional any timeout, any... arguments);
-  undefined clearInterval(optional long id = 0);
-  undefined queueMicrotask(Function callback);
-  any createImageBitmap(any image, any... more);
-  any structuredClone(any value, optional any options);
-  undefined reportError(any error);
-  DOMString btoa(any data);
-  DOMString atob(any data);
-  unsigned long requestAnimationFrame(Function callback);
-  undefined cancelAnimationFrame(unsigned long id);
   unsigned long requestIdleCallback(Function callback, optional any options);
   undefined cancelIdleCallback(unsigned long id);
-  Promise<Response> fetch(any input, optional any init);
 
   readonly attribute Storage localStorage;
   readonly attribute Storage sessionStorage;
-  readonly attribute Performance performance;
-  readonly attribute Crypto crypto;
-  readonly attribute TrustedTypePolicyFactory trustedTypes;
-  [Replaceable] readonly attribute USVString origin;
-  readonly attribute boolean isSecureContext;
-  readonly attribute boolean crossOriginIsolated;
 
   CSSStyleDeclaration getComputedStyle(Element element, optional DOMString? pseudo);
   MediaQueryList matchMedia(DOMString query);
@@ -93,6 +74,32 @@ interface BroadcastChannel : EventTarget {
   undefined scrollTo(optional any x, optional any y);
   undefined scrollBy(optional any x, optional any y);
 };
+// What windows and workers have in common.
+[Cpp=EventTarget] interface mixin WindowOrWorker {
+  long setTimeout(any handler, optional any timeout, any... arguments);
+  undefined clearTimeout(optional long id = 0);
+  long setInterval(any handler, optional any timeout, any... arguments);
+  undefined clearInterval(optional long id = 0);
+  undefined queueMicrotask(Function callback);
+  any createImageBitmap(any image, any... more);
+  any structuredClone(any value, optional any options);
+  undefined reportError(any error);
+  DOMString btoa(any data);
+  DOMString atob(any data);
+  Promise<Response> fetch(any input, optional any init);
+  readonly attribute Performance performance;
+  readonly attribute Crypto crypto;
+  readonly attribute TrustedTypePolicyFactory trustedTypes;
+  [Replaceable] readonly attribute USVString origin;
+  readonly attribute boolean isSecureContext;
+  readonly attribute boolean crossOriginIsolated;
+};
+Window includes WindowOrWorker;
+[Cpp=EventTarget] interface mixin AnimationFrames {
+  unsigned long requestAnimationFrame(Function callback);
+  undefined cancelAnimationFrame(unsigned long id);
+};
+Window includes AnimationFrames;
 Window includes GlobalEventHandlers;
 Window includes WindowEventHandlers;
 
@@ -120,27 +127,30 @@ interface Location {
   undefined pushState(any data, DOMString unused, optional USVString? url);
   undefined replaceState(any data, DOMString unused, optional USVString? url);
 };
-[Cpp=Plain] interface Navigator {
+[Cpp=Plain] interface mixin NavigatorBase {
   readonly attribute DOMString userAgent;
   readonly attribute DOMString appCodeName;
   readonly attribute DOMString appName;
   readonly attribute DOMString appVersion;
   readonly attribute DOMString platform;
   readonly attribute DOMString product;
-  readonly attribute DOMString productSub;
-  readonly attribute DOMString oscpu;
-  readonly attribute DOMString vendor;
   readonly attribute DOMString language;
   readonly attribute any languages;
   readonly attribute boolean onLine;
-  readonly attribute boolean cookieEnabled;
   readonly attribute unsigned long hardwareConcurrency;
+};
+[Cpp=Plain] interface Navigator {
+  readonly attribute DOMString productSub;
+  readonly attribute DOMString oscpu;
+  readonly attribute DOMString vendor;
+  readonly attribute boolean cookieEnabled;
   readonly attribute unsigned long maxTouchPoints;
   readonly attribute boolean webdriver;
   readonly attribute boolean pdfViewerEnabled;
   boolean javaEnabled();
   boolean sendBeacon(USVString url, optional any data);
 };
+Navigator includes NavigatorBase;
 [Cpp=Plain] interface Screen {
   readonly attribute long availWidth;
   readonly attribute long availHeight;
@@ -157,7 +167,7 @@ interface Storage {
   undefined removeItem(any key);
   undefined clear();
 };
-[Cpp=Performance] interface Performance : EventTarget {
+[Cpp=Performance, Exposed=Worker] interface Performance : EventTarget {
   double now();
   readonly attribute double timeOrigin;
   any getEntries();
@@ -169,7 +179,7 @@ interface Storage {
   undefined clearMeasures(optional DOMString name);
   any toJSON();
 };
-[Cpp=Plain] interface Crypto {
+[Cpp=Plain, Exposed=Worker] interface Crypto {
   any getRandomValues(object array);
   DOMString randomUUID();
 };

@@ -14,51 +14,11 @@
 #include "layout/paint_values.h"
 #include "layout/svg.h"
 #include "renderer/child_frame.h"
-#include "renderer/data_url.h"
 #include "renderer/page.h"
+#include "renderer/script_fetch.h"
 
 namespace twb::renderer {
 namespace {
-
-using bindings::FetchRequest;
-
-ipc::FetchKind kindOf(FetchRequest::Kind k) {
-  switch (k) {
-    case FetchRequest::Kind::Script: return ipc::FetchKind::Script;
-    case FetchRequest::Kind::Module: return ipc::FetchKind::Module;
-    case FetchRequest::Kind::Fetch: break;
-  }
-  return ipc::FetchKind::Fetch;
-}
-
-ipc::CacheMode modeOf(FetchRequest::Cache c) {
-  switch (c) {
-    case FetchRequest::Cache::NoStore: return ipc::CacheMode::NoStore;
-    case FetchRequest::Cache::Reload: return ipc::CacheMode::Bypass;
-    case FetchRequest::Cache::NoCache: return ipc::CacheMode::Validate;
-    case FetchRequest::Cache::ForceCache: return ipc::CacheMode::PreferCache;
-    case FetchRequest::Cache::Default: break;
-  }
-  return ipc::CacheMode::Normal;
-}
-
-ipc::RedirectMode modeOf(FetchRequest::Redirect r) {
-  return r == FetchRequest::Redirect::Error    ? ipc::RedirectMode::Error
-         : r == FetchRequest::Redirect::Manual ? ipc::RedirectMode::Manual
-                                               : ipc::RedirectMode::Follow;
-}
-
-ipc::RequestMode modeOf(FetchRequest::Mode m) {
-  return m == FetchRequest::Mode::NoCors       ? ipc::RequestMode::NoCors
-         : m == FetchRequest::Mode::SameOrigin ? ipc::RequestMode::SameOrigin
-                                               : ipc::RequestMode::Cors;
-}
-
-ipc::Credentials credentialsOf(FetchRequest::Credentials c) {
-  return c == FetchRequest::Credentials::Omit      ? ipc::Credentials::Omit
-         : c == FetchRequest::Credentials::Include ? ipc::Credentials::Include
-                                                   : ipc::Credentials::SameOrigin;
-}
 
 ipc::SharedBlob blobOf(const std::string& s) {
   return ipc::SharedBlob::create({reinterpret_cast<const uint8_t*>(s.data()), s.size()});
@@ -249,25 +209,11 @@ void Page::runAfter(std::chrono::milliseconds delay, std::function<void()> task)
 
 // ---- Loading ----
 
-uint32_t Page::fetch(FetchRequest request, bindings::FetchHandler handler) {
+uint32_t Page::fetch(bindings::FetchRequest request, bindings::FetchHandler handler) {
   const auto url = url::Url::parse(request.url);
   const auto own = std::make_shared<bindings::FetchHandler>(std::move(handler));
   if (url && url->isHttp() && request.body.size() <= ipc::kMaxRequestBody) {
-    ipc::StartFetch m{.kind = kindOf(request.kind),
-                      .url = url->href(false),
-                      .mode = modeOf(request.mode),
-                      .credentials = credentialsOf(request.credentials),
-                      .referrerPolicy = request.referrerPolicy,
-                      .method = request.method,
-                      .redirect = modeOf(request.redirect),
-                      .cacheMode = modeOf(request.cache),
-                      .isKeptAlive = request.isKeptAlive,
-                      .nonce = request.policy.nonce,
-                      .integrity = request.policy.integrity,
-                      .isParserInserted = request.policy.isParserInserted};
-    for (bindings::HttpHeader& h : request.headers) m.headers.push_back({std::move(h.name), std::move(h.value)});
-    if (request.hasBody) m.body.push_back(blobOf(request.body));
-    const ipc::FetchId id = load(std::move(m));
+    const ipc::FetchId id = load(messageFor(std::move(request), *url));
     scriptFetches_.emplace(id, own);
     return id;
   }
@@ -278,22 +224,13 @@ uint32_t Page::fetch(FetchRequest request, bindings::FetchHandler handler) {
                                   .nonce = request.policy.nonce,
                                   .integrity = request.policy.integrity,
                                   .isParserInserted = request.policy.isParserInserted});
-  auto data = url && isAllowed ? parseDataUrl(*url) : std::nullopt;
-  if (url && isAllowed && url->scheme() == "blob" && request.method == "GET") {
-    if (const auto blob = context_->blobAt(url->href(false))) data = DataUrl{blob->first, "", {blob->second->begin(), blob->second->end()}};
-  }
-  runAfter(std::chrono::milliseconds(0), [this, id, own, data = std::move(data), address = request.url] {
+  runAfter(std::chrono::milliseconds(0), [this, id, own, response = isAllowed ? localResponse(request, *context_) : std::nullopt] {
     if (!scriptFetches_.contains(id)) return;
-    if (data) {
-      own->onStart({.url = address,
-                    .status = 200,
-                    .statusText = "OK",
-                    .mimeType = data->mimeType,
-                    .charset = data->charset,
-                    .headers = {{"Content-Type", data->mimeType}, {"Content-Length", std::to_string(data->bytes.size())}}});
-      if (scriptFetches_.contains(id) && !data->bytes.empty()) own->onData(data->bytes);
+    if (response) {
+      own->onStart(response->head);
+      if (scriptFetches_.contains(id) && !response->bytes.empty()) own->onData(response->bytes);
     }
-    if (scriptFetches_.erase(id)) own->onEnd(data ? "" : "this address cannot be loaded");
+    if (scriptFetches_.erase(id)) own->onEnd(response ? "" : "this address cannot be loaded");
   });
   return id;
 }
@@ -301,6 +238,7 @@ uint32_t Page::fetch(FetchRequest request, bindings::FetchHandler handler) {
 void Page::cancelFetch(uint32_t id) {
   policyFetches_.erase(id);
   if (scriptFetches_.erase(id) && id < 0x80000000) host_.cancelFetch(id);
+  dropWorkerDocument(id);
 }
 
 // ---- WebSockets ----
@@ -732,6 +670,7 @@ bindings::StorageArea* Page::storage(bool isSession) { return isOpaque() || orig
 
 // As with the storage, only documents of the tab's own origin have a part in it.
 void Page::broadcast(const std::string& name, const std::string& message) {
+  hub().tell(name, message);
   if (!isOpaque() && origin() == tab_->origin) host_.broadcast(name, message);
 }
 void Page::onBroadcast(const std::string& name, const std::string& message) {
@@ -739,6 +678,7 @@ void Page::onBroadcast(const std::string& name, const std::string& message) {
   const std::function<bool(Page&)> tell = [&](Page& p) {
     if (p.context_ && !p.isOpaque() && p.origin() == tab_->origin) {
       p.context_->world().broadcast(name, message, p.origin());
+      p.hub().tell(name, message);
       return true;
     }
     for (ChildFrame* c : p.children()) {
