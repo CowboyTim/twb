@@ -540,6 +540,7 @@ class Page final : private bindings::Client, private bindings::Frame::Owner, pri
   uint64_t changes_ = 1, layoutChanges_ = 0, sheetsChanges_ = 0, ownersChanges_ = 0;  // counts, and up to where each has got
   bool isShown_ = false;    // it is time to show something
   bool isDraft_ = false;    // the layout, for lack of fonts
+  bool isHeldUp_ = false;   // there would be a layout, were it not for fonts or stylesheets
   bool hoverIsOld_ = false;
   bool needsPaint_ = false;
   std::optional<Clock::time_point> layoutTimer_;  // the earliest one that is running

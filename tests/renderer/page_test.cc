@@ -451,6 +451,26 @@ TEST(other_document_types) {
   }
 }
 
+TEST(frames_for_scripts_wait_for_the_layout) {
+  // With fonts that are late, and with a stylesheet that is.
+  for (const bool isSheet : {false, true}) {
+    Host h({400, 300, 1}, true);
+    h.start();
+    h.send("<!DOCTYPE html><script>new IntersectionObserver(e => console.log('seen', e.length)).observe(document.documentElement);"
+           "requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(() => console.log('two frames'))))</script>" +
+           std::string(isSheet ? "<link rel=stylesheet href=a.css>" : "") + "<p>Hello</p>");
+    h.end();
+    for (int i = 0; i < 6; ++i) {
+      for (const auto& task : std::exchange(h.timers, {})) task();
+      h.page.paint();
+    }
+    EXPECT_EQ(h.said(), "");
+    if (isSheet) h.respond(1, "text/css", "p { color: red }");
+    h.settle();
+    EXPECT_EQ(h.said(), "seen 1|two frames");
+  }
+}
+
 TEST(looks_for_fallback_fonts_one_at_a_time) {
   Host h;
   h.load("<p>\u4e00\u4e8c\u4e09 \u4e00");

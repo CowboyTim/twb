@@ -748,6 +748,7 @@ bool Page::mayLayOut() {
   // Show nothing before there is something to see, or without its style.
   if (!document_.body() && !documentDone_) return false;
   if (!hasBlockingSheets()) return isShown_ = true;
+  isHeldUp_ = true;
   if (!sheetDeadline_) sheetDeadline_ = now + kMaxSheetWait;
   if (now >= *sheetDeadline_) return isShown_ = true;
   retry(*sheetDeadline_);
@@ -767,8 +768,12 @@ void Page::layOut(bool isForced) {
   nextLayout_ = isLoading ? end + std::max<Clock::duration>(kMinLayoutInterval, 3 * (end - start))
                           : Clock::time_point();
   // Text set in the wrong font would only flash up; the right one is on its way.
-  if (fonts_.isWaiting() && !isForced) return;
+  if (fonts_.isWaiting() && !isForced) {
+    isHeldUp_ = true;
+    return;
+  }
   isDraft_ = fonts_.isWaiting();
+  if (!isDraft_) isHeldUp_ = false;
   needsLayout_ = isDraft_;
   if (!isDraft_) needsPaint_ = true;
   layoutChanges_ = changes_;
@@ -927,7 +932,9 @@ void Page::addNewImages(gfx::Frame& frame) {
 bool Page::prepare() {
   if (images_.advance(Clock::now())) needsPaint_ = true;
   const double time = animate();
-  if (context_) context_->runFrameCallbacks(time);
+  // Scripts count on it that each frame has been laid out and looked at by the next one.
+  const bool wasHeldUp = isHeldUp_;
+  if (context_ && !wasHeldUp) context_->runFrameCallbacks(time);
   if (std::exchange(hoverIsOld_, false)) updateHover();
   // Hovering may lead to a second layout.
   for (int i = 0; i < 2 && (needsLayout_ || !isShown_) && kind_ != Kind::None && mayLayOut(); ++i) {
@@ -948,6 +955,7 @@ bool Page::prepare() {
     if (needsLayout_ && !fonts_.isWaiting() && mayLayOut()) layOut(false);
   }
   planNextFrame();
+  if (context_ && wasHeldUp && !isHeldUp_ && context_->wantsFrame()) host_.scheduleFrame();
   if (layout_ && isShown_ && !isDraft_) tellFonts();
   sweep();
   std::string title = document_.title();
