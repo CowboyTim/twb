@@ -125,6 +125,7 @@ Page::~Page() {
   watchedImages_.clear();
   changedImages_.clear();
   scriptFetches_.clear();
+  sockets_.clear();
   parser_ = nullptr;
   layout_ = nullptr;
   if (context_) bindings::Context::retire(std::move(context_), std::move(ownDocument_));

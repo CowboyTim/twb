@@ -116,6 +116,37 @@ struct Renderer {
 
   void on(Cookies m) { cookies.push_back(std::move(m.text)); }
 
+  struct Socket {
+    bool isOpen = false;
+    std::string protocol, message;  // the latter as far as it has come
+    std::vector<std::string> messages;
+    uint64_t sent = 0;
+    std::optional<SocketClosed> end;
+  };
+  void on(SocketOpened m) {
+    Socket& s = sockets[m.socket];
+    EXPECT(!s.isOpen && !s.end);
+    s.isOpen = true;
+    s.protocol = m.protocol;
+  }
+  void on(SocketData m) {
+    Socket& s = sockets[m.socket];
+    EXPECT(s.isOpen && !s.end && m.bytes.size() <= 32 * 1024);
+    s.message.append(m.bytes.begin(), m.bytes.end());
+    if (m.isLast) s.messages.push_back((m.isText ? "" : "binary ") + std::exchange(s.message, ""));
+    if (acknowledge) channel.send(SocketDataUsed{m.socket, static_cast<uint32_t>(m.bytes.size())});
+  }
+  void on(SocketSent m) { sockets[m.socket].sent += m.bytes; }
+  void on(SocketClosed m) {
+    EXPECT(!sockets[m.socket].end);
+    sockets[m.socket].end = std::move(m);
+  }
+  SocketId connect(const std::string& url, std::vector<std::string> protocols = {}) {
+    channel.send(OpenSocket{++lastSocket, url, 0, std::move(protocols)});
+    return lastSocket;
+  }
+  void say(SocketId s, const std::string& text, bool isText = true) { channel.send(SendToSocket{s, isText, Bytes::of(text)}); }
+
   FetchId start(StartFetch m) {
     m.fetch = ++last;
     channel.send(std::move(m));
@@ -129,7 +160,9 @@ struct Renderer {
   Channel<NetworkToRenderer, RendererToNetwork> channel;
   std::map<FetchId, Result> results;
   std::vector<std::string> cookies;
+  std::map<SocketId, Socket> sockets;
   FetchId last = 0;
+  SocketId lastSocket = 0;
   bool acknowledge = true;
   bool closed = false;
 };
@@ -266,7 +299,7 @@ TEST(navigation_errors) {
   EXPECT_EQ(f.navigationError("no url"), "invalid URL");
   EXPECT_EQ(f.navigationError("file:///etc/passwd"), "invalid URL");
   EXPECT_EQ(f.navigationError("https://a/" + std::string(40000, 'a')), "invalid URL");
-  EXPECT_EQ(f.navigationError("http://127.0.0.1:1/"), "connection failed");
+  EXPECT_EQ(f.navigationError("http://127.0.0.1:2/"), "connection failed");
   EXPECT_EQ(f.navigationError("http://name.invalid/"), "name not resolved");
   EXPECT_EQ(f.navigationError(env("TWB_TEST_UNTRUSTED") + "/hello"), "certificate invalid");
   EXPECT_EQ(f.navigationError(http("/raw/garbage")), "protocol error");
@@ -1372,4 +1405,130 @@ TEST(documents_that_go_while_others_load) {
   EXPECT_EQ(*f.finish(*r, next).error, "");
   EXPECT(!r->results[dropped].error);
   EXPECT(f.misbehaved.empty());
+}
+
+// ---- WebSockets ----
+
+namespace {
+std::string webSocket(std::string url) { return "ws" + url.substr(4); }
+// "code reason", or "code reason: problem" if it was no clean end.
+std::string endOf(Fixture& f, Renderer& r, SocketId s) {
+  if (!f.wait([&] { return r.sockets[s].end.has_value(); })) return "none";
+  const SocketClosed& m = *r.sockets[s].end;
+  return std::to_string(m.code) + " " + m.reason + (m.isClean ? "" : ": " + m.problem);
+}
+}  // namespace
+
+TEST(web_socket_talks) {
+  Fixture f;
+  const std::string kPicture = "/content?hex=89504e470d0a1a0a";
+  for (const bool isSecure : {false, true}) {
+    const auto r = f.open(isSecure ? https("/hello") : http("/hello"));
+    const SocketId s = r->connect(webSocket((isSecure ? https("/ws") : http("/ws")) + "?protocol=b"), {"a", "b"});
+    auto& socket = r->sockets[s];
+    EXPECT(f.wait([&] { return socket.isOpen; }));
+    EXPECT_EQ(socket.protocol, "b");
+    const std::string large(1500000, 'x');
+    for (const std::string& one : {std::string("one"), std::string(), std::string("ping"), std::string("parts"), large}) r->say(s, one);
+    r->say(s, std::string("\0\xFF", 2), false);
+    EXPECT(f.wait([&] { return socket.messages.size() == 7; }));
+    EXPECT_EQ(socket.messages[0], "one");
+    EXPECT_EQ(socket.messages[1], "");
+    EXPECT_EQ(socket.messages[2] == "pong: are you there" ? socket.messages[3] : socket.messages[2], "one two three");
+    EXPECT(std::count(socket.messages.begin(), socket.messages.end(), large) == 1);
+    EXPECT(std::count(socket.messages.begin(), socket.messages.end(), std::string("binary \0\xFF", 9)) == 1);
+    EXPECT_EQ(socket.sent, 3 + 4 + 5 + large.size() + 2);
+    r->channel.send(CloseSocket{s, 3001, "done"});
+    EXPECT_EQ(endOf(f, *r, s), "3001 done");
+    r->say(s, "too late");
+    EXPECT_EQ(f.finish(*r, r->start(FetchKind::Image, isSecure ? https(kPicture) : http(kPicture))).error.value_or("none"), "");
+    EXPECT(!r->closed);
+  }
+}
+
+TEST(web_socket_ends) {
+  Fixture f;
+  const auto r = f.open(http("/hello"));
+  const auto after = [&](const std::string& path, const std::string& message) {
+    const SocketId s = r->connect(webSocket(http(path)));
+    EXPECT(f.wait([&] { return r->sockets[s].isOpen || r->sockets[s].end; }));
+    r->say(s, message);
+    return endOf(f, *r, s);
+  };
+  EXPECT_EQ(after("/ws", "close"), "4001 enough");
+  EXPECT_EQ(after("/ws", "hang up"), "1006 : the server has hung up");
+  EXPECT_EQ(after("/ws?send=8100c10178", ""), "1006 : the server does not keep to the protocol");
+  EXPECT_EQ(after("/ws?send=8800", ""), "1005 ");
+  // Before it is open, and when the server does not care.
+  SocketId s = r->connect(webSocket(http("/ws")));
+  r->channel.send(CloseSocket{s, 1005, ""});
+  EXPECT(endOf(f, *r, s).starts_with("1006 : "));
+  s = r->connect(webSocket(http("/ws?ignores=1")));
+  EXPECT(f.wait([&] { return r->sockets[s].isOpen; }));
+  r->channel.send(CloseSocket{s, 1000, ""});
+  EXPECT_EQ(endOf(f, *r, s), "1006 : the server does not answer");
+}
+
+TEST(web_socket_refusals) {
+  Fixture f;
+  const auto r = f.open(http("/hello"));
+  const auto why = [&](const std::string& url, std::vector<std::string> protocols = {}) { return endOf(f, *r, r->connect(url, std::move(protocols))); };
+  EXPECT_EQ(why(webSocket(http("/hello"))), "1006 : the server answered with 200");
+  EXPECT_EQ(why(webSocket(http("/redirect"))), "1006 : the server answered with 302");
+  EXPECT_EQ(why(webSocket(http("/raw/garbage"))), "1006 : the server does not speak HTTP");
+  EXPECT_EQ(why(webSocket(http("/ws?accept=x"))), "1006 : the server has given a wrong answer to the key");
+  EXPECT_EQ(why(webSocket(http("/ws")), {"a"}), "1006 : the server has not chosen a protocol");
+  EXPECT_EQ(why(http("/ws")), "1006 : invalid URL");
+  EXPECT_EQ(why("ws://127.0.0.1:25/"), "1006 : this port is for something else");
+  EXPECT(why("ws://127.0.0.1:2/").starts_with("1006 : connection failed"));
+  EXPECT(why("wss" + env("TWB_TEST_UNTRUSTED").substr(5) + "/ws").starts_with("1006 : certificate invalid"));
+  const auto secure = f.open(https("/hello"));
+  EXPECT_EQ(endOf(f, *secure, secure->connect("ws://example.com/")), "1006 : a secure page cannot use an insecure connection");
+}
+
+TEST(web_socket_says_who_asks) {
+  Fixture f;
+  const auto r = f.open(http("/content?type=text/html&headers=Set-Cookie:%20own=1"));
+  const auto told = [&](const std::string& url) {
+    const SocketId s = r->connect(url);
+    EXPECT(f.wait([&] { return !r->sockets[s].messages.empty(); }));
+    return r->sockets[s].messages.empty() ? "" : r->sockets[s].messages[0];
+  };
+  const std::string own = told(webSocket(http("/ws?told=1")));
+  EXPECT(contains(own, "\"origin\": \"" + env("TWB_TEST_HTTP") + "\""));
+  EXPECT(contains(own, "\"cookie\": \"own=1\""));
+  EXPECT(contains(own, "\"sec-fetch-site\": \"same-origin\""));
+  // The cookies of others are blocked.
+  const std::string other = told(webSocket(elsewhere(http("/ws?told=1&headers=Set-Cookie:%20other=1"))));
+  EXPECT(other.find("cookie") == std::string::npos);
+  EXPECT(told(webSocket(elsewhere(http("/ws?told=1")))).find("cookie") == std::string::npos);
+}
+
+TEST(web_socket_waits_for_the_renderer) {
+  Fixture f;
+  const auto r = f.open(http("/hello"));
+  r->acknowledge = false;
+  const SocketId s = r->connect(webSocket(http("/ws")));
+  EXPECT(f.wait([&] { return r->sockets[s].isOpen; }));
+  for (int i = 0; i < 40; ++i) r->say(s, std::string(100000, 'x'));
+  EXPECT(f.wait([&] { return r->sockets[s].messages.size() > 5; }));
+  pass(f.loop, 300ms);
+  EXPECT(r->sockets[s].messages.size() < 20);
+}
+
+TEST(web_sockets_of_bad_renderers) {
+  Fixture f;
+  const auto isCutOff = [&](RendererToNetwork m) {
+    const auto r = f.open(http("/hello"));
+    f.finish(*r, 0);
+    const size_t before = f.misbehaved.size();
+    r->channel.send(std::move(m));
+    return f.wait([&] { return f.misbehaved.size() > before; });
+  };
+  EXPECT(isCutOff(OpenSocket{0, "ws://a/", 0}));
+  EXPECT(isCutOff(OpenSocket{1, "ws://a/", 7}));
+  EXPECT(isCutOff(OpenSocket{1, "ws://a/", 0, {"a\r\nCookie: b"}}));
+  EXPECT(isCutOff(SendToSocket{1, true, Bytes::of("x")}));
+  EXPECT(isCutOff(CloseSocket{1, 1000, ""}));
+  EXPECT(isCutOff(SocketDataUsed{1, 1}));
 }

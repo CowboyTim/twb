@@ -115,6 +115,16 @@ class Fake final : public Client {
     });
     return id;
   }
+  uint32_t openSocket(SocketRequest request, SocketHandler handler) override {
+    socket = std::move(request);
+    sockets = std::move(handler);
+    return 1;
+  }
+  void sendToSocket(uint32_t, bool isText, std::string message) override { toSocket += (isText ? "text" : "bytes") + message + "|"; }
+  void closeSocket(uint32_t, uint16_t code, const std::string& reason) override { toSocket += "close" + std::to_string(code) + reason + "|"; }
+  SocketRequest socket;  // the last one
+  SocketHandler sockets;
+  std::string toSocket;
   void cancelFetch(uint32_t id) override { active.erase(id); }
   void runAfter(std::chrono::milliseconds delay, std::function<void()> task) override { tasks.emplace(time + delay.count(), std::move(task)); }
   void console(const std::string& level, const std::string& text) override {
@@ -994,4 +1004,31 @@ TEST(promises_are_kept_between_listeners) {
   EXPECT_EQ(p.eval("said.splice(0).join()"), "1,p1,2,p2");
   p.eval("for (const n of [1, 2]) addEventListener('y', () => { said.push(n); Promise.resolve().then(() => said.push('p' + n)) }); dispatchEvent(new Event('y'))");
   EXPECT_EQ(p.eval("said.join()"), "1,2,p1,p2");
+}
+
+TEST(web_sockets) {
+  Fake p("");
+  p.eval("var log = [], w = new WebSocket('https://a.example/x', ['b', 'c']); w.binaryType = 'arraybuffer'; w.binaryType = 'bogus';"
+         "for (const t of ['open', 'message', 'error', 'close']) w.addEventListener(t, e => log.push(t + (e.data?.byteLength ?? e.data ?? e.code ?? '') + (e.reason ?? '')))");
+  EXPECT_EQ(p.socket.url, "wss://a.example/x");
+  EXPECT_EQ(p.socket.protocols.size(), 2u);
+  EXPECT_EQ(p.eval("try { w.send('x') } catch (e) { e.name + w.readyState }"), "InvalidStateError0");
+  p.sockets.onOpen("c");
+  EXPECT_EQ(p.eval("w.send('h\\u00e9'); w.send(new Uint8Array(3).subarray(1)); w.send(null); [w.protocol, w.readyState, w.bufferedAmount].join()"), "c,1,9");
+  EXPECT_EQ(p.toSocket, std::string("texth\xC3\xA9|bytes\0\0|textnull|", 25));
+  p.sockets.onSent(5);
+  const auto say = [&](bool isText, bool isLast, std::string_view s) { p.sockets.onMessage(isText, isLast, {reinterpret_cast<const uint8_t*>(s.data()), s.size()}); };
+  say(true, false, "o");
+  say(true, true, "ne");
+  say(false, true, "four");
+  EXPECT_EQ(p.eval("w.bufferedAmount + log.join()"), "4open,messageone,message4");
+  EXPECT_EQ(p.eval("[1, 2999, 5000, 1001].map(c => { try { w.close(c) } catch (e) { return e.name } }).join() + w.readyState"),
+            "InvalidAccessError,InvalidAccessError,InvalidAccessError,InvalidAccessError1");
+  EXPECT_EQ(p.eval("w.close(3000, 'bye'); w.close(); w.send('lost'); w.readyState + ' ' + w.bufferedAmount"), "2 8");
+  EXPECT_EQ(p.toSocket.substr(25), "close3000bye|");
+  say(true, true, "too late");
+  p.sockets.onClosed(3000, "bye", true);
+  EXPECT_EQ(p.eval("log.slice(3).join() + w.readyState"), "close3000bye3");
+  EXPECT_EQ(p.eval("['ftp://a', 'ws://a#b', 'ws://['].map(u => { try { new WebSocket(u) } catch (e) { return e.name } }).join()"), "SyntaxError,SyntaxError,SyntaxError");
+  EXPECT_EQ(p.eval("[['a', 'A'], 'a b', ''].map(q => { try { new WebSocket('ws://a', q) } catch (e) { return e.name } }).join()"), "SyntaxError,SyntaxError,SyntaxError");
 }

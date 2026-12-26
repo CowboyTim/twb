@@ -31,7 +31,7 @@ DIRECTORIES = ["dom", "domparsing", "webstorage", "html/webappapis", "html/seman
                "css/css-variables", "css/css-cascade", "css/selectors", "css/mediaqueries", "css/cssom-view", "css/geometry",
                "css/css-transitions", "css/css-animations", "css/cssom", "css/css-nesting", "css/css-syntax", "svg", "intersection-observer", "resize-observer",
                "shadow-dom", "custom-elements", "css/css-shadow", "import-maps", "webmessaging",
-               "html/infrastructure/safe-passing-of-structured-data", "streams", "compression", "encoding", "selection", "editing"]
+               "html/infrastructure/safe-passing-of-structured-data", "streams", "compression", "encoding", "selection", "editing", "websockets"]
 # The tests of old encodings in forms and links are by the ten thousand, and TWB sends UTF-8 always.
 # Tests that need workers, certificates, a remote control, or a person; and
 # suggestions that are not in a standard. Registries for one shadow tree are not there yet.
@@ -72,6 +72,8 @@ def find_tests():
                 if NEEDS.search(source) or not (script or "testharness.js" in source):
                     continue
                 variants = re.findall(r"""<meta name=["']?variant["']? content=["']([^"']*)["']""", source) or [""]
+                if directory == "websockets":  # with certificates, and over HTTP/2 and 3
+                    variants = [v for v in variants if not re.search("wss|h2|h3", v)]
                 out += [(path[:-3] + ".html" if script else path) + v for v in variants]
     out.sort()
     generated = [t for t in out if GENERATED.search(t)]

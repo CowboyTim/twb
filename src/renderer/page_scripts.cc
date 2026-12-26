@@ -303,6 +303,54 @@ void Page::cancelFetch(uint32_t id) {
   if (scriptFetches_.erase(id) && id < 0x80000000) host_.cancelFetch(id);
 }
 
+// ---- WebSockets ----
+
+uint32_t Page::openSocket(bindings::SocketRequest request, bindings::SocketHandler handler) {
+  if (request.url.starts_with("ws:") && policies_.upgradesRequests()) request.url.insert(2, 1, 's');
+  // The policies know them as what they begin with.
+  const bool isAllowed = allowsConnection("http" + request.url.substr(2));
+  const uint32_t id = isAllowed ? host_.openSocket({.url = std::move(request.url), .document = options_.document, .protocols = std::move(request.protocols)})
+                                : ++tab_->lastLocalFetch;
+  sockets_.emplace(id, std::make_shared<bindings::SocketHandler>(std::move(handler)));
+  if (!isAllowed) runAfter(std::chrono::milliseconds(0), [this, id] { onSocket(ipc::SocketClosed{id, 1006, "", false, "the policy of the page forbids it"}); });
+  return id;
+}
+
+void Page::sendToSocket(uint32_t id, bool isText, std::string message) { host_.sendToSocket(id, isText, std::move(message)); }
+
+void Page::closeSocket(uint32_t id, uint16_t code, const std::string& reason) { host_.closeSocket(id, code, reason); }
+
+template <typename Message, typename Use>
+bool Page::withSocket(const Message& m, Use use) {
+  if (const auto it = sockets_.find(m.socket); it != sockets_.end()) {
+    const auto handler = it->second;
+    if constexpr (std::is_same_v<Message, ipc::SocketClosed>) sockets_.erase(it);
+    use(*handler);
+    afterTask();
+    return true;
+  }
+  const auto frames = children();
+  return std::any_of(frames.begin(), frames.end(), [&](ChildFrame* c) { return c->page() && c->page()->onSocket(m); });
+}
+
+bool Page::onSocket(const ipc::SocketOpened& m) {
+  return withSocket(m, [&](bindings::SocketHandler& h) { h.onOpen(m.protocol); });
+}
+bool Page::onSocket(const ipc::SocketData& m) {
+  return withSocket(m, [&](bindings::SocketHandler& h) { h.onMessage(m.isText, m.isLast, m.bytes); });
+}
+bool Page::onSocket(const ipc::SocketSent& m) {
+  return withSocket(m, [&](bindings::SocketHandler& h) { h.onSent(m.bytes); });
+}
+bool Page::onSocket(const ipc::SocketClosed& m) {
+  return withSocket(m, [&](bindings::SocketHandler& h) {
+    if (!m.problem.empty()) host_.console("error", "a WebSocket has failed: " + m.problem);
+    h.onClosed(m.code, m.reason, m.isClean);
+  });
+}
+
+// ---- Images ----
+
 void Page::imageChanged(dom::Element& img) {
   watchedImages_.erase(&img);
   // Loading starts later, as other attributes that matter may follow this one.

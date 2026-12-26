@@ -49,6 +49,10 @@ class Url {
   std::optional<std::string> query_, fragment_;
 };
 
+// Whether its port is known to be for something else, such as mail, which could be fooled
+// by a request.
+bool isBlockedPort(const Url& url);
+
 // The part of a host name that one party can register ("example.co.uk"). Empty
 // if the host is an IP address or itself a public suffix.
 std::string registrableDomain(std::string_view host);

@@ -79,7 +79,7 @@ add_library(twb_sandbox STATIC src/sandbox/process.cc src/sandbox/sandbox.cc
   src/sandbox/view.cc)
 target_link_libraries(twb_sandbox PUBLIC twb_base)
 
-add_library(twb_net STATIC src/net/alt_svc.cc src/net/curl_transport.cc)
+add_library(twb_net STATIC src/net/alt_svc.cc src/net/curl_common.cc src/net/curl_stream.cc src/net/curl_transport.cc)
 target_link_libraries(twb_net PUBLIC twb_base PRIVATE curl)
 
 find_package(Python3 REQUIRED COMPONENTS Interpreter)

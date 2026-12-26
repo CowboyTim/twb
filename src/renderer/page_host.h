@@ -23,6 +23,10 @@ class PageHost {
   // not matter.
   virtual ipc::FetchId fetch(ipc::StartFetch request) = 0;
   virtual void cancelFetch(ipc::FetchId id) = 0;
+  // For WebSockets, all of the document that is named. The number is chosen here, too.
+  virtual ipc::SocketId openSocket(ipc::OpenSocket /*request*/) { return 0; }
+  virtual void sendToSocket(ipc::SocketId /*id*/, bool /*isText*/, std::string /*message*/) {}
+  virtual void closeSocket(ipc::SocketId /*id*/, uint16_t /*code*/, const std::string& /*reason*/) {}
   // Holds for everything that this document fetches later; see ipc::AddPolicy.
   virtual void addPolicy(const std::string& text, ipc::DocumentId document) = 0;
   // Documents in frames. The page itself is always there.

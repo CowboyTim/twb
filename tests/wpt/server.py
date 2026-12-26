@@ -6,6 +6,7 @@ import os
 import socket
 import re
 import sys
+import threading
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 WPT = os.path.realpath(os.path.join(HERE, "../../.deps/wpt"))
@@ -13,6 +14,7 @@ for package in ("tools", "tools/wptserve", "tools/third_party/h2/src", "tools/th
                 "tools/third_party/pywebsocket3", "tools/third_party/six"):
     sys.path.insert(0, os.path.join(WPT, package))
 
+from pywebsocket3 import standalone  # noqa: E402
 from wptserve import config, handlers, server, stash  # noqa: E402
 
 HOST, OTHER_HOST = "wpt.localhost", "not-wpt.localhost"
@@ -27,6 +29,16 @@ def wrapper(source, script):
     return (f'<!doctype html><meta charset=utf-8>{head}{self}<script src=/resources/testharness.js></script>'
             f'<script src=/resources/testharnessreport.js></script>{scripts}<div id=log></div>'
             f'<script src="{script}"></script>')
+
+
+def on_free_port(make):
+    """Calls make(port). Another program can take a port between finding and using it."""
+    for _ in range(20):
+        try:
+            return make(config.get_port(""))
+        except OSError:
+            pass
+    raise OSError("no port is free")
 
 
 class Servers:
@@ -53,27 +65,43 @@ class Servers:
                   ("*", "*.py", handlers.python_script_handler),
                   ("GET", "*.asis", handlers.as_is_handler),
                   ("GET", "*", handlers.file_handler)]
-        ports = {"http": [config.get_port(""), config.get_port("")], "ws": [config.get_port("")]}
+        ports = {"http": [0, 0], "ws": [0]}  # until the servers have theirs
         self.config = config.ConfigBuilder(logging.getLogger("wptserve"), subdomains={"www", "www1", "www2"}, not_subdomains={"nonexistent"},
                                            browser_host=HOST, alternate_hosts={"alt": OTHER_HOST}, doc_root=WPT, ports=ports,
                                            server_host="127.0.0.1", ssl={"type": "none", "none": {}, "encrypt_after_connect": False}).__enter__()
         # Nothing answers there, but scripts want to know the numbers. They are held, or
         # another server might get one of them.
-        self.held = [socket.socket() for _ in range(10)]
+        self.held = [socket.socket() for _ in range(14)]
         for s in self.held:
             s.bind(("127.0.0.1", 0))
         numbers = iter([s.getsockname()[1] for s in self.held])
-        for scheme in ("https", "https-public", "http-public", "wss", "h2"):
+        for scheme in ("https", "https-public", "http-public", "wss", "h2", "websocket-h3", "websocket-h3-https"):
             self.config["ports"][scheme] = [next(numbers), next(numbers)]
-        self.servers = [server.WebTestHttpd(host="127.0.0.1", port=port, doc_root=WPT, routes=routes, config=self.config, bind_address=False)
-                        for port in ports["http"]]
+        self.servers = [on_free_port(lambda port: server.WebTestHttpd(host="127.0.0.1", port=port, doc_root=WPT, routes=routes, config=self.config,
+                                                                      bind_address=False)) for _ in range(2)]
+        self.config["ports"]["http"] = [s.port for s in self.servers]
         for s in self.servers:
             s.start()
-        self.base = f"http://{HOST}:{ports['http'][0]}"
+
+        def web_sockets(port):
+            options, _ = standalone._parse_args_and_config(["-H", "127.0.0.1", "-p", str(port), "-d", WPT, "-w", os.path.join(WPT, "websockets/handlers"),
+                                                            "--log-level", "critical"])
+            options.cgi_directories, options.is_executable_method = [], None
+            made = standalone.WebSocketServer(options)
+            if not made._sockets:  # it does not mind if the port is taken
+                raise OSError("the port for WebSockets is taken")
+            self.config["ports"]["ws"] = [port]
+            return made
+
+        self.sockets = on_free_port(web_sockets)
+        threading.Thread(target=self.sockets.serve_forever, daemon=True).start()
+        self.base = f"http://{HOST}:{self.servers[0].port}"
 
     def stop(self):
         for s in self.held:
             s.close()
         for s in self.servers:
             s.stop()
+        self.sockets.shutdown()
+        self.sockets.server_close()
         self.stash.__exit__(None, None, None)

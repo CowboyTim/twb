@@ -74,6 +74,28 @@ class TransportClient {
   virtual void onDone(NetError error, std::string_view detail) = 0;
 };
 
+// Bytes both ways, once connected. Destroying it ends the connection, which is
+// allowed from inside of the client's functions.
+class Stream {
+ public:
+  virtual ~Stream() = default;
+  // Goes out in order, as soon as there is room.
+  virtual void write(std::string bytes) = 0;
+  // As for a Transport.
+  virtual void pause() = 0;
+  virtual void resume() = 0;
+};
+
+// onClosed comes last and at most once. An orderly end is NetError::Ok.
+class StreamClient {
+ public:
+  virtual ~StreamClient() = default;
+  virtual void onConnected() = 0;
+  virtual void onBytes(std::span<const uint8_t> bytes) = 0;
+  virtual void onWritten(size_t bytes) = 0;
+  virtual void onClosed(NetError error, std::string_view detail) = 0;
+};
+
 // Moves single HTTP exchanges over the wire. It has no opinion on redirects,
 // cookies, caching or origins; those belong to the layers above.
 class Transport {
@@ -89,6 +111,10 @@ class Transport {
   // small amount of data already in progress may still arrive after pause().
   virtual void pause(RequestId id) = 0;
   virtual void resume(RequestId id) = 0;
+
+  // A connection of its own for something other than HTTP, with TLS if the origin is
+  // one of https. The client must outlive it, and is never called from inside of this.
+  virtual std::unique_ptr<Stream> connect(const std::string& origin, StreamClient* client) = 0;
 };
 
 struct TransportConfig {

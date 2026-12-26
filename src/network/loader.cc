@@ -104,6 +104,7 @@ void Loader::send() {
   // Images and stylesheets of secure pages are never fetched insecurely.
   const bool isMixed = kind_ != LoadKind::Navigation && page_->scheme() == "https";
   if (url_.scheme() == "http" && (isMixed || session_.hsts.mustUpgrade(url_))) url_ = upgradeToHttps(url_);
+  if (url::isBlockedPort(url_)) return failLater("this port is for something else");
   // Pages of other sites need a process of their own.
   if (frame_ && url_.site() != frame_->site) return failLater("a frame of another site");
   if (page_ && (isOpaque_ || url_.origin() != page_->origin())) {

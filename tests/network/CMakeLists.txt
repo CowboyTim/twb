@@ -4,6 +4,8 @@ twb_test(cookies_test twb_network cookies_test.cc)
 add_test(NAME cookies COMMAND cookies_test)
 twb_test(http_cache_test twb_network http_cache_test.cc)
 add_test(NAME http_cache COMMAND http_cache_test)
+twb_test(web_socket_test twb_network web_socket_test.cc)
+add_test(NAME web_socket COMMAND web_socket_test)
 
 twb_test(network_test twb_ipc network_test.cc)
 target_link_libraries(network_test PRIVATE twb_sandbox)

@@ -1,5 +1,3 @@
-#include <curl/curl.h>
-#include <sys/epoll.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -10,19 +8,10 @@
 #include "base/log.h"
 #include "base/strings.h"
 #include "net/alt_svc.h"
-#include "net/transport.h"
+#include "net/curl_common.h"
 
 namespace twb::net {
 namespace {
-
-struct CurlFree {
-  void operator()(char* p) const { curl_free(p); }
-  void operator()(CURLU* p) const { curl_url_cleanup(p); }
-  void operator()(CURL* p) const { curl_easy_cleanup(p); }
-  void operator()(curl_slist* p) const { curl_slist_free_all(p); }
-};
-template <typename T>
-using CurlPtr = std::unique_ptr<T, CurlFree>;
 
 void globalInit() {
   static const bool once = [] {
@@ -81,43 +70,6 @@ bool isValid(const Request& r) {
          });
 }
 
-NetError mapError(CURLcode code) {
-  switch (code) {
-    case CURLE_OK:
-      return NetError::Ok;
-    case CURLE_URL_MALFORMAT:
-      return NetError::InvalidRequest;
-    case CURLE_COULDNT_RESOLVE_HOST:
-    case CURLE_COULDNT_RESOLVE_PROXY:
-      return NetError::NameNotResolved;
-    case CURLE_COULDNT_CONNECT:
-    case CURLE_QUIC_CONNECT_ERROR:
-      return NetError::ConnectionFailed;
-    case CURLE_PEER_FAILED_VERIFICATION:
-    case CURLE_SSL_CACERT_BADFILE:
-      return NetError::CertificateInvalid;
-    case CURLE_SSL_CONNECT_ERROR:
-    case CURLE_SSL_CIPHER:
-      return NetError::TlsFailed;
-    case CURLE_OPERATION_TIMEDOUT:
-      return NetError::Timeout;
-    case CURLE_PARTIAL_FILE:
-      return NetError::Truncated;
-    case CURLE_UNSUPPORTED_PROTOCOL:  // an HTTP/0.9 reply; begin() checked the scheme
-    case CURLE_GOT_NOTHING:
-    case CURLE_RECV_ERROR:
-    case CURLE_SEND_ERROR:
-    case CURLE_WEIRD_SERVER_REPLY:
-    case CURLE_BAD_CONTENT_ENCODING:
-    case CURLE_HTTP2:
-    case CURLE_HTTP2_STREAM:
-    case CURLE_HTTP3:
-      return NetError::Protocol;
-    default:
-      return NetError::Internal;
-  }
-}
-
 HttpVersion mapVersion(CURL* easy) {
   long v = 0;
   curl_easy_getinfo(easy, CURLINFO_HTTP_VERSION, &v);
@@ -135,24 +87,11 @@ HttpVersion mapVersion(CURL* easy) {
   }
 }
 
-template <typename T>
-void setopt(CURL* easy, CURLoption option, T value) {
-  const CURLcode rc = curl_easy_setopt(easy, option, value);
-  TWB_CHECK(rc == CURLE_OK) << "curl option " << option << ": " << curl_easy_strerror(rc);
-}
-
 class CurlTransport final : public Transport {
  public:
   CurlTransport(EventLoop& loop, TransportConfig config)
-      : loop_(loop), config_(std::move(config)) {
-    globalInit();
+      : loop_(loop), config_(std::move(config)), curl_((globalInit(), loop), [this](const CurlMulti::Results& r) { done(r); }) {
     if (config_.caFile.empty()) config_.caFile = systemCaFile();
-    multi_ = curl_multi_init();
-    TWB_CHECK(multi_);
-    curl_multi_setopt(multi_, CURLMOPT_SOCKETFUNCTION, &CurlTransport::onSocket);
-    curl_multi_setopt(multi_, CURLMOPT_SOCKETDATA, this);
-    curl_multi_setopt(multi_, CURLMOPT_TIMERFUNCTION, &CurlTransport::onTimer);
-    curl_multi_setopt(multi_, CURLMOPT_TIMERDATA, this);
     // Same limits as other browsers, so servers see familiar behaviour.
     curl_multi_setopt(multi_, CURLMOPT_MAX_HOST_CONNECTIONS, 6L);
     curl_multi_setopt(multi_, CURLMOPT_MAX_TOTAL_CONNECTIONS, 256L);
@@ -164,8 +103,6 @@ class CurlTransport final : public Transport {
       if (t->added) curl_multi_remove_handle(multi_, t->easy.get());
     }
     transfers_.clear();
-    curl_multi_cleanup(multi_);
-    loop_.cancelTimer(timer_);
   }
 
   RequestId start(Request request, TransportClient* client) override {
@@ -201,8 +138,12 @@ class CurlTransport final : public Transport {
       if (!r || !r->curlPaused || r->paused) return;
       r->curlPaused = false;
       curl_easy_pause(r->easy.get(), CURLPAUSE_CONT);
-      reapFinished();
+      curl_.reapFinished();
     });
+  }
+
+  std::unique_ptr<Stream> connect(const std::string& origin, StreamClient* client) override {
+    return connectWithCurl(loop_, config_, origin, client);
   }
 
  private:
@@ -384,56 +325,15 @@ class CurlTransport final : public Transport {
     }
   }
 
-  static int onSocket(CURL*, curl_socket_t fd, int what, void* user, void*) {
-    auto& self = *static_cast<CurlTransport*>(user);
-    if (what == CURL_POLL_REMOVE) {
-      self.loop_.unwatch(fd);
-      return 0;
-    }
-    uint32_t events = 0;
-    if (what & CURL_POLL_IN) events |= EPOLLIN;
-    if (what & CURL_POLL_OUT) events |= EPOLLOUT;
-    self.loop_.watch(fd, events, [&self, fd](uint32_t got) {
-      int mask = 0;
-      if (got & EPOLLIN) mask |= CURL_CSELECT_IN;
-      if (got & EPOLLOUT) mask |= CURL_CSELECT_OUT;
-      if (got & (EPOLLERR | EPOLLHUP)) mask |= CURL_CSELECT_ERR;
-      self.drive(fd, mask);
-    });
-    return 0;
-  }
-
-  static int onTimer(CURLM*, long ms, void* user) {
-    auto& self = *static_cast<CurlTransport*>(user);
-    self.loop_.cancelTimer(self.timer_);
-    self.timer_ = 0;
-    if (ms >= 0) {
-      self.timer_ = self.loop_.addTimer(std::chrono::milliseconds(ms), [&self] {
-        self.timer_ = 0;
-        self.drive(CURL_SOCKET_TIMEOUT, 0);
-      });
-    }
-    return 0;
-  }
-
-  void drive(curl_socket_t fd, int mask) {
-    int running = 0;
-    const CURLMcode rc = curl_multi_socket_action(multi_, fd, mask, &running);
-    TWB_CHECK(rc == CURLM_OK) << curl_multi_strerror(rc);
-    reapFinished();
-  }
-
-  void reapFinished() {
+  void done(const CurlMulti::Results& results) {
     // Collected first: finish() runs client code and frees handles.
-    std::vector<std::pair<RequestId, CURLcode>> done;
-    int left = 0;
-    while (CURLMsg* msg = curl_multi_info_read(multi_, &left)) {
-      if (msg->msg != CURLMSG_DONE) continue;
+    std::vector<std::pair<RequestId, CURLcode>> ids;
+    for (const auto& [easy, code] : results) {
       Transfer* t = nullptr;
-      curl_easy_getinfo(msg->easy_handle, CURLINFO_PRIVATE, &t);
-      done.emplace_back(t->id, msg->data.result);
+      curl_easy_getinfo(easy, CURLINFO_PRIVATE, &t);
+      ids.emplace_back(t->id, code);
     }
-    for (const auto& [id, code] : done) {
+    for (const auto& [id, code] : ids) {
       const Transfer* t = find(id);
       if (!t) continue;
       if (code == CURLE_OK && !t->headSent) {
@@ -462,8 +362,8 @@ class CurlTransport final : public Transport {
 
   EventLoop& loop_;
   TransportConfig config_;
-  CURLM* multi_ = nullptr;
-  EventLoop::TimerId timer_ = 0;
+  CurlMulti curl_;
+  CURLM* const multi_ = curl_.get();
   RequestId nextId_ = 1;
   std::unordered_map<RequestId, std::unique_ptr<Transfer>> transfers_;
   AltSvcCache altSvc_;

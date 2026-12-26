@@ -217,7 +217,9 @@ which is not in the first version.
 ## 4. Networking
 
 HTTP/1.1, HTTP/2, and HTTP/3 with fallback when UDP is blocked. `Alt-Svc`
-discovers HTTP/3. WebSocket also goes through libcurl.
+discovers HTTP/3. For a WebSocket, libcurl
+makes the connection, with TLS; the handshake and the frames are TWB's own, as are all
+checks of what the server sends. Messages are not compressed.
 
 **Distribution curl cannot be assumed to have HTTP/3:** Ubuntu 24.04's 8.5.0
 does not. The build pins and compiles curl, ngtcp2 (1.12+), nghttp3 and OpenSSL
@@ -341,7 +343,7 @@ tests/  fuzz/  third_party/
 ```
 
 **What scripts cannot use yet** (each is simply not there, so that pages can
-tell): workers, WebSocket, IndexedDB, synchronous
+tell): workers, IndexedDB, synchronous
 `XMLHttpRequest`, `Intl.DurationFormat`, `navigator.clipboard`, and events for leaving a page. `alert()`, `confirm()` and `prompt()` only
 write to the console. `window.open()` opens a tab after the user has clicked, but
 the page gets no handle to it. A stream that is uploaded is read to its end first, and

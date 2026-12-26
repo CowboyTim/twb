@@ -75,6 +75,11 @@ class Page final : private bindings::Client, private bindings::Frame::Owner {
   bool onResponseStart(const ipc::ResponseStart& m);
   bool onResponseData(const ipc::ResponseData& m);
   bool onResponseEnd(const ipc::ResponseEnd& m);
+  // The same for WebSockets.
+  bool onSocket(const ipc::SocketOpened& m);
+  bool onSocket(const ipc::SocketData& m);
+  bool onSocket(const ipc::SocketSent& m);
+  bool onSocket(const ipc::SocketClosed& m);
   bool onImageDecoded(ipc::ImageDecoded m) { return takeImage(m); }
   void onDecoderGone();
   void onFont(uint32_t request, const UniqueFd& file, const gfx::FontOptions& options);
@@ -369,6 +374,9 @@ class Page final : private bindings::Client, private bindings::Frame::Owner {
   // ---- For scripts ----
   uint32_t fetch(bindings::FetchRequest request, bindings::FetchHandler handler) override;
   void cancelFetch(uint32_t id) override;
+  uint32_t openSocket(bindings::SocketRequest request, bindings::SocketHandler handler) override;
+  void sendToSocket(uint32_t id, bool isText, std::string message) override;
+  void closeSocket(uint32_t id, uint16_t code, const std::string& reason) override;
   void runAfter(std::chrono::milliseconds delay, std::function<void()> task) override;
   void console(const std::string& level, const std::string& text) override { host_.console(level, text); }
   void documentChanged() override { changed(); }
@@ -466,6 +474,9 @@ class Page final : private bindings::Client, private bindings::Frame::Owner {
   bool wasLaidOutWhole_ = false;  // so all images of the document are known
   size_t sweepAt_ = 2000;         // nodes
   std::unordered_map<ipc::FetchId, std::shared_ptr<bindings::FetchHandler>> scriptFetches_;
+  std::unordered_map<ipc::SocketId, std::shared_ptr<bindings::SocketHandler>> sockets_;
+  template <typename Message, typename Use>
+  bool withSocket(const Message& m, Use use);
   std::unordered_map<const dom::Element*, WatchedImage> watchedImages_;
   std::vector<std::shared_ptr<js::Handle<bindings::NodeWrapper>>> changedImages_;  // since the last task
   size_t eventsDue_ = 0;  // of images and stylesheets

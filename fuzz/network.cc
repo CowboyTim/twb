@@ -8,6 +8,7 @@
 
 #include "base/log.h"
 #include "network/service.h"
+#include "network/web_socket_frames.h"
 
 namespace {
 
@@ -27,6 +28,29 @@ class FakeTransport final : public net::Transport {
   void cancel(RequestId id) override { running.erase(id); }
   void pause(RequestId) override {}
   void resume(RequestId) override {}
+  std::unique_ptr<net::Stream> connect(const std::string& origin, net::StreamClient* client) override {
+    TWB_CHECK(origin.starts_with("http://") || origin.starts_with("https://"));
+    return std::make_unique<FakeStream>(*this, client);
+  }
+
+  struct FakeStream final : net::Stream {
+    FakeStream(FakeTransport& o, net::StreamClient* c) : owner(o), client(c) { owner.streams.push_back(this); }
+    ~FakeStream() override { std::erase(owner.streams, this); }
+    void write(std::string bytes) override {
+      if (key.empty()) {
+        constexpr std::string_view kName = "Sec-WebSocket-Key: ";
+        const size_t at = bytes.find(kName);
+        TWB_CHECK(at != std::string::npos && bytes.ends_with("\r\n\r\n"));
+        key = bytes.substr(at + kName.size(), 24);
+      }
+    }
+    void pause() override {}
+    void resume() override {}
+    FakeTransport& owner;
+    net::StreamClient* client;
+    std::string key;
+  };
+  std::vector<FakeStream*> streams;
 
   struct Running {
     net::TransportClient* client;
@@ -82,6 +106,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
 
   // What the renderer got must agree with what the protocol promises.
   std::map<ipc::FetchId, int> stage;  // 1 after ResponseStart, 2 after ResponseEnd
+  std::map<ipc::SocketId, int> socketStage;
   bool closed = false;
   auto [rendererSocket, clientSocket] = ipc::createSocketPair();
   browser.send(ipc::AddClient{1, std::move(clientSocket)});
@@ -95,9 +120,17 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
         } else if (const auto* body = std::get_if<ipc::ResponseData>(&*m)) {
           TWB_CHECK(stage[body->fetch] == 1 && !body->bytes.empty());
           TWB_CHECK(body->bytes.size() <= 32 * 1024);
-        } else {
-          int& s = stage[std::get<ipc::ResponseEnd>(*m).fetch];
+        } else if (const auto* end = std::get_if<ipc::ResponseEnd>(&*m)) {
+          int& s = stage[end->fetch];
           TWB_CHECK(s < 2);
+          s = 2;
+        } else if (const auto* opened = std::get_if<ipc::SocketOpened>(&*m)) {
+          TWB_CHECK(socketStage[opened->socket]++ == 0);
+        } else if (const auto* piece = std::get_if<ipc::SocketData>(&*m)) {
+          TWB_CHECK(socketStage[piece->socket] == 1 && piece->bytes.size() <= 32 * 1024);
+        } else if (const auto* gone = std::get_if<ipc::SocketClosed>(&*m)) {
+          int& s = socketStage[gone->socket];
+          TWB_CHECK(s < 2 && gone->reason.size() <= 123);
           s = 2;
         }
         return true;
@@ -112,6 +145,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
   Input in(data, size);
   ipc::FetchId lastFetch = 0;
   ipc::DocumentId lastDocument = 0;
+  ipc::SocketId lastSocket = 0;
   while (!in.empty()) {
     const unsigned what = in.byte();
     const auto argument = in.bytes();
@@ -128,6 +162,10 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
         if (!argument.empty()) renderer.send({argument.begin(), argument.end()}, {});
         break;
       case 1:
+        if (text.starts_with("ws")) {
+          renderer.send(ipc::encode(ipc::RendererToNetwork(ipc::OpenSocket{++lastSocket, text, what >> 3 & 3, {}})), {});
+          break;
+        }
         if (text.starts_with("/")) {  // something in a frame, with small numbers that may be wrong
           ipc::StartFetch m{.fetch = ++lastFetch, .kind = ipc::FetchKind::Document, .url = "https://www.example.com" + text};
           m.document = what >> 3 & 3;
@@ -153,6 +191,12 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
           renderer.send(ipc::encode(ipc::RendererToNetwork(ipc::AddDocument{++lastDocument, what >> 3 & 3, what >> 5 & 3, (what & 128) != 0})), {});
         } else if (argument.size() == 2) {
           renderer.send(ipc::encode(ipc::RendererToNetwork(ipc::RemoveDocument{what >> 3})), {});
+        } else if (text.starts_with("s")) {
+          renderer.send(ipc::encode(ipc::RendererToNetwork(ipc::SendToSocket{what >> 3, (text.size() & 1) != 0, ipc::Bytes::of(text)})), {});
+        } else if (text.starts_with("c")) {
+          renderer.send(ipc::encode(ipc::RendererToNetwork(ipc::CloseSocket{what >> 3, 1000, text})), {});
+        } else if (text.starts_with("u")) {
+          renderer.send(ipc::encode(ipc::RendererToNetwork(ipc::SocketDataUsed{what >> 3, static_cast<uint32_t>(text.size() - 1)})), {});
         } else {
           renderer.send(ipc::encode(ipc::RendererToNetwork(ipc::CancelFetch{what >> 3})), {});
         }
@@ -170,6 +214,17 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
       case 6:
         if (hasRequest && request->second.hasHead && !argument.empty()) {
           request->second.client->onData(argument);
+        } else if (!hasRequest && !transport.streams.empty()) {
+          FakeTransport::FakeStream& s = *transport.streams[(what >> 3) % transport.streams.size()];
+          if (s.key.empty()) {
+            s.client->onConnected();
+          } else if (text.starts_with("+")) {  // a right answer, with what comes after it
+            const std::string head = "HTTP/1.1 101 A\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + network::acceptFor(s.key) +
+                                     "\r\n\r\n" + text.substr(1);
+            s.client->onBytes({reinterpret_cast<const uint8_t*>(head.data()), head.size()});
+          } else {
+            s.client->onBytes(argument);
+          }
         }
         break;
       case 7:
@@ -178,6 +233,8 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
           const bool ok = request->second.hasHead && argument.empty();
           transport.running.erase(request);
           client->onDone(ok ? net::NetError::Ok : net::NetError::Protocol, text);
+        } else if (!transport.streams.empty()) {
+          transport.streams[(what >> 3) % transport.streams.size()]->client->onClosed(net::NetError::Ok, "");
         }
         break;
     }

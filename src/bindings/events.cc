@@ -77,6 +77,9 @@ constexpr FieldSpec kFields[] = {
     {Id::MessageEvent, "lastEventId", FieldSpec::Text},
     {Id::MessageEvent, "source", FieldSpec::Null},
     {Id::MessageEvent, "ports", FieldSpec::Array},
+    {Id::CloseEvent, "wasClean", FieldSpec::False},
+    {Id::CloseEvent, "code", FieldSpec::Integer},
+    {Id::CloseEvent, "reason", FieldSpec::Text},
     {Id::PopStateEvent, "state", FieldSpec::Null},
     {Id::HashChangeEvent, "oldURL", FieldSpec::Text},
     {Id::HashChangeEvent, "newURL", FieldSpec::Text},
@@ -332,6 +335,24 @@ void CustomEvent_initCustomEvent(Context& c, Event& self, const std::string& typ
   if (self.isDispatching) return;
   Event_initEvent(c, self, type, bubbles, cancelable);
   self.fields = {{"detail", detail.isUndefined() ? Value::null() : detail}};
+}
+void UIEvent_initUIEvent(Context& c, Event& self, const std::string& type, bool bubbles, bool cancelable, Value view, int32_t detail) {
+  if (self.isDispatching) return;
+  if (!view.isNullish() && !native(c, view, Id::Window)) return typeError(c, "the view is no window");
+  Event_initEvent(c, self, type, bubbles, cancelable);
+  self.setField("view", view.isUndefined() ? Value::null() : view);
+  self.setField("detail", Value::number(static_cast<double>(detail)));
+}
+void MouseEvent_initMouseEvent(Context& c, Event& self, const std::string& type, bool bubbles, bool cancelable, Value view, int32_t detail, int32_t screenX,
+                               int32_t screenY, int32_t clientX, int32_t clientY, bool ctrl, bool alt, bool shift, bool meta, int32_t button, EventTarget* related) {
+  if (self.isDispatching) return;
+  UIEvent_initUIEvent(c, self, type, bubbles, cancelable, view, detail);
+  if (c.vm().hasException()) return;
+  const std::pair<const char*, int32_t> numbers[] = {{"screenX", screenX}, {"screenY", screenY}, {"clientX", clientX}, {"clientY", clientY}, {"button", button}};
+  for (const auto& [name, n] : numbers) self.setField(name, Value::number(static_cast<double>(n)));
+  const std::pair<const char*, bool> keys[] = {{"ctrlKey", ctrl}, {"altKey", alt}, {"shiftKey", shift}, {"metaKey", meta}};
+  for (const auto& [name, isDown] : keys) self.setField(name, Value(isDown));
+  self.setField("relatedTarget", related ? Value(related) : Value::null());
 }
 void MessageEvent_initMessageEvent(Context& c, Event& self, const std::string& type, bool bubbles, bool cancelable, Value data, const std::string& origin,
                                    const std::string& lastEventId, Value source, Value ports) {

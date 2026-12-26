@@ -1,0 +1,7 @@
+HTTP/1.1 101 Switching Protocols
+Upgrade: websocket
+Connection: a, Upgrade
+Sec-WebSocket-Accept: x
+Sec-WebSocket-Protocol: b
+Sec-WebSocket-Extensions: ,
+

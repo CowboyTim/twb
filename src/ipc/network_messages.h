@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "base/unique_fd.h"
+#include "ipc/bytes.h"
 #include "ipc/shared_blob.h"
 #include "url/url.h"
 
@@ -19,6 +20,7 @@ namespace twb::ipc {
 using ClientId = uint32_t;      // a renderer, as numbered by the browser
 using NavigationId = uint32_t;  // numbered by the browser
 using FetchId = uint32_t;       // numbered upwards by the renderer; 0 is the page itself
+using SocketId = uint32_t;      // likewise, from 1 on
 using DocumentId = uint32_t;    // likewise; the others are in frames of the page
 
 struct HttpHeader {
@@ -28,6 +30,8 @@ struct HttpHeader {
 
 // What a request sends. A longer one would only fill the memory.
 inline constexpr size_t kMaxRequestBody = 64u << 20;
+// Of what a script sends through a WebSocket at once.
+inline constexpr size_t kMaxSocketMessage = 128u << 20;
 
 // ---- Browser to network ----
 
@@ -224,8 +228,37 @@ struct AddPolicy {
   template <typename V> void visit(V& v) { v(text, document); }
 };
 
-using RendererToNetwork =
-    std::variant<StartFetch, CancelFetch, DataUsed, GetCookies, SetCookie, AddPolicy, AddDocument, RemoveDocument>;
+// A WebSocket. Leads to at most one SocketOpened, then any SocketData and SocketSent, and
+// to one SocketClosed. The end of the document ends it, too, without that.
+struct OpenSocket {
+  SocketId socket = 0;
+  std::string url;  // with ws or wss
+  DocumentId document = 0;
+  std::vector<std::string> protocols = {};
+  template <typename V> void visit(V& v) { v(socket, url, document, protocols); }
+};
+// No effect unless it is open.
+struct SendToSocket {
+  SocketId socket = 0;
+  bool isText = false;
+  Bytes message;
+  template <typename V> void visit(V& v) { v(socket, isText, message); }
+};
+struct CloseSocket {
+  SocketId socket = 0;
+  uint16_t code = 0;  // 1005 for none
+  std::string reason;
+  template <typename V> void visit(V& v) { v(socket, code, reason); }
+};
+// As DataUsed is for fetches.
+struct SocketDataUsed {
+  SocketId socket = 0;
+  uint32_t bytes = 0;
+  template <typename V> void visit(V& v) { v(socket, bytes); }
+};
+
+using RendererToNetwork = std::variant<StartFetch, CancelFetch, DataUsed, GetCookies, SetCookie, AddPolicy, AddDocument, RemoveDocument,
+                                       OpenSocket, SendToSocket, CloseSocket, SocketDataUsed>;
 
 // ---- Network to renderer ----
 
@@ -267,6 +300,33 @@ struct Cookies {
   template <typename V> void visit(V& v) { v(text); }
 };
 
-using NetworkToRenderer = std::variant<ResponseStart, ResponseData, ResponseEnd, Cookies>;
+struct SocketOpened {
+  SocketId socket = 0;
+  std::string protocol;  // one of those that were asked for, or none
+  template <typename V> void visit(V& v) { v(socket, protocol); }
+};
+// A piece of a message.
+struct SocketData {
+  SocketId socket = 0;
+  bool isText = false, isLast = false;
+  std::vector<uint8_t> bytes;  // at most 32 KiB
+  template <typename V> void visit(V& v) { v(socket, isText, isLast, bytes); }
+};
+// So many bytes of messages are on their way.
+struct SocketSent {
+  SocketId socket = 0;
+  uint64_t bytes = 0;
+  template <typename V> void visit(V& v) { v(socket, bytes); }
+};
+struct SocketClosed {
+  SocketId socket = 0;
+  uint16_t code = 0;
+  std::string reason;
+  bool isClean = false;  // both sides wanted it
+  std::string problem;   // for the console
+  template <typename V> void visit(V& v) { v(socket, code, reason, isClean, problem); }
+};
+
+using NetworkToRenderer = std::variant<ResponseStart, ResponseData, ResponseEnd, Cookies, SocketOpened, SocketData, SocketSent, SocketClosed>;
 
 }  // namespace twb::ipc

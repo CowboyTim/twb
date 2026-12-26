@@ -42,9 +42,11 @@ interface Event {
   readonly attribute any view;
   readonly attribute any detail;
   readonly attribute any which;
+  undefined initUIEvent(DOMString type, optional boolean bubbles = false, optional boolean cancelable = false, optional any view, optional long detail = 0);
 };
 [Cpp=Event, Fields] interface MouseEvent : UIEvent {
   constructor(DOMString type, optional any init);
+  undefined initMouseEvent(DOMString type, optional boolean bubbles = false, optional boolean cancelable = false, optional any view, optional long detail = 0, optional long screenX = 0, optional long screenY = 0, optional long clientX = 0, optional long clientY = 0, optional boolean ctrlKey = false, optional boolean altKey = false, optional boolean shiftKey = false, optional boolean metaKey = false, optional short button = 0, optional EventTarget? relatedTarget);
   readonly attribute any screenX;
   readonly attribute any screenY;
   readonly attribute any clientX;
@@ -182,6 +184,12 @@ interface FileList {
 [Cpp=Event, Fields] interface PopStateEvent : Event {
   constructor(DOMString type, optional any init);
   readonly attribute any state;
+};
+[Cpp=Event, Fields] interface CloseEvent : Event {
+  constructor(DOMString type, optional any init);
+  readonly attribute any wasClean;
+  readonly attribute any code;
+  readonly attribute any reason;
 };
 [Cpp=Event, Fields] interface HashChangeEvent : Event {
   constructor(DOMString type, optional any init);

@@ -8,6 +8,7 @@
 #include "base/log.h"
 #include "base/strings.h"
 #include "csp/sandbox.h"
+#include "network/web_socket.h"
 
 namespace twb::network {
 namespace {
@@ -26,6 +27,7 @@ constexpr size_t kMaxWaiting = 10000;
 
 constexpr size_t kMaxCookieText = 48 * 1024;
 constexpr size_t kMaxDocuments = 2000;
+constexpr size_t kMaxSockets = 255;
 
 }  // namespace
 
@@ -145,6 +147,58 @@ class Client::Fetch final : public Loader::Delegate {
   std::vector<uint8_t> pending_;  // not sent yet
   bool paused_ = false;
   std::shared_ptr<int> alive_ = std::make_shared<int>(0);
+};
+
+class Client::Socket final : public WebSocket::Delegate {
+ public:
+  Socket(Client& client, ipc::SocketId id, SocketRequest request, ipc::DocumentId d)
+      : document(d), client_(client), id_(id), socket_(std::make_unique<WebSocket>(client.session_, std::move(request), this)) {}
+
+  WebSocket* get() const { return socket_.get(); }
+  void stop() { socket_ = nullptr; }
+  bool isSettled() const { return !socket_ && outstanding_ == 0; }
+
+  // Returns false if the renderer claims to have used more than it got.
+  bool dataUsed(size_t bytes) {
+    if (bytes >= outstanding_ || messages_ == 0) return false;
+    outstanding_ -= bytes + 1;
+    --messages_;
+    if (isPaused_ && socket_ && outstanding_ < kMaxOutstandingBytes / 2 && messages_ < kMaxOutstandingMessages / 2) {
+      isPaused_ = false;
+      socket_->resume();
+    }
+    return true;
+  }
+
+  const ipc::DocumentId document;
+
+ private:
+  void onOpen(const std::string& protocol) override { client_.channel_.send(ipc::SocketOpened{id_, protocol}); }
+  void onMessage(bool isText, bool isLast, std::span<const uint8_t> piece) override {
+    do {
+      const auto chunk = piece.first(std::min(piece.size(), kMaxChunk));
+      piece = piece.subspan(chunk.size());
+      outstanding_ += chunk.size() + 1;  // so that empty ones count too
+      ++messages_;
+      client_.channel_.send(ipc::SocketData{id_, isText, isLast && piece.empty(), {chunk.begin(), chunk.end()}});
+    } while (!piece.empty());
+    if (!isPaused_ && (outstanding_ > kMaxOutstandingBytes || messages_ > kMaxOutstandingMessages)) {
+      isPaused_ = true;
+      socket_->pause();
+    }
+  }
+  void onSent(size_t bytes) override { client_.channel_.send(ipc::SocketSent{id_, bytes}); }
+  void onClosed(uint16_t code, const std::string& reason, bool isClean, const std::string& problem) override {
+    client_.channel_.send(ipc::SocketClosed{id_, code, reason, isClean, problem});
+    stop();
+    if (isSettled()) client_.sockets_.erase(id_);  // destroys this
+  }
+
+  Client& client_;
+  const ipc::SocketId id_;
+  std::unique_ptr<WebSocket> socket_;  // null once it is closed
+  size_t outstanding_ = 0, messages_ = 0;
+  bool isPaused_ = false;
 };
 
 Client::Client(Session& session, UniqueFd channel, GoneHandler onGone)
@@ -330,6 +384,7 @@ void Client::on(ipc::RemoveDocument m) {
   for (const auto& [id, d] : documents_) {
     if (d.parent == m.document && id != 0) return misbehave("the end of a document that still has frames");
   }
+  std::erase_if(sockets_, [&](const auto& s) { return s.second->document == m.document; });
   std::vector<ipc::FetchId> ended;
   for (const ipc::StartFetch& w : waiting_) {
     if (w.document != m.document && w.parent != m.document && !(w.kind == ipc::FetchKind::Document && w.frame == m.document)) continue;
@@ -379,6 +434,59 @@ void Client::on(ipc::DataUsed m) {
   if (!it->second->dataUsed(m.bytes)) return misbehave("use of data it does not have");
   if (it->second->isSettled()) fetches_.erase(it);
 }
+
+// ---- WebSockets ----
+
+void Client::on(ipc::OpenSocket m) {
+  const Document* const d = find(m.document);
+  if (!d) return misbehave("a socket for a document that is not there");
+  if (m.socket <= lastSocket_) return misbehave("a socket id out of order");
+  lastSocket_ = m.socket;
+  const auto refuse = [&](const char* why) { channel_.send(ipc::SocketClosed{m.socket, kAbnormalClosure, "", false, why}); };
+  auto url = m.url.size() <= kMaxUrlLength ? url::Url::parse(m.url) : std::nullopt;
+  if (!url || (url->scheme() != "ws" && url->scheme() != "wss")) return refuse("invalid URL");
+  if (sockets_.size() >= kMaxSockets) return refuse("too many connections");
+  for (const std::string& p : m.protocols) {
+    if (!isHttpToken(p)) return misbehave("a protocol that is none");
+  }
+  sockets_.emplace(m.socket, std::make_unique<Socket>(*this, m.socket,
+                                                      SocketRequest{.url = std::move(*url),
+                                                                    .page = d->url,
+                                                                    .isOpaque = d->isOpaque,
+                                                                    .topSite = find(0)->url.site(),
+                                                                    .protocols = std::move(m.protocols)},
+                                                      m.document));
+}
+
+void Client::on(ipc::SendToSocket m) {
+  if (m.socket == 0 || m.socket > lastSocket_) return misbehave("a message for a socket that never was");
+  // It may be closed by now, which the renderer has not heard of.
+  const auto it = sockets_.find(m.socket);
+  if (it == sockets_.end() || !it->second->get()) return;
+  const auto message = m.message.take(ipc::kMaxSocketMessage);
+  if (!message) return misbehave("a message that is too long or not valid");
+  it->second->get()->send(m.isText, {reinterpret_cast<const uint8_t*>(message->data()), message->size()});
+}
+
+void Client::on(ipc::CloseSocket m) {
+  if (m.socket == 0 || m.socket > lastSocket_) return misbehave("the end of a socket that never was");
+  if ((m.code != kNoStatus && !isCloseCode(m.code)) || m.reason.size() > 123) return misbehave("a reason that is none");
+  const auto it = sockets_.find(m.socket);
+  if (it != sockets_.end() && it->second->get()) it->second->get()->close(m.code, m.reason);
+}
+
+void Client::on(ipc::SocketDataUsed m) {
+  const auto it = sockets_.find(m.socket);
+  if (it == sockets_.end()) {
+    // Those of a document that is gone have not waited for this.
+    if (m.socket == 0 || m.socket > lastSocket_) misbehave("use of data it does not have");
+    return;
+  }
+  if (!it->second->dataUsed(m.bytes)) return misbehave("use of data it does not have");
+  if (it->second->isSettled()) sockets_.erase(it);
+}
+
+// ---- Cookies ----
 
 std::optional<url::Url> Client::ownUrl(const std::string& text, ipc::DocumentId document) {
   const Document* d = find(document);

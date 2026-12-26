@@ -31,6 +31,7 @@ class Client {
 
  private:
   class Fetch;
+  class Socket;
 
   void on(ipc::StartFetch m);
   void on(ipc::CancelFetch m);
@@ -40,6 +41,10 @@ class Client {
   void on(ipc::AddPolicy m);
   void on(ipc::AddDocument m);
   void on(ipc::RemoveDocument m);
+  void on(ipc::OpenSocket m);
+  void on(ipc::SendToSocket m);
+  void on(ipc::CloseSocket m);
+  void on(ipc::SocketDataUsed m);
 
   // The page, or what is in a frame of it. All are of the same site.
   struct Document {
@@ -71,6 +76,9 @@ class Client {
   std::deque<ipc::StartFetch> waiting_;
   size_t running_ = 0;
   ipc::FetchId lastId_ = 0;
+  // Those that are there or have data that was not acknowledged yet.
+  std::unordered_map<ipc::SocketId, std::unique_ptr<Socket>> sockets_;
+  ipc::SocketId lastSocket_ = 0;
   ipc::Channel<ipc::RendererToNetwork, ipc::NetworkToRenderer> channel_;
 };
 

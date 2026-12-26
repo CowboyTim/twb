@@ -226,6 +226,7 @@ void Context::release() {
   if (vm_.realm() == realm_ && !world_.live_.empty()) vm_.enterRealm(world_.live_[0]->realm_);
   tasks_.clear();
   fetches_.clear();
+  sockets_.clear();
   scripts_ = nullptr;
   roots_ = nullptr;
 }
@@ -247,6 +248,7 @@ void Context::retire(std::unique_ptr<Context> c, std::unique_ptr<dom::Document> 
   x.isRetired_ = true;
   x.ownDocument_ = std::move(document);
   x.fetches_.clear();
+  x.sockets_.clear();
   x.timers_.clear();
   x.frames_.clear();
   x.tasks_.clear();
@@ -642,6 +644,29 @@ void Context::cancelFetch(uint32_t id) {
   const std::shared_ptr<Fetch> f = it->second;
   fetches_.erase(it);
   client_->cancelFetch(f->id);
+}
+
+uint32_t Context::openSocket(SocketRequest request, SocketHandler handler) {
+  const auto known = std::make_shared<SocketHandler>(std::move(handler));
+  sockets_.push_back(known);
+  // It refers to objects of this engine, so others must not keep it.
+  const auto with = [this, weak = std::weak_ptr(known)](const auto& use) {
+    const auto h = weak.lock();
+    if (!h) return;
+    const Entry entry(*this);
+    use(*h);
+  };
+  return client_->openSocket(std::move(request), {.onOpen = [with](const std::string& protocol) { with([&](SocketHandler& h) { h.onOpen(protocol); }); },
+                                                  .onMessage = [with](bool isText, bool isLast, std::span<const uint8_t> piece) {
+                                                    with([&](SocketHandler& h) { h.onMessage(isText, isLast, piece); });
+                                                  },
+                                                  .onSent = [with](uint64_t bytes) { with([&](SocketHandler& h) { h.onSent(bytes); }); },
+                                                  .onClosed = [this, with](uint16_t code, const std::string& reason, bool isClean) {
+                                                    with([&](SocketHandler& h) {
+                                                      std::erase_if(sockets_, [&](const auto& s) { return s.get() == &h; });
+                                                      h.onClosed(code, reason, isClean);
+                                                    });
+                                                  }});
 }
 
 Value Context::callback(Value function, Value thisValue, std::span<const Value> args) {

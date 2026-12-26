@@ -51,6 +51,7 @@ class RendererProcess final : public renderer::PageHost {
           for (const FetchId id : std::exchange(openFetches_, {})) {
             page_->onResponseEnd({id, "network process gone"});
           }
+          for (const SocketId id : std::exchange(openSockets_, {})) page_->onSocket(SocketClosed{id, 1006, "", false, "network process gone"});
         });
     network_->waitWhenFull();
     decoder_ = std::make_unique<Channel<DecoderToRenderer, RendererToDecoder>>(
@@ -142,6 +143,16 @@ class RendererProcess final : public renderer::PageHost {
     network_->send(DataUsed{m.fetch, static_cast<uint32_t>(m.bytes.size())});
   }
   void onResponse(Cookies) {}  // only as an answer
+  void onResponse(SocketOpened m) { page_->onSocket(m); }
+  void onResponse(SocketData m) {
+    page_->onSocket(m);
+    network_->send(SocketDataUsed{m.socket, static_cast<uint32_t>(m.bytes.size())});
+  }
+  void onResponse(SocketSent m) { page_->onSocket(m); }
+  void onResponse(SocketClosed m) {
+    openSockets_.erase(m.socket);
+    page_->onSocket(m);
+  }
   void onResponse(ResponseEnd m) {
     openFetches_.erase(m.fetch);
     page_->onResponseEnd(m);
@@ -166,6 +177,26 @@ class RendererProcess final : public renderer::PageHost {
   }
   void cancelFetch(FetchId id) override {
     if (openFetches_.erase(id)) network_->send(CancelFetch{id});
+  }
+  SocketId openSocket(OpenSocket request) override {
+    const SocketId id = request.socket = nextSocket_++;
+    openSockets_.insert(id);
+    size_t size = request.url.size();
+    for (const std::string& p : request.protocols) size += p.size() + 8;
+    if (size < kMaxMessageSize / 2) {
+      network_->send(std::move(request));
+    } else {
+      loop_.post([this, id] {
+        if (openSockets_.erase(id)) page_->onSocket(SocketClosed{id, 1006, "", false, "the request is too long"});
+      });
+    }
+    return id;
+  }
+  void sendToSocket(SocketId id, bool isText, std::string message) override {
+    if (openSockets_.contains(id)) network_->send(SendToSocket{id, isText, Bytes::of(std::move(message))});
+  }
+  void closeSocket(SocketId id, uint16_t code, const std::string& reason) override {
+    if (openSockets_.contains(id)) network_->send(CloseSocket{id, code, reason});
   }
   void addPolicy(const std::string& text, DocumentId document) override {
     if (text.size() < kMaxMessageSize / 2) network_->send(AddPolicy{text, document});
@@ -293,6 +324,8 @@ class RendererProcess final : public renderer::PageHost {
   Viewport viewport_;
   Painted painted_;
   FetchId nextFetch_ = 1;
+  SocketId nextSocket_ = 1;
+  std::set<SocketId> openSockets_;
   DocumentId lastDocument_ = 0;
   uint32_t storageChanges_ = 0;
   std::set<FetchId> openFetches_{0};  // 0 is the page itself

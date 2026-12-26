@@ -13,9 +13,11 @@ in the environment, and exits with its status:
 """
 
 import asyncio
+import base64
 import collections
 import datetime
 import gzip
+import hashlib
 import ipaddress
 import json
 import os
@@ -210,6 +212,56 @@ RAW = {
 }
 
 
+async def serve_websocket(reader, writer, path, headers):
+    """What comes after the handshake is up to the path, and frames are written as they are meant to be, also wrong ones."""
+    url = urllib.parse.urlsplit(path)
+    query, headers = dict(urllib.parse.parse_qsl(url.query)), dict(headers)
+    accept = base64.b64encode(hashlib.sha1((headers["sec-websocket-key"] + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()).decode()
+    lines = ["HTTP/1.1 101 Switching Protocols", "Upgrade: websocket", "Connection: Upgrade",
+             "Sec-WebSocket-Accept: " + query.get("accept", accept)]
+    if "protocol" in query:
+        lines.append("Sec-WebSocket-Protocol: " + query["protocol"])
+    lines += [h for h in query.get("headers", "").split("|") if h]
+
+    def frame(opcode, data, last=True):
+        size = bytes([len(data)]) if len(data) < 126 else b"\x7e" + len(data).to_bytes(2, "big") if len(data) < 65536 else b"\x7f" + len(data).to_bytes(8, "big")
+        return bytes([(128 if last else 0) | opcode]) + size + data
+
+    first = bytes.fromhex(query.get("send", ""))  # comes along with the head
+    if "told" in query:
+        first += frame(1, json.dumps(headers).encode())
+    writer.write(("\r\n".join(lines) + "\r\n\r\n").encode() + first)
+    while True:
+        await writer.drain()
+        opcode, size = await reader.readexactly(2)
+        assert size & 128, "clients mask"
+        size &= 127
+        if size > 125:
+            size = int.from_bytes(await reader.readexactly(2 if size == 126 else 8), "big")
+        mask = await reader.readexactly(4)
+        data = await reader.readexactly(size)
+        data = (int.from_bytes(data, "big") ^ int.from_bytes((mask * (size // 4 + 1))[:size], "big")).to_bytes(size, "big")
+        opcode &= 15
+        if opcode in (1, 2):
+            if data == b"ping":
+                writer.write(frame(9, b"are you there"))
+            elif data == b"parts":
+                writer.write(frame(1, b"one ", False) + frame(9, b"") + frame(0, b"two ", False) + frame(0, b"three"))
+            elif data == b"close":
+                writer.write(frame(8, (4001).to_bytes(2, "big") + b"enough"))
+            elif data == b"hang up":
+                return
+            else:
+                writer.write(frame(opcode, data))
+        elif opcode == 10:
+            writer.write(frame(1, b"pong: " + data))
+        elif opcode == 8:
+            if "ignores" not in query:
+                writer.write(frame(8, data))
+                await writer.drain()
+                return
+
+
 async def serve_http1(reader, writer, port):
     while True:
         head = (await reader.readuntil(b"\r\n\r\n")).decode("latin-1")
@@ -221,6 +273,8 @@ async def serve_http1(reader, writer, port):
             writer.write(RAW[path])
             await writer.drain()
             return
+        if dict(headers).get("upgrade") == "websocket" and path.startswith("/ws"):
+            return await serve_websocket(reader, writer, path, headers)
         out = Http1Out(writer, method == "HEAD")
         await handle(Request("1.1", method, path, headers, body, port), out)
         if out.close:

@@ -53,6 +53,7 @@ struct Session {
   Session(EventLoop& eventLoop, net::Transport& transport, const Options& options);
 
   EventLoop& loop;
+  net::Transport& transport;
   CookieJar cookies;
   HstsStore hsts;
   HttpCache cache;

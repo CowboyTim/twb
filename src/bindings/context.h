@@ -79,6 +79,17 @@ struct FetchHandler {
   std::function<void(const std::string& error)> onEnd;  // empty if complete
 };
 
+struct SocketRequest {
+  std::string url;  // with ws or wss
+  std::vector<std::string> protocols;
+};
+struct SocketHandler {
+  std::function<void(const std::string& protocol)> onOpen;
+  std::function<void(bool isText, bool isLast, std::span<const uint8_t> piece)> onMessage;
+  std::function<void(uint64_t bytes)> onSent;  // so many are on their way
+  std::function<void(uint16_t code, const std::string& reason, bool isClean)> onClosed;
+};
+
 // Where an element is, in CSS pixels from the top left of the viewport.
 enum class ScrollTo : uint8_t { Start, Center, End, Nearest };
 
@@ -174,6 +185,10 @@ class Client {
   // The handler is called later, until it has got onEnd or the fetch is cancelled.
   virtual uint32_t fetch(FetchRequest request, FetchHandler handler) = 0;
   virtual void cancelFetch(uint32_t id) = 0;
+  // A WebSocket, likewise, until onClosed. The numbers are those of no other socket.
+  virtual uint32_t openSocket(SocketRequest /*request*/, SocketHandler /*handler*/) { return 0; }
+  virtual void sendToSocket(uint32_t /*id*/, bool /*isText*/, std::string /*message*/) {}
+  virtual void closeSocket(uint32_t /*id*/, uint16_t /*code*/, const std::string& /*reason*/) {}
   virtual void runAfter(std::chrono::milliseconds delay, std::function<void()> task) = 0;
   virtual void console(const std::string& level, const std::string& text) = 0;
 
@@ -446,6 +461,7 @@ class Context final : private dom::Observer {
   // As those of the client. What the handler holds is gone with this at the latest.
   uint32_t fetch(FetchRequest request, FetchHandler handler);
   void cancelFetch(uint32_t id);
+  uint32_t openSocket(SocketRequest request, SocketHandler handler);
 
   // Called after every function of the platform that a script has used.
   void afterOperation() {
@@ -675,6 +691,7 @@ class Context final : private dom::Observer {
   };
   std::unordered_map<uint32_t, std::shared_ptr<Fetch>> fetches_;
   uint32_t lastFetch_ = 0;
+  std::vector<std::shared_ptr<SocketHandler>> sockets_;
   std::shared_ptr<int> alive_ = std::make_shared<int>(0);
 };
 

@@ -141,6 +141,25 @@ interface FileReader : EventTarget {
   attribute EventHandler onerror;
   attribute EventHandler onloadend;
 };
+interface WebSocket : EventTarget {
+  constructor(USVString url, optional any protocols);
+  readonly attribute USVString url;
+  const unsigned short CONNECTING = 0;
+  const unsigned short OPEN = 1;
+  const unsigned short CLOSING = 2;
+  const unsigned short CLOSED = 3;
+  readonly attribute unsigned short readyState;
+  readonly attribute unsigned long long bufferedAmount;
+  attribute EventHandler onopen;
+  attribute EventHandler onerror;
+  attribute EventHandler onclose;
+  readonly attribute DOMString extensions;
+  readonly attribute DOMString protocol;
+  undefined close(optional any code, optional USVString reason);
+  attribute EventHandler onmessage;
+  attribute DOMString binaryType;
+  undefined send(any data);
+};
 [Cpp=XhrUpload] interface XMLHttpRequestUpload : XMLHttpRequestEventTarget {};
 [Cpp=Xhr] interface XMLHttpRequest : XMLHttpRequestEventTarget {
   constructor();

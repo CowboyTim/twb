@@ -232,8 +232,9 @@ void CachingTransport::resume(RequestId id) {
   if (const auto it = exchanges_.find(id); it != exchanges_.end()) it->second->resume();
 }
 
-Session::Session(EventLoop& eventLoop, net::Transport& transport, const Options& options)
+Session::Session(EventLoop& eventLoop, net::Transport& netTransport, const Options& options)
     : loop(eventLoop),
+      transport(netTransport),
       cookies(fileIn(options.dataDirectory, "cookies")),
       hsts(fileIn(options.dataDirectory, "hsts")),
       cache(options.cacheDirectory, options.cacheDirectory.empty() ? kMemoryCacheBytes : kDiskCacheBytes),
