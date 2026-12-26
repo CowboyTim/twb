@@ -3,6 +3,7 @@
 
 #include "js/bigint.h"
 #include "js/builtins/builtins.h"
+#include "js/builtins/intl.h"
 #include "js/numbers.h"
 
 // Number, Boolean and BigInt.
@@ -84,7 +85,7 @@ void setupBigInt(VM& v) {
   defineFunctions(v, p, {
       {"toLocaleString", [](VM& vm, Args& args) -> Value {
          TRY(const Value b, primitive(vm, args, ObjectClass::BigInt, "a BigInt"));
-         return vm.string(b.asBigInt()->toString());
+         return intl::formatNumber(vm, b, args[0], args[1]);
        }, 0},
       {"toString", [](VM& vm, Args& args) -> Value {
          TRY(const Value b, primitive(vm, args, ObjectClass::BigInt, "a BigInt"));
@@ -160,7 +161,7 @@ void setupNumber(VM& v) {
       {"toFixed", [](VM& vm, Args& args) -> Value { return numberFormat(vm, args, 0, 100, toFixed, false); }, 1},
       {"toLocaleString", [](VM& vm, Args& args) -> Value {
          TRY(const double d, thisNumber(vm, args));
-         return vm.string(numberToString(d));
+         return intl::formatNumber(vm, Value::number(d), args[0], args[1]);
        }, 0},
       {"toPrecision", [](VM& vm, Args& args) -> Value {
          TRY(const double d, thisNumber(vm, args));

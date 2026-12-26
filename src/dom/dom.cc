@@ -4,6 +4,7 @@
 #include <utility>
 
 #include "base/log.h"
+#include "dom/range.h"
 
 namespace twb::dom {
 
@@ -102,6 +103,7 @@ void Node::insertBefore(Node& child, Node* before) {
       if (n->document_ != document_) document_->adopt(*n);
       link(*n, before);
     }
+    document_->moveRanges(*this, added.size(), {}, previous);
     document_->treeChanged(*this, added, {});
     if (document_->observer) document_->observer->childrenChanged({*this, added, {}, previous, before});
     return;
@@ -111,6 +113,7 @@ void Node::insertBefore(Node& child, Node* before) {
   if (child.document_ != document_) document_->adopt(child);
   link(child, before);
   Node* const added[] = {&child};
+  document_->moveRanges(*this, 1, {}, child.previous_);
   document_->treeChanged(*this, added, {});
   if (document_->observer) document_->observer->childrenChanged({*this, added, {}, child.previous_, before});
 }
@@ -120,6 +123,7 @@ void Node::remove() {
   Node &parent = *parent_, *const previous = previous_, *const next = next_;
   unlink();
   Node* const removed[] = {this};
+  document_->moveRanges(parent, 0, removed, previous);
   document_->treeChanged(parent, {}, removed);
   if (document_->observer) document_->observer->childrenChanged({parent, {}, removed, previous, next});
 }
@@ -142,13 +146,22 @@ void Node::replaceChildren(Node* with) {
     link(*n, nullptr);
   }
   if (removed.empty() && added.empty()) return;
+  document_->moveRanges(*this, added.size(), removed, nullptr);
   document_->treeChanged(*this, added, removed);
   if (document_->observer) document_->observer->childrenChanged({*this, added, removed, nullptr, nullptr});
 }
 
 void Node::replaceChild(Node& with, Node& old) {
   TWB_CHECK(old.parent_ == this);
-  if (&with == &old) return;
+  if (&with == &old) {
+    // It stays, but goes for a moment.
+    Node *const before = old.next_, *const previous = old.previous_, *const gone[] = {&old};
+    old.unlink();
+    document_->moveRanges(*this, 0, gone, previous);
+    link(old, before);
+    document_->moveRanges(*this, 1, {}, previous);
+    return;
+  }
   std::vector<Node*> added;
   if (with.type_ == NodeType::DocumentFragment) {
     for (Node* n = with.firstChild_; n; n = n->next_) added.push_back(n);
@@ -164,6 +177,7 @@ void Node::replaceChild(Node& with, Node& old) {
     link(*n, before);
   }
   Node* const removed[] = {&old};
+  document_->moveRanges(*this, added.size(), removed, previous);
   document_->treeChanged(*this, added, removed);
   if (document_->observer) document_->observer->childrenChanged({*this, added, removed, previous, before});
 }
@@ -221,9 +235,20 @@ const std::string* Node::characterData() const {
 }
 
 void Node::setCharacterData(std::string data) {
-  auto* own = const_cast<std::string*>(characterData());
-  TWB_CHECK(own);
-  std::swap(*own, data);
+  TWB_CHECK(characterData());
+  const size_t before = characterData()->size(), now = data.size();
+  changeData(std::move(data), 0, before, now);
+}
+
+void Node::replaceData(size_t at, size_t count, std::string_view with) {
+  std::string data = *characterData();
+  data.replace(at, count, with);
+  changeData(std::move(data), at, count, with.size());
+}
+
+void Node::changeData(std::string data, size_t at, size_t removed, size_t added) {
+  std::swap(*const_cast<std::string*>(characterData()), data);
+  document_->textChanged(*this, data, at, removed, added);
   document_->touch();
   if (document_->observer) document_->observer->characterDataChanged(*this, data);
 }
@@ -774,7 +799,15 @@ Node* Node::flatNextSibling() const {
 
 // ---- Document ----
 
+Document::Document() : Node(*this, NodeType::Document), selection_(std::make_unique<Selection>(*this)) {}
+
 Document::~Document() {
+  selection_->onChange = nullptr;
+  selection_->clear();
+  for (LiveRange* r : ranges_) {
+    r->document_ = nullptr;
+    r->start_ = r->end_ = {};
+  }
   while (firstOwned_) {
     Node* n = firstOwned_;
     removeOwned(*n);
@@ -827,6 +860,9 @@ void Document::adopt(Node& node) {
       }
     }
   }
+  for (const std::vector<LiveRange*> ranges = from.ranges_; LiveRange* const r : ranges) {
+    if (r->start_.node->document_ == this) r->moveTo(this);
+  }
   for (Element* e : custom) {
     if (observer) observer->adopted(*e, from);
   }
@@ -863,6 +899,7 @@ void Document::sweep(std::span<Node* const> kept, const std::function<void(Node&
   for (Node* n = firstOwned_; n; n = n->nextOwned_) {
     if (n->wrapper) keep(*n);
   }
+  for (const LiveRange* r : ranges_) keep(*r->start_.node);
   while (!pending.empty()) {
     Node* const top = pending.back();
     pending.pop_back();

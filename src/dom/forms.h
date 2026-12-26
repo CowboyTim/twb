@@ -51,7 +51,6 @@ std::string sanitized(const Element& input, std::string value);
 // typed something that is none.
 std::string textOf(const Element& e);
 void setTypedText(Element& e, std::string text);
-size_t utf16Length(std::string_view utf8);
 std::optional<size_t> lengthAttribute(const Element& e, std::string_view name);
 
 bool isChecked(const Element& e);  // for <option>: selected

@@ -177,7 +177,7 @@ parsing, encoding detection, `document.write`, fragment parsing for
 `innerHTML`, events, and shadow DOM later.
 
 ### CSS and layout
-Syntax parser, selectors, cascade, custom properties, computed styles and style
+Syntax parser, selectors, cascade, custom properties (`@property` as well), computed styles and style
 invalidation. Layout order: block and inline, positioning, floats, flexbox,
 tables, grid. Transforms, animations and transitions follow.
 
@@ -188,7 +188,7 @@ collected. Objects are traced precisely, and the native stack is searched for
 anything that looks like a pointer to one, so that C++ code can hold them in
 local variables. Everything is compiled at once, not when a function is first
 called. Object shapes and inline caches. Then generators, async,
-modules, `Proxy`, `Intl` basics and an own regex engine with a step limit.
+modules, `Proxy`, `Intl` (with the data of ICU) and an own regex engine with a step limit.
 WebIDL files generate the DOM bindings.
 
 There is no JIT before M11. It is a large attack surface, and its absence allows
@@ -341,11 +341,12 @@ tests/  fuzz/  third_party/
 ```
 
 **What scripts cannot use yet** (each is simply not there, so that pages can
-tell): `Range` and `Selection`, custom elements and shadow DOM, streams,
-`MessageChannel` and `BroadcastChannel`, `FileReader`, synchronous
-`XMLHttpRequest`, import maps, clipboard events, and events for leaving a page. `alert()`, `confirm()` and `prompt()` only
+tell): `contenteditable`, workers, WebSocket, IndexedDB, synchronous
+`XMLHttpRequest`, `Intl.DurationFormat`, clipboard events, and events for leaving a page. `alert()`, `confirm()` and `prompt()` only
 write to the console. `window.open()` opens a tab after the user has clicked, but
-the page gets no handle to it.
+the page gets no handle to it. A stream that is uploaded is read to its end first, and
+`CompressionStream` does not know Brotli. A `Range` cannot be in an attribute, and moving
+a selection to the left or right goes by the order of the text, also in Arabic and Hebrew.
 
 **The sites of M7**, in a window of 1100 × 900. What is still wrong with them needs M7b:
 
@@ -353,9 +354,9 @@ the page gets no handle to it.
 |---|---|
 | Wikipedia, Arch Wiki, Hacker News, LWN, Debian, Python's documentation, belgium.be, DuckDuckGo (HTML) | right |
 | BBC, VRT NWS | right, with their cookie dialogs |
-| MDN | right, but its live examples and menus are custom elements |
-| GitHub | a repository is right, but the last commit of each file stays grey: custom elements |
-| Tweakers | the page is right, but the consent dialog over it does not appear |
+| MDN, GitHub, raspberrypi.com | right; they use custom elements, import maps, `Intl` and `MessageChannel` |
+| Tweakers | right, with its consent dialog |
+| Stack Overflow | does not get past a check for robots |
 
 Dependencies are pinned by version and hash in `third_party/`. Memory safety
 comes from bounds-checked containers in all builds, GC handles, sanitizer runs
@@ -367,8 +368,8 @@ in CI, and a fuzz target required with every parser and IPC interface.
   the rest. Pass lists are checked in, and a regression fails the build.
 - test262 runs without the tests for proposals that are not in the standard,
   shared memory (`Atomics`, `SharedArrayBuffer`), tail calls, `Temporal` and
-  `using` declarations (both not done yet), and without its `intl402` and
-  `staging` parts. At least 95 % of the rest has to pass, and
+  `using` declarations (both not done yet), `Intl.DurationFormat`, and without its
+  `staging` part. At least 95 % of the rest has to pass, and
   `tests/js/test262_expected.txt` lists every test that does not. Builds with
   sanitizers run only a sample.
 - `tests/wpt/run.py` runs the Web Platform Tests for the DOM, forms, storage,

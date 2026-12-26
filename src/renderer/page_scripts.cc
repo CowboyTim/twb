@@ -261,6 +261,7 @@ uint32_t Page::fetch(FetchRequest request, bindings::FetchHandler handler) {
                       .method = request.method,
                       .redirect = modeOf(request.redirect),
                       .cacheMode = modeOf(request.cache),
+                      .isKeptAlive = request.isKeptAlive,
                       .nonce = request.policy.nonce,
                       .integrity = request.policy.integrity,
                       .isParserInserted = request.policy.isParserInserted};
@@ -680,6 +681,26 @@ void Page::setCookie(const std::string& cookie) {
 }
 // There is only that of the page. What is opaque is not even like itself.
 bindings::StorageArea* Page::storage(bool isSession) { return isOpaque() || origin() != tab_->origin ? nullptr : host_.storage(isSession); }
+
+// As with the storage, only documents of the tab's own origin have a part in it.
+void Page::broadcast(const std::string& name, const std::string& message) {
+  if (!isOpaque() && origin() == tab_->origin) host_.broadcast(name, message);
+}
+void Page::onBroadcast(const std::string& name, const std::string& message) {
+  // Those of one origin share a World, so the first one that is found reaches all.
+  const std::function<bool(Page&)> tell = [&](Page& p) {
+    if (p.context_ && !p.isOpaque() && p.origin() == tab_->origin) {
+      p.context_->world().broadcast(name, message, p.origin());
+      return true;
+    }
+    for (ChildFrame* c : p.children()) {
+      if (c->page() && tell(*c->page())) return true;
+    }
+    return false;
+  };
+  tell(*this);
+  afterTask();
+}
 
 void Page::onStorageChanged(const std::optional<std::u16string>& key, const std::optional<std::u16string>& oldValue,
                             const std::optional<std::u16string>& newValue, const std::string& url) {

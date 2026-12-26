@@ -12,9 +12,11 @@
 #include "css/properties.h"
 #include "css/style_engine.h"
 #include "dom/dom.h"
+#include "dom/range.h"
 #include "gfx/canvas.h"
 #include "gfx/raster.h"
 #include "layout/box.h"
+#include "layout/placed.h"
 
 namespace twb::layout {
 
@@ -93,10 +95,16 @@ struct Overlay {
   std::string message;
 };
 
-// What the keyboard goes to.
+// What the keyboard goes to, and what is selected.
 struct Focus {
   const dom::Element* element = nullptr;
+  const dom::Between* selected = nullptr;
+  // Where text would be put, in what can be edited.
+  std::optional<gfx::Rect> caret = std::nullopt;
 };
+
+// Whether users may select this text; see `user-select`.
+bool isSelectable(const Box& text);
 
 // The positions of everything on a page. Lengths are CSS pixels, relative to
 // the top left of the page.
@@ -202,6 +210,30 @@ class Layout {
   // Null if it has no box.
   std::shared_ptr<const css::ComputedStyle> styleOf(const dom::Element& element, std::optional<css::PseudoElement> pseudo) const;
 
+  // ---- Text ----
+
+  // Offsets are in the UTF-8 of the node. What is fixed is where it is when nothing is scrolled.
+  struct TextRect {
+    gfx::Rect rect;
+    bool isFixed = false;
+  };
+  bool shows(const dom::Text& text) const;
+  // One for each part of a line.
+  std::vector<TextRect> rectsOf(const dom::Text& text, size_t from, size_t to) const;
+  std::optional<TextRect> caretAt(const dom::Text& text, size_t offset) const;
+  struct Spot {
+    const dom::Text* text = nullptr;
+    size_t offset = 0;
+  };
+  // What is nearest to a point of the page, perhaps only in a part of the document.
+  std::optional<Spot> spotAt(float x, float y, float scrollX, float scrollY, const dom::Node* within = nullptr) const;
+  // Where the line begins and ends that this is on.
+  std::optional<std::pair<Spot, Spot>> lineAround(const dom::Text& text, size_t offset) const;
+  // The box with that line and those around it, such as a paragraph.
+  const Box* blockAround(const dom::Text& text) const;
+  // The next or previous one that is shown, in the order of the document.
+  const dom::Text* textBeside(const dom::Text* text, bool isAfter) const;
+
   // ---- Text in form controls ----
 
   // On the page. Nothing if the control is not shown.
@@ -219,6 +251,17 @@ class Layout {
  private:
   Layout();
   void index() const;
+  struct TextPart {
+    const dom::Text* text;
+    const Line* line;
+    const Fragment* fragment;
+    Placed block;
+    const gfx::Transform* transform;
+    bool isFixed;
+  };
+  void indexText() const;
+  const TextPart* partAt(const dom::Text& text, size_t offset, bool prefersBefore) const;
+  static gfx::Rect rectIn(const TextPart& part, size_t from, size_t to);
   void finish();
   void measureAgain(std::map<uint32_t, Box*, std::greater<>> stale);  // by order
   void forgetPlaces();
@@ -232,7 +275,9 @@ class Layout {
   float overlayHeight_ = 0, maxListScroll_ = 0;
   mutable std::unordered_map<const dom::Node*, Found> found_;  // filled when needed
   mutable std::deque<gfx::Transform> transforms_;                // that are used there
-  mutable bool isIndexed_ = false;
+  mutable bool isIndexed_ = false, isTextIndexed_ = false;
+  mutable std::vector<TextPart> texts_;  // likewise
+  mutable std::unordered_map<const dom::Text*, std::vector<size_t>> textsOf_;
   std::vector<Box*> sticky_;
   std::vector<Box*> pictures_;  // made of SVG
   std::vector<Box*> shaped_;    // of which a part is shown, as pictures say

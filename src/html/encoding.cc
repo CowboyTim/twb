@@ -128,6 +128,13 @@ class Decoder {
   virtual void decode(Bytes in, std::string& out) = 0;
   // The input is complete.
   virtual void flush(std::string& out) = 0;
+  bool hasFailed = false;  // for some of the bytes
+
+ protected:
+  void replace(std::string& out) {
+    out += kReplacement;
+    hasFailed = true;
+  }
 };
 
 // Copies the ASCII at the start of `in`, and returns the rest.
@@ -150,7 +157,7 @@ class Utf8Decoder final : public Decoder {
         // One U+FFFD for the part that could have become valid. The byte that
         // broke it is then looked at again.
         needed_ = 0;
-        out += kReplacement;
+        replace(out);
       } else {
         lower_ = 0x80;
         upper_ = 0xBF;
@@ -161,14 +168,14 @@ class Utf8Decoder final : public Decoder {
     }
   }
   void flush(std::string& out) override {
-    if (needed_) out += kReplacement;
+    if (needed_) replace(out);
     needed_ = 0;
   }
 
  private:
   void start(uint8_t c, std::string& out) {
     if (c < 0xC2 || c > 0xF4) {
-      out += kReplacement;
+      replace(out);
       return;
     }
     needed_ = c < 0xE0 ? 1 : c < 0xF0 ? 2 : 3;
@@ -203,19 +210,19 @@ class Utf16Decoder final : public Decoder {
           appendUtf8(out, 0x10000 + ((high - 0xD800) << 10) + (unit - 0xDC00u));
           continue;
         }
-        out += kReplacement;
+        replace(out);
       }
       if (unit >= 0xD800 && unit < 0xDC00) {
         high_ = unit;
       } else if (low) {
-        out += kReplacement;
+        replace(out);
       } else {
         appendUtf8(out, unit);
       }
     }
   }
   void flush(std::string& out) override {
-    if (half_ || high_) out += kReplacement;
+    if (half_ || high_) replace(out);
     half_.reset();
     high_ = 0;
   }
@@ -230,7 +237,7 @@ class Utf16Decoder final : public Decoder {
 class ReplacementDecoder final : public Decoder {
  public:
   void decode(Bytes in, std::string& out) override {
-    if (!in.empty() && !std::exchange(done_, true)) out += kReplacement;
+    if (!in.empty() && !std::exchange(done_, true)) replace(out);
   }
   void flush(std::string&) override {}
 
@@ -246,7 +253,9 @@ class SingleByteDecoder final : public Decoder {
   explicit SingleByteDecoder(const HighHalf& table) : table_(table) {}
   void decode(Bytes in, std::string& out) override {
     while (!(in = copyAscii(in, out)).empty()) {
-      appendUtf8(out, table_[in[0] - 0x80u]);
+      const char16_t unit = table_[in[0] - 0x80u];
+      if (unit == 0xFFFD) hasFailed = true;
+      appendUtf8(out, unit);
       in = in.subspan(1);
     }
   }
@@ -414,7 +423,7 @@ class MultiByteDecoder final : public Decoder {
     }
   }
   void flush(std::string& out) override {
-    if (size_) out += kReplacement;
+    if (size_) replace(out);
     size_ = 0;
   }
 
@@ -449,7 +458,7 @@ class MultiByteDecoder final : public Decoder {
       return 1;
     }
     if (!isLead(first)) {
-      out += kReplacement;
+      replace(out);
       return 1;
     }
     if (size_ < 2) return 0;
@@ -459,11 +468,11 @@ class MultiByteDecoder final : public Decoder {
       if (between(pending_[2], 0x81, 0xFE)) {
         if (size_ < 4) return 0;
         if (between(pending_[3], '0', '9')) {
-          if (!append(converter_.lookUp({pending_, 4}), out)) out += kReplacement;
+          if (!append(converter_.lookUp({pending_, 4}), out)) replace(out);
           return 4;
         }
       }
-      out += kReplacement;
+      replace(out);
       return 1;
     }
     if (kind_ == Kind::EucJp && first == 0x8F && between(second, 0xA1, 0xFE)) {
@@ -496,7 +505,7 @@ class MultiByteDecoder final : public Decoder {
   // byte could swallow a character of the markup.
   size_t finishCharacter(size_t length, bool valid, std::string& out) {
     if (valid && look(length, out)) return length;
-    out += kReplacement;
+    replace(out);
     return pending_[length - 1] < 0x80 ? length - 1 : length;
   }
 
@@ -554,9 +563,9 @@ class Iso2022JpDecoder final : public Decoder {
     if (escape_ == 0 && lead_ == 0) return;
     const uint8_t intermediate = escape_ > 1 ? escape_ : 0;
     escape_ = lead_ = 0;
-    out += kReplacement;
+    replace(out);
     if (intermediate) byte(intermediate, out);
-    if (lead_) out += kReplacement;
+    if (lead_) replace(out);
     lead_ = 0;
   }
 
@@ -571,20 +580,20 @@ class Iso2022JpDecoder final : public Decoder {
       }
       escape_ = 0;
       afterSwitch_ = false;
-      out += kReplacement;
+      replace(out);
     } else if (escape_) {
       const uint8_t intermediate = std::exchange(escape_, 0);
       if (switchMode(intermediate, c)) {
         // Two in a row are an error, as they could be used to hide things.
-        if (std::exchange(afterSwitch_, true)) out += kReplacement;
+        if (std::exchange(afterSwitch_, true)) replace(out);
         return;
       }
       afterSwitch_ = false;
-      out += kReplacement;
+      replace(out);
       byte(intermediate, out);
     }
     if (c == 0x1B) {
-      if (std::exchange(lead_, 0)) out += kReplacement;
+      if (std::exchange(lead_, 0)) replace(out);
       escape_ = 1;
       return;
     }
@@ -593,7 +602,7 @@ class Iso2022JpDecoder final : public Decoder {
       case Mode::Ascii:
       case Mode::Roman:
         if (c >= 0x80 || c == 0x0E || c == 0x0F) {
-          out += kReplacement;
+          replace(out);
         } else if (mode_ == Mode::Roman && (c == '\\' || c == '~')) {
           appendUtf8(out, c == '~' ? 0x203E : 0xA5);
         } else {
@@ -604,14 +613,14 @@ class Iso2022JpDecoder final : public Decoder {
         if (c >= 0x21 && c <= 0x5F) {
           appendUtf8(out, 0xFF61u - 0x21 + c);
         } else {
-          out += kReplacement;
+          replace(out);
         }
         return;
       case Mode::Kanji: break;
     }
     if (c < 0x21 || c > 0x7E) {
       lead_ = 0;
-      out += kReplacement;
+      replace(out);
     } else if (!lead_) {
       lead_ = c;
     } else {
@@ -919,6 +928,27 @@ std::string DocumentDecoder::finish() {
 }
 
 const std::string& DocumentDecoder::encoding() const { return impl_->encoding; }
+
+struct StreamDecoder::Impl {
+  std::unique_ptr<Decoder> decoder;
+  bool stripsBom, isFatal;
+};
+StreamDecoder::StreamDecoder(std::string_view encoding, bool isFatal, bool keepsBom)
+    : impl_(new Impl{createDecoder(encoding), !keepsBom && encoding.starts_with("UTF-"), isFatal}) {}
+StreamDecoder::~StreamDecoder() = default;
+
+bool StreamDecoder::write(Bytes bytes, std::string& out) {
+  impl_->decoder->decode(bytes, out);
+  return check(out);
+}
+bool StreamDecoder::finish(std::string& out) {
+  impl_->decoder->flush(out);
+  return check(out);
+}
+bool StreamDecoder::check(std::string& out) {
+  if (!out.empty() && std::exchange(impl_->stripsBom, false) && out.starts_with("\xEF\xBB\xBF")) out.erase(0, 3);
+  return !(impl_->isFatal && impl_->decoder->hasFailed);
+}
 
 std::string decodeText(Bytes bytes, std::string_view label, std::string_view fallback) {
   std::string name;

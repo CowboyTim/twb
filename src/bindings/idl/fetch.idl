@@ -42,6 +42,7 @@ interface Headers {
   iterable<ByteString, ByteString>;
 };
 [Cpp=BodyObject] interface mixin Body {
+  readonly attribute ReadableStream? body;
   readonly attribute boolean bodyUsed;
   Promise<ArrayBuffer> arrayBuffer();
   Promise<Blob> blob();
@@ -49,6 +50,7 @@ interface Headers {
   Promise<FormData> formData();
   Promise<any> json();
   Promise<USVString> text();
+  ReadableStream textStream();
 };
 interface Request {
   constructor(any input, optional any init);
@@ -56,6 +58,7 @@ interface Request {
   readonly attribute USVString url;
   readonly attribute Headers headers;
   readonly attribute DOMString destination;
+  readonly attribute DOMString duplex;
   readonly attribute USVString referrer;
   readonly attribute DOMString referrerPolicy;
   readonly attribute DOMString mode;
@@ -88,6 +91,8 @@ interface Blob {
   readonly attribute unsigned long long size;
   readonly attribute DOMString type;
   Blob slice(optional long long start, optional long long end, optional DOMString type = "");
+  ReadableStream stream();
+  ReadableStream textStream();
   Promise<USVString> text();
   Promise<ArrayBuffer> arrayBuffer();
   Promise<Uint8Array> bytes();
@@ -114,6 +119,26 @@ interface FormData {
   attribute EventHandler onerror;
   attribute EventHandler onload;
   attribute EventHandler ontimeout;
+  attribute EventHandler onloadend;
+};
+interface FileReader : EventTarget {
+  constructor();
+  undefined readAsArrayBuffer(Blob blob);
+  undefined readAsBinaryString(Blob blob);
+  undefined readAsText(Blob blob, optional DOMString? encoding);
+  undefined readAsDataURL(Blob blob);
+  undefined abort();
+  const unsigned short EMPTY = 0;
+  const unsigned short LOADING = 1;
+  const unsigned short DONE = 2;
+  readonly attribute unsigned short readyState;
+  readonly attribute any result;
+  readonly attribute any error;
+  attribute EventHandler onloadstart;
+  attribute EventHandler onprogress;
+  attribute EventHandler onload;
+  attribute EventHandler onabort;
+  attribute EventHandler onerror;
   attribute EventHandler onloadend;
 };
 [Cpp=XhrUpload] interface XMLHttpRequestUpload : XMLHttpRequestEventTarget {};

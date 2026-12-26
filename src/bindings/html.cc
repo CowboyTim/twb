@@ -4,6 +4,7 @@
 #include "base/strings.h"
 #include "bindings/glue.h"
 #include "bindings/node_util.h"
+#include "bindings/shown_text.h"
 #include "bindings/scripts.h"
 #include "bindings/svg.h"
 #include "dom/forms.h"
@@ -122,70 +123,6 @@ bool HTMLElement_isContentEditable(Context&, Element&) { return false; }
 
 namespace {
 
-// Text as it looks. Line breaks that are wanted before the next text are only
-// counted, as neighbours share them.
-class TextReader {
- public:
-  explicit TextReader(Context& c) : c_(c) {}
-  void read(const Node& parent, css::WhiteSpace space) {
-    for (const Node* n = parent.firstChild(); n; n = n->nextSibling()) {
-      if (const dom::Text* t = dom::asText(n)) {
-        add(t->data, space);
-        continue;
-      }
-      const Element* e = dom::asElement(n);
-      if (!e) continue;
-      if (e->isHtml("br")) {
-        flush();
-        out_ += '\n';
-        isAtStart_ = true;
-        continue;
-      }
-      const auto style = c_.client().style(*e, std::nullopt);
-      if (!style || style->display == css::Display::None || dom::isTextControl(*e)) continue;
-      const bool isBlock = style->display != css::Display::Inline && style->display != css::Display::InlineBlock &&
-                           style->display != css::Display::Contents && style->display != css::Display::TableCell;
-      const int lines = e->isHtml("p") ? 2 : isBlock ? 1 : 0;
-      want(lines);
-      if (style->visibility == css::Visibility::Visible || e->firstChild()) read(*e, style->whiteSpace);
-      if (style->display == css::Display::TableCell && e->nextElement()) add("\t", css::WhiteSpace::Pre);
-      want(lines);
-    }
-  }
-  std::string finish() {
-    while (out_.ends_with(' ') && !isPre_) out_.pop_back();
-    return std::move(out_);
-  }
-
- private:
-  void want(int lines) {
-    if (lines == 0) return;
-    lines_ = std::max(lines_, lines);
-    isAtStart_ = true;
-    if (!isPre_) {
-      while (out_.ends_with(' ')) out_.pop_back();
-    }
-  }
-  void flush() {
-    if (!out_.empty()) out_.append(static_cast<size_t>(lines_), '\n');
-    lines_ = 0;
-  }
-  void add(std::string_view s, css::WhiteSpace space) {
-    isPre_ = space == css::WhiteSpace::Pre || space == css::WhiteSpace::PreWrap || space == css::WhiteSpace::BreakSpaces;
-    for (const char ch : s) {
-      const bool isSpace = dom::isHtmlSpace(ch) && !isPre_ && !(ch == '\n' && space == css::WhiteSpace::PreLine);
-      if (isSpace && (isAtStart_ || out_.ends_with(' '))) continue;
-      flush();
-      out_ += isSpace ? ' ' : ch;
-      isAtStart_ = ch == '\n' && !isSpace;
-    }
-  }
-  Context& c_;
-  std::string out_;
-  int lines_ = 0;
-  bool isAtStart_ = true, isPre_ = false;
-};
-
 // Text with <br> for line breaks.
 Node* fromText(dom::Document& d, const std::string& text) {
   dom::DocumentFragment& f = d.createFragment();
@@ -201,11 +138,7 @@ Node* fromText(dom::Document& d, const std::string& text) {
 }  // namespace
 
 std::string HTMLElement_innerText(Context& c, Element& self) {
-  const auto style = self.isConnected() ? c.client().style(self, std::nullopt) : std::nullopt;
-  if (!style || style->display == css::Display::None) return self.textContent();
-  TextReader reader(c);
-  reader.read(self, style->whiteSpace);
-  return reader.finish();
+  return self.isConnected() ? shownText(c.client(), self) : self.textContent();
 }
 void HTMLElement_set_innerText(Context&, Element& self, const std::string& value) { self.replaceChildren(fromText(self.document(), value)); }
 std::string HTMLElement_outerText(Context& c, Element& self) { return HTMLElement_innerText(c, self); }

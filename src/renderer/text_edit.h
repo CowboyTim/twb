@@ -9,6 +9,11 @@
 
 namespace twb::renderer {
 
+// The next or previous character or word in UTF-8.
+size_t nextPlace(std::string_view text, size_t at, bool word);
+size_t previousPlace(std::string_view text, size_t at, bool word);
+std::pair<size_t, size_t> wordAround(std::string_view text, size_t at);
+
 // Changes the text of an <input> or <textarea> as the user asks for. Everything
 // is kept in the control itself, where scripts see and change it too. Positions
 // are byte offsets into dom::textOf(), always between characters.

@@ -87,14 +87,20 @@ bool parseTerms(Prop prop, Reader& c, ParseContext& context, Terms& out);
 bool parseLayer(Prop prop, Reader& c, ParseContext& context, Terms& out);
 // Consumes something of a grammar, such as "<color>".
 bool parseGrammar(std::string_view grammar, Reader& c, ParseContext& context, Terms& out);
+// The same, but also what a grammar cannot say has to be right. In the way it is written.
+bool parseValueOf(std::string_view grammar, Reader& c, ParseContext& context, Terms& out);
 const Terms& initialTerms(Prop prop);
 
+// Of no property in particular.
+Terms computeValue(const Terms& specified, const LengthContext& context);
 Terms computeTerms(Prop prop, const Terms& specified, const LengthContext& context);
 
 // Leaves out what goes without saying, in computed values that did not come from there.
 void shorten(Prop prop, Terms& terms);
 
 std::string serialize(std::span<const Term> terms);
+// The way custom properties have it.
+std::string serializeCustom(std::span<const Term> terms);
 // As above, and currentcolor as the colour that it is.
 std::string serialize(std::span<const Term> terms, gfx::Color current);
 

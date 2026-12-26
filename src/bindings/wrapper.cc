@@ -185,11 +185,15 @@ NodeWrapper::~NodeWrapper() { node->wrapper = nullptr; }
 void NodeWrapper::trace(Tracer& t) {
   EventTarget::trace(t);
   for (const auto& [name, o] : parts) t.visit(o);
+  traceFrom(t, *node);
+}
+
+void NodeWrapper::traceFrom(Tracer& t, dom::Node& node) {
   // One can get from this node to all others in its tree, and the document.
-  Context& context = Context::of(*node);
-  context.world().traceTree(t, node->root());
+  Context& context = Context::of(node);
+  context.world().traceTree(t, node.root());
   t.visit(context.realm());
-  t.visit(static_cast<NodeWrapper*>(node->document().wrapper));
+  t.visit(static_cast<NodeWrapper*>(node.document().wrapper));
 }
 
 }  // namespace twb::bindings

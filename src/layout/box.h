@@ -35,8 +35,17 @@ struct Fragment {
   gfx::ShapedText shaped;
   bool first = true, last = true;  // InlineBox: has the element's start or end
   bool rtl = false;                // Text only
-  // For the text of form controls: the offset of each byte in Box::text, and of the end.
-  std::vector<uint32_t> sources;
+  // Where its bytes come from in the text of the node or the form control: this many from
+  // there on. None if it is no such text.
+  uint32_t source = 0, sourceLength = 0;
+  std::vector<uint32_t> sources;  // for each byte, and the end, if they do not just follow each other
+  bool hasSource() const { return sourceLength > 0; }
+  uint32_t sourceBegin() const { return source; }
+  uint32_t sourceEnd() const { return source + sourceLength; }
+  uint32_t sourceAt(uint32_t byte) const {
+    if (sources.empty()) return source + std::min(byte, sourceLength);
+    return byte < sources.size() ? sources[byte] : sources.back();
+  }
 };
 
 struct Line {

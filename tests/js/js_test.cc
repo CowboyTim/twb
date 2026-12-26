@@ -339,3 +339,19 @@ TEST(regexps_nested_in_lookarounds) {
   EXPECT_EQ(run("[/(?<=a(?=(b))b)c/.exec('abc'), /(?<=((?:b\\d)+))c/.exec('b1b2c'), /(?=(a(?=(b)))+)a/.exec('ab')].join('|')"),
             "c,b|c,b1b2|a,a,b");
 }
+
+TEST(languages) {
+  EXPECT_EQ(run("(1234567.891).toLocaleString() + ' ' + (1234.5).toLocaleString('de-DE', {style: 'currency', currency: 'EUR'})"), "1,234,567.891 1.234,50\u00a0\u20ac");
+  EXPECT_EQ(run("new Date(0).toLocaleDateString('nl', {timeZone: 'UTC', dateStyle: 'long'}) + new Date(0).toLocaleTimeString([], {timeZone: 'UTC'})"),
+            "1 januari 197012:00:00 AM");
+  EXPECT_EQ(run("['z', '\u00e4', 'a'].sort(new Intl.Collator('sv').compare).join('') + ['z', '\u00e4', 'a'].sort(new Intl.Collator('de').compare).join('')"),
+            "az\u00e4a\u00e4z");
+  EXPECT_EQ(run("const p = new Intl.PluralRules('en', {type: 'ordinal'}); [1, 2, 3, 4, 11].map(n => p.select(n)).join()"), "one,two,few,other,other");
+  EXPECT_EQ(run("new Intl.ListFormat('en').format(['a', 'b', 'c']) + new Intl.RelativeTimeFormat('en', {numeric: 'auto'}).format(-1, 'day')"),
+            "a, b, and cyesterday");
+  EXPECT_EQ(run("[...new Intl.Segmenter('en', {granularity: 'word'}).segment('Hi you')].filter(s => s.isWordLike).map(s => s.segment + s.index).join()"),
+            "Hi0,you3");
+  EXPECT_EQ(run("Intl.getCanonicalLocales('EN-us-U-ca-GREGORY') + new Intl.Locale('zh').maximize().script + new Intl.DisplayNames('en', {type: 'region'}).of('BE')"),
+            "en-US-u-ca-gregoryHansBelgium");
+  EXPECT_EQ(run("'I'.toLocaleLowerCase('tr') + 'i'.toLocaleUpperCase('tr')"), "\u0131\u0130");
+}

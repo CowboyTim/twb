@@ -3,6 +3,9 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <unordered_map>
+
+#include "css/serialize.h"
 
 namespace twb::css {
 namespace {
@@ -69,6 +72,7 @@ std::vector<EffectFrame> framesOf(const KeyframesRule& rule, const Term& easing)
 // The properties that others are computed from, or that are looked at together at the end.
 bool hasDependents(Prop p) {
   switch (p) {
+    case Prop::Custom:
     case Prop::FontFamily:
     case Prop::FontSize:
     case Prop::Color:
@@ -86,22 +90,76 @@ bool hasDependents(Prop p) {
   }
 }
 
+// ---- One property, which may be a custom one ----
+
+bool isSame(const Animated& p, const ComputedStyle& a, const ComputedStyle& b) {
+  if (p.prop != Prop::Custom) return isSame(p.prop, a, b);
+  const auto x = customValue(a, p.name), y = customValue(b, p.name);
+  return x == y || (x && y && serializeTokens(trimSpace(x->tokens)) == serializeTokens(trimSpace(y->tokens)));
+}
+void copy(const Animated& p, const ComputedStyle& from, ComputedStyle& to) {
+  p.prop == Prop::Custom ? setCustomValue(to, p.name, customValue(from, p.name)) : copyProperty(p.prop, from, to);
+}
+
+struct CustomTerms {
+  Terms terms;
+  std::string_view type;
+};
+std::optional<CustomTerms> termsOfCustom(const PropertyRule* rule, const ComputedStyle& s, const Atom& name) {
+  const auto value = customValue(s, name);
+  if (!rule || rule->syntax.isUniversal() || !value) return std::nullopt;
+  ParseContext context;
+  if (!value->texts.empty()) context.text = value->texts[0];
+  CustomTerms out;
+  auto terms = rule->syntax.read(value->tokens, context, &out.type);
+  if (!terms) return std::nullopt;
+  out.terms = computeValue(*terms, {});  // which it is already
+  return out;
+}
+
+bool mix(const Animated& p, const ComputedStyle& from, const ComputedStyle& to, double at, ComputedStyle& out, const Cascade& cascade) {
+  if (p.prop != Prop::Custom) return mix(p.prop, from, to, at, out);
+  if (at != 0 && at != 1) {
+    const PropertyRule* const rule = cascade.registration(p.name);
+    const auto a = termsOfCustom(rule, from, p.name), b = termsOfCustom(rule, to, p.name);
+    const auto between = a && b && a->type == b->type ? mixValues(a->type, a->terms, b->terms, at, to.color) : std::nullopt;
+    if (between) {
+      setCustomValue(out, p.name, tokensOf(*between));
+      return true;
+    }
+  }
+  copy(p, at < 0.5 ? from : to, out);
+  return at == 0 || at == 1;
+}
+void combine(const Animated& p, const ComputedStyle& under, const ComputedStyle& value, Composite how, ComputedStyle& out, const Cascade& cascade) {
+  if (p.prop != Prop::Custom) return combine(p.prop, under, value, how, out);
+  const PropertyRule* const rule = cascade.registration(p.name);
+  const auto a = termsOfCustom(rule, under, p.name), b = termsOfCustom(rule, value, p.name);
+  const auto both = a && b && a->type == b->type ? combineValues(a->type, a->terms, b->terms, how, value.color) : std::nullopt;
+  both ? setCustomValue(out, p.name, tokensOf(*both)) : copy(p, value, out);
+}
+
+Animated animatedOf(const Declaration& d, Direction direction) {
+  if (d.prop == Prop::Custom) return {d.prop, d.raw ? d.raw->name : Atom()};
+  return {toPhysical(d.prop, direction)};
+}
+
 // Works out the styles of keyframes when they are needed.
 class Sampler {
  public:
   Sampler(const Animation& a, const Moment& moment, const ComputedStyle& under, const Cascade& cascade)
       : a_(a), progress_(*moment.progress), isBefore_(moment.isBefore), under_(under), cascade_(cascade), styles_(a.frames.size()) {}
 
-  void sample(ComputedStyle& out, std::vector<Prop>& changed) {
-    std::vector<Prop> props;
+  void sample(ComputedStyle& out, std::vector<Animated>& changed) {
+    before_ = changed;
+    std::vector<Animated> props;
     for (const EffectFrame& f : a_.frames) {
       for (const Declaration& d : f.block.list) {
-        if (d.prop == Prop::Custom) continue;
-        const Prop p = toPhysical(d.prop, under_.direction);
-        if (isAnimatable(p) && std::find(props.begin(), props.end(), p) == props.end()) props.push_back(p);
+        const Animated p = animatedOf(d, under_.direction);
+        if ((p.prop == Prop::Custom || isAnimatable(p.prop)) && std::find(props.begin(), props.end(), p) == props.end()) props.push_back(p);
       }
     }
-    for (const Prop p : props) {
+    for (const Animated& p : props) {
       property(p, out);
       if (std::find(changed.begin(), changed.end(), p) == changed.end()) changed.push_back(p);
     }
@@ -113,10 +171,10 @@ class Sampler {
     const EffectFrame* frame;  // null: what there is without the animation
   };
 
-  void property(Prop p, ComputedStyle& out) {
+  void property(const Animated& p, ComputedStyle& out) {
     std::vector<Point> points;
     for (const EffectFrame& f : a_.frames) {
-      const auto sets = [&](const Declaration& d) { return d.prop != Prop::Custom && toPhysical(d.prop, under_.direction) == p; };
+      const auto sets = [&](const Declaration& d) { return animatedOf(d, under_.direction) == p; };
       if (std::any_of(f.block.list.begin(), f.block.list.end(), sets)) points.push_back({f.offset, &f});
     }
     if (points.front().offset > 0) points.insert(points.begin(), {0, nullptr});
@@ -134,20 +192,20 @@ class Sampler {
     double at = distance > 0 ? (progress_ - a.offset) / distance : 1;
     const Term& easing = a.frame ? a.frame->easing : a_.easing;
     if (distance > 0) at = ease(easing, at, isBefore_);
-    if (at == 0 || at == 1) return copyProperty(p, value(p, at == 0 ? a : b, first_), out);
-    mix(p, value(p, a, first_), value(p, b, second_), at, out);
+    if (at == 0 || at == 1) return copy(p, value(p, at == 0 ? a : b, first_), out);
+    mix(p, value(p, a, first_), value(p, b, second_), at, out, cascade_);
   }
 
   // `room` is for what has to be put together.
-  const ComputedStyle& value(Prop p, const Point& point, std::optional<ComputedStyle>& room) {
+  const ComputedStyle& value(const Animated& p, const Point& point, std::optional<ComputedStyle>& room) {
     if (!point.frame) return under_;
     const auto i = static_cast<size_t>(point.frame - a_.frames.data());
-    if (!styles_[i]) styles_[i] = cascade_.with(point.frame->block);
+    if (!styles_[i]) styles_[i] = cascade_.with(point.frame->block, under_, before_);
     const Composite how = point.frame->composite.value_or(a_.composite);
     if (how == Composite::Replace) return *styles_[i];
     if (!room) room = under_;
     room->color = styles_[i]->color;
-    combine(p, under_, *styles_[i], how, *room);
+    combine(p, under_, *styles_[i], how, *room, cascade_);
     return *room;
   }
 
@@ -156,15 +214,16 @@ class Sampler {
   const bool isBefore_;
   const ComputedStyle& under_;
   const Cascade& cascade_;
+  std::vector<Animated> before_;  // that other animations have changed
   std::vector<std::optional<ComputedStyle>> styles_;
   std::optional<ComputedStyle> first_, second_;
 };
 
 // A style of which only this property matters.
-std::shared_ptr<const ComputedStyle> only(Prop p, const ComputedStyle& s) {
+std::shared_ptr<const ComputedStyle> only(const Animated& p, const ComputedStyle& s) {
   auto out = std::make_shared<ComputedStyle>();
   out->color = s.color;
-  copyProperty(p, s, *out);
+  copy(p, s, *out);
   return out;
 }
 
@@ -177,8 +236,22 @@ struct Rule {
 };
 
 // How the style says that a property is to change; the last one that names it counts.
-void rulesOf(const ComputedStyle& s, std::vector<Rule>& out) {
+struct Rules {
+  std::vector<Rule> all;  // by property
+  std::unordered_map<Atom, Rule> custom;
+  Rule otherCustom;
+
+  const Rule& of(const Animated& p) const {
+    if (p.prop != Prop::Custom) return all[static_cast<size_t>(p.prop)];
+    const auto it = custom.find(p.name);
+    return it == custom.end() ? otherCustom : it->second;
+  }
+};
+void rulesOf(const ComputedStyle& s, Rules& rules) {
+  std::vector<Rule>& out = rules.all;
   out.assign(kPhysicalCount, {});
+  rules.custom.clear();
+  rules.otherCustom = {};
   const Terms& names = termsOf(s, Prop::TransitionProperty);
   if (names[0].isWord("none")) return;
   for (size_t i = 0; i < countOf(s, Prop::TransitionProperty); ++i) {
@@ -191,9 +264,12 @@ void rulesOf(const ComputedStyle& s, std::vector<Rule>& out) {
     r.isThere = r.duration + std::max(0.0, r.delay) > 0;
     if (names[i * 2].isWord("all")) {
       out.assign(kPhysicalCount, r);
+      rules.custom.clear();
+      rules.otherCustom = r;
       continue;
     }
     const auto prop = propertyFromName(names[i * 2].text);
+    if (prop == Prop::Custom) rules.custom[Atom(names[i * 2].text)] = r;
     if (!prop || *prop == Prop::Custom) continue;
     for (const Prop p : longhandsOf(*prop)) {
       const auto at = static_cast<size_t>(toPhysical(p, s.direction));
@@ -284,7 +360,7 @@ bool Animator::tick(double now) {
     if (!isDifferent || !a.target || (!before.progress && !after.progress)) return;
     if (touched_.empty() || touched_.back().element != a.target || touched_.back().pseudo != a.pseudo) touched_.push_back({a.target, a.pseudo, {}});
     std::vector<Prop>& props = touched_.back().props;
-    if (transition) return props.push_back(transition->prop);
+    if (transition) return props.push_back(transition->prop.prop);
     for (const EffectFrame& f : a.frames) {
       for (const Declaration& d : f.block.list) props.push_back(d.prop);
     }
@@ -409,45 +485,47 @@ void Animator::updateRules(State& state, const dom::Element& e, std::optional<Ps
   state.rules = std::move(next);
 }
 
-void Animator::updateTransitions(State& state, const dom::Element& e, std::optional<PseudoElement> pseudo, const ComputedStyle& style) {
+void Animator::updateTransitions(State& state, const dom::Element& e, std::optional<PseudoElement> pseudo, const ComputedStyle& style, const Cascade& cascade) {
   const std::shared_ptr<const ComputedStyle> before = state.base;
   if (!before) return;
   const bool mayStart = !isInitial(style, Prop::TransitionDuration) || !isInitial(style, Prop::TransitionDelay);
   if (!mayStart && state.transitions.empty()) return;
-  static thread_local std::vector<Rule> rules;
+  static thread_local Rules rules;
   rulesOf(style, rules);
 
   // Those that run, but should not.
   std::erase_if(state.transitions, [&](Transition& t) {
-    const Rule& rule = rules[static_cast<size_t>(t.prop)];
-    if (rule.isNamed && (rule.isThere || isSame(t.prop, *t.to, style))) return false;
+    const Rule& rule = rules.of(t.prop);
+    // What it holds may be something else by now.
+    ComputedStyle unused;
+    const bool isGone = t.prop.prop == Prop::Custom && !rule.allowsDiscrete && !mix(t.prop, *t.from, *t.to, 0.5, unused, cascade);
+    if (!isGone && rule.isNamed && (rule.isThere || isSame(t.prop, *t.to, style))) return false;
     end(t);
     return true;
   });
   if (!mayStart) return;
 
-  for (size_t i = 0; i < kPhysicalCount; ++i) {
-    const Rule& rule = rules[i];
-    const auto p = static_cast<Prop>(i);
-    if (!rule.isThere || !isAnimatable(p)) continue;
+  const auto look = [&](const Animated& p) {
+    const Rule& rule = rules.of(p);
+    if (!rule.isThere) return;
     const auto it = std::find_if(state.transitions.begin(), state.transitions.end(), [&](const Transition& t) { return t.prop == p; });
     const bool isRunning = it != state.transitions.end();
-    if (isSame(p, isRunning ? *it->to : *before, style)) continue;
+    if (isSame(p, isRunning ? *it->to : *before, style)) return;
     // From where it is right now.
     auto from = only(p, *before);
     if (isRunning) {
       auto now = std::make_shared<ComputedStyle>(*it->from);
       const Moment m = it->animation->moment(now_);
-      if (m.progress) mix(p, *it->from, *it->to, *m.progress, *now);
+      if (m.progress) mix(p, *it->from, *it->to, *m.progress, *now, cascade);
       from = m.phase == Phase::After ? it->to : std::move(now);
     }
     ComputedStyle unused;
-    if (isSame(p, *from, style) || (!mix(p, *from, style, 0.5, unused) && !rule.allowsDiscrete)) {
+    if (isSame(p, *from, style) || (!mix(p, *from, style, 0.5, unused, cascade) && !rule.allowsDiscrete)) {
       if (isRunning) {
         end(*it);
         state.transitions.erase(it);
       }
-      continue;
+      return;
     }
     Transition t;
     t.prop = p;
@@ -458,7 +536,7 @@ void Animator::updateTransitions(State& state, const dom::Element& e, std::optio
     Animation& a = *t.animation;
     a.target = &e;
     a.pseudo = pseudo;
-    a.name = nameOf(p);
+    a.name = p.prop == Prop::Custom ? p.name.str() : std::string(nameOf(p.prop));
     a.timing.delay = rule.delay;
     a.timing.duration = rule.duration;
     a.timing.easing = rule.easing;
@@ -477,6 +555,17 @@ void Animator::updateTransitions(State& state, const dom::Element& e, std::optio
     }
     a.play(now_);
     state.transitions.push_back(std::move(t));
+  };
+  for (size_t i = 0; i < kPhysicalCount; ++i) {
+    if (isAnimatable(static_cast<Prop>(i))) look({static_cast<Prop>(i)});
+  }
+  if (!hasSameCustoms(*before, style)) {
+    for (const auto& [name, rule] : rules.custom) look({Prop::Custom, name});
+    if (rules.otherCustom.isThere) {
+      for (const auto& [name, rule] : cascade.registry().rules()) {
+        if (!rules.custom.contains(name)) look({Prop::Custom, name});
+      }
+    }
   }
   std::sort(state.transitions.begin(), state.transitions.end(), [](const Transition& a, const Transition& b) { return a.animation->id < b.animation->id; });
 }
@@ -491,7 +580,7 @@ ComputedStyle Animator::apply(const dom::Element& e, std::optional<PseudoElement
     }
     State& s = it->second;
     s.seen = layout_;
-    updateTransitions(s, e, pseudo, style);
+    updateTransitions(s, e, pseudo, style, cascade);
     updateRules(s, e, pseudo, style, cascade);
     s.base = std::make_shared<const ComputedStyle>(style);
   }
@@ -499,12 +588,12 @@ ComputedStyle Animator::apply(const dom::Element& e, std::optional<PseudoElement
   if (it == states_.end() && scripts == scripts_.end()) return style;
 
   ComputedStyle values = style;
-  std::vector<Prop> changed;
+  std::vector<Animated> changed;
   if (it != states_.end()) {
     for (const Transition& t : it->second.transitions) {
       const Moment m = t.animation->moment(now_);
       if (!m.progress) continue;
-      mix(t.prop, *t.from, *t.to, *m.progress, values);
+      mix(t.prop, *t.from, *t.to, *m.progress, values, cascade);
       changed.push_back(t.prop);
     }
   }
@@ -520,10 +609,10 @@ ComputedStyle Animator::apply(const dom::Element& e, std::optional<PseudoElement
   if (scripts != scripts_.end()) {
     for (const auto& a : scripts->second) sample(*a);
   }
-  if (std::any_of(changed.begin(), changed.end(), hasDependents)) values = cascade.over(values, changed);
+  if (std::any_of(changed.begin(), changed.end(), [](const Animated& a) { return hasDependents(a.prop); })) values = cascade.over(values, changed);
   // What is not shown has no animations, unless they are what keeps it there.
   if (isInLayout_ && it != states_.end() && style.display == Display::None && values.display == Display::None &&
-      std::find(changed.begin(), changed.end(), Prop::Display) == changed.end()) {
+      std::find(changed.begin(), changed.end(), Animated{Prop::Display}) == changed.end()) {
     it->second.seen = 0;
   }
   return values;

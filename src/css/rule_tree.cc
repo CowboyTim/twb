@@ -176,7 +176,7 @@ class TreeParser {
     }
     const std::string name = toAsciiLower(prelude[0].text);
     prelude = trimSpace(prelude.subspan(1));
-    if (isStyle && (name == "font-face" || name.ends_with("keyframes"))) return nullptr;
+    if (isStyle && (name == "font-face" || name == "property" || name.ends_with("keyframes"))) return nullptr;
     if (name == "import") return hasBlock ? nullptr : import(prelude);
     if (name == "namespace") return hasBlock ? nullptr : space(prelude);
     if (name == "layer") return layer(prelude, content, hasBlock, isStyle, depth);
@@ -194,6 +194,15 @@ class TreeParser {
         context.text = list_.texts[0];
         setDescriptor(rule->fontFace_, toAsciiLower(descriptor), value, context);
       });
+      return rule;
+    } else if (name == "property") {
+      const std::string which = propertyRuleName(prelude);
+      ParseContext context;
+      context.text = list_.texts[0];
+      auto property = which.empty() ? nullptr : parsePropertyRule(which, content, context);
+      if (!property) return nullptr;
+      rule = make(Kind::Property, which);
+      rule->property_ = std::move(property);
       return rule;
     } else if (name == "keyframes" || name == "-webkit-keyframes" || name == "-moz-keyframes") {
       const std::string which = keyframesName(prelude);
@@ -435,6 +444,12 @@ std::string RuleNode::write(bool isSource) const {
     case Kind::FontFace: {
       std::string out = "@font-face { ";
       for (const auto& [name, value] : fontFace_.texts) out += name + ": " + (name == "font-family" ? quoted(value) : value) + "; ";
+      return out + "}";
+    }
+    case Kind::Property: {
+      const PropertyRule& p = *property_;
+      std::string out = "@property " + escapeIdentifier(prelude_) + " { syntax: " + quoted(p.syntaxText) + "; inherits: " + (p.inherits ? "true" : "false") + "; ";
+      if (p.initial) out += "initial-value: " + p.initialText + "; ";
       return out + "}";
     }
   }

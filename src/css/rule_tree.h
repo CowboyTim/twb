@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "css/font_face.h"
+#include "css/registry.h"
 #include "css/serialize.h"
 #include "css/style_engine.h"
 
@@ -20,7 +21,7 @@ namespace twb::css {
 class RuleNode {
  public:
   enum class Kind : uint8_t {
-    Sheet, Style, Declarations, Import, Namespace, Media, Supports, LayerBlock, Layers, FontFace, Keyframes, Keyframe,
+    Sheet, Style, Declarations, Import, Namespace, Media, Supports, LayerBlock, Layers, FontFace, Keyframes, Keyframe, Property,
   };
   using List = std::vector<std::shared_ptr<RuleNode>>;
 
@@ -49,6 +50,7 @@ class RuleNode {
   void setStyle(InlineStyle style);
   const FontFaceRule& fontFace() const { return fontFace_; }
   void clearDescriptors();
+  const PropertyRule* property() const { return property_.get(); }
   bool setDescriptor(std::string_view name, std::string_view value);
 
   void setMedia(std::string text);  // of @import
@@ -75,6 +77,7 @@ class RuleNode {
   mutable std::string declarations_;  // not parsed yet
   mutable std::optional<InlineStyle> style_;
   FontFaceRule fontFace_;
+  std::shared_ptr<const PropertyRule> property_;
   List rules_;
   RuleNode* parent_ = nullptr;
   bool isChanged_ = false;

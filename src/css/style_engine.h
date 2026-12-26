@@ -44,6 +44,7 @@ class Stylesheet {
 
 class Animator;
 struct FontFaceRule;  // see font_face.h
+struct PropertyRule;  // see registry.h
 
 struct AuthorSheet {
   std::shared_ptr<const Stylesheet> sheet;
@@ -100,6 +101,9 @@ class StyleEngine {
   // :hover rules need not be laid out again.
   bool dependsOnHover() const;
 
+  // For CSS.registerProperty(). False if it was done before.
+  bool registerProperty(std::shared_ptr<const PropertyRule> rule);
+
   // The @font-face rules that apply, in the order of the cascade.
   std::vector<std::shared_ptr<const FontFaceRule>> fontFaces() const;
 
@@ -111,6 +115,12 @@ class StyleEngine {
   std::unique_ptr<Impl> impl_;
 };
 
+// Null if it has none.
+std::shared_ptr<const TokenList> customValue(const ComputedStyle& style, const Atom& name);
+// Only this one changes, and not what is computed from it.
+void setCustomValue(ComputedStyle& style, const Atom& name, std::shared_ptr<const TokenList> value);
+// All of them are the same ones.
+bool hasSameCustoms(const ComputedStyle& a, const ComputedStyle& b);
 // The value of a custom property, or "".
 std::string customProperty(const ComputedStyle& style, std::string_view name);
 

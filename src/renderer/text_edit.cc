@@ -30,6 +30,41 @@ std::string cleaned(const dom::Element& control, std::string_view text) {
 
 }  // namespace
 
+std::pair<size_t, size_t> wordAround(std::string_view text, size_t at) {
+  size_t from = at, to = at;
+  while (from > 0 && isWordCharacter(text[from - 1])) --from;
+  while (to < text.size() && isWordCharacter(text[to])) ++to;
+  return {from, to};
+}
+
+size_t nextPlace(std::string_view text, size_t at, bool word) {
+  const auto step = [&] {
+    ++at;
+    while (at < text.size() && isContinuation(text[at])) ++at;
+  };
+  if (!word) {
+    if (at < text.size()) step();
+    return at;
+  }
+  while (at < text.size() && isWordCharacter(text[at])) step();
+  while (at < text.size() && !isWordCharacter(text[at])) step();
+  return at;
+}
+
+size_t previousPlace(std::string_view text, size_t at, bool word) {
+  const auto step = [&] {
+    --at;
+    while (at > 0 && isContinuation(text[at])) --at;
+  };
+  if (!word) {
+    if (at > 0) step();
+    return at;
+  }
+  while (at > 0 && !isWordCharacter(text[at - 1])) step();
+  while (at > 0 && isWordCharacter(text[at - 1])) step();
+  return at;
+}
+
 TextEdit::TextEdit(dom::Element& control) : control_(control), text_(dom::textOf(control)) {
   if (const dom::ControlState* s = control.controlState()) {
     // A script may have changed the text since.
@@ -74,9 +109,7 @@ void TextEdit::selectAll() {
 void TextEdit::selectWord(size_t at) {
   // Where the words of a password are is nobody's business.
   if (dom::isInput(control_, dom::InputType::Password)) return selectAll();
-  anchor_ = cursor_ = aligned(at);
-  while (anchor_ > 0 && isWordCharacter(text_[anchor_ - 1])) --anchor_;
-  while (cursor_ < text_.size() && isWordCharacter(text_[cursor_])) ++cursor_;
+  std::tie(anchor_, cursor_) = wordAround(text_, aligned(at));
   store();
 }
 
@@ -89,33 +122,10 @@ void TextEdit::selectLine(size_t at) {
 }
 
 size_t TextEdit::next(size_t at, bool word) const {
-  if (word && dom::isInput(control_, dom::InputType::Password)) return text_.size();
-  const auto step = [&] {
-    ++at;
-    while (at < text_.size() && isContinuation(text_[at])) ++at;
-  };
-  if (!word) {
-    if (at < text_.size()) step();
-    return at;
-  }
-  while (at < text_.size() && isWordCharacter(text_[at])) step();
-  while (at < text_.size() && !isWordCharacter(text_[at])) step();
-  return at;
+  return word && dom::isInput(control_, dom::InputType::Password) ? text_.size() : nextPlace(text_, at, word);
 }
-
 size_t TextEdit::previous(size_t at, bool word) const {
-  if (word && dom::isInput(control_, dom::InputType::Password)) return 0;
-  const auto step = [&] {
-    --at;
-    while (at > 0 && isContinuation(text_[at])) --at;
-  };
-  if (!word) {
-    if (at > 0) step();
-    return at;
-  }
-  while (at > 0 && !isWordCharacter(text_[at - 1])) step();
-  while (at > 0 && isWordCharacter(text_[at - 1])) step();
-  return at;
+  return word && dom::isInput(control_, dom::InputType::Password) ? 0 : previousPlace(text_, at, word);
 }
 
 bool TextEdit::replace(size_t from, size_t to, std::string_view text) {
@@ -134,13 +144,13 @@ bool TextEdit::insert(std::string_view text) {
   std::string clean = cleaned(control_, text);
   if (clean.empty() && !text.empty()) return false;
   if (const auto most = dom::lengthAttribute(control_, "maxlength")) {
-    const size_t kept = dom::utf16Length(text_) - dom::utf16Length(std::string_view(text_).substr(from, to - from));
+    const size_t kept = utf16Length(text_) - utf16Length(std::string_view(text_).substr(from, to - from));
     const size_t room = *most > kept ? *most - kept : 0;
     size_t used = 0, end = 0;
     while (end < clean.size()) {
       size_t after = end + 1;
       while (after < clean.size() && isContinuation(clean[after])) ++after;
-      used += dom::utf16Length(std::string_view(clean).substr(end, after - end));
+      used += utf16Length(std::string_view(clean).substr(end, after - end));
       if (used > room) break;
       end = after;
     }

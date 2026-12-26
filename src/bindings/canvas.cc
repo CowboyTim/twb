@@ -249,6 +249,7 @@ void OffscreenCanvas_set_width(Context& c, CanvasObject& self, Value value) { re
 void OffscreenCanvas_set_height(Context& c, CanvasObject& self, Value value) { resize(c, self, value, false); }
 Value OffscreenCanvas_getContext(Context& c, CanvasObject& self, const std::string& id, Value options) {
   if (id != "2d" && id != "bitmaprenderer" && id != "webgl" && id != "webgl2" && id != "webgpu") return c.vm().throwTypeError("there is no such context"), Value();
+  if (self.isGone) return c.throwDom("InvalidStateError", "this canvas has been handed over");
   if (self.context) return isOfKind(self.context, id) ? Value(self.context) : Value::null();
   self.context = makeContext(c, &self, self.buffer, id, options, false);
   return self.context ? Value(self.context) : Value::null();

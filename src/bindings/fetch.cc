@@ -101,10 +101,16 @@ void fillHeaders(Context& c, Headers& h, Value init) {
 
 struct Body {
   std::string bytes, type;
+  ReadableStream* stream = nullptr;  // instead of the bytes
 };
 // What can be sent. Returns false after an exception.
 bool extractBody(Context& c, Value v, Body& out) {
   VM& vm = c.vm();
+  if (auto* s = objectOf<ReadableStream>(c, v, Id::ReadableStream)) {
+    if (s->isDisturbed || isLocked(*s)) return typeError(c, "the stream is in use already"), false;
+    out.stream = s;
+    return true;
+  }
   if (const auto* b = objectOf<Blob>(c, v, Id::Blob)) {
     out = {*b->bytes, b->type};
     return true;
@@ -157,7 +163,10 @@ Blob* makeFile(Context& c, std::string bytes, std::string type, std::string name
   return b;
 }
 
-FormData* parseFormData(Context& c, const std::string& body, const std::string& type) {
+FormData* parseFormData(Context& c, const std::string& body, const std::string& typeText) {
+  // The boundary keeps its case.
+  const size_t kind = std::min(typeText.find(';'), typeText.size());
+  const std::string type = toAsciiLower(typeText.substr(0, kind)) + typeText.substr(kind);
   auto* f = c.make<FormData>(Id::FormData);
   if (type.starts_with("application/x-www-form-urlencoded")) {
     for (const auto& [name, value] : parsePairs(body)) f->entries.emplace_back(name, c.vm().string(value));
@@ -208,10 +217,10 @@ Value converted(Context& c, const std::string& body, BodyObject::Form form, cons
   return {};
 }
 
-void settle(Context& c, BodyObject& b, const BodyObject::Waiting& w) {
+void settle(Context& c, BodyObject& b, const std::string& body, const BodyObject::Waiting& w) {
   VM& vm = c.vm();
   if (!b.error.isUndefined()) return rejectPromise(vm, w.promise, b.error);
-  const Value v = converted(c, b.body, w.form, headerValue(b.headers->list, "content-type").value_or(""));
+  const Value v = converted(c, body, w.form, headerValue(b.headers->list, "content-type").value_or(""));
   if (vm.hasException()) {
     if (!vm.isTerminating()) rejectPromise(vm, w.promise, vm.takeException());
     return;
@@ -219,25 +228,78 @@ void settle(Context& c, BodyObject& b, const BodyObject::Waiting& w) {
   resolvePromise(vm, w.promise, v);
 }
 
+bool isUsable(const BodyObject& b) { return !b.isUsed && !(b.stream && (b.stream->isDisturbed || isLocked(*b.stream))); }
+
 Value consume(Context& c, BodyObject& b, BodyObject::Form form) {
   VM& vm = c.vm();
   PromiseObject* p = newPromise(vm);
-  if (b.isUsed) {
+  if (!b.stream && !b.error.isUndefined()) {
+    rejectPromise(vm, p, b.error);
+    return p;
+  }
+  if (!isUsable(b)) {
     rejectPromise(vm, p, vm.makeError(ErrorType::TypeError, "the body has been read already"));
+    return p;
+  }
+  if (b.stream) {
+    thenNative(vm, readAllBytes(c, *b.stream), [](VM& v, Args& args) -> Value {
+      std::span<uint8_t> bytes;
+      js::bytesOf(args[0], bytes);
+      settle(Context::of(v), *static_cast<BodyObject*>(captured(args, 0).asObject()), bytesText(bytes),
+             {static_cast<PromiseObject*>(captured(args, 1).asObject()), static_cast<BodyObject::Form>(captured(args, 2).asInt())});
+      return {};
+    }, [](VM& v, Args& args) -> Value {
+      rejectPromise(v, static_cast<PromiseObject*>(captured(args, 1).asObject()), args[0]);
+      return {};
+    }, {&b, p, static_cast<int32_t>(form)});
     return p;
   }
   b.isUsed = b.hasBody;
   if (b.isLoading) {
     b.waiting.push_back({p, form});
   } else {
-    settle(c, b, {p, form});
+    settle(c, b, b.body, {p, form});
     // It cannot be asked for again.
     if (b.hasBody) b.body = std::string();
   }
   return p;
 }
 
-void copyBody(Context& c, const BodyObject& from, BodyObject& to) {
+ReadableStream* streamOf(Context& c, BodyObject& b) {
+  if (!b.hasBody || b.stream) return b.stream;
+  const Algorithm cancel = native(c, [](VM& vm, Args& args) -> Value {
+    auto* body = static_cast<BodyObject*>(captured(args, 0).asObject());
+    if (std::exchange(body->isLoading, false) && body->fetch) Context::of(vm).cancelFetch(body->fetch);
+    return {};
+  }, {&b});
+  ReadableStream* const s = makeByteStream(c, {}, cancel);
+  b.stream = b.source = s;
+  if (b.isUsed) {
+    // It was read, without a stream.
+    acquireReader(c, *s);
+    s->isDisturbed = true;
+    finishBytes(c, *s);
+    return s;
+  }
+  static_cast<ByteController*>(s->controller)->enqueueBytes(c, std::exchange(b.body, {}));
+  if (c.vm().hasException()) s->controller->error(c, c.vm().takeException());
+  if (!b.error.isUndefined()) {
+    s->controller->error(c, b.error);
+  } else if (!b.isLoading) {
+    finishBytes(c, *s);
+  }
+  return s;
+}
+
+void takeStream(BodyObject& b, const Body& from) {
+  b.body = from.bytes;
+  b.stream = from.stream;
+  b.hasBody = true;
+}
+
+// Gives a copy the same body. This one must be usable.
+void copyBody(Context& c, BodyObject& from, BodyObject& to) {
+  if (from.stream) std::tie(from.stream, to.stream) = teeReadable(c, *from.stream, true);
   to.headers = c.make<Headers>(Id::Headers);
   to.headers->list = from.headers->list;
   to.headers->guard = from.headers->guard;
@@ -312,7 +374,17 @@ void Headers_pairs(Context& c, Headers& self, ValueList& keys, ValueList& values
   }
 }
 
-bool Body_bodyUsed(Context&, BodyObject& self) { return self.isUsed; }
+ReadableStream* Body_body(Context& c, BodyObject& self) { return streamOf(c, self); }
+ReadableStream* Body_textStream(Context& c, BodyObject& self) {
+  if (!isUsable(self)) return typeError(c, "the body has been read already"), nullptr;
+  ReadableStream* s = streamOf(c, self);
+  if (!s) {
+    s = makeByteStream(c, {}, {});
+    finishBytes(c, *s);
+  }
+  return decodedText(c, *s);
+}
+bool Body_bodyUsed(Context&, BodyObject& self) { return self.isUsed || (self.stream && self.stream->isDisturbed); }
 Value Body_arrayBuffer(Context& c, BodyObject& self) { return consume(c, self, BodyObject::Form::Buffer); }
 Value Body_blob(Context& c, BodyObject& self) { return consume(c, self, BodyObject::Form::Blob); }
 Value Body_bytes(Context& c, BodyObject& self) { return consume(c, self, BodyObject::Form::Bytes); }
@@ -347,6 +419,18 @@ bool takeWord(Context& c, Value init, const char* name, std::initializer_list<st
   return true;
 }
 
+}  // namespace
+
+namespace {
+// A signal that is aborted with the other one, if there is any.
+AbortSignal* following(Context& c, AbortSignal* other) {
+  auto* s = c.make<AbortSignal>(Id::AbortSignal);
+  if (!other) return s;
+  s->isAborted = other->isAborted;
+  s->reason = other->reason;
+  if (!other->isAborted) other->dependents.push_back(s);
+  return s;
+}
 }  // namespace
 
 Request* Request_new(Context& c, Value input, Value init) {
@@ -388,6 +472,9 @@ Request* Request_new(Context& c, Value input, Value init) {
                 r->referrerPolicy)) {
     return nullptr;
   }
+  std::string word;  // only checked
+  if (!takeWord(c, init, "duplex", {"half"}, word) || !takeWord(c, init, "priority", {"high", "low", "auto"}, word)) return nullptr;
+  const bool hasDuplex = word == "half";
   if (r->cache == "only-if-cached" && r->mode != "same-origin") return vm.throwTypeError("'only-if-cached' needs the mode 'same-origin'");
   if (r->mode == "no-cors" && r->method != "GET" && r->method != "HEAD" && r->method != "POST") {
     return vm.throwTypeError("'" + r->method + "' needs CORS");
@@ -411,7 +498,13 @@ Request* Request_new(Context& c, Value input, Value init) {
     r->signal = objectOf<AbortSignal>(c, signal, Id::AbortSignal);
     if (!r->signal && !signal.isNull()) return vm.throwTypeError("'signal' is no AbortSignal");
   }
-  if (!r->signal) r->signal = c.make<AbortSignal>(Id::AbortSignal);
+  r->signal = following(c, r->signal);
+  if (from) r->blob = from->blob;
+  if (!from && r->url.starts_with("blob:")) {
+    // It stays, even if the URL is revoked.
+    const auto it = c.objectUrls.find(r->url.substr(0, r->url.find('#')));
+    if (it != c.objectUrls.end()) r->blob = objectOf<Blob>(c, it->second, Id::Blob);
+  }
   r->headers = c.make<Headers>(Id::Headers);
   r->headers->guard = r->mode == "no-cors" ? Headers::Guard::NoCors : Headers::Guard::Request;
   TRY(const Value headers, member(vm, init, "headers"));
@@ -426,13 +519,18 @@ Request* Request_new(Context& c, Value input, Value init) {
     if (!takesBody) return vm.throwTypeError("a " + r->method + " request cannot have a body");
     Body b;
     if (!extractBody(c, body, b)) return nullptr;
-    r->body = std::move(b.bytes);
-    r->hasBody = true;
+    if (b.stream) {
+      if (!hasDuplex) return vm.throwTypeError("a stream as body needs 'duplex'");
+      if (r->isKeptAlive) return vm.throwTypeError("a stream cannot be sent after the page has gone");
+      if (r->mode != "cors" && r->mode != "same-origin") return vm.throwTypeError("a stream needs the mode 'cors' or 'same-origin'");
+    }
+    takeStream(*r, b);
     if (!b.type.empty() && !headerValue(r->headers->list, "content-type")) r->headers->list.push_back({"content-type", b.type});
   } else if (from && from->hasBody) {
-    if (from->isUsed) return vm.throwTypeError("the body has been read already");
+    if (!isUsable(*from)) return vm.throwTypeError("the body has been read already");
     if (!takesBody) return vm.throwTypeError("a " + r->method + " request cannot have a body");
     r->body = from->body;
+    if (from->stream) r->stream = throughAnother(c, *from->stream);
     r->hasBody = true;
     from->isUsed = true;
   }
@@ -442,6 +540,7 @@ std::string Request_method(Context&, Request& self) { return self.method; }
 std::string Request_url(Context&, Request& self) { return self.url; }
 Headers* Request_headers(Context&, Request& self) { return self.headers; }
 std::string Request_destination(Context&, Request&) { return ""; }
+std::string Request_duplex(Context&, Request&) { return "half"; }
 std::string Request_referrer(Context&, Request& self) { return self.referrer; }
 std::string Request_referrerPolicy(Context&, Request& self) { return self.referrerPolicy; }
 std::string Request_mode(Context&, Request& self) { return self.mode; }
@@ -452,7 +551,7 @@ std::string Request_integrity(Context&, Request& self) { return self.integrity; 
 bool Request_keepalive(Context&, Request& self) { return self.isKeptAlive; }
 AbortSignal* Request_signal(Context&, Request& self) { return self.signal; }
 Request* Request_clone(Context& c, Request& self) {
-  if (self.isUsed) return typeError(c, "the body has been read already"), nullptr;
+  if (!isUsable(self)) return typeError(c, "the body has been read already"), nullptr;
   auto* r = c.make<Request>(Id::Request);
   copyBody(c, self, *r);
   r->method = self.method;
@@ -465,7 +564,8 @@ Request* Request_clone(Context& c, Request& self) {
   r->referrer = self.referrer;
   r->referrerPolicy = self.referrerPolicy;
   r->isKeptAlive = self.isKeptAlive;
-  r->signal = self.signal;
+  r->signal = following(c, self.signal);
+  r->blob = self.blob;
   return r;
 }
 
@@ -492,8 +592,7 @@ Response* makeResponse(Context& c, const Body* body, Value init) {
   TRY_VOID((fillHeaders(c, *r->headers, headers), 0));
   if (body) {
     if (hasNoBody(r->status)) return vm.throwTypeError("a response with this status cannot have a body");
-    r->body = body->bytes;
-    r->hasBody = true;
+    takeStream(*r, *body);
     if (!body->type.empty() && !headerValue(r->headers->list, "content-type")) r->headers->list.push_back({"content-type", body->type});
   }
   return r;
@@ -525,7 +624,7 @@ Response* Response_redirect(Context& c, const std::string& url, uint32_t status)
   return r;
 }
 Response* Response_json(Context& c, Value data, Value init) {
-  const Body b{c.toJson(data), "application/json"};
+  const Body b{c.toJson(data), "application/json", nullptr};
   return c.vm().hasException() ? nullptr : makeResponse(c, &b, init);
 }
 std::string Response_type(Context&, Response& self) { return self.type; }
@@ -536,7 +635,7 @@ bool Response_ok(Context&, Response& self) { return self.status >= 200 && self.s
 std::string Response_statusText(Context&, Response& self) { return self.statusText; }
 Headers* Response_headers(Context&, Response& self) { return self.headers; }
 Response* Response_clone(Context& c, Response& self) {
-  if (self.isUsed) return typeError(c, "the body has been read already"), nullptr;
+  if (!isUsable(self)) return typeError(c, "the body has been read already"), nullptr;
   auto* r = c.make<Response>(Id::Response);
   copyBody(c, self, *r);
   r->type = self.type;
@@ -544,8 +643,11 @@ Response* Response_clone(Context& c, Response& self) {
   r->statusText = self.statusText;
   r->status = self.status;
   r->isRedirected = self.isRedirected;
+  if (self.stream) return r;
   r->isLoading = self.isLoading;
-  if (self.isLoading) self.copies.push_back(r);
+  if (!self.isLoading) return r;
+  self.copies.push_back(r);
+  self.fetch = 0;
   return r;
 }
 
@@ -558,7 +660,21 @@ struct Loading {
   Handle<PromiseObject> promise;
   Handle<Response> response;  // once there is one
   uint32_t fetch = 0;
+  bool hasFailed = false;
+  // What it is allowed to send after the page has gone, until it is done.
+  void count(std::shared_ptr<size_t> total, size_t n) {
+    total_ = std::move(total);
+    *total_ += own_ = n;
+  }
+  ~Loading() {
+    if (total_) *total_ -= own_;
+  }
+
+ private:
+  std::shared_ptr<size_t> total_;
+  size_t own_ = 0;
 };
+constexpr size_t kMaxKeptAlive = 65536;
 
 void finishBody(Context& c, Response& r, Value error) {
   r.isLoading = false;
@@ -566,7 +682,8 @@ void finishBody(Context& c, Response& r, Value error) {
   // Nothing else keeps the promises any more.
   ValueList kept(c.vm());
   for (const auto& w : r.waiting) kept.push(w.promise);
-  for (const auto& w : std::exchange(r.waiting, {})) settle(c, r, w);
+  if (r.source) error.isUndefined() ? finishBytes(c, *r.source) : r.source->controller->error(c, error);
+  for (const auto& w : std::exchange(r.waiting, {})) settle(c, r, r.body, w);
   if (r.isUsed) r.body = std::string();
 }
 
@@ -577,6 +694,7 @@ void withCopies(Response& r, F f) {
 }
 
 void fail(Context& c, Loading& l, Value error) {
+  l.hasFailed = true;
   if (Response* r = l.response.get()) {
     withCopies(*r, [&](Response& one) { finishBody(c, one, error); });
   } else {
@@ -626,6 +744,7 @@ FetchRequest toFetch(const Request& r) {
                                                : FetchRequest::Credentials::SameOrigin;
   f.referrerPolicy = r.referrer.empty() ? url::ReferrerPolicy::NoReferrer
                                         : url::referrerPolicyFrom(r.referrerPolicy).value_or(url::ReferrerPolicy::Default);
+  f.isKeptAlive = r.isKeptAlive;
   f.redirect = r.redirect == "error"    ? FetchRequest::Redirect::Error
                : r.redirect == "manual" ? FetchRequest::Redirect::Manual
                                         : FetchRequest::Redirect::Follow;
@@ -639,26 +758,65 @@ FetchRequest toFetch(const Request& r) {
 
 }  // namespace
 
+namespace {
+// Holds the functions for a promise.
+class Sending final : public Cell {
+ public:
+  Sending(Request* r, std::function<void(const FetchRequest&)> go, std::function<void(Value)> no)
+      : Cell(CellKind::Other), request(r), send(std::move(go)), fail(std::move(no)) {}
+  void trace(Tracer& t) override { t.visit(request); }
+  Request* const request;
+  const std::function<void(const FetchRequest&)> send;
+  const std::function<void(Value)> fail;
+};
+void thenAll(Context& c, Request& r, std::function<void(const FetchRequest&)> send, std::function<void(Value)> fail) {
+  const Value sending = Value::cell(c.vm().heap().make<Sending>(&r, std::move(send), std::move(fail)));
+  thenNative(c.vm(), readAllBytes(c, *r.stream), [](VM&, Args& args) -> Value {
+    auto* s = static_cast<Sending*>(captured(args, 0).asCell());
+    FetchRequest f = toFetch(*s->request);
+    std::span<uint8_t> bytes;
+    js::bytesOf(args[0], bytes);
+    f.body = bytesText(bytes);
+    s->send(f);
+    return {};
+  }, [](VM&, Args& args) -> Value {
+    static_cast<Sending*>(captured(args, 0).asCell())->fail(args[0]);
+    return {};
+  }, {sending});
+}
+}  // namespace
+
 Value Window_fetch(Context& c, EventTarget&, Value input, Value init) {
   VM& vm = c.vm();
   TRY(Request* request, Request_new(c, input, init));
   PromiseObject* p = newPromise(vm);
+  // What is still to be sent is not needed then.
+  const auto drop = [&c, request] {
+    if (request->stream) request->stream->controller->error(c, request->signal->reason);
+  };
   if (request->signal->isAborted) {
     rejectPromise(vm, p, request->signal->reason);
+    if (request->stream) cancelReadable(c, *request->stream, request->signal->reason)->isHandled = true;
     return p;
   }
-  request->isUsed = request->hasBody;
   const auto l = std::make_shared<Loading>(vm, p);
+  if (request->isKeptAlive && request->hasBody) {
+    if (*c.keptAlive + request->body.size() > kMaxKeptAlive) {
+      rejectPromise(vm, p, failed(c, "too much is to be sent after the page has gone"));
+      return p;
+    }
+    l->count(c.keptAlive, request->body.size());
+  }
+  request->isUsed = request->hasBody;
   if (request->url.starts_with("blob:")) {
-    const auto it = c.objectUrls.find(request->url.substr(0, request->url.find('#')));
-    const bool isAllowed = c.client().allowsConnection(request->url);
-    const auto* blob = !isAllowed || it == c.objectUrls.end() || request->method != "GET" ? nullptr : objectOf<Blob>(c, it->second, Id::Blob);
+    const Blob* const blob = c.client().allowsConnection(request->url) && request->method == "GET" ? request->blob : nullptr;
     if (!blob) {
       rejectPromise(vm, p, failed(c, "there is nothing at this URL"));
       return p;
     }
-    const Body b{*blob->bytes, blob->type};
+    const Body b{*blob->bytes, "", nullptr};
     Response* r = makeResponse(c, &b, {});
+    r->headers->list.push_back({"content-type", blob->type});
     r->url = request->url;
     r->statusText = "OK";
     r->type = "basic";
@@ -679,29 +837,48 @@ Value Window_fetch(Context& c, EventTarget&, Value input, Value init) {
     for (const HttpHeader& one : head.headers) r->headers->list.push_back({toAsciiLower(one.name), one.value});
     r->headers->guard = Headers::Guard::Immutable;
     r->isLoading = true;
+    r->fetch = l->fetch;
     r->hasBody = !isHead && !hasNoBody(r->status) && r->status != 0;
     l->response.reset(r);
     resolvePromise(c.vm(), l->promise.get(), r);
   };
   h.onData = [&c, l](std::span<const uint8_t> data) {
     Response& r = *l->response.get();
-    if (r.body.size() + data.size() > kMaxBody) {
+    if (!r.hasBody) return;
+    const auto* const bytes = r.source ? static_cast<ByteController*>(r.source->controller) : nullptr;
+    if ((bytes ? bytes->queued : r.body.size()) + data.size() > kMaxBody) {
       c.cancelFetch(l->fetch);
       return fail(c, *l, failed(c, "the response is too large"));
     }
-    withCopies(r, [&](Response& one) { one.body.append(reinterpret_cast<const char*>(data.data()), data.size()); });
+    const std::string_view piece(reinterpret_cast<const char*>(data.data()), data.size());
+    withCopies(r, [&](Response& one) {
+      if (!one.source) return void(one.body.append(piece));
+      ReadableStreamController* const k = one.source->controller;
+      static_cast<ByteController*>(k)->enqueueBytes(c, piece);
+      if (c.vm().hasException()) k->error(c, c.vm().takeException());
+    });
   };
   h.onEnd = [&c, l](const std::string& error) {
     if (!error.empty() || !l->response.get()) return fail(c, *l, failed(c, error));
     withCopies(*l->response.get(), [&](Response& one) { finishBody(c, one, {}); });
   };
-  l->fetch = c.fetch(toFetch(*request), checked(request->integrity, std::move(h)));
-  request->signal->algorithms.push_back([&c, weak = std::weak_ptr<Loading>(l), signal = request->signal] {
+  h = checked(request->integrity, std::move(h));
+  if (request->stream) {
+    // All of it is needed before anything can be sent.
+    const auto shared = std::make_shared<FetchHandler>(std::move(h));
+    thenAll(c, *request, [&c, l, shared](const FetchRequest& f) {
+      if (!l->hasFailed) l->fetch = c.fetch(f, *shared);
+    }, [&c, l](Value error) { fail(c, *l, error); });
+  } else {
+    l->fetch = c.fetch(toFetch(*request), std::move(h));
+  }
+  request->signal->algorithms.push_back({request, [&c, drop, weak = std::weak_ptr<Loading>(l), signal = request->signal] {
     const auto still = weak.lock();
     if (!still) return;
     c.cancelFetch(still->fetch);
+    drop();
     fail(c, *still, signal->reason);
-  });
+  }});
   return p;
 }
 
@@ -709,30 +886,61 @@ Value Window_fetch(Context& c, EventTarget&, Value input, Value init) {
 
 namespace {
 
-// The bytes of all parts together. Returns false after an exception.
-bool joinParts(Context& c, Value parts, std::string& out) {
+// With \n for all kinds of ends of lines.
+std::string withNewlines(const std::string& s) {
+  std::string out;
+  for (size_t i = 0; i < s.size(); ++i) {
+    if (s[i] == '\r' && i + 1 < s.size() && s[i + 1] == '\n') continue;
+    out += s[i] == '\r' ? '\n' : s[i];
+  }
+  return out;
+}
+
+struct BlobPart {
+  std::string bytes;
+  bool isText;
+};
+std::string joined(const std::vector<BlobPart>& parts, bool isNative) {
+  std::string out;
+  for (const BlobPart& p : parts) out += p.isText && isNative ? withNewlines(p.bytes) : p.bytes;
+  return out;
+}
+// Returns false after an exception.
+bool readParts(Context& c, Value parts, std::vector<BlobPart>& out) {
+  size_t size = 0;
   if (parts.isUndefined()) return true;
   if (!parts.isObject()) return typeError(c, "the parts must be in a list"), false;
   return iterate(c.vm(), parts, [&](Value v) {
     std::span<uint8_t> bytes;
     if (const auto* b = objectOf<Blob>(c, v, Id::Blob)) {
-      out += *b->bytes;
+      out.push_back({*b->bytes, false});
     } else if (js::bytesOf(v, bytes)) {
-      out += bytesText(bytes);
+      out.push_back({bytesText(bytes), false});
     } else {
-      out += toText(c.vm(), v);
+      out.push_back({toText(c.vm(), v), true});
     }
-    if (!c.vm().hasException() && out.size() > kMaxBody) c.vm().throwRangeError("this is too large");
+    size += out.back().bytes.size();
+    if (!c.vm().hasException() && size > kMaxBody) c.vm().throwRangeError("this is too large");
     return !c.vm().hasException();
   });
 }
 
+std::string cleanType(const std::string& s) {
+  return std::any_of(s.begin(), s.end(), [](char ch) { return ch < 0x20 || ch > 0x7E; }) ? "" : toAsciiLower(s);
+}
+// Whether ends of lines are to be as on this system.
+bool hasNativeEndings(Context& c, Value options) {
+  VM& vm = c.vm();
+  if (!isDictionary(vm, options, "the options")) return false;
+  std::string word;
+  return takeWord(c, options, "endings", {"transparent", "native"}, word) && word == "native";
+}
 std::string blobType(Context& c, Value options) {
   VM& vm = c.vm();
   TRY(const Value type, member(vm, options, "type"));
   if (type.isUndefined()) return "";
   TRY(const std::string s, toText(vm, type));
-  return std::any_of(s.begin(), s.end(), [](char ch) { return ch < 0x20 || ch > 0x7E; }) ? "" : toAsciiLower(s);
+  return cleanType(s);
 }
 
 Value soon(Context& c, Value v) {
@@ -745,10 +953,11 @@ Value soon(Context& c, Value v) {
 
 Blob* Blob_new(Context& c, Value parts, Value options) {
   VM& vm = c.vm();
-  std::string bytes;
-  if (!joinParts(c, parts, bytes)) return nullptr;
+  std::vector<BlobPart> all;
+  if (!readParts(c, parts, all)) return nullptr;
+  TRY(const bool isNative, hasNativeEndings(c, options));
   TRY(std::string type, blobType(c, options));
-  return c.make<Blob>(Id::Blob, std::move(bytes), std::move(type));
+  return c.make<Blob>(Id::Blob, joined(all, isNative), std::move(type));
 }
 double Blob_size(Context&, Blob& self) { return static_cast<double>(self.bytes->size()); }
 std::string Blob_type(Context&, Blob& self) { return self.type; }
@@ -759,19 +968,50 @@ Blob* Blob_slice(Context& c, Blob& self, const std::optional<double>& start, con
     return static_cast<size_t>(at < 0 ? std::max(size + at, 0.0) : std::min(at, size));
   };
   const size_t from = place(start, 0), to = std::max(from, place(end, size));
-  return c.make<Blob>(Id::Blob, self.bytes->substr(from, to - from), toAsciiLower(type));
+  return c.make<Blob>(Id::Blob, self.bytes->substr(from, to - from), cleanType(type));
 }
-Value Blob_text(Context& c, Blob& self) { return soon(c, c.vm().string(*self.bytes)); }
+namespace {
+class BlobReading final : public Cell {
+ public:
+  explicit BlobReading(std::shared_ptr<const std::string> b) : Cell(CellKind::Other), bytes(std::move(b)) {}
+  const std::shared_ptr<const std::string> bytes;
+  size_t at = 0;
+};
+}  // namespace
+ReadableStream* Blob_stream(Context& c, Blob& self) {
+  if (self.bytes->empty()) {
+    ReadableStream* s = makeByteStream(c, {}, {});
+    finishBytes(c, *s);
+    return s;
+  }
+  const Value reading = Value::cell(c.vm().heap().make<BlobReading>(self.bytes));
+  return makeByteStream(c, native(c, [](VM& vm, Args& args) -> Value {
+    Context& cc = Context::of(vm);
+    auto* r = static_cast<BlobReading*>(captured(args, 0).asCell());
+    auto* b = static_cast<ByteController*>(args[0].asObject());
+    const std::string_view piece = std::string_view(*r->bytes).substr(r->at, 65536);
+    r->at += piece.size();
+    b->enqueueBytes(cc, piece);
+    if (!vm.hasException() && r->at == r->bytes->size()) finishBytes(cc, *b->stream);
+    return {};
+  }, {reading}), {});
+}
+Value Blob_text(Context& c, Blob& self) { return soon(c, c.vm().string(std::string(withoutBom(*self.bytes)))); }
+ReadableStream* Blob_textStream(Context& c, Blob& self) {
+  ReadableStream* const s = Blob_stream(c, self);
+  return decodedText(c, *s);
+}
 Value Blob_arrayBuffer(Context& c, Blob& self) { return soon(c, bufferFrom(c, *self.bytes)); }
 Value Blob_bytes(Context& c, Blob& self) { return soon(c, bytesArray(c, *self.bytes)); }
 
 Blob* File_new(Context& c, Value parts, const std::string& name, Value options) {
   VM& vm = c.vm();
-  std::string bytes;
-  if (!joinParts(c, parts, bytes)) return nullptr;
+  std::vector<BlobPart> all;
+  if (!readParts(c, parts, all)) return nullptr;
+  TRY(const bool isNative, hasNativeEndings(c, options));
   TRY(std::string type, blobType(c, options));
   TRY(const Value modified, member(vm, options, "lastModified"));
-  Blob* b = makeFile(c, std::move(bytes), std::move(type), name);
+  Blob* b = makeFile(c, joined(all, isNative), std::move(type), name);
   if (!modified.isUndefined()) {
     TRY(b->lastModified, toLongLong(vm, modified));
   }
@@ -848,6 +1088,101 @@ void FormData_pairs(Context& c, FormData& self, ValueList& keys, ValueList& valu
     keys.push(c.vm().string(n));
     values.push(v);
   }
+}
+
+// ---- FileReader ----
+
+namespace {
+
+void tell(Context& c, FileReader& r, const char* type, size_t size, bool isDone) {
+  const Value n = Value::number(static_cast<double>(size));
+  c.dispatch(*c.event(Id::ProgressEvent, type, false, false, {{"lengthComputable", isDone}, {"loaded", isDone ? n : Value(0)}, {"total", isDone ? n : Value(0)}}), r);
+}
+
+// `make` gives the result. All of the file is in memory, so there is only one step.
+void read(Context& c, FileReader& self, const Blob& blob, std::function<Value(Context&, const std::string&)> make) {
+  if (self.state == FileReader::kLoading) return domError(c, "InvalidStateError", "it is reading already");
+  self.state = FileReader::kLoading;
+  self.result = Value::null();
+  const uint32_t run = ++self.run;
+  const auto r = std::make_shared<Handle<FileReader>>(c.vm(), &self);
+  c.post([&c, r, run, bytes = blob.bytes, make = std::move(make)] {
+    FileReader& reader = *r->get();
+    if (reader.run != run) return;
+    tell(c, reader, "loadstart", 0, false);
+    c.post([&c, r, run, bytes, make] {
+      FileReader& me = *r->get();
+      if (me.run != run) return;
+      if (!bytes->empty()) tell(c, me, "progress", bytes->size(), true);
+      if (me.run != run) return;
+      me.state = FileReader::kDone;
+      me.result = make(c, *bytes);
+      if (c.vm().hasException()) {
+        c.vm().takeException();
+        me.result = Value::null();
+      }
+      tell(c, me, "load", bytes->size(), true);
+      if (me.state != FileReader::kLoading) tell(c, me, "loadend", bytes->size(), true);
+    });
+  });
+}
+
+}  // namespace
+
+FileReader* FileReader_new(Context& c) { return c.make<FileReader>(Id::FileReader); }
+void FileReader_readAsArrayBuffer(Context& c, FileReader& self, Blob* blob) {
+  read(c, self, *blob, [](Context& x, const std::string& b) -> Value { return bufferFrom(x, b); });
+}
+void FileReader_readAsBinaryString(Context& c, FileReader& self, Blob* blob) {
+  read(c, self, *blob, [](Context& x, const std::string& b) -> Value { return x.vm().string(Chars(b.data(), static_cast<uint32_t>(b.size()), false)); });
+}
+void FileReader_readAsText(Context& c, FileReader& self, Blob* blob, const std::optional<std::string>& encoding) {
+  read(c, self, *blob, [label = encoding.value_or(""), type = parameter(blob->type, "charset").value_or("")](Context& x, const std::string& b) -> Value {
+    const bool isKnown = html::encodingFromLabel(label).has_value();
+    return x.vm().string(html::decodeText({reinterpret_cast<const uint8_t*>(b.data()), b.size()}, isKnown ? label : type));
+  });
+}
+void FileReader_readAsDataURL(Context& c, FileReader& self, Blob* blob) {
+  read(c, self, *blob, [type = blob->type](Context& x, const std::string& b) -> Value {
+    return x.vm().string("data:" + (type.empty() ? "application/octet-stream" : type) + ";base64," + encodeBase64(b));
+  });
+}
+void FileReader_abort(Context& c, FileReader& self) {
+  self.result = Value::null();
+  if (self.state != FileReader::kLoading) return;
+  self.state = FileReader::kDone;
+  ++self.run;
+  tell(c, self, "abort", 0, false);
+  if (self.state != FileReader::kLoading) tell(c, self, "loadend", 0, false);
+}
+uint32_t FileReader_readyState(Context&, FileReader& self) { return self.state; }
+Value FileReader_result(Context&, FileReader& self) { return self.result; }
+Value FileReader_error(Context&, FileReader&) { return Value::null(); }
+
+// ---- Beacons ----
+
+bool Navigator_sendBeacon(Context& c, Plain&, const std::string& address, Value data) {
+  const auto url = c.resolve(address);
+  if (!url || !url->isHttp()) return c.vm().throwTypeError("'" + address + "' is no address for a beacon"), false;
+  FetchRequest request{.method = "POST", .url = url->href(), .mode = FetchRequest::Mode::NoCors, .credentials = FetchRequest::Credentials::Include, .isKeptAlive = true};
+  if (!data.isNullish()) {
+    Body b;
+    if (!extractBody(c, data, b)) return false;
+    if (b.stream) return typeError(c, "a stream cannot be sent like this"), false;
+    if (*c.keptAlive + b.bytes.size() > kMaxKeptAlive) return false;
+    request.body = std::move(b.bytes);
+    request.hasBody = true;
+    if (!b.type.empty()) {
+      const std::string kind = toAsciiLower(b.type.substr(0, b.type.find(';')));
+      // The others are not for a server that has not agreed.
+      if (kind != "text/plain" && kind != "application/x-www-form-urlencoded" && kind != "multipart/form-data") request.mode = FetchRequest::Mode::Cors;
+      request.headers.push_back({"content-type", b.type});
+    }
+  }
+  const size_t n = request.body.size();
+  *c.keptAlive += n;
+  c.fetch(std::move(request), {.onStart = [](const ResponseHead&) {}, .onData = [](std::span<const uint8_t>) {}, .onEnd = [n, total = c.keptAlive](const std::string&) { *total -= n; }});
+  return true;
 }
 
 // ---- XMLHttpRequest ----
@@ -1116,44 +1451,17 @@ Value TextEncoder_encodeInto(Context& c, Plain&, const std::string& text, Value 
   return o;
 }
 
-namespace {
-
-// How many bytes at the end are the start of a character that goes on.
-size_t incomplete(std::string_view s) {
-  for (size_t back = 1; back <= std::min<size_t>(3, s.size()); ++back) {
-    const auto b = static_cast<uint8_t>(s[s.size() - back]);
-    if ((b & 0xC0) == 0x80) continue;
-    const size_t length = b >= 0xF0 ? 4 : b >= 0xE0 ? 3 : b >= 0xC0 ? 2 : 1;
-    return length > back ? back : 0;
-  }
-  return 0;
+TextDecoder::TextDecoder(Shape* shape, Id i, std::string n, bool f, bool b)
+    : Wrapper(shape, i), name(std::move(n)), encoding(toAsciiLower(name)), isFatal(f), ignoresBom(b) {
+  restart();
 }
-
-bool isValidUtf8(std::string_view s) {
-  for (size_t i = 0; i < s.size();) {
-    const auto b = static_cast<uint8_t>(s[i]);
-    const size_t length = b < 0x80 ? 1 : b >= 0xC2 && b < 0xE0 ? 2 : b >= 0xE0 && b < 0xF0 ? 3 : b >= 0xF0 && b < 0xF5 ? 4 : 0;
-    if (length == 0 || s.size() - i < length) return false;
-    for (size_t k = 1; k < length; ++k) {
-      const auto next = static_cast<uint8_t>(s[i + k]);
-      const uint8_t low = k > 1 ? 0x80 : b == 0xE0 ? 0xA0 : b == 0xF0 ? 0x90 : 0x80;
-      const uint8_t high = k > 1 ? 0xBF : b == 0xED ? 0x9F : b == 0xF4 ? 0x8F : 0xBF;
-      if (next < low || next > high) return false;
-    }
-    i += length;
-  }
-  return true;
-}
-
-}  // namespace
-
 TextDecoder* TextDecoder_new(Context& c, const std::string& label, Value options) {
   VM& vm = c.vm();
   const auto encoding = html::encodingFromLabel(label);
-  if (!encoding) return vm.throwRangeError("'" + label + "' is no known encoding");
+  if (!encoding || *encoding == "replacement") return vm.throwRangeError("'" + label + "' is no known encoding");
   TRY(const Value fatal, member(vm, options, "fatal"));
   TRY(const Value ignore, member(vm, options, "ignoreBOM"));
-  return c.make<TextDecoder>(Id::TextDecoder, toAsciiLower(*encoding), toBoolean(fatal), toBoolean(ignore));
+  return c.make<TextDecoder>(Id::TextDecoder, *encoding, toBoolean(fatal), toBoolean(ignore));
 }
 std::string TextDecoder_encoding(Context&, TextDecoder& self) { return self.encoding; }
 bool TextDecoder_fatal(Context&, TextDecoder& self) { return self.isFatal; }
@@ -1162,31 +1470,21 @@ std::string TextDecoder_decode(Context& c, TextDecoder& self, Value input, Value
   VM& vm = c.vm();
   std::span<uint8_t> bytes;
   if (!input.isUndefined() && !js::bytesOf(input, bytes)) return vm.throwTypeError("the input is no buffer");
-  const std::string given = bytesText(bytes);
   TRY(const Value stream, member(vm, options, "stream"));
-  const bool goesOn = toBoolean(stream);
-  std::string all = std::exchange(self.pending, "") + given;
-  if (self.encoding != "utf-8") {
-    // Everything at once, as pieces of other encodings are rare.
-    if (goesOn) {
-      self.pending = std::move(all);
-      return "";
-    }
-    return html::decodeText(asBytes(all), self.encoding);
+  bytes = {};
+  js::bytesOf(input, bytes);  // may have changed
+  const std::string given = bytesText(bytes);
+  std::string out;
+  bool isValid = self.decoder->write(asBytes(given), out);
+  if (!toBoolean(stream)) {
+    isValid = isValid && self.decoder->finish(out);
+    self.restart();
   }
-  if (goesOn) {
-    const size_t rest = incomplete(all);
-    self.pending = all.substr(all.size() - rest);
-    all.resize(all.size() - rest);
+  if (!isValid) {
+    self.restart();
+    return vm.throwTypeError("the bytes are not valid");
   }
-  if (self.isFatal && !isValidUtf8(all)) {
-    self.hasStarted = false;
-    self.pending.clear();
-    return vm.throwTypeError("the bytes are no valid UTF-8");
-  }
-  if (!self.hasStarted && !self.ignoresBom) all = withoutBom(all);
-  self.hasStarted = goesOn && (self.hasStarted || !all.empty());
-  return all;
+  return out;
 }
 
 }  // namespace twb::bindings

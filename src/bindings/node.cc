@@ -73,7 +73,8 @@ bool hasBefore(const Node* child, NodeType type) {
   return false;
 }
 
-// Whether the node may go before `child`, or in its place.
+}  // namespace
+
 bool checkInsertion(Context& c, const Node& parent, const Node& node, const Node* child, bool replaces) {
   const auto fail = [&](const char* why) { return c.throwDom(kHierarchy, why), false; };
   if (!isParent(parent)) return fail("this node cannot have children");
@@ -109,6 +110,8 @@ bool checkInsertion(Context& c, const Node& parent, const Node& node, const Node
   }
   return true;
 }
+
+namespace {
 
 void adoptInto(Node& node, dom::Document& d) {
   if (&node.document() != &d) d.adopt(node);
@@ -215,25 +218,7 @@ void Node_set_textContent(Context& c, Node& self, const std::optional<std::strin
   if (!isParent(self) || self.type() == NodeType::Document) return;
   self.replaceChildren(value && !value->empty() ? &self.document().createText(*value) : nullptr);
 }
-void Node_normalize(Context&, Node& self) {
-  for (Node* n = self.next(&self); n;) {
-    Node* following = n->next(&self);
-    if (dom::Text* t = dom::asText(n); t && !t->isCData) {
-      std::string all = t->data;
-      for (dom::Text* more; (more = dom::asText(t->nextSibling())) && !more->isCData;) {
-        all += more->data;
-        following = more->next(&self);
-        more->remove();
-      }
-      if (all.empty()) {
-        t->remove();
-      } else if (all != t->data) {
-        t->setCharacterData(std::move(all));
-      }
-    }
-    n = following;
-  }
-}
+void Node_normalize(Context&, Node& self) { self.normalize(); }
 Node* Node_cloneNode(Context& c, Node& self, bool deep) {
   if (dom::asShadowRoot(&self)) return c.throwDom("NotSupportedError", "a shadow root cannot be copied");
   if (self.type() == NodeType::Document) {
@@ -304,7 +289,6 @@ Node* Node_insertBefore(Context& c, Node& self, Node* node, Node* child) { retur
 Node* Node_appendChild(Context& c, Node& self, Node* node) { return insert(c, self, *node, nullptr); }
 Node* Node_replaceChild(Context& c, Node& self, Node* node, Node* child) {
   if (!checkInsertion(c, self, *node, child, true)) return nullptr;
-  if (node == child) return child;
   adoptInto(*node, self.document());
   self.replaceChild(*node, *child);
   return child;
@@ -402,7 +386,7 @@ bool replaceData(Context& c, Node& n, uint32_t offset, uint32_t count, const std
   const size_t length = utf16Length(data);
   if (offset > length) return c.throwDom("IndexSizeError", "the offset is beyond the end"), false;
   const size_t from = toByteOffset(data, offset), to = toByteOffset(data, std::min<size_t>(length, size_t{offset} + count));
-  n.setCharacterData(data.substr(0, from) + with + data.substr(to));
+  n.replaceData(from, to - from, with);
   return true;
 }
 
@@ -418,7 +402,7 @@ std::string CharacterData_substringData(Context& c, Node& self, uint32_t offset,
   const size_t from = toByteOffset(data, offset);
   return data.substr(from, toByteOffset(data, std::min<size_t>(length, size_t{offset} + count)) - from);
 }
-void CharacterData_appendData(Context&, Node& self, const std::string& data) { self.setCharacterData(*self.characterData() + data); }
+void CharacterData_appendData(Context&, Node& self, const std::string& data) { self.replaceData(self.characterData()->size(), 0, data); }
 void CharacterData_insertData(Context& c, Node& self, uint32_t offset, const std::string& data) { replaceData(c, self, offset, 0, data); }
 void CharacterData_deleteData(Context& c, Node& self, uint32_t offset, uint32_t count) { replaceData(c, self, offset, count, ""); }
 void CharacterData_replaceData(Context& c, Node& self, uint32_t offset, uint32_t count, const std::string& data) {
@@ -427,11 +411,7 @@ void CharacterData_replaceData(Context& c, Node& self, uint32_t offset, uint32_t
 dom::Text* Text_new(Context& c, const std::string& data) { return &c.document().createText(data); }
 dom::Text* Text_splitText(Context& c, dom::Text& self, uint32_t offset) {
   if (offset > utf16Length(self.data)) return c.throwDom("IndexSizeError", "the offset is beyond the end");
-  const size_t at = toByteOffset(self.data, offset);
-  dom::Text& t = self.document().createText(self.data.substr(at));
-  if (self.parent()) self.parent()->insertBefore(t, self.nextSibling());
-  self.setCharacterData(self.data.substr(0, at));
-  return &t;
+  return &self.split(toByteOffset(self.data, offset));
 }
 std::string Text_wholeText(Context&, dom::Text& self) {
   const dom::Text* first = &self;
@@ -779,7 +759,7 @@ uint32_t DOMException_code(Context&, DOMException& self) {
       {"NoModificationAllowedError", 7}, {"NotFoundError", 8}, {"NotSupportedError", 9}, {"InUseAttributeError", 10},
       {"InvalidStateError", 11}, {"SyntaxError", 12}, {"InvalidModificationError", 13}, {"NamespaceError", 14},
       {"InvalidAccessError", 15}, {"SecurityError", 18}, {"NetworkError", 19}, {"AbortError", 20}, {"URLMismatchError", 21},
-      {"QuotaExceededError", 22}, {"TimeoutError", 23}, {"DataCloneError", 25}};
+      {"QuotaExceededError", 22}, {"TimeoutError", 23}, {"InvalidNodeTypeError", 24}, {"DataCloneError", 25}};
   for (const auto& [name, code] : kCodes) {
     if (self.name == name) return code;
   }

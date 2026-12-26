@@ -583,6 +583,25 @@ void Element_set_outerHTML(Context& c, Element& self, const std::string& value) 
 
 // ---- Geometry ----
 
+bool Element_checkVisibility(Context& c, Element& self, Value options) {
+  VM& vm = c.vm();
+  const auto asks = [&](const char* name, const char* other) {
+    const bool first = toBoolean(member(vm, options, name));
+    return (!vm.hasException() && toBoolean(member(vm, options, other))) || first;
+  };
+  const bool withOpacity = asks("checkOpacity", "opacityProperty");
+  if (vm.hasException()) return false;
+  const bool withVisibility = asks("checkVisibilityCSS", "visibilityProperty");
+  if (vm.hasException() || !self.isConnected()) return false;
+  const Element* top = nullptr;
+  for (const Element* e = &self; e; e = e->flatParent()) {
+    const auto style = c.client().style(*e, std::nullopt);
+    if (!style || style->display == css::Display::None || (withOpacity && style->opacity == 0)) return false;
+    if (e == &self && (style->display == css::Display::Contents || (withVisibility && style->visibility != css::Visibility::Visible))) return false;
+    top = e;
+  }
+  return top == self.document().documentElement();  // else it is a child of a host that isn't in any slot
+}
 DOMRect* Element_getBoundingClientRect(Context& c, Element& self) { return makeRect(c, c.client().metrics(self).border); }
 RectList* Element_getClientRects(Context& c, Element& self) {
   const Metrics m = c.client().metrics(self);

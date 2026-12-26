@@ -33,6 +33,21 @@ class DocumentDecoder {
   std::unique_ptr<Impl> impl_;
 };
 
+// Converts bytes in one encoding, whose name is as encodingFromLabel() gives it, as they arrive.
+class StreamDecoder {
+ public:
+  // If `isFatal`, both functions return false after malformed input, which else becomes U+FFFD.
+  StreamDecoder(std::string_view encoding, bool isFatal, bool keepsBom);
+  ~StreamDecoder();
+  bool write(std::span<const uint8_t> bytes, std::string& out);
+  bool finish(std::string& out);
+
+ private:
+  bool check(std::string& out);
+  struct Impl;
+  std::unique_ptr<Impl> impl_;
+};
+
 // Converts a complete resource other than a document, such as a stylesheet: a
 // byte order mark wins, then `label`, then `fallback`.
 std::string decodeText(std::span<const uint8_t> bytes, std::string_view label,

@@ -3,6 +3,8 @@
 
 #include "bindings/canvas.h"
 #include "bindings/glue.h"
+#include "bindings/messages.h"
+#include "bindings/streams.h"
 #include "js/bigint.h"
 
 // Copies of values as bytes. The first byte of each says what it is.
@@ -12,9 +14,11 @@ using namespace js;
 
 namespace {
 
+bool isStream(Context& c, Value v) { return native(c, v, Id::ReadableStream) || native(c, v, Id::WritableStream) || native(c, v, Id::TransformStream); }
+
 class Writer {
  public:
-  explicit Writer(Context& c) : c_(c), vm(c.vm()), seen_(c.vm()) {}
+  explicit Writer(Context& c, const ValueList* transfer = nullptr) : c_(c), vm(c.vm()), transfer_(transfer), seen_(c.vm()) {}
 
   bool write(Value v) {
     if (v.isUndefined()) return add('u');
@@ -103,7 +107,8 @@ class Writer {
       case ObjectClass::ArrayBuffer: {
         const auto* b = static_cast<ArrayBuffer*>(o);
         if (b->isDetached) return fail(o);
-        add('B');
+        add(b->isResizable ? 'L' : 'B');
+        if (b->isResizable) raw(static_cast<uint64_t>(b->maxSize));
         bytes({reinterpret_cast<const char*>(b->data), b->size});
         return true;
       }
@@ -113,19 +118,41 @@ class Writer {
         add('V');
         raw(static_cast<uint8_t>(t->type));
         raw(static_cast<uint64_t>(t->byteOffset));
+        raw(static_cast<uint8_t>(t->isTracking));
         raw(static_cast<uint64_t>(t->length()));
         return write(t->buffer);
       }
+      case ObjectClass::DataView: {
+        const auto* view = static_cast<DataView*>(o);
+        if (view->isOutOfBounds()) return fail(o);
+        add('W');
+        raw(static_cast<uint64_t>(view->byteOffset));
+        raw(static_cast<uint8_t>(view->isTracking));
+        raw(static_cast<uint64_t>(view->length()));
+        return write(view->buffer);
+      }
       case ObjectClass::Error: {
+        const Value name = o->get(vm, vm.names.name);
+        if (vm.hasException()) return false;
+        const String* const known = name.isUndefined() ? vm.emptyString() : js::toString(vm, name);
+        if (vm.hasException()) return false;
+        // Only what the error itself has, and no code for it.
+        PropertyDescriptor own;
+        const bool isThere = o->getOwnProperty(vm, vm.names.message, own);
+        if (vm.hasException()) return false;
+        const bool hasMessage = isThere && !own.isAccessor();
+        const String* const message = hasMessage ? js::toString(vm, own.value) : vm.emptyString();
+        if (vm.hasException()) return false;
         add('E');
-        for (const PropertyKey key : {vm.names.name, vm.names.message, vm.names.stack}) {
-          const Value v = o->get(vm, key);
-          if (vm.hasException()) return false;
-          const String* s = v.isUndefined() ? vm.emptyString() : js::toString(vm, v);
-          if (vm.hasException()) return false;
-          text(s);
-        }
-        return true;
+        text(known);
+        raw(static_cast<uint8_t>(hasMessage));
+        text(message);
+        if (!stack(o)) return false;
+        PropertyDescriptor cause;
+        const bool hasCause = o->getOwnProperty(vm, vm.key("cause"), cause);
+        if (vm.hasException()) return false;
+        raw(static_cast<uint8_t>(hasCause && !cause.isAccessor()));
+        return !hasCause || cause.isAccessor() || write(cause.value);
       }
       case ObjectClass::Host: {
         if (o->isWindow()) return fail(o);
@@ -144,6 +171,21 @@ class Writer {
           const auto pixels = image->bitmap->bytes();
           bytes({reinterpret_cast<const char*>(pixels.data()), pixels.size()});
           return true;
+        }
+        if (native(c_, o, Id::MessagePort) || native(c_, o, Id::OffscreenCanvas) || isStream(c_, o)) {
+          for (size_t i = 0; transfer_ && i < transfer_->size(); ++i) {
+            if ((*transfer_)[i] != Value(o)) continue;
+            add('T');
+            raw(static_cast<uint32_t>(i));
+            return true;
+          }
+          return c_.throwDom("DataCloneError", inspect(c_, o) + " can only be handed over, not copied"), false;
+        }
+        if (const auto* e = static_cast<DOMException*>(native(c_, o, Id::DOMException))) {
+          add('X');
+          bytes(e->name);
+          bytes(e->message);
+          return stack(o);
         }
         const auto* b = static_cast<Blob*>(native(c_, o, Id::Blob));
         if (!b) return fail(o);
@@ -166,6 +208,14 @@ class Writer {
         return properties(o);
       default: return fail(o);
     }
+  }
+
+  bool stack(Object* o) {
+    PropertyDescriptor own;
+    const bool isThere = o->getOwnProperty(vm, vm.names.stack, own);
+    if (vm.hasException()) return false;
+    text(isThere && own.value.isString() ? own.value.asString() : vm.emptyString());
+    return true;
   }
 
   bool properties(Object* o) {
@@ -191,6 +241,7 @@ class Writer {
   Context& c_;
   VM& vm;
   std::string out_;
+  const ValueList* const transfer_;
   std::unordered_map<const Object*, uint32_t> numbers_;
   ValueList seen_;  // so that no other object gets the same address
 };
@@ -199,7 +250,7 @@ class Writer {
 // that nothing about it is taken for granted.
 class Reader {
  public:
-  Reader(Context& c, std::string_view s) : c_(c), vm(c.vm()), s_(s), objects_(c.vm()) {}
+  Reader(Context& c, std::string_view s, const ValueList* received = nullptr) : c_(c), vm(c.vm()), s_(s), received_(received), objects_(c.vm()) {}
 
   Value read() {
     if (!vm.checkStack()) return {};
@@ -256,21 +307,47 @@ class Reader {
         TRY(const Value buffer, bufferFrom(c_, b));
         return keep(buffer);
       }
+      case 'L': {
+        const auto most = raw<uint64_t>();
+        const std::string_view b = bytes();
+        if (b.size() > most) return bad();
+        TRY(ArrayBuffer* const buffer, ArrayBuffer::make(vm, vm.rootShape(vm.intrinsic(Intrinsic::ArrayBufferPrototype)), static_cast<double>(b.size()),
+                                                         static_cast<double>(most)));
+        if (!b.empty()) std::memcpy(buffer->data, b.data(), b.size());
+        return keep(buffer);
+      }
+      case 'T': {
+        const auto n = raw<uint32_t>();
+        return received_ && n < received_->size() && (*received_)[n].isObject() ? keep((*received_)[n]) : bad();
+      }
+      case 'W': {
+        const auto offset = raw<uint64_t>();
+        const bool isTracking = raw<uint8_t>() != 0;
+        const auto length = raw<uint64_t>();
+        const size_t place = reserve();
+        TRY(const Value v, read());
+        auto* buffer = as<ArrayBuffer>(v);
+        if (!buffer || offset > buffer->size || length > buffer->size - offset || (isTracking && !buffer->isResizable)) return bad();
+        return objects_[place] = vm.heap().make<DataView>(vm.rootShape(vm.intrinsic(Intrinsic::DataViewPrototype)), buffer, offset, length, isTracking);
+      }
       case 'V': {
         const auto type = raw<uint8_t>();
-        const auto offset = raw<uint64_t>(), length = raw<uint64_t>();
+        const auto offset = raw<uint64_t>();
+        const bool isTracking = raw<uint8_t>() != 0;
+        const auto length = raw<uint64_t>();
         const size_t place = reserve();
         TRY(const Value v, read());
         auto* buffer = as<ArrayBuffer>(v);
         if (type >= kElementTypes || !buffer) return bad();
         const size_t size = elementSize(static_cast<ElementType>(type));
-        if (offset > buffer->size || offset % size != 0 || length > (buffer->size - offset) / size) return bad();
+        if (offset > buffer->size || offset % size != 0 || length > (buffer->size - offset) / size || (isTracking && !buffer->isResizable)) return bad();
         const auto prototype = static_cast<Intrinsic>(static_cast<size_t>(Intrinsic::Int8ArrayPrototype) + type);
         return objects_[place] = vm.heap().make<TypedArray>(vm.rootShape(vm.intrinsic(prototype)), static_cast<ElementType>(type), buffer,
-                                                            offset, length, false);
+                                                            offset, length, isTracking);
       }
       case 'E': {
         const std::string name = text()->toUtf8();
+        const bool hasMessage = raw<uint8_t>() != 0;
         String* message = text();
         String* stack = text();
         ErrorType type = ErrorType::Error;
@@ -279,8 +356,23 @@ class Reader {
         TWB_JS_ERRORS(X)
 #undef X
         Object* e = vm.makeError(type, "");
-        e->setDirect(vm, vm.names.message, message, kHidden);
+        if (hasMessage) {
+          e->setDirect(vm, vm.names.message, message, kHidden);
+        } else {
+          e->deleteProperty(vm, vm.names.message);
+        }
         e->setDirect(vm, vm.names.stack, stack, kHidden);
+        keep(e);
+        if (raw<uint8_t>() != 0) {
+          TRY(const Value cause, read());
+          e->setDirect(vm, vm.key("cause"), cause, kHidden);
+        }
+        return e;
+      }
+      case 'X': {
+        const std::string name(bytes()), message(bytes());
+        Object* e = c_.domException(name.c_str(), message);
+        e->setDirect(vm, vm.names.stack, text(), kHidden);
         return keep(e);
       }
       case 'F': {
@@ -388,6 +480,7 @@ class Reader {
   Context& c_;
   VM& vm;
   const std::string_view s_;
+  const ValueList* const received_;
   size_t at_ = 0;
   ValueList objects_;
 };
@@ -401,9 +494,93 @@ std::string serializeClone(Context& c, Value v) {
 
 Value parseClone(Context& c, const std::string& s) { return Reader(c, s).read(); }
 
-Value Window_structuredClone(Context& c, EventTarget&, Value value, Value) {
-  const std::string s = serializeClone(c, value);
-  return c.vm().hasException() ? Value() : parseClone(c, s);
+namespace {
+
+bool refuse(Context& c, const std::string& why) { return c.throwDom("DataCloneError", why), false; }
+
+// Whether this can still be handed over.
+bool isUsable(Context& c, Value v) {
+  if (const auto* b = as<ArrayBuffer>(v)) return !b->isDetached;
+  if (const auto* p = objectOf<MessagePort>(c, v, Id::MessagePort)) return p->end != nullptr;
+  if (const auto* i = objectOf<ImageBitmap>(c, v, Id::ImageBitmap)) return i->bitmap != nullptr;
+  if (const auto* r = objectOf<ReadableStream>(c, v, Id::ReadableStream)) return !isLocked(*r);
+  if (const auto* w = objectOf<WritableStream>(c, v, Id::WritableStream)) return !isLocked(*w);
+  if (const auto* t = objectOf<TransformStream>(c, v, Id::TransformStream)) return !isLocked(*t->readable) && !isLocked(*t->writable);
+  const auto* const canvas = objectOf<CanvasObject>(c, v, Id::OffscreenCanvas);
+  return canvas && !canvas->isGone;
+}
+
+}  // namespace
+
+bool pack(Context& c, Value v, const ValueList& transfer, Message& out) {
+  for (size_t i = 0; i < transfer.size(); ++i) {
+    const Value t = transfer[i];
+    if (!as<ArrayBuffer>(t) && !native(c, t, Id::MessagePort) && !native(c, t, Id::ImageBitmap) && !native(c, t, Id::OffscreenCanvas) &&
+        !isStream(c, t)) {
+      return refuse(c, inspect(c, t) + " cannot be handed over");
+    }
+    for (size_t k = 0; k < i; ++k) {
+      if (transfer[k] == t) return refuse(c, "something is handed over twice");
+    }
+  }
+  Writer w(c, &transfer);
+  if (!w.write(v)) return false;
+  // Getters may have done something with them meanwhile.
+  for (size_t i = 0; i < transfer.size(); ++i) {
+    if (!isUsable(c, transfer[i])) return refuse(c, "something has been handed over already");
+    const auto* canvas = objectOf<CanvasObject>(c, transfer[i], Id::OffscreenCanvas);
+    if (canvas && canvas->context) return c.throwDom("InvalidStateError", "a canvas with a context stays where it is"), false;
+  }
+  out.bytes = w.take();
+  for (size_t i = 0; i < transfer.size(); ++i) {
+    if (!isUsable(c, transfer[i])) return refuse(c, "something was handed over as a part of something else");
+    Message::Given given;
+    if (auto* p = objectOf<MessagePort>(c, transfer[i], Id::MessagePort)) {
+      given.port = p->release();
+    } else if (auto* b = as<ArrayBuffer>(transfer[i])) {
+      b->detach();
+    } else if (auto* image = objectOf<ImageBitmap>(c, transfer[i], Id::ImageBitmap)) {
+      image->bitmap = nullptr;
+    } else if (auto* canvas = objectOf<CanvasObject>(c, transfer[i], Id::OffscreenCanvas)) {
+      given.canvas = std::exchange(canvas->buffer, std::make_shared<CanvasBuffer>(0, 0));
+      canvas->isGone = true;
+    } else if (auto* r = objectOf<ReadableStream>(c, transfer[i], Id::ReadableStream)) {
+      given.readable = handOver(c, *r);
+    } else if (auto* writable = objectOf<WritableStream>(c, transfer[i], Id::WritableStream)) {
+      given.writable = handOver(c, *writable);
+    } else if (auto* both = objectOf<TransformStream>(c, transfer[i], Id::TransformStream)) {
+      given.readable = handOver(c, *both->readable);
+      given.writable = handOver(c, *both->writable);
+    }
+    out.given.push_back(std::move(given));
+  }
+  return true;
+}
+
+Value unpack(Context& c, Message m, ValueList* ports) {
+  ValueList received(c.vm());
+  for (Message::Given& g : m.given) {
+    Value v;
+    if (g.port) {
+      v = c.make<MessagePort>(Id::MessagePort, c, std::move(g.port));
+      if (ports) ports->push(v);
+    } else if (g.canvas) {
+      v = c.make<CanvasObject>(Id::OffscreenCanvas, std::move(g.canvas));
+    } else if (g.readable || g.writable) {
+      const auto port = [&c](std::shared_ptr<PortEnd> end) -> MessagePort& { return *c.make<MessagePort>(Id::MessagePort, c, std::move(end)); };
+      ReadableStream* const r = g.readable ? readableFrom(c, port(std::move(g.readable))) : nullptr;
+      WritableStream* const w = g.writable ? writableTo(c, port(std::move(g.writable))) : nullptr;
+      v = r ? Value(r) : Value(w);
+      if (r && w) {
+        auto* t = c.make<TransformStream>(Id::TransformStream);
+        t->readable = r;
+        t->writable = w;
+        v = t;
+      }
+    }
+    received.push(v);
+  }
+  return Reader(c, m.bytes, &received).read();
 }
 
 ArrayBuffer* bufferFrom(Context& c, std::string_view bytes) {

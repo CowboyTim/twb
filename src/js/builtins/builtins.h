@@ -37,6 +37,7 @@ void setupRegExp(VM& vm);
 void setupDate(VM& vm);
 void setupBuffers(VM& vm);
 void setupGlobals(VM& vm);
+void setupIntl(VM& vm);
 
 // `this` as an object of the class, or a TypeError.
 template <typename T>
@@ -313,6 +314,24 @@ class TypedArray final : public Object {
   using Object::get;
 
   const ElementType type;
+  ArrayBuffer* const buffer;
+  const size_t byteOffset, fixedLength;
+  const bool isTracking;
+};
+
+class DataView final : public Object {
+ public:
+  static constexpr ObjectClass kClass = ObjectClass::DataView;
+  DataView(Shape* shape, ArrayBuffer* b, size_t offset, size_t length, bool tracks)
+      : Object(shape, kClass), buffer(b), byteOffset(offset), fixedLength(length), isTracking(tracks) {}
+  void trace(Tracer& t) override {
+    Object::trace(t);
+    t.visit(buffer);
+  }
+  bool isOutOfBounds() const {
+    return buffer->isDetached || byteOffset > buffer->size || (!isTracking && byteOffset + fixedLength > buffer->size);
+  }
+  size_t length() const { return isTracking ? buffer->size - byteOffset : fixedLength; }
   ArrayBuffer* const buffer;
   const size_t byteOffset, fixedLength;
   const bool isTracking;

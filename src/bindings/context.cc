@@ -8,10 +8,12 @@
 #include "base/strings.h"
 #include "bindings/custom_elements.h"
 #include "bindings/glue.h"
+#include "bindings/messages.h"
 #include "bindings/mutation.h"
 #include "bindings/objects.h"
 #include "bindings/observers.h"
 #include "bindings/scripts.h"
+#include "bindings/streams.h"
 #include "csp/sandbox.h"
 #include "dom/forms.h"
 
@@ -185,19 +187,37 @@ Context::Context(Client& client, dom::Document& document, const url::Url& url, S
   install();
   document_.observer = this;
   wrap(document_);
+  document_.selection().onChange = [this] { selectionChanged(); };
   if (before) vm_.enterRealm(before);
   frame_->setContext(this);
 }
 
+namespace {
+// No message comes to a document that is gone.
+void closeAll(const std::set<MessagePort*>& ports) {
+  for (MessagePort* p : ports) {
+    p->release();
+  }
+}
+}  // namespace
+
 Context::~Context() {
+  closeAll(*ports);
   alive_.reset();
-  for (const auto& [id, f] : fetches_) client_->cancelFetch(f->id);
+  cancelFetches();
   if (!isRetired_) release();
   forgetAll(document_);
   for (const auto& d : documents_) forgetAll(*d);
   document_.observer = nullptr;
+  document_.selection().onChange = nullptr;
   for (const auto& d : documents_) d->observer = nullptr;
   if (frame_->knownContext() == this) frame_->setContext(nullptr);
+}
+
+void Context::cancelFetches() {
+  for (const auto& [id, f] : fetches_) {
+    if (!f->isKeptAlive) client_->cancelFetch(f->id);
+  }
 }
 
 void Context::release() {
@@ -219,8 +239,9 @@ void Context::retire(std::unique_ptr<Context> c, std::unique_ptr<dom::Document> 
   }
   Context& x = *c;
   TWB_CHECK(document.get() == &x.document_);
+  closeAll(*x.ports);
   x.alive_ = std::make_shared<int>(0);  // what was planned does not happen
-  for (const auto& [id, f] : x.fetches_) x.client_->cancelFetch(f->id);
+  x.cancelFetches();
   x.client_ = &nullClient();
   x.isRetired_ = true;
   x.ownDocument_ = std::move(document);
@@ -313,6 +334,7 @@ void Context::install() {
               EventTarget* t = handlerTarget(c, args, type_);
               if (!t) return vm.throwTypeError("'this' is no event target");
               t->setHandler(type_, args[0].isObject() ? args[0] : Value::null());
+              if (t->isA(Id::MessagePort) && type_ == "message") static_cast<MessagePort*>(t)->start();
               return {};
             }, 1, {type});
           }
@@ -346,6 +368,7 @@ void Context::install() {
     }
   }
   global->setPrototype(vm_, prototype(Id::Window));
+  installStreams(*this, prototype(Id::ReadableStream));
   // What the platform uses itself.
   const Value json = global->get(vm_, vm_.key("JSON"));
   singles_["JSON.parse"] = member(vm_, json, "parse").asObject();
@@ -422,7 +445,14 @@ void Context::trace(Tracer& t) {
   for (const auto& [id, f] : frames_) t.visit(f);
   for (const auto& [url, v] : objectUrls) t.visit(v);
   t.visitAll(rejections_);
+  t.visitAll(selectedControls_);
   watchers_->trace(t);
+  for (MessagePort* p : *ports) {
+    if (p->isAwaited()) t.visit(p);
+  }
+  for (BroadcastChannel* b : *world_.broadcasts) {
+    if (&b->context == this && !b->listeners.empty()) t.visit(b);
+  }
   customReactions_->trace(t);
   t.visitAll(reported_);
   traceAnimations(t);
@@ -572,6 +602,7 @@ uint32_t Context::fetch(FetchRequest request, FetchHandler handler) {
   const uint32_t id = ++lastFetch_;
   const auto f = std::make_shared<Fetch>();
   f->handler = std::move(handler);
+  f->isKeptAlive = request.isKeptAlive;
   fetches_[id] = f;
   // The handler may cancel its own fetch, but has to last until it returns.
   const auto find = [this, id, alive = std::weak_ptr<int>(alive_)]() -> std::shared_ptr<Fetch> {
@@ -612,12 +643,20 @@ void Context::cancelFetch(uint32_t id) {
 }
 
 Value Context::callback(Value function, Value thisValue, std::span<const Value> args) {
-  const Entry entry(*this);
-  const Value result = js::call(vm_, function, thisValue, args.data(), args.size());
-  if (vm_.hasException()) {
-    reportException();
-    return Value::empty();
+  Value result;
+  {
+    const Entry entry(*this);
+    result = js::call(vm_, function, thisValue, args.data(), args.size());
+    if (vm_.hasException()) {
+      reportException();
+      result = Value::empty();
+    }
   }
+  // What waits for promises comes before the next listener, unless a script has led to this.
+  // Timers that are set there are not nested in this one.
+  const int nesting = std::exchange(timerNesting_, 0);
+  world_.checkpointBetweenScripts();
+  timerNesting_ = nesting;
   return result;
 }
 
@@ -833,7 +872,34 @@ void Context::runUrl(const std::string& url, Frame& target) {
 
 // ---- Changes of the tree ----
 
+void Context::selectionChanged() {
+  client_->selectionChanged();
+  if (!runsScripts_ || std::exchange(isSelectionEventDue_, true)) return;
+  post([this] {
+    isSelectionEventDue_ = false;
+    fire(document_, "selectionchange");
+  });
+}
+
+void Context::controlSelected(dom::Element& control) {
+  if (!runsScripts_) return;
+  NodeWrapper* const w = wrap(control);
+  if (std::find(selectedControls_.begin(), selectedControls_.end(), w) != selectedControls_.end()) return;
+  selectedControls_.push_back(w);
+  post([this] {
+    if (selectedControls_.empty()) return;
+    NodeWrapper* const next = selectedControls_.front();
+    selectedControls_.erase(selectedControls_.begin());
+    Event* const e = event(Id::Event, "selectionchange", true, false);
+    e->composed = true;
+    dispatch(*e, *next);
+  });
+}
+
 void Context::childrenChanged(const Children& change) {
+  for (Walker* const w : *world_.iterators) {
+    for (dom::Node* n : change.removed) w->removed(*n, change.parent, change.previous, change.next);
+  }
   observers().childrenChanged(*this, change);
   customReactions_->childrenChanged(change);
   if (&change.parent.document() != &document_) return;

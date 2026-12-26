@@ -17,6 +17,11 @@ int32_t toLongInRange(VM& vm, Value v) {
   if (!std::isfinite(d) || std::trunc(d) < -2147483648.0 || std::trunc(d) > 2147483647.0) return vm.throwTypeError("the number is out of range"), 0;
   return static_cast<int32_t>(d);
 }
+double toLongLongInRange(VM& vm, Value v) {
+  TRY(const double d, toNumber(vm, v));
+  if (!std::isfinite(d) || std::trunc(d) < 0 || std::trunc(d) > 9007199254740991.0) return vm.throwTypeError("the number is out of range"), 0;
+  return std::trunc(d);
+}
 int32_t toShort(VM& vm, Value v) { return static_cast<int16_t>(toLong(vm, v)); }
 uint32_t toUnsignedShort(VM& vm, Value v) { return static_cast<uint16_t>(toLong(vm, v)); }
 uint32_t toOctet(VM& vm, Value v) { return static_cast<uint8_t>(toLong(vm, v)); }
@@ -165,27 +170,6 @@ Array* toArray(Context& c, const std::vector<std::string>& texts) {
   Array* a = c.vm().array();
   for (const std::string& s : texts) a->push(c.vm().string(s));
   return a;
-}
-
-size_t utf16Length(std::string_view s) {
-  size_t n = 0;
-  for (const char ch : s) {
-    const auto b = static_cast<uint8_t>(ch);
-    n += ((b & 0xC0) != 0x80 ? 1u : 0u) + (b >= 0xF0 ? 1u : 0u);
-  }
-  return n;
-}
-
-size_t toByteOffset(std::string_view s, size_t utf16) {
-  size_t at = 0;
-  while (at < s.size() && utf16 > 0) {
-    const auto b = static_cast<uint8_t>(s[at]);
-    const size_t units = b >= 0xF0 ? 2 : 1;
-    if (utf16 < units) break;  // within a character: before it
-    utf16 -= units;
-    at += b >= 0xF0 ? 4 : b >= 0xE0 ? 3 : b >= 0xC0 ? 2 : 1;
-  }
-  return std::min(at, s.size());
 }
 
 }  // namespace twb::bindings

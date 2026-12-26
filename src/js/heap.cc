@@ -2,6 +2,7 @@
 
 #include <pthread.h>
 #include <time.h>
+#include <unicode/timezone.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -61,6 +62,8 @@ void Heap::prepareForSandbox() {
   stack();
   defaultLimit();
   ::tzset();
+  // ICU finds out itself, and then remembers it.
+  delete icu::TimeZone::createDefault();
 }
 
 size_t Heap::defaultLimit() {

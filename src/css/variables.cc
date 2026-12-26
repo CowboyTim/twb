@@ -114,8 +114,11 @@ class Substitution {
 // order and the cycles, with an explicit stack so that chains may be long.
 class Resolver {
  public:
-  Resolver(const CustomProperties* parent, std::span<const CustomDeclaration> declared)
-      : parent_(parent), declared_(declared), items_(declared.size()) {}
+  // `parent`: all those of the parent; `start`: what is there without any declaration.
+  Resolver(const CustomProperties* parent, const CustomProperties* start, std::span<const CustomDeclaration> declared, const CustomContext& context)
+      : parent_(parent), start_(start), declared_(declared), context_(context), items_(declared.size()) {}
+
+  bool usesFont() const { return usesFont_; }
 
   std::vector<CustomProperties::Entry> run() {
     for (size_t i = 0; i < items_.size(); ++i) {
@@ -153,7 +156,7 @@ class Resolver {
   // The next property that the item refers to. References in unused fallbacks
   // count as well.
   std::optional<size_t> nextDependency(Frame& f) const {
-    const RawValue* raw = declared_[f.item].value;
+    const RawValue* raw = declared_[f.item].value.get();
     if (!raw || !raw->hasReferences) return std::nullopt;
     const Tokens tokens = raw->list.tokens;
     while (f.token < tokens.size()) {
@@ -197,41 +200,83 @@ class Resolver {
 
   // Everything opened since `first` depends on each other.
   void close(size_t first) {
-    if (component_.back() == first && !items_[first].cyclic) evaluate(first);
+    const bool isCycle = component_.back() != first || items_[first].cyclic;
     size_t i;
     do {
       i = component_.back();
+      evaluate(i, isCycle);
       component_.pop_back();
       items_[i].open = false;
     } while (i != first);
   }
 
-  void evaluate(size_t i) {
-    const RawValue* raw = declared_[i].value;
-    if (!raw) return;
-    if (!raw->hasReferences) {
-      // Shares ownership with the stylesheet's value.
-      items_[i].value = CustomProperties::Value(raw->shared_from_this(), &raw->list);
+  void evaluate(size_t i, bool isCycle) {
+    const CustomDeclaration& d = declared_[i];
+    const PropertyRule* const rule = context_.registry.find(d.name);
+    CustomProperties::Value& out = items_[i].value;
+    const auto inherit = [&] { out = parent_ ? parent_->share(d.name) : rule ? initialOf(d.name) : nullptr; };
+    const auto unset = [&] { !rule || rule->inherits ? inherit() : void(out = initialOf(d.name)); };
+    if (d.computed) {
+      out = d.computed;
       return;
     }
-    if (total_ >= kMaxTotalTokens) return;
+    if (!d.value) {
+      d.isInherit ? inherit() : void(out = rule ? initialOf(d.name) : nullptr);
+      return;
+    }
+    if (!isCycle) out = substituted(*d.value);
+    if (out) {
+      switch (wideKeyword(trimSpace(out->tokens))) {
+        case Wide::None: break;
+        case Wide::Initial: out = rule ? initialOf(d.name) : nullptr; return;
+        case Wide::Inherit: return inherit();
+        default: return unset();
+      }
+    }
+    if (!rule || rule->syntax.isUniversal()) return;
+    if (out) out = typed(*rule, *out);
+    if (!out) unset();
+  }
+
+  CustomProperties::Value initialOf(const Atom& name) const {
+    const auto& all = context_.registry.initial();
+    return all ? all->share(name) : nullptr;
+  }
+
+  // Null if it does not fit.
+  CustomProperties::Value typed(const PropertyRule& rule, const TokenList& list) {
+    ParseContext context;  // addresses were resolved before
+    if (!list.texts.empty()) context.text = list.texts[0];
+    const auto terms = rule.syntax.read(list.tokens, context);
+    if (!terms) return nullptr;
+    usesFont_ = usesFont_ || dependsOnFont(*terms);
+    return tokensOf(computeValue(*terms, context_.lengths));
+  }
+
+  CustomProperties::Value substituted(const RawValue& raw) {
+    // Shares ownership with the stylesheet's value.
+    if (!raw.hasReferences) return CustomProperties::Value(raw.shared_from_this(), &raw.list);
+    if (total_ >= kMaxTotalTokens) return nullptr;
     const Lookup lookup = [this](const Atom& name) {
       const auto d = indexOf(name);
-      return d ? items_[*d].value.get() : parent_ ? parent_->find(name) : nullptr;
+      return d ? items_[*d].value.get() : start_ ? start_->find(name) : nullptr;
     };
     auto result = std::make_shared<TokenList>();
-    if (!Substitution(lookup, *result).run(raw->list)) return;
+    if (!Substitution(lookup, *result).run(raw.list)) return nullptr;
     total_ += result->tokens.size();
-    items_[i].value = std::move(result);
+    return result;
   }
 
   const CustomProperties* parent_;
+  const CustomProperties* start_;
   std::span<const CustomDeclaration> declared_;
+  const CustomContext& context_;
   std::vector<Item> items_;
   std::vector<Frame> frames_;
   std::vector<size_t> component_;
   size_t counter_ = 0;
   size_t total_ = 0;
+  bool usesFont_ = false;
 };
 
 }  // namespace
@@ -293,6 +338,12 @@ const TokenList* CustomProperties::find(const Atom& name) const {
   }
   return nullptr;
 }
+CustomProperties::Value CustomProperties::share(const Atom& name) const {
+  for (const CustomProperties* p = this; p; p = p->parent_.get()) {
+    if (const Entry* e = p->findOwn(name)) return e->value;
+  }
+  return nullptr;
+}
 
 std::shared_ptr<const CustomProperties> CustomProperties::extend(
     std::shared_ptr<const CustomProperties> parent, std::vector<Entry> declared) {
@@ -328,12 +379,31 @@ bool substitute(const TokenList& value, const CustomProperties* properties, Toke
 }
 
 std::shared_ptr<const CustomProperties> computeCustomProperties(
-    std::shared_ptr<const CustomProperties> parent, std::span<const CustomDeclaration> declared) {
+    const std::shared_ptr<const CustomProperties>& parent, std::span<const CustomDeclaration> declared,
+    const CustomContext& context, bool& usesFont) {
   std::vector<CustomDeclaration> sorted(declared.begin(), declared.end());
   std::sort(sorted.begin(), sorted.end(),
             [](const auto& a, const auto& b) { return before(a.name, b.name); });
-  auto entries = Resolver(parent.get(), sorted).run();
-  return CustomProperties::extend(std::move(parent), std::move(entries));
+  auto start = parent ? CustomProperties::inheritedFrom(parent) : context.registry.initial();
+  Resolver resolver(parent.get(), start.get(), sorted, context);
+  auto entries = resolver.run();
+  usesFont = usesFont || resolver.usesFont();
+  std::vector<CustomProperties::Entry> inherited;
+  if (!context.registry.isEmpty()) {
+    const auto isInherited = [&](const CustomProperties::Entry& e) {
+      const PropertyRule* const rule = context.registry.find(e.name);
+      return !rule || rule->inherits;
+    };
+    if (!std::all_of(entries.begin(), entries.end(), isInherited)) {
+      std::copy_if(entries.begin(), entries.end(), std::back_inserter(inherited), isInherited);
+      auto forChildren = inherited.empty() ? start : CustomProperties::extend(start, std::move(inherited));
+      if (!forChildren) forChildren = std::make_shared<CustomProperties>();
+      const auto all = std::const_pointer_cast<CustomProperties>(CustomProperties::extend(std::move(start), std::move(entries)));
+      all->inheritable_ = std::move(forChildren);
+      return all;
+    }
+  }
+  return CustomProperties::extend(std::move(start), std::move(entries));
 }
 
 }  // namespace twb::css

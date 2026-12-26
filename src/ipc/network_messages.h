@@ -158,6 +158,7 @@ struct StartFetch {
   std::vector<SharedBlob> body = {};  // at most one
   RedirectMode redirect = RedirectMode::Follow;
   CacheMode cacheMode = CacheMode::Normal;
+  bool isKeptAlive = false;  // goes on after the page is gone
   // What the Content Security Policy goes by, for scripts and stylesheets.
   std::string nonce = {}, integrity = {};
   bool isParserInserted = true;
@@ -167,7 +168,7 @@ struct StartFetch {
   DocumentId parent = 0, frame = 0;
   bool isOpaque = false;
   template <typename V> void visit(V& v) {
-    v(fetch, kind, url, document, mode, credentials, referrerPolicy, method, headers, body, redirect, cacheMode, nonce, integrity,
+    v(fetch, kind, url, document, mode, credentials, referrerPolicy, method, headers, body, redirect, cacheMode, isKeptAlive, nonce, integrity,
       isParserInserted, parent, frame, isOpaque);
   }
 };

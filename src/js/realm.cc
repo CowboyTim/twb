@@ -53,6 +53,7 @@ Realm* VM::createRealm() {
   setupDate(*this);
   setupBuffers(*this);
   setupGlobals(*this);
+  setupIntl(*this);
   realm_ = before ? before : r;
   return r;
 }

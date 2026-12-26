@@ -63,8 +63,8 @@ temporary directory, for screenshots.
 
 The scripts of web pages run, unless the settings page or `--no-javascript` says
 otherwise. Frames work if they are of the same site as the page; others need processes of
-their own (milestone M9). There are no streams, workers, custom elements or `Range` yet,
-among others.
+their own (milestone M9). Text of a page can be selected with the mouse or the keyboard and copied
+with Ctrl+C. There are no workers and no editable pages (`contenteditable`) yet, among others.
 
 The profile is in `~/.local/share/twb` and the cache in `~/.cache/twb`, or where the
 XDG variables say. `--profile DIR` keeps both in another directory, and `--incognito`

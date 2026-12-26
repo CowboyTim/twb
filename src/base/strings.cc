@@ -64,6 +64,27 @@ bool hasWord(std::string_view list, std::string_view word) {
   }
 }
 
+size_t utf16Length(std::string_view s) {
+  size_t n = 0;
+  for (const char ch : s) {
+    const auto b = static_cast<uint8_t>(ch);
+    n += ((b & 0xC0) != 0x80 ? 1u : 0u) + (b >= 0xF0 ? 1u : 0u);
+  }
+  return n;
+}
+
+size_t toByteOffset(std::string_view s, size_t utf16) {
+  size_t at = 0;
+  while (at < s.size() && utf16 > 0) {
+    const auto b = static_cast<uint8_t>(s[at]);
+    const size_t units = b >= 0xF0 ? 2 : 1;
+    if (utf16 < units) break;  // within a character: before it
+    utf16 -= units;
+    at += b >= 0xF0 ? 4 : b >= 0xE0 ? 3 : b >= 0xC0 ? 2 : 1;
+  }
+  return std::min(at, s.size());
+}
+
 std::string encodeBase64(std::string_view bytes) {
   static constexpr char kDigits[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
   std::string out;

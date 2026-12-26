@@ -193,6 +193,30 @@ Value field(Context& c, Event& e, std::string_view name) {
   return {};
 }
 
+namespace {
+// A message comes from a window or a port, and brings only ports.
+bool checkMessage(Context& c, Event& e) {
+  VM& vm = c.vm();
+  for (auto& [name, v] : e.fields) {
+    if (std::string_view(name) == "source" && !v.isNull() && !(v.isObject() && v.asObject()->isWindow()) && !native(c, v, Id::MessagePort)) {
+      return vm.throwTypeError("'source' is neither a window nor a port"), false;
+    }
+    if (std::string_view(name) != "ports") continue;
+    if (!v.isObject()) return vm.throwTypeError("'ports' is no list"), false;
+    Array* const list = vm.array();
+    const bool isFine = iterate(vm, v, [&](Value port) {
+      if (!native(c, port, Id::MessagePort)) return vm.throwTypeError("something in 'ports' is no port"), false;
+      list->push(port);
+      return true;
+    });
+    if (!isFine) return false;
+    setIntegrity(vm, list, true);
+    v = list;
+  }
+  return true;
+}
+}  // namespace
+
 Event* Event_make(Context& c, Id id, const std::string& type, Value init) {
   VM& vm = c.vm();
   if (!init.isNullish() && !init.isObject()) return vm.throwTypeError("the second argument is not an object");
@@ -214,6 +238,7 @@ Event* Event_make(Context& c, Id id, const std::string& type, Value init) {
     TRY(const Value own, converted(vm, f.kind, v));
     e->fields.emplace_back(f.name, own);
   }
+  if (id == Id::MessageEvent && !checkMessage(c, *e)) return nullptr;
   return e;
 }
 Event* Event_new(Context& c, const std::string& type, Value init) { return Event_make(c, Id::Event, type, init); }
@@ -304,6 +329,17 @@ void CustomEvent_initCustomEvent(Context& c, Event& self, const std::string& typ
   if (self.isDispatching) return;
   Event_initEvent(c, self, type, bubbles, cancelable);
   self.fields = {{"detail", detail.isUndefined() ? Value::null() : detail}};
+}
+void MessageEvent_initMessageEvent(Context& c, Event& self, const std::string& type, bool bubbles, bool cancelable, Value data, const std::string& origin,
+                                   const std::string& lastEventId, Value source, Value ports) {
+  if (self.isDispatching) return;
+  auto* const scratch = c.event(Id::MessageEvent, "", false, false,
+                                {{"data", data.isUndefined() ? Value::null() : data}, {"origin", c.vm().string(origin)}, {"lastEventId", c.vm().string(lastEventId)},
+                                 {"source", source.isUndefined() ? Value::null() : source}});
+  if (!ports.isUndefined()) scratch->fields.emplace_back("ports", ports);
+  if (!checkMessage(c, *scratch)) return;
+  Event_initEvent(c, self, type, bubbles, cancelable);
+  self.fields = scratch->fields;
 }
 bool MouseEvent_getModifierState(Context& c, Event& self, const std::string& key) { return modifier(c, self, key); }
 bool KeyboardEvent_getModifierState(Context& c, Event& self, const std::string& key) { return modifier(c, self, key); }
@@ -609,6 +645,12 @@ bool Context::dispatch(Event& event, EventTarget& target) {
   event.endsAtWindow = false;
   EventTarget* const related = relatedOf(event);
   makePath(event, related);
+  // Seen from what is not a node, everything in a shadow tree is its host.
+  if (event.path.empty() && related && related->isA(Id::Node)) {
+    dom::Node* n = static_cast<NodeWrapper*>(related)->node;
+    while (const dom::DocumentFragment* const f = n->shadowTree()) n = f->host();
+    event.setField("relatedTarget", toJs(*this, of(*n).wrap(*n)));
+  }
   if (event.targetNode && event.path.empty()) {  // it only goes from one place to itself
     event.isDispatching = false;
     return !event.isCancelled;
@@ -673,7 +715,9 @@ bool Context::dispatch(Event& event, EventTarget& target) {
   if (isSecret) {
     event.target = nullptr;
     event.targetNode = nullptr;
-    if (related) event.setField("relatedTarget", Value::null());
+    for (auto& [name, value] : event.fields) {
+      if (std::string_view(name) == "relatedTarget") value = Value::null();
+    }
   }
   event.isDispatching = event.isStopped = event.isStoppedNow = false;
   if (activated) {
@@ -695,6 +739,7 @@ bool Context::fire(dom::Node& target, const char* type, bool bubbles, bool cance
 void AbortSignal::trace(Tracer& t) {
   EventTarget::trace(t);
   t.visit(reason);
+  for (const Algorithm& a : algorithms) t.visit(a.kept);
   for (const AbortSignal* s : dependents) t.visit(s);
 }
 
@@ -702,7 +747,9 @@ void abortSignal(Context& c, AbortSignal& s, Value reason) {
   if (s.isAborted) return;
   s.isAborted = true;
   s.reason = reason.isUndefined() ? Value(c.domException("AbortError", "The operation was aborted.")) : reason;
-  for (const auto& run : std::exchange(s.algorithms, {})) run();
+  ValueList kept(c.vm());
+  for (const auto& a : s.algorithms) kept.push(a.kept);
+  for (const auto& a : std::exchange(s.algorithms, {})) a.run();
   c.fire(s, "abort");
   for (AbortSignal* d : s.dependents) abortSignal(c, *d, s.reason);
 }

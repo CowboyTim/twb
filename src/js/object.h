@@ -139,7 +139,7 @@ enum class ObjectClass : uint8_t {
   Ordinary, Array, Arguments, ScriptFunction, NativeFunction, BoundFunction, Error, Boolean, Number, String,
   Symbol, BigInt, Date, RegExp, Map, Set, WeakMap, WeakSet, WeakRef, FinalizationRegistry, ArrayBuffer,
   TypedArray, DataView, Promise, Proxy, Generator, AsyncGenerator, ModuleNamespace, Iterator, MapIterator,
-  StringIterator, RegExpStringIterator, IteratorHelper, WrapIterator, AsyncFromSyncIterator, RawJson, Host
+  StringIterator, RegExpStringIterator, IteratorHelper, WrapIterator, AsyncFromSyncIterator, RawJson, Intl, Host
 };
 
 struct SparseElement {

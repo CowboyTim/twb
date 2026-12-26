@@ -597,6 +597,26 @@ TEST(a_client_that_goes_away_stops_its_fetches) {
   EXPECT(f.waitActive("b", 0));
 }
 
+TEST(requests_can_outlive_their_page) {
+  Fixture f;
+  auto r = f.open(https("/hello"));
+  const auto start = [&](const std::string& key, bool isKeptAlive, DocumentId document) {
+    r->start(StartFetch{.kind = FetchKind::Fetch, .url = https("/endless?type=text/html&key=" + key), .document = document, .isKeptAlive = isKeptAlive});
+  };
+  r->channel.send(AddDocument{1, 0, 0});
+  start("beacon", true, 1);
+  start("other", false, 1);
+  start("last", true, 0);
+  for (const char* key : {"beacon", "other", "last"}) EXPECT(f.waitActive(key, 1));
+  r->channel.send(RemoveDocument{1});
+  EXPECT(f.waitActive("other", 0));
+  r.reset();
+  pass(f.loop, 200ms);
+  EXPECT(f.waitActive("beacon", 1));
+  EXPECT(f.waitActive("last", 1));
+  EXPECT(f.misbehaved.empty());
+}
+
 TEST(many_fetches_at_once) {
   Fixture f;
   const auto r = f.open(https("/hello"));

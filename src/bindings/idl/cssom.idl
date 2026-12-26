@@ -20,6 +20,7 @@ interface MediaQueryList : EventTarget {
 [Namespace] interface CSS {
   static boolean supports(DOMString property, optional DOMString value);
   static DOMString escape(DOMString text);
+  static undefined registerProperty(any definition);
 };
 interface FontFace {
   constructor(DOMString family, any source, optional any descriptors);

@@ -303,7 +303,7 @@ class Generator:
             plain = PLAIN[t.name]
             call = f"{CONVERT[t.name]}(vm, {value})"
             if "EnforceRange" in a.ext:
-                call = f"toLongInRange(vm, {value})"
+                call = f"{'toLongLongInRange' if plain == 'double' else 'toLongInRange'}(vm, {value})"
             if "NullToEmpty" in a.ext:
                 call = f"{value}.isNull() ? std::string() : {call}"
             empty = ("isNullish" if t.nullable else "isUndefined") if a.optional else "isNullish"
@@ -341,14 +341,10 @@ class Generator:
             lines.append(f"  Context& c = {own};")
         return lines
 
-    def finish(self, lines, call, result, is_promise=False):
+    def finish(self, lines, call, result):
         if result == "void":
             lines.append(f"  {call};")
             lines.append("  return done(c);")
-        elif is_promise:
-            lines.append(f"  const Value result = {call};")
-            lines.append("  if (vm.hasException()) return rejected(vm);")
-            lines.append("  return done(c, result);")
         else:
             lines.append(f"  TRY(const auto result, {call});")
             lines.append("  return done(c, toJs(c, result));")
@@ -358,6 +354,9 @@ class Generator:
     def operation(self, m, i):
         symbol = f"{'static' if m.static else 'call'}_{i.name}_{m.name}"
         impl = f"{m.owner}_{m.name}"
+        outer = symbol
+        if m.type.name == "Promise":
+            symbol += "_"
         lines = self.begin(m, i, symbol)
         required = 0
         for a in m.args:
@@ -380,8 +379,15 @@ class Generator:
         result = self.return_type(m.type)
         self.declare(m, i, impl, result, parameters)
         own = [] if m.static else ["*self"]
-        self.finish(lines, f"{impl}({', '.join(['c'] + own + values)})", result, m.type.name == "Promise")
-        return symbol, required
+        self.finish(lines, f"{impl}({', '.join(['c'] + own + values)})", result)
+        self.promise(m, outer)
+        return outer, required
+
+    def promise(self, m, symbol):
+        """What returns a promise throws nothing, whatever is wrong."""
+        if m.type.name == "Promise":
+            self.code += [f"Value {symbol}(VM& vm, Args& args) {{", f"  const Value result = {symbol}_(vm, args);",
+                          "  return vm.hasException() ? rejected(vm) : result;", "}"]
 
     def constructor(self, m, i):
         symbol = f"new_{i.name}"
@@ -427,7 +433,7 @@ class Generator:
         t = m.type
         if t.name == "EventHandler":
             return None, None
-        lines = self.begin(m, i, getter)
+        lines = self.begin(m, i, getter + "_" if t.name == "Promise" else getter)
         result = self.return_type(t)
         content = self.reflection(m)
         own = "" if m.static else ", *self"
@@ -460,7 +466,8 @@ class Generator:
             source = f"{i.parent}_{m.name}" if m.inherit else impl
             self.declare(m, i, source, result, [])
             call = f"{source}(c{own})"
-        self.finish(lines, call, result, t.name == "Promise")
+        self.finish(lines, call, result)
+        self.promise(m, getter)
         if m.readonly and "PutForwards" not in m.ext and "Replaceable" not in m.ext:
             return getter, None
         setter = f"set_{i.name}_{m.name}"
@@ -593,7 +600,7 @@ class Generator:
                   "class Context;", "class BodyObject;"] + [f"class {f};" for f in forward] + [
                   "", "enum class Id : uint16_t {", "  None,"] + [f"  {i.name}," for i in order] + ["  kCount", "};", ""]
         header += self.header + ["", "}  // namespace twb::bindings", ""]
-        code = ["// Generated from the IDL files by generate.py.", '#include "bindings/canvas.h"', '#include "bindings/custom_elements.h"', '#include "bindings/glue.h"', '#include "bindings/observers.h"', '#include "bindings/svg.h"', "",
+        code = ["// Generated from the IDL files by generate.py.", '#include "bindings/canvas.h"', '#include "bindings/custom_elements.h"', '#include "bindings/glue.h"', '#include "bindings/messages.h"', '#include "bindings/observers.h"', '#include "bindings/range.h"', '#include "bindings/streams.h"', '#include "bindings/svg.h"', "",
                 "namespace twb::bindings {", "namespace {", ""] + self.code + [""] + tables + ["", "}  // namespace", "",
                 "const Interface kInterfaces[] = {", '  {"", 0, 0, 0, nullptr, 0, nullptr, 0, nullptr, 0, kNoObject},',
                 "  " + ",\n  ".join(i.row for i in order) + "};", f"const size_t kInterfaceCount = {len(order) + 1};",

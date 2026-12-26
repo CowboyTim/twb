@@ -122,6 +122,10 @@ class RendererProcess final : public renderer::PageHost {
   }
   void on(StorageContents) {}  // only as answers
   void on(StorageSynced) {}
+  void on(Broadcast m) {
+    const auto name = m.name.take(kMaxBroadcast), message = m.message.take(kMaxBroadcast);
+    if (page_ && name && message) page_->onBroadcast(*name, *message);
+  }
   void on(StorageMissed) { localStorage_.reload(); }
   void on(StorageChanged m) {
     const auto change = (m.isSession ? sessionStorage_ : localStorage_).onChanged(m);
@@ -203,6 +207,9 @@ class RendererProcess final : public renderer::PageHost {
     network_->send(GetCookies{url, document});
     auto answer = network_->waitFor<Cookies>();
     return answer ? std::move(answer->text) : "";
+  }
+  void broadcast(const std::string& name, const std::string& message) override {
+    if (std::max(name.size(), message.size()) <= kMaxBroadcast) browser_.send(Broadcast{Bytes::of(name), Bytes::of(message)});
   }
   void setCookie(const std::string& url, const std::string& cookie, DocumentId document) override {
     if (url.size() + cookie.size() < kMaxMessageSize / 2) network_->send(SetCookie{url, cookie, document});

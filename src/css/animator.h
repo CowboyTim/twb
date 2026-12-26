@@ -6,18 +6,30 @@
 #include <vector>
 
 #include "css/animation.h"
+#include "css/registry.h"
 
 namespace twb::css {
+
+// A property that has a value of its own for a while.
+struct Animated {
+  Prop prop{};
+  Atom name{};  // of a custom one
+  bool operator==(const Animated&) const = default;
+};
 
 // What the cascade can do for animations, for the element that it is at.
 class Cascade {
  public:
   virtual ~Cascade() = default;
-  // The style if these declarations were stronger than all but important ones.
-  virtual ComputedStyle with(const DeclarationBlock& extra) const = 0;
+  // The style if these declarations were stronger than all but important ones, and the custom
+  // properties among these had the values that they have in `values`.
+  virtual ComputedStyle with(const DeclarationBlock& extra, const ComputedStyle& values, const std::vector<Animated>& props) const = 0;
   // The style if these properties had the values that they have in `values`. Others
   // may depend on them.
-  virtual ComputedStyle over(const ComputedStyle& values, const std::vector<Prop>& props) const = 0;
+  virtual ComputedStyle over(const ComputedStyle& values, const std::vector<Animated>& props) const = 0;
+  virtual const Registry& registry() const = 0;
+  // Null if the custom property is not registered.
+  virtual const PropertyRule* registration(const Atom& name) const = 0;
   virtual std::shared_ptr<const KeyframesRule> keyframes(const std::string& name) const = 0;
 };
 
@@ -80,7 +92,7 @@ class Animator {
     bool isPaused = false;  // by the style
   };
   struct Transition : Running {
-    Prop prop{};
+    Animated prop;
     std::shared_ptr<const ComputedStyle> from, to;
     // For one that turns back: where the one before it came from, and how far that got.
     std::shared_ptr<const ComputedStyle> reversed;
@@ -96,7 +108,7 @@ class Animator {
 
   static Key keyOf(const dom::Element* e, std::optional<PseudoElement> p) { return {e, p ? 1 + static_cast<int>(*p) : 0}; }
   void updateRules(State& state, const dom::Element& e, std::optional<PseudoElement> pseudo, const ComputedStyle& style, const Cascade& cascade);
-  void updateTransitions(State& state, const dom::Element& e, std::optional<PseudoElement> pseudo, const ComputedStyle& style);
+  void updateTransitions(State& state, const dom::Element& e, std::optional<PseudoElement> pseudo, const ComputedStyle& style, const Cascade& cascade);
   void tellPhase(Running& r);
   void end(Running& r);
   bool wasMoved(const dom::Element& e) const;

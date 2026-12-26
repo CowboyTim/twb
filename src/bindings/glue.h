@@ -4,6 +4,7 @@
 #include <optional>
 #include <string>
 
+#include "base/strings.h"
 #include "bindings/context.h"
 #include "bindings/objects.h"
 #include "bindings/sanitizer.h"
@@ -33,6 +34,7 @@ double toDouble(VM& vm, Value v);
 double toFinite(VM& vm, Value v);
 float toFloat(VM& vm, Value v);  // throws if it is too large, or no number
 double toLongLong(VM& vm, Value v);
+double toLongLongInRange(VM& vm, Value v);  // not negative
 void scroll(Context& c, const dom::Element* e, Value x, Value y, bool isRelative);  // null: the page
 std::string toText(VM& vm, Value v);
 std::string toByteText(VM& vm, Value v);
@@ -102,10 +104,5 @@ std::string text(Context& c, Value v);  // never throws
 inline void put(Context& c, js::Object* o, const char* name, Value v) { o->setDirect(c.vm(), c.vm().key(name), v); }
 // An array of strings.
 js::Array* toArray(Context& c, const std::vector<std::string>& texts);
-
-// Offsets between UTF-16, which scripts count in, and bytes.
-size_t utf16Length(std::string_view utf8);
-size_t toByteOffset(std::string_view utf8, size_t utf16);
-inline size_t toUtf16Offset(std::string_view utf8, size_t bytes) { return utf16Length(utf8.substr(0, bytes)); }
 
 }  // namespace twb::bindings

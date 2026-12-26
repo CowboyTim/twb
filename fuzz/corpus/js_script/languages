@@ -1,0 +1,12 @@
+const n = new Intl.NumberFormat('de', {style: 'currency', currency: 'EUR', notation: 'compact'});
+n.formatToParts(1234.5); n.formatRange(1, 2n);
+new Intl.DateTimeFormat('nl-u-ca-buddhist', {dateStyle: 'full', timeStyle: 'long', timeZone: '+01:30'}).formatRangeToParts(0, 1e12);
+['b', 'a'].sort(new Intl.Collator('sv', {numeric: true}).compare);
+new Intl.PluralRules('ar', {type: 'ordinal'}).selectRange(1, 2);
+new Intl.ListFormat('en', {type: 'unit'}).formatToParts(['a', 'b']);
+new Intl.RelativeTimeFormat('fr', {numeric: 'auto'}).formatToParts(-1, 'quarter');
+new Intl.DisplayNames('en', {type: 'language'}).of('nl-BE');
+for (const s of new Intl.Segmenter('en', {granularity: 'word'}).segment('Hi \ud83d there')) s.index;
+new Intl.Locale('zh-Hant-u-nu-hanidec').maximize().getWeekInfo();
+Intl.getCanonicalLocales(['EN-us-x-a', 'i-klingon']); Intl.supportedValuesOf('unit');
+(12.5).toLocaleString('hi'); 'I'.toLocaleLowerCase('tr'); new Date(NaN).toLocaleString();

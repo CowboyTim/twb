@@ -148,16 +148,6 @@ std::optional<size_t> lengthAttribute(const Element& e, std::string_view name) {
   return n;
 }
 
-size_t utf16Length(std::string_view s) {
-  size_t n = 0;
-  for (const char c : s) {
-    const auto b = static_cast<uint8_t>(c);
-    n += (b & 0xC0) != 0x80 ? 1 : 0;
-    n += b >= 0xF0 ? 1 : 0;
-  }
-  return n;
-}
-
 std::optional<double> parseNumber(std::string_view s) {
   if (s.empty() || s[0] == '+' || s.back() == '.') return std::nullopt;
   const size_t digits = s[0] == '-' ? 1 : 0;

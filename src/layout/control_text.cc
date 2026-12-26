@@ -44,23 +44,49 @@ size_t fromShownOffset(const dom::Element& control, size_t shown) {
 }
 
 float distanceTo(const Fragment& f, uint32_t source) {
-  const auto sourceOf = [&](const gfx::ShapedGlyph& g) {
-    return g.cluster < f.sources.size() ? f.sources[g.cluster] : f.sources.back();
-  };
   if (f.rtl) {
     float x = f.rect.w;
     for (auto g = f.shaped.glyphs.rbegin(); g != f.shaped.glyphs.rend(); ++g) {
-      if (sourceOf(*g) >= source) return x;
+      if (f.sourceAt(g->cluster) >= source) return x;
       x -= g->advance;
     }
     return 0;
   }
   float x = 0;
   for (const gfx::ShapedGlyph& g : f.shaped.glyphs) {
-    if (sourceOf(g) >= source) return x;
+    if (f.sourceAt(g.cluster) >= source) return x;
     x += g.advance;
   }
   return x;
+}
+
+namespace {
+
+// Calls visit(source, x) for each place in there that a cursor can be at.
+template <typename Visit>
+void eachPlace(const Fragment& f, Visit visit) {
+  const auto& glyphs = f.shaped.glyphs;
+  float at = f.rtl ? f.rect.w : 0;
+  for (size_t i = 0; i < glyphs.size(); ++i) {
+    const gfx::ShapedGlyph& g = glyphs[f.rtl ? glyphs.size() - 1 - i : i];
+    // The first of several that stand for the same character has its edge.
+    visit(f.sourceAt(g.cluster), at);
+    at += f.rtl ? -g.advance : g.advance;
+  }
+  visit(f.sourceEnd(), at);
+}
+
+}  // namespace
+
+uint32_t sourceNear(const Fragment& f, float x) {
+  uint32_t best = f.sourceBegin();
+  float distance = std::numeric_limits<float>::max();
+  eachPlace(f, [&](uint32_t source, float at) {
+    if (std::abs(x - at) >= distance) return;
+    distance = std::abs(x - at);
+    best = source;
+  });
+  return best;
 }
 
 gfx::Rect caretIn(const Placed& control, size_t offset) {
@@ -74,11 +100,11 @@ gfx::Rect caretIn(const Placed& control, size_t offset) {
   if (!line) return {control.x + box.contentX(), control.y + box.contentY(), 1, box.style->fontSize * 1.2f};
   const Fragment* last = nullptr;
   for (const Fragment& f : line->fragments) {
-    if (f.sources.empty()) continue;
-    if (shown >= f.sources.front() && shown <= f.sources.back()) {
+    if (!f.hasSource()) continue;
+    if (shown >= f.sourceBegin() && shown <= f.sourceEnd()) {
       // Where two meet, the second one has the character after the cursor.
       last = &f;
-      if (shown < f.sources.back()) break;
+      if (shown < f.sourceEnd()) break;
     }
   }
   const float x = last ? last->rect.x + distanceTo(*last, shown) : line->startX;
@@ -104,17 +130,9 @@ size_t offsetIn(const Placed& control, float x, float y) {
     best = source;
   };
   for (const Fragment& f : line->fragments) {
-    if (f.sources.empty()) continue;
+    if (!f.hasSource()) continue;
     const float left = control.x + f.rect.x;
-    const auto& glyphs = f.shaped.glyphs;
-    float at = f.rtl ? f.rect.w : 0;
-    for (size_t i = 0; i < glyphs.size(); ++i) {
-      const gfx::ShapedGlyph& g = glyphs[f.rtl ? glyphs.size() - 1 - i : i];
-      // The first of several that stand for the same character has its edge.
-      consider(g.cluster < f.sources.size() ? f.sources[g.cluster] : f.sources.back(), left + at);
-      at += f.rtl ? -g.advance : g.advance;
-    }
-    consider(f.sources.back(), left + at);
+    eachPlace(f, [&](uint32_t source, float at) { consider(source, left + at); });
   }
   return fromShownOffset(e, best);
 }

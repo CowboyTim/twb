@@ -365,8 +365,10 @@ void Page::press(Element& target, const ipc::PointerEvent& m) {
   Element* const control = closest(&target, [](const Element& e) {
     return dom::isTextControl(e) || e.isHtml("select") || dom::isInput(e, dom::InputType::Range);
   });
-  if (!control || !control->isConnected() || dom::isDisabled(*control)) return;
+  if (!control) return pressText(target, m);
+  if (!control->isConnected() || dom::isDisabled(*control)) return;
   if (dom::isTextControl(*control)) {
+    document_.selection().clear();
     ensureLayout();
     const float s = cssViewport().scale;
     const auto at = layout_->textOffsetAt(*control, m.x / s + scrollX_, m.y / s + scrollY_);
@@ -380,6 +382,7 @@ void Page::press(Element& target, const ipc::PointerEvent& m) {
       drag_ = Drag::Text;
       dragged_ = control;
     }
+    if (context_) context_->controlSelected(*control);
     cursorX_.reset();
     needsPaint_ = true;
     scheduleFrame();
@@ -427,6 +430,7 @@ void Page::drag() {
   const float s = cssViewport().scale, x = pointer_->first / s + scrollX_, y = pointer_->second / s + scrollY_;
   if (drag_ == Drag::Range) return setRange(*dragged_, x);
   if (drag_ == Drag::Thumb) return dragThumb(x - scrollX_, y - scrollY_);
+  if (drag_ == Drag::Select) return dragSelection(x - scrollX_, y - scrollY_);
   if (const auto at = layout_->textOffsetAt(*dragged_, x, y)) moveCursor(*dragged_, *at, true);
 }
 
@@ -528,7 +532,8 @@ Element* Page::beforeClick(dom::Node& target) {
       if (control == &target || isInside(target, *control)) return nullptr;
       break;
     }
-    if (dom::isTextControl(*e) || e->isHtml("select") || e->isHtml("input")) return nullptr;
+    if (e->isHtml("input")) break;  // a listener may make a button of it
+    if (dom::isTextControl(*e) || e->isHtml("select")) return nullptr;
   }
   if (!e) return nullptr;
   Activation a{.element = e};
@@ -565,6 +570,7 @@ void Page::afterClick(Element& e, bool isCancelled, bool isTrusted, float x, flo
     return;
   }
   if (isCancelled) return;
+  if (dom::isListed(e) && dom::isDisabled(e)) return;  // since the click
   if (isLink(e)) return follow(e, isTrusted && opensTab_);
   if (e.isHtml("label")) {
     Element* control = dom::controlOfLabel(e);
@@ -787,7 +793,7 @@ bool Page::isFocusable(const Element& e) const {
   if (!isMeantTo || !layout_) return false;
   if (layout_->find(e)) return true;
   // One without any content has no box, but still is somewhere.
-  if (!e.flatFirstChild() && e.flatParent() && layout_->find(*e.flatParent())) {
+  if (e.ns() != dom::Namespace::Svg && !e.flatFirstChild() && e.flatParent() && layout_->find(*e.flatParent())) {
     const auto style = const_cast<Page*>(this)->style(e, std::nullopt);
     if (style && style->display == css::Display::Inline) return true;
   }
@@ -968,13 +974,17 @@ void Page::edit(Element& control, const char* inputType, const std::string& data
   TextEdit text(control);
   cursorX_.reset();
   const bool isDifferent = change(text);
+  if (context_) context_->controlSelected(control);
   showsCursorOf_ = &control;
   changed();
   if (isDifferent) sendInput("input", control, inputType, data);
 }
 
 void Page::moveCursor(Element& control, size_t to, bool select) {
-  TextEdit(control).moveTo(to, select);
+  TextEdit text(control);
+  const auto before = std::pair(text.cursor(), text.selection());
+  text.moveTo(to, select);
+  if (context_ && before != std::pair(text.cursor(), text.selection())) context_->controlSelected(control);
   ensureLayout();
   showCursor(control);
   needsPaint_ = true;
@@ -1026,6 +1036,7 @@ bool Page::onEditKey(Element& control, const ipc::KeyPressed& m) {
   if (m.ctrl && m.key == Key::Character) {
     if (m.character == 'a') {
       text.selectAll();
+      if (context_) context_->controlSelected(control);
       needsPaint_ = true;
       scheduleFrame();
       return true;
@@ -1207,6 +1218,7 @@ bool Page::onKey(const ipc::KeyPressed& m) {
   if (e && !dom::isDisabled(*e)) {
     isDone = e->isHtml("select") ? onSelectKey(*e, m) : dom::isTextControl(*e) ? onEditKey(*e, m) : onControlKey(*e, m);
   }
+  if (!isDone) isDone = onSelectionKey(m);
   if (!isDone && m.key == Key::Tab && !m.ctrl && !m.alt) {
     isDone = focusNext(m.shift);
     if (!isDone) return afterTask(), false;

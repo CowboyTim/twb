@@ -110,6 +110,12 @@
   attribute DOMString keyText;
   [PutForwards=cssText] readonly attribute CSSStyleDeclaration style;
 };
+[Cpp=RuleObject] interface CSSPropertyRule : CSSRule {
+  readonly attribute DOMString name;
+  readonly attribute DOMString syntax;
+  readonly attribute boolean inherits;
+  readonly attribute DOMString? initialValue;
+};
 [Cpp="dom::Element"] interface mixin LinkStyle {
   readonly attribute CSSStyleSheet? sheet;
 };

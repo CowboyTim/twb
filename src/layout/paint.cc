@@ -250,7 +250,10 @@ class PagePainter {
 
   void paintContents(const Placed& box) {
     const Box& b = *box.box;
-    if (b.kind == Box::Kind::Replaced && !isTextOnly_) paintReplaced(box);
+    if (b.kind == Box::Kind::Replaced && !isTextOnly_) {
+      paintReplaced(box);
+      if (focus_.selected && b.style->visibility == Visibility::Visible && focus_.selected->contains(b.node) && isSelectable(b)) pen_.fill(box.rect(), 0, kSelected);
+    }
     if (b.markerFragment) paintMarker(box);
     const dom::Element* e = b.anonymous || b.kind != Box::Kind::Block ? nullptr : dom::asElement(b.node);
     const bool isShown = e && e->ns() == dom::Namespace::Html && b.style->visibility == Visibility::Visible && !isTextOnly_;
@@ -281,12 +284,26 @@ class PagePainter {
     decorator_.outline(*b.style, areaOf(b, box.rect()));
   }
 
+  static constexpr Color kSelected{0, 117, 255, 90};
+
+  // On top of the text, whose colours may be anything.
+  void paintSelected(const Placed& box, const Line& line, const Fragment& f) {
+    const dom::Node* const node = f.box->node;
+    const auto it = f.hasSource() && dom::asText(node) ? focus_.selected->find(node) : focus_.selected->end();
+    if (it == focus_.selected->end()) return;
+    const auto from = std::max(f.sourceBegin(), static_cast<uint32_t>(it->second.first)), to = std::min(f.sourceEnd(), static_cast<uint32_t>(it->second.second));
+    if (from >= to || !isSelectable(*f.box)) return;
+    const float a = distanceTo(f, from), b = distanceTo(f, to);
+    const float top = std::min(line.top, f.rect.y), bottom = std::max(line.top + line.height, f.rect.bottom());
+    pen_.fill({box.x + f.rect.x + std::min(a, b), box.y + top, std::abs(b - a), bottom - top}, 0, kSelected);
+  }
+
   // ---- Form controls ----
 
   void paintSelection(const Placed& box, const dom::Element& e) {
     const dom::ControlState* s = e.controlState();
     if (!s || s->selectionStart >= s->selectionEnd) return;
-    eachSelected(box, s->selectionStart, s->selectionEnd, [&](const Rect& r) { pen_.fill(r, 0, {0, 117, 255, 90}); });
+    eachSelected(box, s->selectionStart, s->selectionEnd, [&](const Rect& r) { pen_.fill(r, 0, kSelected); });
   }
 
   void paintCaret(const Placed& box, const dom::Element& e) {
@@ -388,7 +405,10 @@ class PagePainter {
     const ComputedStyle& s = *f.box->style;
     if (s.visibility != Visibility::Visible) return;
     if (f.kind == Fragment::Kind::Text) {
-      if (pen_.isVisible(r) || !isInitial(s, Prop::TextShadow)) paintText(*f.box, f, r, box.y + f.baseline);
+      if (pen_.isVisible(r) || !isInitial(s, Prop::TextShadow)) {
+        paintText(*f.box, f, r, box.y + f.baseline);
+        if (focus_.selected && !isTextOnly_) paintSelected(box, line, f);
+      }
       return;
     }
     if (isTextOnly_) return;

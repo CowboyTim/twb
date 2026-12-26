@@ -1,0 +1,114 @@
+// https://streams.spec.whatwg.org
+interface ReadableStream {
+  constructor(optional any source, optional any strategy);
+  static ReadableStream from(any iterable);
+  readonly attribute boolean locked;
+  Promise<undefined> cancel(optional any reason);
+  any getReader(optional any options);
+  ReadableStream pipeThrough(any transform, optional any options);
+  Promise<undefined> pipeTo(WritableStream destination, optional any options);
+  any tee();
+};
+// Has a prototype of its own.
+[NoObject] interface ReadableStreamAsyncIterator {};
+[Cpp=ReadableStreamReader] interface mixin ReadableStreamGenericReader {
+  readonly attribute Promise<undefined> closed;
+  Promise<undefined> cancel(optional any reason);
+};
+[Cpp=ReadableStreamReader] interface ReadableStreamDefaultReader {
+  constructor(ReadableStream stream);
+  Promise<any> read();
+  undefined releaseLock();
+};
+ReadableStreamDefaultReader includes ReadableStreamGenericReader;
+[Cpp=ReadableStreamReader] interface ReadableStreamBYOBReader {
+  constructor(ReadableStream stream);
+  Promise<any> read(any view, optional any options);
+  undefined releaseLock();
+};
+ReadableStreamBYOBReader includes ReadableStreamGenericReader;
+[Cpp=DefaultController] interface ReadableStreamDefaultController {
+  readonly attribute unrestricted double? desiredSize;
+  undefined close();
+  undefined enqueue(optional any chunk);
+  undefined error(optional any e);
+};
+[Cpp=ByteController] interface ReadableByteStreamController {
+  readonly attribute ReadableStreamBYOBRequest? byobRequest;
+  readonly attribute unrestricted double? desiredSize;
+  undefined close();
+  undefined enqueue(any chunk);
+  undefined error(optional any e);
+};
+interface ReadableStreamBYOBRequest {
+  readonly attribute any view;
+  undefined respond([EnforceRange] unsigned long long bytesWritten);
+  undefined respondWithNewView(any view);
+};
+interface WritableStream {
+  constructor(optional any sink, optional any strategy);
+  readonly attribute boolean locked;
+  Promise<undefined> abort(optional any reason);
+  Promise<undefined> close();
+  WritableStreamDefaultWriter getWriter();
+};
+interface WritableStreamDefaultWriter {
+  constructor(WritableStream stream);
+  readonly attribute Promise<undefined> closed;
+  readonly attribute unrestricted double? desiredSize;
+  readonly attribute Promise<undefined> ready;
+  Promise<undefined> abort(optional any reason);
+  Promise<undefined> close();
+  undefined releaseLock();
+  Promise<undefined> write(optional any chunk);
+};
+interface WritableStreamDefaultController {
+  readonly attribute AbortSignal signal;
+  undefined error(optional any e);
+};
+interface TransformStream {
+  constructor(optional any transformer, optional any writableStrategy, optional any readableStrategy);
+  readonly attribute ReadableStream readable;
+  readonly attribute WritableStream writable;
+};
+interface TransformStreamDefaultController {
+  readonly attribute unrestricted double? desiredSize;
+  undefined enqueue(optional any chunk);
+  undefined error(optional any reason);
+  undefined terminate();
+};
+[Cpp=QueuingStrategy] interface ByteLengthQueuingStrategy {
+  constructor(any init);
+  readonly attribute unrestricted double highWaterMark;
+  readonly attribute any size;
+};
+[Cpp=QueuingStrategy] interface CountQueuingStrategy {
+  constructor(any init);
+  readonly attribute unrestricted double highWaterMark;
+  readonly attribute any size;
+};
+// Transformations with a certain work to do.
+[Cpp=TransformStream] interface mixin GenericTransformStream {
+  readonly attribute ReadableStream readable;
+  readonly attribute WritableStream writable;
+};
+[Cpp=TransformStream] interface TextDecoderStream {
+  constructor(optional DOMString label = "utf-8", optional any options);
+  readonly attribute DOMString encoding;
+  readonly attribute boolean fatal;
+  readonly attribute boolean ignoreBOM;
+};
+TextDecoderStream includes GenericTransformStream;
+[Cpp=TransformStream] interface TextEncoderStream {
+  constructor();
+  readonly attribute DOMString encoding;
+};
+TextEncoderStream includes GenericTransformStream;
+[Cpp=TransformStream] interface CompressionStream {
+  constructor(DOMString format);
+};
+CompressionStream includes GenericTransformStream;
+[Cpp=TransformStream] interface DecompressionStream {
+  constructor(DOMString format);
+};
+DecompressionStream includes GenericTransformStream;

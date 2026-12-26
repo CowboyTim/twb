@@ -2,6 +2,7 @@
 #include <ctime>
 
 #include "js/builtins/builtins.h"
+#include "js/builtins/intl.h"
 #include "js/numbers.h"
 
 namespace twb::js {
@@ -408,6 +409,12 @@ Value setter(VM& vm, Args& args) {
   return Value::number(d->time);
 }
 
+template <intl::DateDefaults D>
+Value inLocale(VM& vm, Args& args) {
+  TRY(const auto* d, thisAs<DateObject>(vm, args, "a date"));
+  return intl::formatDate(vm, d->time, args[0], args[1], D);
+}
+
 Value timeValue(VM& vm, Args& args) {
   TRY(const auto* d, thisAs<DateObject>(vm, args, "a date"));
   return Value::number(d->time);
@@ -527,9 +534,9 @@ void setupDate(VM& v) {
          if (t.isNumber() && !std::isfinite(t.asNumber())) return Value::null();
          return callMethod(vm, o, vm.key("toISOString"), {});
        }, 1},
-      {"toLocaleDateString", format<Format::Date>, 0},
-      {"toLocaleString", format<Format::All>, 0},
-      {"toLocaleTimeString", format<Format::Time>, 0},
+      {"toLocaleDateString", inLocale<intl::DateDefaults::Date>, 0},
+      {"toLocaleString", inLocale<intl::DateDefaults::All>, 0},
+      {"toLocaleTimeString", inLocale<intl::DateDefaults::Time>, 0},
       {"toString", format<Format::All>, 0},
       {"toTimeString", format<Format::Time>, 0},
       {"toUTCString", format<Format::Utc>, 0},

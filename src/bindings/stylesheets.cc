@@ -67,6 +67,7 @@ Id idOf(Kind k) {
     case Kind::FontFace: return Id::CSSFontFaceRule;
     case Kind::Keyframes: return Id::CSSKeyframesRule;
     case Kind::Keyframe: return Id::CSSKeyframeRule;
+    case Kind::Property: return Id::CSSPropertyRule;
   }
   return Id::CSSRule;
 }
@@ -430,6 +431,14 @@ void CSSStyleRule_set_selectorText(Context& c, RuleObject& self, const std::stri
 StyleDeclaration* CSSStyleRule_style(Context& c, RuleObject& self) { return styleOf(c, self); }
 StyleDeclaration* CSSNestedDeclarations_style(Context& c, RuleObject& self) { return styleOf(c, self); }
 StyleDeclaration* CSSFontFaceRule_style(Context& c, RuleObject& self) { return styleOf(c, self); }
+
+std::string CSSPropertyRule_name(Context&, RuleObject& self) { return self.node->prelude(); }
+std::string CSSPropertyRule_syntax(Context&, RuleObject& self) { return self.node->property()->syntaxText; }
+bool CSSPropertyRule_inherits(Context&, RuleObject& self) { return self.node->property()->inherits; }
+std::optional<std::string> CSSPropertyRule_initialValue(Context&, RuleObject& self) {
+  const css::PropertyRule& p = *self.node->property();
+  return p.initial ? std::optional(p.initialText) : std::nullopt;
+}
 
 std::string CSSConditionRule_conditionText(Context&, RuleObject& self) { return self.node->prelude(); }
 MediaListObject* CSSMediaRule_media(Context& c, RuleObject& self) { return mediaOf(c, self); }

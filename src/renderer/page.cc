@@ -105,6 +105,8 @@ Page::Page(PageHost& host, const ipc::Viewport& viewport, PageOptions options)
     tab_->historyLength = options_.historyLength;
     frame_->owner = this;
   }
+  // Its context does this if it has scripts.
+  document_.selection().onChange = [this] { selectionChanged(); };
   styles_.setAnimator(&animator_);
   styles_.setViewport(cssViewport());
   styles_.setStyleFilter([this](const dom::Element& e) { return allowsStyle(const_cast<dom::Element&>(e)); });
@@ -554,6 +556,12 @@ void Page::sheetChanged() {
   if (areOwnersKnown) ownersChanges_ = changes_;
 }
 
+bool Page::registerProperty(std::shared_ptr<const css::PropertyRule> rule) {
+  if (!styles_.registerProperty(std::move(rule))) return false;
+  sheetChanged();
+  return true;
+}
+
 // Scripts may change the list without calling anything here.
 void Page::noticeAdopted() {
   if (!context_) return;
@@ -881,7 +889,7 @@ bool Page::takeNeedsPaint() {
 void Page::draw(gfx::Canvas& canvas) {
   if (!layout_ || !isShown_) return;
   images_.setPainting(true);
-  layout_->paint(canvas, scrollX_, scrollY_, images_, {hasFocus() ? focused() : nullptr}, isOutermost());
+  layout_->paint(canvas, scrollX_, scrollY_, images_, {.element = hasFocus() ? focused() : nullptr, .selected = selectedNodes()}, isOutermost());
   images_.setPainting(false);
 }
 

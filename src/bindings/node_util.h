@@ -17,6 +17,8 @@ struct QualifiedName {
 // Returns false after an exception.
 bool splitName(Context& c, const std::optional<std::string>& uri, const std::string& name, QualifiedName& out);
 
+// Whether the node may go before `child`, or in its place. Returns false after an exception.
+bool checkInsertion(Context& c, const dom::Node& parent, const dom::Node& node, const dom::Node* child, bool replaces);
 // As insertBefore() for scripts. Returns null after an exception.
 dom::Node* insert(Context& c, dom::Node& parent, dom::Node& node, dom::Node* before);
 

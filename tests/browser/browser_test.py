@@ -96,6 +96,10 @@ history.pushState('dropped', '', '/early/x'); history.replaceState('third', '', 
 console.log('has', localStorage.length, localStorage.getItem('k'), sessionStorage.getItem('k'), document.cookie)
 addEventListener('storage', e => console.log('changed', e.key, localStorage.length))
 localStorage.k = 'v'; sessionStorage.k = 's'; document.cookie = 'c=d; max-age=1000'</script>"""),
+    "/channel": ("text/html", b"""<script>
+const c = new BroadcastChannel('all'), big = 'x'.repeat(100000)
+c.onmessage = e => console.log('heard', e.data.n, e.data.big === big, e.origin === origin)
+if (location.search) c.postMessage({ n: 1, big })</script>"""),
     "/hostile": ("text/html", b"""<title>Hostile</title><a href=/second>x</a><script>
 open('/second'); console.log('opened')
 let n = 0; setInterval(() => { location.href = '/hostile?' + ++n }, 50)</script>"""),
@@ -622,6 +626,20 @@ class BrowserTest(unittest.TestCase):
             b.send(f"go {self.url}/storm")
             b.expect("console log done")
             b.expect("console log awake true 101 yes")
+
+    def test_tabs_can_talk_to_each_other(self):
+        with self.open("/channel") as b:
+            other = "http://localhost:" + self.url.split(":")[-1]  # must not hear it
+            heard = "console log heard 1 true true"
+            for url, results in ((other + "/channel", []), (other + "/channel?send", [heard]), (self.url + "/channel?send", [heard])):
+                b.send("key ctrl+t")
+                b.expect("loaded twb:newtab")
+                b.send(f"go {url}")
+                b.expect_all("loaded .*", *results)
+            b.send("reload")
+            b.expect_all("loaded .*", heard)
+            b.quit()
+            self.assertEqual(sum("heard" in line for line in b.lines), 3)
 
     def test_storage_is_limited(self):
         with Browser("--headless", self.url + "/full") as b:

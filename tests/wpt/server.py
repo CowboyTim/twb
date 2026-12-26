@@ -3,6 +3,7 @@ no setting up, as all names below localhost are this computer."""
 
 import logging
 import os
+import socket
 import re
 import sys
 
@@ -56,9 +57,14 @@ class Servers:
         self.config = config.ConfigBuilder(logging.getLogger("wptserve"), subdomains={"www", "www1", "www2"}, not_subdomains={"nonexistent"},
                                            browser_host=HOST, alternate_hosts={"alt": OTHER_HOST}, doc_root=WPT, ports=ports,
                                            server_host="127.0.0.1", ssl={"type": "none", "none": {}, "encrypt_after_connect": False}).__enter__()
-        # Nothing answers there, but scripts want to know the numbers.
+        # Nothing answers there, but scripts want to know the numbers. They are held, or
+        # another server might get one of them.
+        self.held = [socket.socket() for _ in range(10)]
+        for s in self.held:
+            s.bind(("127.0.0.1", 0))
+        numbers = iter([s.getsockname()[1] for s in self.held])
         for scheme in ("https", "https-public", "http-public", "wss", "h2"):
-            self.config["ports"][scheme] = [config.get_port(""), config.get_port("")]
+            self.config["ports"][scheme] = [next(numbers), next(numbers)]
         self.servers = [server.WebTestHttpd(host="127.0.0.1", port=port, doc_root=WPT, routes=routes, config=self.config, bind_address=False)
                         for port in ports["http"]]
         for s in self.servers:
@@ -66,6 +72,8 @@ class Servers:
         self.base = f"http://{HOST}:{ports['http'][0]}"
 
     def stop(self):
+        for s in self.held:
+            s.close()
         for s in self.servers:
             s.stop()
         self.stash.__exit__(None, None, None)

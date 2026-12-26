@@ -114,9 +114,13 @@ std::pair<float, float> chosen(const Sizes& s, ResizeObserver::Which which, floa
   return {s.width, s.height};
 }
 
+// Counted through shadow roots, so that what is in a shadow tree is deeper than its host.
 int depthOf(const dom::Node& n) {
   int out = 0;
-  for (const dom::Node* p = n.parent(); p; p = p->parent()) ++out;
+  for (const dom::Node* p = &n; p; ++out) {
+    const dom::DocumentFragment* const shadow = dom::asShadowRoot(p);
+    p = shadow ? shadow->host() : p->parent();
+  }
   return out;
 }
 

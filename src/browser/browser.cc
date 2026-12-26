@@ -151,6 +151,13 @@ void Browser::onStorageChanged(const Session& session, const StorageChange& chan
   }
 }
 
+void Browser::onBroadcast(const Session& session, uint32_t page, const std::string& origin, const std::string& name, const std::string& message) {
+  for (const auto& w : windows_) {
+    if (&w->session() != &session) continue;
+    for (const auto& t : w->tabs()) t->onBroadcast(page, origin, name, message);
+  }
+}
+
 void Browser::onPageMisbehaved(uint32_t page, const std::string& reason) {
   for (const auto& w : windows_) {
     if (w->onPageMisbehaved(page, reason)) return;

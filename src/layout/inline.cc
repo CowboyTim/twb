@@ -23,6 +23,7 @@ using namespace css;
 namespace {
 
 constexpr std::string_view kObjectReplacement = "\uFFFC";
+constexpr uint32_t kNoSource = UINT32_MAX;
 constexpr std::string_view kZeroWidthSpace = "\u200B";
 
 // The smallest unit that line breaking moves around.
@@ -139,7 +140,7 @@ std::vector<uint8_t> bidiLevels(const std::string& text, bool rtl) {
 struct InlineContent {
   std::string text;
   std::vector<Piece> pieces;
-  // Where each byte was in the text of a form control; empty for all else.
+  // Where each byte was in the text of its node or form control.
   std::vector<uint32_t> sources;
 };
 
@@ -237,6 +238,8 @@ class Collector {
     std::string text = transformed(box.text, s.textTransform);
     // Positions in the text have to stay the same.
     if (box.isControlText && text.size() != box.text.size()) text = box.text;
+    const bool hasSource = box.isControlText || dom::asText(box.node);
+    if (hasSource) out_.sources.resize(out_.text.size(), kNoSource);
     auto start = static_cast<uint32_t>(out_.text.size());
     const auto flush = [&] {
       const auto end = static_cast<uint32_t>(out_.text.size());
@@ -272,7 +275,7 @@ class Collector {
         column += U8_IS_TRAIL(c) ? 0 : 1;
         afterSpace_ = false;
       }
-      if (box.isControlText) out_.sources.resize(out_.text.size(), static_cast<uint32_t>(i));
+      if (hasSource) out_.sources.resize(out_.text.size(), static_cast<uint32_t>(std::min(i, box.text.size() - 1)));
     }
     flush();
   }
@@ -907,9 +910,14 @@ class LineBuilder {
                 p.font->ascent(s.fontSize) + p.font->descent(s.fontSize)};
       f.shaped = std::move(p.shaped);
       f.rtl = p.level & 1;
-      if (p.end <= content_.sources.size()) {
-        for (uint32_t i = p.begin; i < p.end; ++i) f.sources.push_back(content_.sources[i]);
-        f.sources.push_back(f.sources.back() + 1);
+      const auto& sources = content_.sources;
+      if (p.end <= sources.size() && p.end > p.begin && sources[p.begin] != kNoSource) {
+        f.source = sources[p.begin];
+        f.sourceLength = sources[p.end - 1] + 1 - f.source;
+        if (f.sourceLength != p.end - p.begin) {
+          f.sources.assign(sources.begin() + p.begin, sources.begin() + p.end);
+          f.sources.push_back(f.sourceEnd());
+        }
       }
       line.fragments.push_back(std::move(f));
     }

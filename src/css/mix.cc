@@ -796,6 +796,44 @@ void combine(Prop p, const ComputedStyle& under, const ComputedStyle& value, Com
   copyProperty(p, value, out);
 }
 
+static std::optional<Terms> weighted(std::string_view grammar, const Terms& a, const Terms& b, Weights w, gfx::Color current) {
+  const TermMixer m{w, current, current};
+  if (grammar == "<url>" || grammar == "<image>" || grammar == "<string>") return std::nullopt;
+  if (grammar.starts_with("<transform>")) {
+    const auto from = layersOf(a), to = layersOf(b);
+    if (from.size() != to.size()) return std::nullopt;
+    Terms out;
+    for (size_t i = 0; i < from.size(); ++i) {
+      if (i > 0) out.push_back(Term::comma());
+      auto part = m.transforms(Terms(from[i].begin(), from[i].end()), Terms(to[i].begin(), to[i].end()));
+      if (!part) return part;
+      for (Term& t : *part) {
+        if (t.isFunction("scale") && t.parts.size() == 3 && t.parts[0] == t.parts[2]) t.parts.resize(1);
+        out.push_back(std::move(t));
+      }
+    }
+    return out;
+  }
+  auto out = m.all(a, b);
+  if (out && grammar == "<integer>") {
+    for (Term& t : *out) t.number = std::floor(t.number + 0.5);
+  }
+  return out;
+}
+std::optional<Terms> mixValues(std::string_view grammar, const Terms& from, const Terms& to, double at, gfx::Color current) {
+  return weighted(grammar, from, to, {1 - at, at}, current);
+}
+std::optional<Terms> combineValues(std::string_view grammar, const Terms& under, const Terms& value, Composite how, gfx::Color current) {
+  if (how == Composite::Replace) return value;
+  constexpr size_t kMost = 5000;
+  if (grammar == "<transform>+" && how == Composite::Add && under.size() + value.size() < kMost) {
+    Terms both = under;
+    both.insert(both.end(), value.begin(), value.end());
+    return both;
+  }
+  return weighted(grammar, under, value, {1, 1}, current);
+}
+
 // ---- Timing functions ----
 
 namespace {

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <memory>
+#include <set>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -15,6 +16,7 @@
 // own: a script cannot even hold an object of another origin.
 namespace twb::bindings {
 
+class BroadcastChannel;
 class Context;
 class WindowProxy;
 struct Observers;  // see mutation.cc
@@ -82,6 +84,11 @@ class World final : public std::enable_shared_from_this<World>, private js::Host
   // What a change that no generated function has made leads to.
   void afterOperation();
   bool hasCustomElements = false;  // any, by now
+  // Those that are open, in the order in which they were made.
+  std::shared_ptr<std::vector<BroadcastChannel*>> broadcasts = std::make_shared<std::vector<BroadcastChannel*>>();
+  std::shared_ptr<std::set<Walker*>> iterators = std::make_shared<std::set<Walker*>>();
+  // A message, as clone.cc makes it, for all of them with this name but one.
+  void broadcast(const std::string& name, const std::string& bytes, const std::string& origin, const BroadcastChannel* from = nullptr);
   // The window of a frame, as scripts here see it.
   WindowProxy* proxy(Frame& frame);
 
@@ -166,7 +173,9 @@ Context& callerOf(js::VM& vm);
 // Whether a script may send the frame somewhere else.
 bool mayNavigate(Context& c, Frame& target);
 
+// What postMessage() of a window gets after the message. Throws.
+bool readPostOptions(Context& c, js::Value options, js::Value list, bool hasList, js::Value& target, js::ValueList& transfer);
 // Sends a message, which arrives later. `target` is an origin, "*" or "/". Throws.
-void postMessage(Context& from, Frame& to, js::Value message, js::Value target);
+void postMessage(Context& from, Frame& to, js::Value message, js::Value target, const js::ValueList& transfer);
 
 }  // namespace twb::bindings

@@ -136,6 +136,10 @@ interface Document : Node {
   readonly attribute Element? scrollingElement;
   readonly attribute boolean hidden;
   readonly attribute DOMString visibilityState;
+  Range createRange();
+  Selection? getSelection();
+  CaretPosition? caretPositionFromPoint(double x, double y, optional any options);
+  Range? caretRangeFromPoint(optional double x = 0, optional double y = 0);
   Element? elementFromPoint(double x, double y);
   any elementsFromPoint(double x, double y);
   static Document parseHTML(DOMString html, optional any options);
@@ -143,6 +147,7 @@ interface Document : Node {
   boolean execCommand(DOMString command, optional boolean showUi = false, optional DOMString value = "");
   attribute EventHandler onreadystatechange;
   attribute EventHandler onvisibilitychange;
+  attribute EventHandler onselectionchange;
 };
 Document includes ParentNode;
 Document includes GlobalEventHandlers;
@@ -260,6 +265,7 @@ interface Element : Node {
   undefined setHTMLUnsafe([Trusted=HTML] DOMString html, optional any options);
   DOMRectList getClientRects();
   DOMRect getBoundingClientRect();
+  boolean checkVisibility(optional any options);
   undefined scrollIntoView(optional any options);
   undefined scroll(optional any x, optional any y);
   undefined scrollTo(optional any x, optional any y);

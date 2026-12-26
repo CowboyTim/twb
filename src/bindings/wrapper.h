@@ -154,6 +154,8 @@ class NodeWrapper final : public EventTarget {
   NodeWrapper(js::Shape* shape, Id i, dom::Node& n);
   ~NodeWrapper() override;
   void trace(js::Tracer& t) override;
+  // What can be got to from a node, for those that know it without its wrapper.
+  static void traceFrom(js::Tracer& t, dom::Node& node);
 
   dom::Node* const node;
   // Objects that always are the same, such as `style`; by name.

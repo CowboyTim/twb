@@ -5,6 +5,7 @@
 #include "css/matrix.h"
 #include "css/terms.h"
 #include "css/media.h"
+#include "css/registry.h"
 #include "css/serialize.h"
 
 namespace twb::bindings {
@@ -267,6 +268,42 @@ StyleDeclaration* Window_getComputedStyle(Context& c, EventTarget&, dom::Element
 
 bool CSS_supports(Context&, const std::string& property, const std::optional<std::string>& value) {
   return value ? css::supports(property, *value) : css::supports(property);
+}
+void CSS_registerProperty(Context& c, Value definition) {
+  VM& vm = c.vm();
+  if (!definition.isObject()) return typeError(c, "the argument is no object");
+  // In the order of the alphabet, as for all dictionaries.
+  const Value inherits = member(vm, definition, "inherits");
+  if (vm.hasException()) return;
+  if (inherits.isUndefined()) return typeError(c, "'inherits' is missing");
+  std::optional<std::string> initial;
+  std::string name, syntax = "*";
+  const Value value = member(vm, definition, "initialValue");
+  if (vm.hasException()) return;
+  if (!value.isUndefined()) initial = toText(vm, value);
+  if (vm.hasException()) return;
+  const Value nameValue = member(vm, definition, "name");
+  if (vm.hasException()) return;
+  if (nameValue.isUndefined()) return typeError(c, "'name' is missing");
+  name = toText(vm, nameValue);
+  if (vm.hasException()) return;
+  const Value syntaxValue = member(vm, definition, "syntax");
+  if (vm.hasException()) return;
+  if (!syntaxValue.isUndefined()) syntax = toText(vm, syntaxValue);
+  if (vm.hasException()) return;
+
+  if (!name.starts_with("--") || name.size() == 2) return domError(c, "SyntaxError", "'" + name + "' is no name of a custom property");
+  const css::TokenList list = css::tokenize(initial.value_or(""));
+  const css::Tokens tokens = list.tokens;
+  const css::UrlResolver resolve = [&](std::string_view u) { const url::Url base = c.baseUrl();
+    const auto url = url::Url::parse(u, &base);
+    return url ? url->href() : std::string(); };
+  css::ParseContext context;
+  context.text = list.texts[0];
+  context.resolve = &resolve;
+  auto rule = css::makePropertyRule(name, syntax, toBoolean(inherits), initial ? &tokens : nullptr, context);
+  if (!rule) return domError(c, "SyntaxError", "the syntax or the initial value is not valid");
+  if (!c.client().registerProperty(std::move(rule))) domError(c, "InvalidModificationError", "'" + name + "' is registered already");
 }
 std::string CSS_escape(Context&, const std::string& text) { return css::escapeIdentifier(text); }
 

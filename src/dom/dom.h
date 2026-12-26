@@ -22,6 +22,9 @@ namespace twb::dom {
 class Document;
 class DocumentFragment;
 class Element;
+class LiveRange;
+class Selection;
+struct Position;
 
 enum class NodeType {
   Document,
@@ -95,6 +98,10 @@ class Node {
   // The data of text, comments and processing instructions; null for others.
   const std::string* characterData() const;
   void setCharacterData(std::string data);
+  // The same for a part of it. In bytes; see range.h for what that means to positions.
+  void replaceData(size_t at, size_t count, std::string_view with);
+  // Joins texts that are next to each other in here, and drops those that are empty.
+  void normalize();
 
   Node& clone(Document& into, bool deep) const;
   bool isEqual(const Node& other) const;
@@ -111,6 +118,7 @@ class Node {
 
  private:
   friend class Document;
+  void changeData(std::string data, size_t at, size_t removed, size_t added);
   void link(Node& child, Node* before);  // without telling anyone
   void unlink();
 
@@ -328,6 +336,8 @@ class Text final : public Node {
  public:
   std::string data;
   bool isCData = false;  // written as <![CDATA[...]]>, in XML only
+  // What comes after this many bytes goes into a new one, which is returned.
+  Text& split(size_t at);
 
  private:
   friend class Document;
@@ -437,7 +447,7 @@ class Document final : public Node {
   // While a script changes a `style` attribute through its declarations.
   bool isStyleFromScript = false;
 
-  Document() : Node(*this, NodeType::Document) {}
+  Document();
   ~Document() override;
 
   Element& createElement(Namespace ns, const Atom& name);
@@ -480,9 +490,17 @@ class Document final : public Node {
   bool isHtml = true;  // rather than XML
   bool isXmlDocument = false;  // scripts see an XMLDocument
   Observer* observer = nullptr;
+  Selection& selection() const { return *selection_; }
 
  private:
   friend class Node;
+  friend class Text;
+  friend class LiveRange;
+  // See range.h.
+  void moveRanges(Node& parent, size_t added, std::span<Node* const> removed, const Node* previous);
+  void textChanged(Node& text, const std::string& old, size_t at, size_t removed, size_t added);
+  void moveRangesBetween(Node& from, uint32_t fromOffset, Node& to, uint32_t toOffset, bool includesStart);
+  void movePosition(const Position& from, const Position& to);
   friend class Element;
   friend class DocumentFragment;
   template <typename T>
@@ -496,6 +514,8 @@ class Document final : public Node {
     if (observer) observer->slotChanged(slot);
   }
 
+  std::vector<LiveRange*> ranges_;
+  std::unique_ptr<Selection> selection_;
   Node* firstOwned_ = nullptr;
   size_t nodeCount_ = 0;
   uint64_t version_ = 0;

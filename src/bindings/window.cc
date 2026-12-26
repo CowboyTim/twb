@@ -78,9 +78,11 @@ std::optional<std::string> Window_prompt(Context& c, EventTarget&, const std::st
 }
 void Window_print(Context&, EventTarget&) {}
 
-void Window_postMessage(Context& c, EventTarget&, Value message, Value options, Value) {
-  const Value target = options.isObject() ? member(c.vm(), options, "targetOrigin") : options;
-  if (!c.vm().hasException()) postMessage(callerOf(c.vm()), c.frame(), message, target);
+void Window_postMessage(Context& c, EventTarget&, Value message, Value options, Value list) {
+  Context& from = callerOf(c.vm());
+  ValueList transfer(c.vm());
+  Value target;
+  if (readPostOptions(from, options, list, !list.isUndefined(), target, transfer)) postMessage(from, c.frame(), message, target, transfer);
 }
 Value Window_event(Context& c, EventTarget&) { return c.currentEvent; }
 

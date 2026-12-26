@@ -157,6 +157,7 @@ class CanvasObject final : public EventTarget {  // OffscreenCanvas
   std::shared_ptr<CanvasBuffer> buffer;
   js::Object* context = nullptr;
   NodeWrapper* shownBy = nullptr;  // the <canvas> that has given it away
+  bool isGone = false;             // handed over to somebody else
 };
 // What a <canvas> has once it is used; one of the parts of its wrapper.
 class CanvasPart final : public Wrapper {

@@ -58,6 +58,7 @@ class Host final : public renderer::PageHost {
   void setClipboard(const std::string&) override {}
   void console(const std::string&, const std::string&) override {}
   std::string cookies(const std::string&, ipc::DocumentId) override { return cookie; }
+  void broadcast(const std::string&, const std::string&) override {}
   void setCookie(const std::string&, const std::string& c, ipc::DocumentId) override { cookie = c; }
   bindings::StorageArea* storage(bool isSession) override { return isSession ? &session : &local; }
   void setTitle(const std::string&) override {}

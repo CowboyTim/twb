@@ -7,6 +7,7 @@
 #include "css/font_face.h"
 #include "css/media.h"
 #include "css/properties.h"
+#include "css/registry.h"
 #include "css/selector.h"
 #include "css/style_engine.h"
 
@@ -59,6 +60,12 @@ struct Stylesheet::Rules {
   std::vector<Import> imports;
   std::vector<FontFace> fontFaces;
   std::vector<Keyframes> keyframes;
+  struct Property {
+    std::shared_ptr<const PropertyRule> rule;
+    int condition = kNoIndex;
+    int layer = kNoIndex;
+  };
+  std::vector<Property> properties;
 };
 
 // Parses the built-in stylesheet, which has a few keywords of its own.

@@ -58,6 +58,9 @@ struct Session {
   HttpCache cache;
   PermissionCache permissions;
   CachingTransport http;
+  // Requests that pages have left behind; see Loader::letGo().
+  std::unordered_map<uint64_t, std::shared_ptr<void>> abandoned;
+  uint64_t lastAbandoned = 0;
 };
 
 }  // namespace twb::network

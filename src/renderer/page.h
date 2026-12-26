@@ -89,6 +89,7 @@ class Page final : private bindings::Client, private bindings::Frame::Owner {
   void returnTo(const std::string& url, float x, float y, const std::string& state = "");
   void onHistoryChanged(uint32_t length) { tab_->historyLength = length; }
   // Another page has changed localStorage.
+  void onBroadcast(const std::string& name, const std::string& message);
   void onStorageChanged(const std::optional<std::u16string>& key, const std::optional<std::u16string>& oldValue,
                         const std::optional<std::u16string>& newValue, const std::string& url);
   // What was drawn before is gone, and has to be sent again.
@@ -147,7 +148,7 @@ class Page final : private bindings::Client, private bindings::Frame::Owner {
     bool wasChecked = false, wasIndeterminate = false;
     dom::Element* checkedBefore = nullptr;  // of the group of radio buttons
   };
-  enum class Drag { None, Text, Range, List, Thumb };
+  enum class Drag { None, Text, Range, List, Thumb, Select };
 
   void parse(std::string_view html);
   void finishDocument();
@@ -308,6 +309,20 @@ class Page final : private bindings::Client, private bindings::Frame::Owner {
   void click(dom::Element& target, const ipc::PointerEvent& m, const char* type = "click");
   void drag();
 
+  // ---- What is selected ----
+  const dom::Between* selectedNodes();  // null if there is nothing
+  std::string selectedText();
+  bool isSelectableAt(const dom::Element& e);
+  void pressText(dom::Element& target, const ipc::PointerEvent& m);
+  bool tellSelecting(dom::Node& from);
+  void dragSelection(float x, float y);  // in the viewport
+  bool onSelectionKey(const ipc::KeyPressed& m);
+  void selectionChanged() override;
+  std::vector<gfx::Rect> rectsBetween(const dom::Position& from, const dom::Position& to) override;
+  dom::Position positionAt(float x, float y) override;
+  dom::Position positionBeside(const dom::Position& from, bindings::TextUnit unit, bool isForwards) override;
+  std::string textBetween(const dom::Position& from, const dom::Position& to) override;
+
   // ---- Focus ----
   bool isFocusable(const dom::Element& e) const;
   dom::Element* delegateOf(const dom::Element& host) const;
@@ -370,6 +385,7 @@ class Page final : private bindings::Client, private bindings::Frame::Owner {
   std::vector<dom::Element*> sheetOwners(const dom::DocumentFragment* shadow) override;
   std::shared_ptr<css::SheetModel> importedSheet(css::SheetModel& from, const std::string& url) override;
   void sheetChanged() override;
+  bool registerProperty(std::shared_ptr<const css::PropertyRule> rule) override;
   bindings::ImageState imageState(const dom::Element& img) override { return images_.stateOf(img); }
   void imageChanged(dom::Element& img) override;
   bindings::ImagePixels imagePixels(const dom::Element& img) override { return images_.pixelsOf(img); }
@@ -398,6 +414,7 @@ class Page final : private bindings::Client, private bindings::Frame::Owner {
   void setUrl(const std::string& url, bool replace) override;
   std::string cookies() override;
   void setCookie(const std::string& cookie) override;
+  void broadcast(const std::string& name, const std::string& message) override;
   bindings::StorageArea* storage(bool isSession) override;
 
   PageHost& host_;
@@ -483,6 +500,9 @@ class Page final : private bindings::Client, private bindings::Frame::Owner {
   bool opensTab_ = false;  // the click that is going on
   Drag drag_ = Drag::None;
   dom::Element* dragged_ = nullptr;
+  dom::Between selected_;  // as of these versions of the selection and the document
+  std::pair<uint64_t, uint64_t> selectedAt_{};
+  bool hasToldSelecting_ = false;  // with `selectstart`
 
   dom::Element* focus_ = nullptr;
   bool wasPointerLast_ = false;   // what the user used, rather than the keyboard

@@ -513,7 +513,9 @@ class Matcher {
     if (name == "number") return number(c, kNumber | sign, Kind::Number, out);
     if (name == "integer") {
       if (t.is(TokenType::Number) && !t.isInteger) return false;
-      return number(c, kNumber | sign, Kind::Number, out);
+      if (!number(c, kNumber | sign, Kind::Number, out)) return false;
+      out.back().number = std::floor(out.back().number + 0.5);  // of a calc()
+      return true;
     }
     if (name == "angle") return number(c, kAngle, Kind::Angle, out);
     if (name == "time") return number(c, kTime | sign, Kind::Time, out);
@@ -1105,9 +1107,10 @@ std::string_view writtenUnit(Unit u) {
   }
 }
 
-std::string write(const Term& t, const gfx::Color* current);
+std::string write(const Term& t, const gfx::Color* current, bool keepsCase);
 
-std::string write(std::span<const Term> terms, const gfx::Color* current) {
+// `keepsCase`: "translateX" as it is, and not all in small letters.
+std::string write(std::span<const Term> terms, const gfx::Color* current, bool keepsCase = false) {
   std::string out;
   for (size_t i = 0; i < terms.size(); ++i) {
     if (terms[i].is(Term::Kind::Comma)) {
@@ -1115,12 +1118,12 @@ std::string write(std::span<const Term> terms, const gfx::Color* current) {
       continue;
     }
     if (i > 0 && !terms[i - 1].is(Term::Kind::Comma)) out += ' ';
-    out += write(terms[i], current);
+    out += write(terms[i], current, keepsCase);
   }
   return out;
 }
 
-std::string write(const Term& t, const gfx::Color* current) {
+std::string write(const Term& t, const gfx::Color* current, bool keepsCase) {
   using Kind = Term::Kind;
   switch (t.kind) {
     case Kind::Word: return escapeIdentifier(t.text);
@@ -1143,10 +1146,10 @@ std::string write(const Term& t, const gfx::Color* current) {
     case Kind::CurrentColor: return current ? serialize(*current) : "currentcolor";
     case Kind::Url: return "url(" + quoted(t.text) + ")";
     case Kind::String: return quoted(t.text);
-    case Kind::Function: return toAsciiLower(t.text) + "(" + write(t.parts, current) + ")";
+    case Kind::Function: return (keepsCase ? t.text : toAsciiLower(t.text)) + "(" + write(t.parts, current, keepsCase) + ")";
     case Kind::Comma: return ",";
     case Kind::Slash: return "/";
-    case Kind::Position: return write(t.parts, current);
+    case Kind::Position: return write(t.parts, current, keepsCase);
   }
   return "";
 }
@@ -1225,6 +1228,25 @@ bool parseGrammar(std::string_view grammar, Reader& c, ParseContext& context, Te
   return m.match(compiled(grammar), c, out);
 }
 
+bool parseValueOf(std::string_view grammar, Reader& c, ParseContext& context, Terms& out) {
+  Terms found;
+  const Reader before = c;
+  if (!Matcher(context).match(compiled(grammar), c, found) || found.empty() || !isAllowed(found)) {
+    c = before;
+    return false;
+  }
+  for (Term& t : found) tidy(t);
+  out.insert(out.end(), std::make_move_iterator(found.begin()), std::make_move_iterator(found.end()));
+  return true;
+}
+
+Terms computeValue(const Terms& specified, const LengthContext& context) {
+  Terms out;
+  out.reserve(specified.size());
+  for (const Term& t : specified) out.push_back(computed(t, context));
+  return out;
+}
+
 Terms computeTerms(Prop prop, const Terms& specified, const LengthContext& context) {
   const bool isPlace = prop == Prop::BackgroundPositionX || prop == Prop::BackgroundPositionY;
   Terms all;
@@ -1264,6 +1286,7 @@ void shorten(Prop prop, Terms& terms) {
   terms = std::move(out);
 }
 
+std::string serializeCustom(std::span<const Term> terms) { return write(terms, nullptr, true); }
 std::string serialize(std::span<const Term> terms) { return write(terms, nullptr); }
 std::string serialize(std::span<const Term> terms, gfx::Color current) { return write(terms, &current); }
 

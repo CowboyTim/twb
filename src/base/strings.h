@@ -25,6 +25,12 @@ std::string cleanText(std::string_view s, size_t maxBytes);
 // Whether a list with spaces between its words has this one, in any case.
 bool hasWord(std::string_view list, std::string_view word);
 
+// Offsets between UTF-16, which scripts count in, and bytes. One within a character
+// becomes that before it.
+size_t utf16Length(std::string_view utf8);
+size_t toByteOffset(std::string_view utf8, size_t utf16);
+inline size_t toUtf16Offset(std::string_view utf8, size_t bytes) { return utf16Length(utf8.substr(0, bytes)); }
+
 std::string encodeBase64(std::string_view bytes);
 
 // RFC 9110 token: a method or header field name.

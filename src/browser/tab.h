@@ -78,6 +78,8 @@ class Tab : public std::enable_shared_from_this<Tab> {
   // The field in the page that the user is typing into, in device pixels.
   const std::optional<gfx::Rect>& textField() const;
   void onStorageChanged(const Browser::StorageChange& change);
+  // From the page with this number, in any tab.
+  void onBroadcast(uint32_t from, const std::string& origin, const std::string& name, const std::string& message);
   void onSiteDataCleared();
   void onResized();
   // There is a new GPU process.
@@ -154,6 +156,7 @@ class Tab : public std::enable_shared_from_this<Tab> {
   void on(Page& page, ipc::ConsoleMessage m);
   void on(Page& page, ipc::GetStorage m);
   void on(Page& page, ipc::ChangeStorage m);
+  void on(Page& page, ipc::Broadcast m);
   void on(Page& page, ipc::SyncStorage) { page.channel->send(ipc::StorageSynced{}); }
 
   void onUsed();  // by the user

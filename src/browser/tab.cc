@@ -571,6 +571,23 @@ void Tab::onStorageChanged(const Browser::StorageChange& change) {
   }
 }
 
+void Tab::on(Page& page, Broadcast m) {
+  if (!page.hasScripts) return onPageGone(page.id, "no scripts here");
+  const auto name = m.name.take(kMaxBroadcast), message = m.message.take(kMaxBroadcast);
+  if (!name || !message) return onPageGone(page.id, "invalid broadcast");
+  browser_.onBroadcast(window_.session(), page.id, page.origin, *name, *message);
+}
+
+void Tab::onBroadcast(uint32_t from, const std::string& origin, const std::string& name, const std::string& message) {
+  // The other page of the same tab is about to replace that one, or to be replaced.
+  if ((page_ && page_->id == from) || (nextPage_ && nextPage_->id == from)) return;
+  for (Page* p : {page_.get(), nextPage_.get()}) {
+    if (!p || !p->hasScripts || p->origin != origin) continue;
+    // Those that are too busy to listen miss some.
+    if (p->channel->queued() < kMaxWaiting) p->channel->send(Broadcast{Bytes::of(name), Bytes::of(message)});
+  }
+}
+
 void Tab::onSiteDataCleared() {
   for (auto& [origin, area] : sessionStorage_) area.clear();
   for (Page* p : {page_.get(), nextPage_.get()}) {

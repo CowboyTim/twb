@@ -289,7 +289,6 @@ class Finisher {
             f.rect.x = x;
           }
           f.rect.w = r - x;
-          f.sources.clear();
         }
       }
       if (f.kind != Fragment::Kind::InlineBox) {
@@ -718,8 +717,10 @@ void Layout::measureAgain(std::map<uint32_t, Box*, std::greater<>> stale) {
 void Layout::forgetPlaces() {
   found_.clear();
   inPictures_.clear();
+  textsOf_.clear();
+  texts_.clear();
   transforms_.clear();
-  isIndexed_ = false;
+  isIndexed_ = isTextIndexed_ = false;
 }
 
 // ---- Scrolling ----

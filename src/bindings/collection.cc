@@ -227,10 +227,30 @@ Node* iterate(Context& c, Walker& w, bool isNext) {
 
 Walker* makeWalker(Context& c, Id id, Node* root, uint32_t what, Value filter) {
   if (!filter.isNullish() && !filter.isObject()) return c.vm().throwTypeError("the filter is not an object");
-  return c.make<Walker>(id, c.wrap(*root), what, filter.isObject() ? filter : Value::null());
+  Walker* const w = c.make<Walker>(id, c.wrap(*root), what, filter.isObject() ? filter : Value::null());
+  if (id == Id::NodeIterator) {
+    w->known = c.world().iterators;
+    w->known->insert(w);
+  }
+  return w;
 }
 
 }  // namespace
+
+void Walker::removed(Node& gone, Node& parent, Node* previous, Node* next) {
+  if (!gone.contains(*current->node) || gone.contains(*root->node) || !root->node->contains(parent)) return;
+  Context& c = Context::of(parent);
+  if (isBefore) {
+    if (!next) next = parent.nextSkippingChildren(root->node);
+    if (next) {
+      current = c.wrap(*next);
+      return;
+    }
+    isBefore = false;
+  }
+  while (previous && previous->lastChild()) previous = previous->lastChild();
+  current = c.wrap(previous ? *previous : parent);
+}
 
 Walker* Document_createTreeWalker(Context& c, dom::Document&, Node* root, uint32_t what, Value filter) {
   return makeWalker(c, Id::TreeWalker, root, what, filter);

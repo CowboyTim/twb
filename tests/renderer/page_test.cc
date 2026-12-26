@@ -71,6 +71,8 @@ class Host : public renderer::PageHost {
   void console(const std::string& level, const std::string& text) override { log(level == "log" ? text : level + ": " + text); }
   std::string cookies(const std::string&, DocumentId d) override { return cookieDocument = d, cookie; }
   void setCookie(const std::string&, const std::string& c, DocumentId) override { cookie = c; }
+  void broadcast(const std::string& name, const std::string&) override { broadcasts.push_back(name); }
+  std::vector<std::string> broadcasts;
   DocumentId cookieDocument = 0;
   bindings::StorageArea* storage(bool) override { return nullptr; }
   void log(const std::string& line) { console_ += (console_.empty() ? "" : "|") + line; }
@@ -564,6 +566,47 @@ TEST(editing_keys) {
   h.key(Key::Character, false, true, 'a');
   h.key(Key::Delete);
   EXPECT_EQ(h.value("a"), "");
+}
+
+TEST(selecting_text) {
+  Host h;
+  h.load("<style>body { margin: 0; font: 16px/20px sans-serif } p { margin: 0 } .no { user-select: none }</style>"
+         "<p id=a>one <b>two</b>  three\n<p class=no>not this<p id=b>four five<p><a href=x>link</a>");
+  const auto drag = [&](float x, float y, float toX, float toY, uint8_t clicks = 1, bool shift = false) {
+    h.page.onPointer({.action = PointerAction::Press, .button = PointerButton::Left, .x = x, .y = y, .shift = shift, .clicks = clicks});
+    h.page.onPointer({.action = PointerAction::Move, .button = PointerButton::Left, .x = toX, .y = toY});
+    h.page.onPointer({.action = PointerAction::Release, .button = PointerButton::Left, .x = toX, .y = toY});
+    h.settle();
+  };
+  const auto copied = [&] {
+    h.clipboard = "-";
+    h.key(Key::Character, false, true, 'c');
+    return h.clipboard;
+  };
+  drag(1, 10, 390, 45);
+  EXPECT(h.shows(0x0075FF));
+  EXPECT_EQ(copied(), "one two three\n\nfour five");
+  drag(1, 10, 1, 10);
+  EXPECT(!h.shows(0x0075FF));
+  EXPECT_EQ(copied(), "-");
+  // Words, paragraphs, and more with the keyboard.
+  drag(5, 50, 5, 50, 2);
+  EXPECT_EQ(copied(), "four");
+  h.key(Key::Right, true, true);
+  h.key(Key::Right, true);
+  EXPECT_EQ(copied(), "four f");
+  h.key(Key::End, true);
+  EXPECT_EQ(copied(), "four five");
+  h.key(Key::Up, true);
+  drag(5, 10, 5, 10, 3);
+  EXPECT_EQ(copied(), "one two three");
+  drag(200, 50, 200, 50, 1, true);
+  EXPECT_EQ(copied(), "one two three\n\nfour five");
+  h.key(Key::Character, false, true, 'a');
+  EXPECT_EQ(copied(), "one two three\n\nfour five\n\nlink");
+  // This one is followed instead.
+  drag(5, 70, 15, 70);
+  EXPECT_EQ(h.links.size(), 1u);
 }
 
 TEST(lines_in_a_textarea) {

@@ -4,6 +4,7 @@
 
 #include "base/log.h"
 #include "bindings/glue.h"
+#include "bindings/messages.h"
 #include "bindings/mutation.h"
 #include "bindings/scripts.h"
 #include "csp/sandbox.h"
@@ -201,7 +202,21 @@ bool mayNavigate(Context& c, Frame& target) {
   return !(c.sandbox() & csp::kSandboxed);
 }
 
-void postMessage(Context& from, Frame& to, Value message, Value target) {
+bool readPostOptions(Context& c, Value options, Value list, bool hasList, Value& target, ValueList& transfer) {
+  if (hasList || !(options.isObject() || options.isNullish())) {
+    target = options;
+    if (hasList && options.isUndefined()) target = c.vm().string(std::string_view("undefined"));
+    if (list.isUndefined()) return true;
+    if (!list.isObject()) return c.vm().throwTypeError("the third argument is no list"), false;
+    return readTransfer(c, list, transfer);
+  }
+  target = member(c.vm(), options, "targetOrigin");
+  if (c.vm().hasException()) return false;
+  const Value wanted = member(c.vm(), options, "transfer");
+  return !c.vm().hasException() && (wanted.isUndefined() || readTransfer(c, wanted, transfer));
+}
+
+void postMessage(Context& from, Frame& to, Value message, Value target, const ValueList& transfer) {
   VM& vm = from.vm();
   std::string wanted = "/";
   if (!target.isUndefined()) wanted = toText(vm, target);
@@ -211,21 +226,16 @@ void postMessage(Context& from, Frame& to, Value message, Value target) {
     if (!u) return domError(from, "SyntaxError", "'" + wanted + "' is no valid origin");
     wanted = u->origin();
   }
-  std::string copy = serializeClone(from, message);
-  if (vm.hasException()) return;
+  Message copy;
+  if (!pack(from, message, transfer, copy)) return;
   Context* const receiver = to.context();
   if (!receiver) return;
   if (wanted == "/" ? !from.isSameOrigin(*receiver) : wanted != "*" && (wanted == "null" || wanted != receiver->origin())) {
     return from.client().console("warning", "A message was for a window of " + (wanted == "/" ? from.origin() : wanted) + ", but this one is of " +
                                                 receiver->origin());
   }
-  receiver->post([receiver, copy = std::move(copy), origin = from.origin(), source = from.frame().shared_from_this()] {
-    Context& c = *receiver;
-    const Value data = parseClone(c, copy);
-    if (c.vm().hasException()) return c.reportException();
-    c.dispatch(*c.event(Id::MessageEvent, "message", false, false,
-                        {{"data", data}, {"origin", c.vm().string(origin)}, {"source", c.windowOf(*source)}}),
-               c.window());
+  receiver->post([receiver, copy = std::make_shared<Message>(std::move(copy)), origin = from.origin(), source = from.frame().shared_from_this()] {
+    deliverMessage(*receiver, receiver->window(), std::move(*copy), origin, receiver->windowOf(*source));
   });
 }
 
@@ -266,8 +276,10 @@ void navigateOther(VM& vm, WindowProxy& w, Value url, bool replace) {
 
 Value sendMessage(VM& vm, Args& args) {
   if (args.count < 1) return tooFew(vm, "postMessage", 1);
-  TRY(const Value target, args[1].isObject() ? member(vm, args[1], "targetOrigin") : args[1]);
-  postMessage(callerOf(vm), proxyOf(args).frame(), args[0], target);
+  Context& from = callerOf(vm);
+  ValueList transfer(vm);
+  Value target;
+  if (readPostOptions(from, args[1], args[2], args.count > 2, target, transfer)) postMessage(from, proxyOf(args).frame(), args[0], target, transfer);
   return {};
 }
 

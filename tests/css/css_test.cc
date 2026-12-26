@@ -7,6 +7,7 @@
 #include "css/matrix.h"
 #include "css/mix.h"
 #include "css/properties.h"
+#include "css/registry.h"
 #include "css/rule_tree.h"
 #include "css/serialize.h"
 #include "css/terms.h"
@@ -1189,6 +1190,37 @@ TEST(where_an_animation_is) {
   EXPECT_EQ(*a.time(1000), 0);
   a.cancel(1000);
   EXPECT(a.state(1000) == State::Idle);
+}
+
+TEST(registered_properties) {
+  constexpr std::string_view kBody = "<div id='o'><p id='x'></p></div>";
+  const auto value = [&](std::string css, std::string_view id = "x", std::string_view name = "--a") {
+    const Page p(kBody, css);
+    return customProperty(p.style(id), name);
+  };
+  const std::string length = "@property --a{syntax:'<length>';inherits:false;initial-value:3px}";
+  EXPECT_EQ(value(length), "3px");
+  EXPECT_EQ(value(length + "#x{font-size:20px;--a:calc(1em + 2px)}"), "22px");
+  EXPECT_EQ(value(length + "#o{--a:5px}"), "3px");
+  EXPECT_EQ(value(length + "#o{--a:5px}", "o"), "5px");
+  EXPECT_EQ(value(length + "#o{--a:5px}#x{--a:inherit}"), "5px");
+  EXPECT_EQ(value(length + "#o{--a:5px}#x{--a:red}"), "3px");  // invalid
+  EXPECT_EQ(value(length + "#o{--b:1;--a:5px}#x{--b:var(--a)}", "x", "--b"), "3px");
+  const std::string color = "@property --a{syntax:'<color>|none';inherits:true;initial-value:none}";
+  EXPECT_EQ(value(color + "#o{--a:red}"), "rgb(255, 0, 0)");
+  EXPECT_EQ(value(color + "#o{--a:red}#x{--a:1px}"), "rgb(255, 0, 0)");
+  EXPECT_EQ(value(color + "#o{--a:red}#x{--a:initial}"), "none");
+  // The last one counts, but not one that isn't valid or doesn't apply.
+  EXPECT_EQ(value(color + length + "@property --a{syntax:'<length>';inherits:false}@media print{" + color + "}"), "3px");
+  EXPECT_EQ(value("@property --a{syntax:'<length>';inherits:false;initial-value:1em}"), "");
+  EXPECT_EQ(value("@property --a{syntax:'*';inherits:false}#o{--a:x}"), "");
+  EXPECT_EQ(value("@property --a{syntax:'<transform-list>';inherits:false;initial-value:translateX(calc(1px + 1px)) scale(2)}"), "translateX(2px) scale(2)");
+
+  EXPECT(Syntax::parse(" * ") && Syntax::parse("<length>+ | a\\ b#") && Syntax::parse("<transform-list>"));
+  for (const std::string_view s : {"", "|", "a b", "<length", "<Length>", "<length>++", "* | a", "initial", "<transform-list>+", "a,b", "<length> #"}) EXPECT(!Syntax::parse(s));
+  const auto rule = RuleNode::parseSheet("@property --a{initial-value:  1px ;inherits:TRUE;syntax:\"<length>\"}@property a{syntax:'*';inherits:true}");
+  EXPECT_EQ(rule->rules().size(), 1);
+  EXPECT_EQ(rule->rules()[0]->text(), "@property --a { syntax: \"<length>\"; inherits: true; initial-value: 1px; }");
 }
 
 TEST(animations_as_one_value) {

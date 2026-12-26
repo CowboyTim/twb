@@ -87,6 +87,9 @@ class Loader final : private net::TransportClient {
   // the rest: the body so far, and if it has ended already, that.
   void release(Delegate* delegate);
 
+  // Goes on without anyone who wants the answer, though not forever.
+  static void letGo(std::unique_ptr<Loader> loader);
+
   // A bit for each policy that forbids where a redirect leads.
   uint64_t forbiddenBy() const { return forbiddenBy_; }
 

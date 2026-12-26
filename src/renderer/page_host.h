@@ -50,6 +50,8 @@ class PageHost {
 
   // Of the document, which has this URL.
   virtual std::string cookies(const std::string& url, ipc::DocumentId document) = 0;
+  // To pages of the same origin in other tabs.
+  virtual void broadcast(const std::string& name, const std::string& message) = 0;
   virtual void setCookie(const std::string& url, const std::string& cookie, ipc::DocumentId document) = 0;
   // Null if there is none.
   virtual bindings::StorageArea* storage(bool isSession) = 0;

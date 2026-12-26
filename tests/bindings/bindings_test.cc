@@ -199,6 +199,8 @@ class Fake final : public Client {
   void setUrl(const std::string& to, bool replace) override { console(replace ? "replaced" : "pushed", to); }
   std::string cookies() override { return cookie; }
   void setCookie(const std::string& c) override { cookie = c; }
+  void broadcast(const std::string& name, const std::string& message) override { broadcasts.emplace_back(name, message); }
+  std::vector<std::pair<std::string, std::string>> broadcasts;
   StorageArea* storage(bool isSession) override { return isSession ? &session : &local; }
 
   Frame* frameOf(const dom::Element& e) override {
@@ -768,4 +770,195 @@ TEST(import_maps) {
                  "<script type=module>console.log(import.meta.resolve('a'), import.meta.resolve('b'))</script>").out,
             "https://example.com/1 https://example.com/3");
   EXPECT(Fake("<script type=importmap>{\"imports\": []}</script>").out.starts_with("error: "));
+}
+
+TEST(custom_properties_are_registered) {
+  Fake p("");
+  const auto error = [&](const std::string& what) { return p.eval("try { CSS.registerProperty(" + what + "); 'fine' } catch (e) { e.name }"); };
+  EXPECT_EQ(error("{name: '--a', syntax: '<length>', inherits: true, initialValue: '1px'}"), "fine");
+  EXPECT_EQ(error("{name: '--b', inherits: true}"), "fine");
+  EXPECT_EQ(error("{name: '--c'}"), "TypeError");
+  EXPECT_EQ(error("{inherits: true}"), "TypeError");
+  EXPECT_EQ(error("{name: 'a', inherits: true}"), "SyntaxError");
+  EXPECT_EQ(error("{name: '--d', syntax: '<length>', inherits: true}"), "SyntaxError");
+  EXPECT_EQ(error("{name: '--d', syntax: '<length>', inherits: true, initialValue: 'red'}"), "SyntaxError");
+  EXPECT_EQ(error("{name: '--d', syntax: '<nope>', inherits: true, initialValue: 'red'}"), "SyntaxError");
+}
+
+TEST(message_channels) {
+  Fake p("");
+  p.eval("const said = [], {port1: a, port2: b} = new MessageChannel(); b.addEventListener('message', (e) => said.push(e.data, e.ports.length));"
+         "a.postMessage('one'); a.postMessage({n: [2]})");
+  EXPECT_EQ(p.eval("said.length"), "0");  // it has not been started
+  p.eval("b.start()");
+  EXPECT_EQ(p.eval("JSON.stringify(said.splice(0))"), "[\"one\",0,{\"n\":[2]},0]");
+  // A port goes on with what is waiting, wherever it is.
+  p.eval("const c = new MessageChannel(); c.port1.postMessage('late'); a.postMessage('take', [c.port2]);"
+         "b.addEventListener('message', (e) => { e.ports[0].onmessage = (x) => said.push(x.data) })");
+  EXPECT_EQ(p.eval("JSON.stringify(said.splice(0))"), "[\"take\",1,\"late\"]");
+  const auto fails = [&](const std::string& code) { return p.eval("try { " + code + "; 'fine' } catch (e) { e.name }"); };
+  EXPECT_EQ(fails("a.postMessage(0, [c.port2])"), "DataCloneError");  // it is gone
+  EXPECT_EQ(fails("a.postMessage(0, [a])"), "DataCloneError");
+  EXPECT_EQ(fails("a.postMessage(b)"), "DataCloneError");
+  EXPECT_EQ(fails("a.postMessage(0, {transfer: [{}]})"), "DataCloneError");
+  EXPECT_EQ(fails("new MessageEvent('x', {ports: [1]})"), "TypeError");
+  // Nobody holds the first port, but it can still hear something.
+  p.eval("let far; { const m = new MessageChannel(); m.port1.onmessage = (e) => said.push(e.data); far = m.port2 }");
+  p.context->vm().heap().collect();
+  p.eval("far.postMessage('heard'); far.close(); far.postMessage('lost')");
+  EXPECT_EQ(p.eval("said.join()"), "heard");
+}
+
+TEST(copies_that_take_the_original) {
+  EXPECT_EQ(result("const b = new ArrayBuffer(4, {maxByteLength: 8}); new Uint8Array(b)[1] = 7; const v = new DataView(b, 1);"
+                   "const c = structuredClone({v, t: new Uint8Array(b)}, {transfer: [b]});"
+                   "c.v.buffer.resize(6); [b.detached, c.v.getUint8(0), c.v.byteLength, c.t.length, c.t.buffer === c.v.buffer].join()"),
+            "true,7,5,6,true");
+}
+
+TEST(ranges_follow_the_tree) {
+  Fake p("<p id=a>one two</p><p id=b>three<b>four</b></p>");
+  p.eval("var a = document.getElementById('a'), b = document.getElementById('b'), r = document.createRange();"
+         "var at = (x) => [x.startContainer.nodeName, x.startOffset, x.endContainer.nodeName, x.endOffset].join();");
+  EXPECT_EQ(p.eval("at(r)"), "#document,0,#document,0");
+  p.eval("r.setStart(a.firstChild, 4); r.setEnd(b.lastChild.firstChild, 2)");
+  EXPECT_EQ(p.eval("r.toString()"), "twothreefo");
+  EXPECT_EQ(p.eval("r.commonAncestorContainer.nodeName"), "BODY");
+  // Text before it moves it, and so does what goes away.
+  p.eval("a.firstChild.insertData(0, '\\u{1F600}')");
+  EXPECT_EQ(p.eval("at(r)"), "#text,6,#text,2");
+  p.eval("a.firstChild.splitText(2)");
+  EXPECT_EQ(p.eval("at(r)"), "#text,4,#text,2");
+  p.eval("a.normalize()");
+  EXPECT_EQ(p.eval("at(r) + a.childNodes.length"), "#text,6,#text,21");
+  p.eval("b.lastChild.remove()");
+  EXPECT_EQ(p.eval("at(r)"), "#text,6,P,1");
+  p.eval("b.prepend('x', 'y')");
+  EXPECT_EQ(p.eval("at(r)"), "#text,6,P,3");
+  p.eval("a.textContent = 'z'");
+  EXPECT_EQ(p.eval("at(r)"), "P,0,P,3");
+  EXPECT_EQ(p.eval("try { r.setStart(a, 9) } catch (e) { e.name }"), "IndexSizeError");
+  // Into a document of its own, and with nobody else to keep what it is in.
+  p.eval("var far = new Range(); { const d = document.implementation.createHTMLDocument(''); d.body.textContent = 'far'; far.selectNodeContents(d.body); }");
+  p.context->vm().heap().collect();
+  EXPECT_EQ(p.eval("far.toString() + at(far)"), "farBODY,0,BODY,1");
+  p.eval("var e = far.startContainer; e.remove(); far.selectNodeContents(e); document.body.append(e)");
+  EXPECT_EQ(p.eval("at(far) + (far.startContainer.ownerDocument === document)"), "BODY,0,BODY,1true");
+}
+
+TEST(ranges_change_the_tree) {
+  Fake p("<div id=d><p>one <b>two</b></p><hr><p>three <i>four</i> five</p></div>");
+  p.eval("var d = document.getElementById('d'), r = new Range(), out = document.createElement('div');"
+         "var set = () => { d.innerHTML = '<p>one <b>two</b></p><hr><p>three <i>four</i> five</p>';"
+         "r.setStart(d.querySelector('b').firstChild, 1); r.setEnd(d.querySelector('i').firstChild, 2) }; set()");
+  EXPECT_EQ(p.eval("out.replaceChildren(r.cloneContents()); out.innerHTML"), "<p><b>wo</b></p><hr><p>three <i>fo</i></p>");
+  EXPECT_EQ(p.eval("out.replaceChildren(r.extractContents()); out.innerHTML + d.innerHTML"),
+            "<p><b>wo</b></p><hr><p>three <i>fo</i></p><p>one <b>t</b></p><p><i>ur</i> five</p>");
+  EXPECT_EQ(p.eval("r.startContainer.id + r.startOffset + r.collapsed"), "d1true");
+  EXPECT_EQ(p.eval("set(); r.deleteContents(); d.innerHTML"), "<p>one <b>t</b></p><p><i>ur</i> five</p>");
+  EXPECT_EQ(p.eval("r.insertNode(document.createElement('br')); d.innerHTML"), "<p>one <b>t</b></p><br><p><i>ur</i> five</p>");
+  EXPECT_EQ(p.eval("try { set(); r.surroundContents(out) } catch (e) { e.name }"), "InvalidStateError");
+  EXPECT_EQ(p.eval("r.selectNodeContents(d.querySelector('i')); r.surroundContents(document.createElement('u')); d.lastChild.innerHTML"), "three <i><u>four</u></i> five");
+  // Scripts from here run, those of innerHTML do not.
+  EXPECT_EQ(p.eval("var n = 0; d.append(r.createContextualFragment('<script>++n</script>')); n"), "1");
+}
+
+TEST(selections) {
+  Fake p("<p id=a>one two</p><p id=b>three</p>");
+  p.eval("var a = document.getElementById('a').firstChild, b = document.getElementById('b').firstChild, s = getSelection(), n = 0;"
+         "document.onselectionchange = () => ++n");
+  EXPECT_EQ(p.eval("[s.type, s.rangeCount, s === document.getSelection(), s.anchorNode].join()"), "None,0,true,");
+  p.eval("s.setBaseAndExtent(b, 2, a, 4)");
+  EXPECT_EQ(p.eval("[n, s.type, s.direction, s.anchorOffset, s.focusOffset, s.getRangeAt(0).toString()].join()"), "1,Range,backward,2,4,twoth");
+  EXPECT_EQ(p.eval("s.getRangeAt(0) === s.getRangeAt(0)"), "true");
+  p.eval("a.data = 'x'");
+  EXPECT_EQ(p.eval("[n, s.focusOffset].join()"), "2,0");
+  p.eval("s.deleteFromDocument()");
+  EXPECT_EQ(p.eval("[s.isCollapsed, a.data, b.data].join()"), "true,,ree");
+  // Out of the document, it is not selected any more.
+  p.eval("s.getRangeAt(0).selectNode(document.createElement('p').appendChild(document.createElement('b')))");
+  EXPECT_EQ(p.eval("s.rangeCount"), "0");
+  // In a shadow tree, others only see the host.
+  p.eval("var host = document.body.appendChild(document.createElement('div')), root = host.attachShadow({mode: 'open'}); root.innerHTML = '<p>secret</p>';"
+         "s.setBaseAndExtent(root.firstChild.firstChild, 1, root.firstChild.firstChild, 3)");
+  EXPECT_EQ(p.eval("[s.anchorNode.nodeName, s.anchorOffset, s.isCollapsed].join()"), "BODY,2,false");
+  EXPECT_EQ(p.eval("var c = s.getComposedRanges({shadowRoots: [root]})[0]; [c.startContainer.nodeName, c.startOffset, c.endOffset].join()"), "#text,1,3");
+  EXPECT_EQ(p.eval("c = s.getComposedRanges()[0]; [c.startContainer.nodeName, c.startOffset, c.endOffset].join()"), "BODY,2,3");
+}
+
+TEST(node_iterators_stay_in_the_tree) {
+  Fake p("<div id=d><p>a</p><p>b<b>c</b></p><p>d</p></div>");
+  p.eval("var d = document.getElementById('d'), i = document.createNodeIterator(d, 1); i.nextNode(); i.nextNode(); i.nextNode(); i.nextNode()");
+  EXPECT_EQ(p.eval("i.referenceNode.nodeName"), "B");
+  p.eval("d.children[1].remove()");
+  EXPECT_EQ(p.eval("i.referenceNode.nodeValue + i.nextNode().textContent"), "ad");
+}
+
+TEST(streams) {
+  Fake p("");
+  p.eval("const said = [], all = async (s) => { for await (const x of s) said.push(x); said.push('end') };"
+         "all(new ReadableStream({start(c) { c.enqueue(1); c.enqueue({n: 2}); c.close() }}))");
+  EXPECT_EQ(p.eval("JSON.stringify(said.splice(0))"), "[1,{\"n\":2},\"end\"]");
+  // Through a transformation, with one chunk for each pull.
+  p.eval("let n = 0; all(new ReadableStream({pull(c) { ++n < 4 ? c.enqueue(n) : c.close() }}).pipeThrough("
+         "new TransformStream({transform(x, c) { c.enqueue(x * 2) }, flush(c) { c.enqueue('last') }})))");
+  EXPECT_EQ(p.eval("JSON.stringify(said.splice(0))"), "[2,4,6,\"last\",\"end\"]");
+  // Into a buffer of the reader.
+  p.eval("new ReadableStream({type: 'bytes', pull(c) { c.byobRequest.view[0] = 7; c.byobRequest.respond(1) }})"
+         ".getReader({mode: 'byob'}).read(new Uint8Array(4)).then((r) => said.push(r.value.length, r.value[0]))");
+  EXPECT_EQ(p.eval("JSON.stringify(said.splice(0))"), "[1,7]");
+  // Both copies get everything, and the body of a response is a stream too.
+  p.eval("const r = new Response(new Blob(['h\\u00e9']).stream()), copy = r.clone(); r.text().then((t) => said.push(t));"
+         "all(copy.body.pipeThrough(new TextDecoderStream()))");
+  EXPECT_EQ(p.eval("said.sort().join()"), "end,h\u00e9,h\u00e9");
+  p.eval("said.length = 0; const zip = new Response('text '.repeat(999)).body.pipeThrough(new CompressionStream('gzip'));"
+         "new Response(zip.pipeThrough(new DecompressionStream('gzip'))).text().then((t) => said.push(t.length))");
+  EXPECT_EQ(p.eval("said.join()"), "4995");
+  const auto fails = [&](const std::string& code) { return p.eval("try { " + code + "; 'fine' } catch (e) { e.name }"); };
+  EXPECT_EQ(fails("new ReadableStream({type: 'other'})"), "TypeError");
+  EXPECT_EQ(fails("new ReadableStream({}, {highWaterMark: -1})"), "RangeError");
+  EXPECT_EQ(fails("const s = new ReadableStream(); s.getReader(); s.getReader()"), "TypeError");
+  // A reader is what it is, whatever its prototype says.
+  EXPECT_EQ(fails("const i = new ReadableStream().values(); Object.setPrototypeOf(document, Object.getPrototypeOf(i)); document.next().catch(() => 0)"), "fine");
+}
+
+TEST(streams_that_are_handed_over) {
+  Fake p("");
+  p.eval("const said = [], s = new ReadableStream({start(c) { c.enqueue('a'); c.enqueue('b'); c.close() }}), t = structuredClone(s, {transfer: [s]}), wasLocked = s.locked;"
+         "(async () => { for await (const x of t) said.push(x) })()");
+  EXPECT_EQ(p.eval("wasLocked + ' ' + said.join()"), "true a,b");
+  EXPECT_EQ(p.eval("s.getReader(); try { structuredClone(s, {transfer: [s]}) } catch (e) { e.name }"), "DataCloneError");
+}
+
+TEST(broadcast_channels) {
+  Fake p("");
+  p.eval("const said = [], make = (n) => { const c = new BroadcastChannel(n); c.onmessage = (e) => said.push(e.data + e.origin); return c };"
+         "const a = make('x'), b = make('x'); make('y'); a.postMessage('hi'); const late = make('x')");
+  EXPECT_EQ(p.broadcasts.size(), size_t{1});
+  EXPECT_EQ(p.eval("said.splice(0).join()"), "hihttps://example.com");
+  // From another tab.
+  p.context->world().broadcast("x", p.broadcasts[0].second, "https://example.com");
+  p.eval("b.close()");
+  EXPECT_EQ(p.eval("said.length"), "2");
+  EXPECT_EQ(p.eval("try { b.postMessage(1) } catch (e) { e.name }"), "InvalidStateError");
+}
+
+TEST(files_are_read) {
+  Fake p("");
+  p.eval("const said = [], r = new FileReader(); for (const t of ['loadstart', 'load', 'loadend', 'abort']) r['on' + t] = () => said.push(t + r.readyState);"
+         "r.readAsDataURL(new Blob(['abc'], {type: 'text/x'}))");
+  EXPECT_EQ(p.eval("said.splice(0).join() + r.result"), "loadstart1,load2,loadend2data:text/x;base64,YWJj");
+  p.eval("r.readAsText(new Blob([new Uint8Array([0xe9])]), 'latin1'); try { r.readAsText(new Blob) } catch (e) { said.push(e.name) }");
+  EXPECT_EQ(p.eval("said.splice(0)[0] + r.result"), "InvalidStateError\u00e9");
+  p.eval("r.readAsArrayBuffer(new Blob(['x'])); r.abort()");
+  EXPECT_EQ(p.eval("said.join() + r.result"), "abort2,loadend2null");
+}
+
+TEST(promises_are_kept_between_listeners) {
+  Fake p("");
+  p.eval("const said = [], x = new XMLHttpRequest(); for (const n of [1, 2]) x.addEventListener('load', () => { said.push(n); Promise.resolve().then(() => said.push('p' + n)) });"
+         "x.open('GET', '/none'); x.send()");
+  EXPECT_EQ(p.eval("said.splice(0).join()"), "1,p1,2,p2");
+  p.eval("for (const n of [1, 2]) addEventListener('y', () => { said.push(n); Promise.resolve().then(() => said.push('p' + n)) }); dispatchEvent(new Event('y'))");
+  EXPECT_EQ(p.eval("said.join()"), "1,2,p1,p2");
 }

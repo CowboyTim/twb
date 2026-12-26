@@ -1,0 +1,13 @@
+<!doctype html><div id=a>x</div><script>
+const E=new TextEncoder(),u=n=>new Uint8Array(n),q=(f)=>{try{const p=f();p&&p.catch&&p.catch(()=>{})}catch(e){}};
+const b=new ReadableStream({type:'bytes',autoAllocateChunkSize:8,pull(c){const r=c.byobRequest;if(r){r.view[0]=1;q(()=>r.respond(3))}else c.enqueue(u(5));q(()=>r.respondWithNewView(u(2)))},cancel(){}});
+const [x,y]=b.tee();const r=x.getReader({mode:'byob'});r.read(new Uint16Array(4),{min:2}).then(v=>{r.read(new DataView(new ArrayBuffer(9),2)).catch(()=>{});r.releaseLock();x.cancel()}).catch(()=>{});
+const t=new TransformStream({transform(c,k){k.enqueue(c);if(c.length>4)k.terminate()},flush(k){k.enqueue(u(1))},cancel(){}},{highWaterMark:2,size(){return 2}},{highWaterMark:0});
+const ac=new AbortController();y.pipeTo(t.writable,{signal:ac.signal,preventCancel:true}).catch(()=>{});
+(async()=>{for await(const c of t.readable.values({preventCancel:true})){ac.abort();break}})().catch(()=>{});
+const w=new WritableStream({write(c,k){if(c==2)k.error(c);return new Promise(f=>setTimeout(f))},close(){},abort(){}},new CountQueuingStrategy({highWaterMark:1}));const g=w.getWriter();q(()=>g.write(1));q(()=>g.write(2));q(()=>g.close());q(()=>g.abort());g.closed.catch(()=>{});g.ready.catch(()=>{});g.releaseLock();
+const s=ReadableStream.from([1,'\ud800',u(3)]);const z=structuredClone(s,{transfer:[s]});z.pipeThrough(new TransformStream).cancel().catch(()=>{});
+const R=new Response(new Blob(['abc'.repeat(99)]).stream().pipeThrough(new CompressionStream('deflate-raw')));const C=R.clone();C.body.pipeThrough(new DecompressionStream('deflate-raw')).pipeThrough(new TextDecoderStream('utf-16le',{fatal:false})).pipeThrough(new TextEncoderStream).getReader().read();
+q(()=>R.formData());q(()=>new Response(u(9)).body.pipeThrough(new DecompressionStream('gzip')).pipeTo(new WritableStream));
+q(()=>fetch('/x',{method:'POST',duplex:'half',body:new ReadableStream({start(c){c.enqueue(u(2));c.close()}})}).then(r=>r.body.tee()));
+</script>

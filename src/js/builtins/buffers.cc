@@ -542,7 +542,7 @@ Value join(VM& vm, Args& args) {
     Value v = elementAt(vm, a, i);
     if (v.isUndefined()) continue;
     if (IsLocale) {
-      TRY(v, callMethod(vm, v, vm.key("toLocaleString"), {}));
+      TRY(v, callMethod(vm, v, vm.key("toLocaleString"), {args[0], args[1]}));
     }
     TRY(const String* s, toString(vm, v));
     b.add(s);
@@ -872,24 +872,6 @@ Value toBase64(VM& vm, Args& args) {
 }
 
 // ---- DataView ----
-
-class DataView final : public Object {
- public:
-  static constexpr ObjectClass kClass = ObjectClass::DataView;
-  DataView(Shape* shape, ArrayBuffer* b, size_t offset, size_t length, bool tracks)
-      : Object(shape, kClass), buffer(b), byteOffset(offset), fixedLength(length), isTracking(tracks) {}
-  void trace(Tracer& t) override {
-    Object::trace(t);
-    t.visit(buffer);
-  }
-  bool isOutOfBounds() const {
-    return buffer->isDetached || byteOffset > buffer->size || (!isTracking && byteOffset + fixedLength > buffer->size);
-  }
-  size_t length() const { return isTracking ? buffer->size - byteOffset : fixedLength; }
-  ArrayBuffer* const buffer;
-  const size_t byteOffset, fixedLength;
-  const bool isTracking;
-};
 
 Value constructView(VM& vm, Args& args) {
   if (!args.isConstruct()) return vm.throwTypeError("DataView needs 'new'");

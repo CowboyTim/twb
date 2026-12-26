@@ -24,6 +24,7 @@
 #include "css/rule_tree.h"
 #include "css/style_engine.h"
 #include "dom/dom.h"
+#include "dom/range.h"
 #include "gfx/font.h"
 #include "gfx/geometry.h"
 #include "gfx/raster.h"
@@ -36,6 +37,7 @@ class AnimationObject;
 class CustomReactions;
 class CustomRegistry;
 class Scripts;
+class MessagePort;
 struct Watchers;
 
 struct HttpHeader {
@@ -56,6 +58,7 @@ struct FetchRequest {
   enum class Redirect : uint8_t { Follow, Error, Manual } redirect = Redirect::Follow;
   enum class Cache : uint8_t { Default, NoStore, Reload, NoCache, ForceCache } cache = Cache::Default;
   csp::Credentials policy = {};
+  bool isKeptAlive = false;  // even if the document is gone
 };
 struct ResponseHead {
   std::string url;
@@ -98,6 +101,8 @@ struct Overlap {
   gfx::Rect target, seen;          // all of it, and the part
   std::optional<gfx::Rect> root;   // what it is seen in, unless that is a secret
 };
+// By what a position in text is moved.
+enum class TextUnit : uint8_t { Character, Word, Line, Sentence, Paragraph, LineBoundary, SentenceBoundary, ParagraphBoundary, DocumentBoundary };
 struct ImageState {
   bool isComplete = true, hasFailed = false;
   uint32_t width = 0, height = 0;
@@ -193,6 +198,13 @@ class Client {
   virtual Overlap overlap(const dom::Element& /*target*/, const dom::Node* /*root*/, const Margins& /*margin*/, const Margins& /*ofScrollers*/) { return {}; }
   virtual dom::Element* elementAt(float x, float y) = 0;
   virtual std::vector<dom::Element*> elementsAt(float /*x*/, float /*y*/) { return {}; }  // from the front
+  // Where the text and the elements between two positions are.
+  virtual std::vector<gfx::Rect> rectsBetween(const dom::Position& /*from*/, const dom::Position& /*to*/) { return {}; }
+  virtual dom::Position positionAt(float /*x*/, float /*y*/) { return {}; }  // no node if there is nothing
+  virtual dom::Position positionBeside(const dom::Position& from, TextUnit /*unit*/, bool /*isForwards*/) { return from; }
+  // As it would be copied.
+  virtual std::string textBetween(const dom::Position& from, const dom::Position& to);
+  virtual void selectionChanged() {}
   virtual void scrollTo(float x, float y) = 0;
   virtual void scrollIntoView(const dom::Element& /*e*/, ScrollTo /*x*/, ScrollTo /*y*/) {}
   virtual std::pair<float, float> scrollPosition() = 0;
@@ -214,6 +226,8 @@ class Client {
   virtual std::shared_ptr<css::SheetModel> importedSheet(css::SheetModel& /*from*/, const std::string& /*url*/) { return nullptr; }
   // A script has changed one of them.
   virtual void sheetChanged() {}
+  // False if there is one with that name.
+  virtual bool registerProperty(std::shared_ptr<const css::PropertyRule> /*rule*/) { return true; }
   virtual ImageState imageState(const dom::Element& img) = 0;
   virtual ImagePixels imagePixels(const dom::Element& /*img*/) { return {}; }
   // The answer comes later: null if this is no image.
@@ -272,6 +286,8 @@ class Client {
 
   virtual std::string cookies() = 0;
   virtual void setCookie(const std::string& cookie) = 0;
+  // To the other tabs with pages of this origin; see World::broadcast().
+  virtual void broadcast(const std::string& /*name*/, const std::string& /*message*/) {}
   // Null if the page may not have any.
   virtual StorageArea* storage(bool isSession) = 0;
 };
@@ -472,6 +488,8 @@ class Context final : private dom::Observer {
   // Another tab has changed the storage. A missing key: all of it is gone.
   void storageChanged(const std::optional<std::u16string>& key, const std::optional<std::u16string>& oldValue,
                       const std::optional<std::u16string>& newValue, const std::string& url);
+  // Something else is selected in a text control.
+  void controlSelected(dom::Element& control);
   // The user has moved through the history to a state of this document.
   void popState(const std::string& state, const url::Url& oldUrl);
   void viewportChanged();
@@ -505,6 +523,9 @@ class Context final : private dom::Observer {
   std::vector<Mark> marks;
   // The objects for animations that there are.
   std::shared_ptr<std::set<AnimationObject*>> animations = std::make_shared<std::set<AnimationObject*>>();
+  // Those that there are; scripts may not hold all of them.
+  std::shared_ptr<size_t> keptAlive = std::make_shared<size_t>(0);  // how many bytes will be sent even without the page
+  std::shared_ptr<std::set<MessagePort*>> ports = std::make_shared<std::set<MessagePort*>>();
   std::string historyState;  // what clone.cc has made of it; empty for null
   std::vector<const dom::Element*> submitting;  // forms of which the handlers for this are running
   void setState(std::string state) {
@@ -557,6 +578,8 @@ class Context final : private dom::Observer {
 
   void install();
   void reportRejections();
+  void selectionChanged();
+  void cancelFetches();
   void release();  // all that refers to the engine
   void work();
   void invoke(Event& event, EventTarget& target, bool isCapturing);
@@ -600,6 +623,8 @@ class Context final : private dom::Observer {
   std::vector<js::PromiseObject*> rejections_;   // that nobody has handled yet
   std::vector<js::PromiseObject*> reported_;
   bool isReportingScheduled_ = false;
+  bool isSelectionEventDue_ = false;
+  std::vector<NodeWrapper*> selectedControls_;  // that have still to be told
 
   std::map<int32_t, Timer> timers_;
   int32_t lastTimer_ = 0;
@@ -616,6 +641,7 @@ class Context final : private dom::Observer {
   struct Fetch {
     FetchHandler handler;
     uint32_t id = 0;  // that of the client
+    bool isKeptAlive = false;
   };
   std::unordered_map<uint32_t, std::shared_ptr<Fetch>> fetches_;
   uint32_t lastFetch_ = 0;

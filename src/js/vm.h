@@ -68,6 +68,10 @@ class Shape;
   X(RegExpStringIteratorPrototype) X(IteratorHelperPrototype) X(WrapForValidIteratorPrototype)                 \
   X(AsyncFromSyncIteratorPrototype) X(GeneratorPrototype) X(AsyncGeneratorPrototype)                           \
   X(GeneratorFunctionPrototype) X(AsyncGeneratorFunctionPrototype) X(AsyncFunctionPrototype)                   \
+  X(IntlLocalePrototype) X(IntlCollatorPrototype) X(IntlNumberFormatPrototype) X(IntlDateTimeFormatPrototype)  \
+  X(IntlPluralRulesPrototype) X(IntlRelativeTimeFormatPrototype) X(IntlListFormatPrototype)                   \
+  X(IntlDisplayNamesPrototype) X(IntlSegmenterPrototype) X(IntlSegmentsPrototype)                             \
+  X(IntlSegmentIteratorPrototype) X(IntlLegacy)                                                                \
   X(DatePrototype) X(RegExpPrototype) X(MapPrototype) X(SetPrototype) X(WeakMapPrototype) X(WeakSetPrototype)  \
   X(WeakRefPrototype) X(FinalizationRegistryPrototype) X(PromisePrototype) X(ArrayBufferPrototype)             \
   X(DataViewPrototype) X(TypedArrayPrototype) X(Int8ArrayPrototype) X(Uint8ArrayPrototype)                     \

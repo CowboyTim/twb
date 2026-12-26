@@ -245,6 +245,16 @@ struct StorageChanged {
   template <typename V> void visit(V& v) { v(isSession, isOwn, key, oldValue, value, url, version); }
 };
 
+// Of one message through a BroadcastChannel.
+inline constexpr size_t kMaxBroadcast = 16u << 20;
+
+// What a script has told its BroadcastChannel, for all pages of the same origin in
+// other tabs. The browser passes it on without a look at it.
+struct Broadcast {
+  Bytes name, message;
+  template <typename V> void visit(V& v) { v(name, message); }
+};
+
 // ---- Browser and renderer ----
 
 // The first message to a renderer.
@@ -310,7 +320,7 @@ struct FontMissing {
 using BrowserToRenderer =
     std::variant<Start, Resize, ReplaceGpu, ReturnTo, FontFound, FontMissing, PointerEvent, WheelEvent, KeyPressed,
                  TextInput, PasteText, HistoryChanged, StorageContents, StorageChanged, StorageSynced,
-                 StorageMissed>;
+                 StorageMissed, Broadcast>;
 
 // The surface shows a frame for this viewport.
 struct Painted {
@@ -378,6 +388,6 @@ struct RequestFont {
 using RendererToBrowser =
     std::variant<Painted, Loaded, TitleChanged, FollowLink, WentToPart, SetCursor, RequestFont, SetTextInput,
                  SetClipboard, GoInHistory, ConsoleMessage, GetStorage, ChangeStorage,
-                 SyncStorage>;
+                 SyncStorage, Broadcast>;
 
 }  // namespace twb::ipc

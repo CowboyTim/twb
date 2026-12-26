@@ -30,6 +30,8 @@ void shiftContents(Box& box, float dx, float dy);
 
 // The distance from the start of the fragment to the character at a shown offset.
 float distanceTo(const Fragment& f, uint32_t source);
+// The character that begins or ends nearest to there, from the start of the fragment.
+uint32_t sourceNear(const Fragment& f, float x);
 
 template <typename Visit>
 void eachSelected(const Placed& control, size_t from, size_t to, Visit visit) {
@@ -40,8 +42,8 @@ void eachSelected(const Placed& control, size_t from, size_t to, Visit visit) {
   for (const Line& line : control.box->lines) {
     const float top = control.y + line.top;
     for (const Fragment& f : line.fragments) {
-      if (f.sources.empty()) continue;
-      const uint32_t a = std::max(begin, f.sources.front()), b = std::min(end, f.sources.back());
+      if (!f.hasSource()) continue;
+      const uint32_t a = std::max(begin, f.sourceBegin()), b = std::min(end, f.sourceEnd());
       if (a >= b) continue;
       const float x1 = distanceTo(f, a), x2 = distanceTo(f, b);
       visit(gfx::Rect{control.x + f.rect.x + std::min(x1, x2), top, std::abs(x2 - x1), line.height});

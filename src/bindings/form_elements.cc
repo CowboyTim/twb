@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <cmath>
 #include <ctime>
+#include <tuple>
 
 #include "base/strings.h"
 #include "bindings/form_util.h"
@@ -170,9 +171,11 @@ bool setSelection(Context& c, Element& e, uint32_t start, uint32_t end, const st
   if (!hasSelection(e)) return c.throwDom("InvalidStateError", "this control has no selection"), false;
   const std::string value = dom::valueOf(e);
   dom::ControlState& s = e.control();
+  const auto before = std::tuple(s.selectionStart, s.selectionEnd, s.isBackward);
   s.selectionEnd = toByteOffset(value, end);
   s.selectionStart = std::min(s.selectionEnd, toByteOffset(value, start));
   s.isBackward = direction == "backward";
+  if (before != std::tuple(s.selectionStart, s.selectionEnd, s.isBackward)) c.controlSelected(e);
   e.document().touch();
   c.client().documentChanged();
   return true;
@@ -184,8 +187,10 @@ std::string directionOf(const Element& e) { return e.controlState() && e.control
 void TextControl_select(Context& c, Element& self) {
   if (!dom::isTextControl(self)) return;
   const std::string value = dom::valueOf(self);
-  self.control().selectionStart = 0;
-  self.control().selectionEnd = value.size();
+  dom::ControlState& s = self.control();
+  if (s.selectionStart != 0 || s.selectionEnd != value.size()) c.controlSelected(self);
+  s.selectionStart = 0;
+  s.selectionEnd = value.size();
   c.client().documentChanged();
 }
 std::optional<uint32_t> TextControl_selectionStart(Context&, Element& self) { return selectionAt(self, true); }
@@ -225,8 +230,10 @@ void TextControl_setRangeText(Context& c, Element& self, const std::string& text
     }
   }
   dom::ControlState& s = self.control();
+  const auto before = std::pair(s.selectionStart, s.selectionEnd);
   s.selectionStart = mode == "select" || mode == "start" ? from : mode == "end" ? after : selected[0];
   s.selectionEnd = mode == "select" || mode == "end" ? after : mode == "start" ? from : selected[1];
+  if (before != std::pair(s.selectionStart, s.selectionEnd)) c.controlSelected(self);
 }
 
 // ---- <input> ----

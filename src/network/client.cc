@@ -33,6 +33,7 @@ class Client::Fetch final : public Loader::Delegate {
  public:
   Fetch(Client& client, const ipc::StartFetch& m) : client_(client), id_(m.fetch), document_(m.document) {
     if (m.kind == ipc::FetchKind::Document) frame_ = {m.frame, m.parent, m.isOpaque};
+    isKeptAlive_ = m.isKeptAlive && m.kind == ipc::FetchKind::Fetch;
   }
   // A document outlives the one with the link that led to it.
   bool belongsTo(ipc::DocumentId d) const { return frame_ ? frame_->id == d || frame_->parent == d : document_ == d; }
@@ -46,9 +47,18 @@ class Client::Fetch final : public Loader::Delegate {
     loader_->release(this);
   }
 
+  // The one who wanted it is gone.
+  void abandon() {
+    if (!isKeptAlive_ || !loader_) return;
+    Loader::letGo(std::move(loader_));
+    pending_.clear();
+  }
+
   bool isRunning() const { return loader_ != nullptr; }
+  bool isStarted() const { return isStarted_; }  // and not stopped
   bool isSettled() const { return !loader_ && outstanding_ == 0; }
   void stop() {
+    isStarted_ = false;
     loader_.reset();
     pending_.clear();
   }
@@ -128,6 +138,7 @@ class Client::Fetch final : public Loader::Delegate {
     bool isOpaque;
   };
   std::optional<Frame> frame_;  // for a document
+  bool isKeptAlive_ = false, isStarted_ = true;
   std::unique_ptr<Loader> loader_;  // null once it has ended
   size_t outstanding_ = 0;
   std::deque<size_t> messages_;  // the unacknowledged part of each
@@ -152,7 +163,9 @@ Client::Client(Session& session, UniqueFd channel, GoneHandler onGone)
             handler(false);
           }) {}
 
-Client::~Client() = default;
+Client::~Client() {
+  for (const auto& [id, f] : fetches_) f->abandon();
+}
 
 Client::Document* Client::find(ipc::DocumentId id) {
   const auto it = documents_.find(id);
@@ -201,7 +214,8 @@ void Client::on(ipc::StartFetch m) {
 }
 
 void Client::startWaiting() {
-  while (running_ < kMaxRunning && !waiting_.empty()) {
+  // Those that are kept alive do not wait, as the page may be gone soon.
+  while (!waiting_.empty() && (running_ < kMaxRunning || (waiting_.front().isKeptAlive && running_ < 2 * kMaxRunning))) {
     ipc::StartFetch m = std::move(waiting_.front());
     waiting_.pop_front();
     auto url = m.url.size() <= kMaxUrlLength ? url::Url::parse(m.url) : std::nullopt;
@@ -331,7 +345,10 @@ void Client::on(ipc::RemoveDocument m) {
   // First, as others that were waiting may start then.
   documents_.erase(m.document);
   std::erase_if(waiting_, [&](const ipc::StartFetch& w) { return std::find(ended.begin(), ended.end(), w.fetch) != ended.end(); });
-  for (const ipc::FetchId id : ended) on(ipc::CancelFetch{id});
+  for (const ipc::FetchId id : ended) {
+    if (const auto it = fetches_.find(id); it != fetches_.end()) it->second->abandon();
+    on(ipc::CancelFetch{id});
+  }
 }
 
 void Client::on(ipc::AddPolicy m) {
@@ -346,7 +363,7 @@ void Client::on(ipc::CancelFetch m) {
   if (documents_.empty() || m.fetch > lastId_) return misbehave("a cancelled fetch that never was");
   std::erase_if(waiting_, [&](const ipc::StartFetch& w) { return w.fetch == m.fetch; });
   const auto it = fetches_.find(m.fetch);
-  if (it == fetches_.end() || !it->second->isRunning()) return;
+  if (it == fetches_.end() || !it->second->isStarted()) return;
   it->second->stop();
   if (it->second->isSettled()) fetches_.erase(it);
   --running_;

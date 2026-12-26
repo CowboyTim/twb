@@ -3,6 +3,7 @@
 #include <algorithm>
 
 #include "base/strings.h"
+#include "bindings/custom_elements.h"
 #include "bindings/glue.h"
 #include "html/parser.h"
 #include "url/url.h"
@@ -406,7 +407,13 @@ void sanitizeAttributes(dom::Element& e, const SanitizerConfig& c, const Rule* r
     }
     if (!stays || (!c.javascriptUrls && isJavascript(e, n, a.value))) gone.push_back(a.name.str());
   }
-  for (const std::string& name : gone) e.removeAttribute(name);
+  for (const std::string& name : gone) {
+    e.removeAttribute(name);
+    if (name != "is" || e.isValue().empty()) continue;
+    // Then it is an ordinary one.
+    e.setIsValue(Atom());
+    if (!dom::isCustomName(e.name().str())) e.customState = dom::CustomState::None;
+  }
 }
 
 void joinWithPrevious(dom::Node& n) {
@@ -521,6 +528,8 @@ void setHtml(Context& c, dom::Element& self, dom::Node& to, const std::string& h
   dom::DocumentFragment& f = html::parseFragment(around, html, {.scripting = true, .hasShadows = true});
   sanitize(f, config);
   to.document().adopt(f);
+  // What is new comes to life before what it replaces hears that it is gone.
+  if (&to != self.templateContents()) Context::of(to).customReactions().upgradeWithin(f);
   to.replaceChildren(&f);
 }
 

@@ -137,6 +137,11 @@ struct Index {
     uint32_t level = 0;
   };
   std::unordered_map<std::string, Keyframes> keyframes;
+  struct Property {
+    std::shared_ptr<const PropertyRule> rule;
+    uint32_t level = 0;
+  };
+  std::unordered_map<Atom, Property> properties;
 };
 
 // The rules of the document or of a shadow tree.
@@ -283,6 +288,12 @@ void Scope::buildIndex(bool quirks, const Viewport& viewport) const {
       Index::Keyframes& known = out->keyframes[k.rule->name];
       if (!known.rule || tree.nodes[node].level >= known.level) known = {k.rule, tree.nodes[node].level};
     }
+    for (const auto& p : rules.properties) {
+      if (p.condition != kNoIndex && !active[i][static_cast<size_t>(p.condition)]) continue;
+      const size_t node = p.layer == kNoIndex ? sheetNodes[i] : layerNodes[i][static_cast<size_t>(p.layer)];
+      Index::Property& known = out->properties[p.rule->name];
+      if (!known.rule || tree.nodes[node].level >= known.level) known = {p.rule, tree.nodes[node].level};
+    }
   }
   index = std::move(out);
 }
@@ -354,7 +365,11 @@ struct StyleEngine::Impl {
   // Trees with the same sheets share them.
   std::unordered_map<const dom::DocumentFragment*, std::shared_ptr<Scope>> shadows;
 
+  Registry::Map registered;  // by scripts
+
   // The rest are caches, which make no difference to the results.
+  mutable Registry registry;
+  mutable bool isRegistryOld = false;
   mutable std::unique_ptr<const Index> builtIn;
   mutable bool builtInHasScripts = false;
   mutable std::unordered_map<std::string, std::shared_ptr<const DeclarationBlock>> inlineStyles;
@@ -373,7 +388,9 @@ struct StyleEngine::Impl {
   // elements share theirs.
   struct RecentCustom {
     std::shared_ptr<const CustomProperties> parent, result;
-    std::vector<std::pair<Atom, std::shared_ptr<const RawValue>>> declared;
+    std::vector<CustomDeclaration> declared;
+    bool usesFont = false;
+    float em = 0, rem = 0;
   };
   mutable std::vector<RecentCustom> recentCustom;
   mutable size_t nextRecent = 0;
@@ -404,6 +421,26 @@ struct StyleEngine::Impl {
     builtInHasScripts = viewport.hasScripts;
     builtIn = std::move(out);
     return *builtIn;
+  }
+
+  const Registry& currentRegistry() const {
+    if (!isRegistryOld) return registry;
+    isRegistryOld = false;
+    // Those of shadow trees are for the whole document as well.
+    Registry::Map all = registered;
+    const auto add = [&](const dom::DocumentFragment* shadow) {
+      const Index* const index = indexOf(shadow);
+      if (!index) return;
+      for (const auto& [name, p] : index->properties) all.emplace(name, p.rule);
+    };
+    add(nullptr);
+    for (const auto& [shadow, scope] : shadows) add(shadow);
+    if (all.empty() && registry.isEmpty()) return registry;
+    LengthContext context;
+    context.viewport = viewport;
+    registry = Registry(std::move(all), context);
+    recentCustom.clear();
+    return registry;
   }
 
   // Null if the tree has no rules.
@@ -630,6 +667,13 @@ struct StyleEngine::Impl {
 
   // ---- Cascade ----
 
+  // Values that do not come from declarations.
+  struct Given {
+    const ComputedStyle* style;
+    const std::vector<Animated>* props;
+    bool isOnlyCustom = false;
+  };
+
   bool applies(const Declaration& d, const Step& step) const {
     return d.important == step.important && (!d.quirk || isQuirky());
   }
@@ -652,13 +696,14 @@ struct StyleEngine::Impl {
   }
 
   std::shared_ptr<const CustomProperties> cascadeCustom(
-      const std::shared_ptr<const CustomProperties>& parent) const {
+      const std::shared_ptr<const CustomProperties>& parent, const LengthContext& lengths, bool& usesFont, const Given* given) const {
+    const CustomContext context{currentRegistry(), lengths};
     // Sorted by name, with the strongest declaration first.
     std::stable_sort(customDeclarations.begin(), customDeclarations.end(),
                      [](const auto& a, const auto& b) {
                        return std::less<>()(&a.first->raw->name.str(), &b.first->raw->name.str());
                      });
-    std::vector<std::pair<Atom, std::shared_ptr<const RawValue>>> declared;
+    std::vector<CustomDeclaration> declared;
     const Atom* last = nullptr;
     for (auto [d, step] : customDeclarations) {
       const Atom& name = d->raw->name;
@@ -669,18 +714,29 @@ struct StyleEngine::Impl {
           return o.prop == Prop::Custom && o.raw->name == name;
         });
       }
-      if (!d || d->wide == Wide::Inherit || d->wide == Wide::Unset) continue;
-      declared.emplace_back(name, d->wide == Wide::Initial ? nullptr : d->raw);
+      if (!d || d->wide == Wide::Unset) continue;
+      if (d->wide == Wide::Inherit) {
+        const PropertyRule* const rule = context.registry.find(name);
+        if (rule && !rule->inherits) declared.push_back({name, nullptr, true});
+        continue;
+      }
+      declared.push_back({name, d->wide == Wide::Initial ? nullptr : d->raw});
     }
-    if (declared.empty()) return parent;
+    if (given) {
+      for (const Animated& a : *given->props) {
+        if (a.prop != Prop::Custom) continue;
+        std::erase_if(declared, [&](const CustomDeclaration& d) { return d.name == a.name; });
+        declared.push_back({a.name, nullptr, false, customValue(*given->style, a.name)});
+      }
+    }
+    if (declared.empty()) return CustomProperties::inheritedFrom(parent ? parent : context.registry.initial());
     for (const RecentCustom& r : recentCustom) {
-      if (r.parent == parent && r.declared == declared) return r.result;
+      if (r.parent != parent || r.declared != declared || (r.usesFont && (r.em != lengths.em || r.rem != lengths.rem))) continue;
+      usesFont = r.usesFont;
+      return r.result;
     }
-    std::vector<CustomDeclaration> list;
-    list.reserve(declared.size());
-    for (const auto& [name, raw] : declared) list.push_back({name, raw.get()});
-    auto result = computeCustomProperties(parent, list);
-    RecentCustom recent{parent, result, std::move(declared)};
+    auto result = computeCustomProperties(parent, declared, context, usesFont);
+    RecentCustom recent{parent, result, std::move(declared), usesFont, lengths.em, lengths.rem};
     if (recentCustom.size() < kMaxCustomCache) {
       recentCustom.push_back(std::move(recent));
     } else {
@@ -706,12 +762,6 @@ struct StyleEngine::Impl {
     return resolved.emplace(key, std::move(r)).first->second;
   }
 
-  // Values that do not come from declarations.
-  struct Given {
-    const ComputedStyle* style;
-    const std::vector<Prop>* props;
-  };
-
   // Computes the style from `steps`.
   ComputedStyle cascade(const Element& e, const ComputedStyle* parent, bool hasDirection,
                         bool& hasContent, const Given* given = nullptr) const {
@@ -736,7 +786,9 @@ struct StyleEngine::Impl {
     const auto isDecided = [&](size_t i) { return decided[i / 64] >> (i % 64) & 1; };
     customDeclarations.clear();
 
-    std::shared_ptr<const CustomProperties> custom = inherited.custom;
+    std::shared_ptr<const CustomProperties> custom =
+        CustomProperties::inheritedFrom(parent && parent->internal ? inherited.custom : currentRegistry().initial());
+    bool customUsesFont = false;
     const auto compute = [&](Prop prop) {
       Winner w = winners[static_cast<size_t>(prop)];
       const auto same = [&](const Declaration& d) {
@@ -792,10 +844,11 @@ struct StyleEngine::Impl {
         if (d.prop == Prop::Custom && applies(d, steps[i])) customDeclarations.push_back({&d, i});
       }
     }
-    if (!customDeclarations.empty()) {
+    const bool hasCustoms = given && std::any_of(given->props->begin(), given->props->end(), [](const Animated& a) { return a.prop == Prop::Custom; });
+    if (!customDeclarations.empty() || hasCustoms) {
       // Within a block, later declarations are stronger.
       sortCustomWithinSteps();
-      custom = cascadeCustom(inherited.custom);
+      custom = cascadeCustom(inherited.custom, context.lengths, customUsesFont, given);
     }
     if (isDecided(static_cast<size_t>(Prop::Direction))) compute(Prop::Direction);
 
@@ -811,9 +864,10 @@ struct StyleEngine::Impl {
     }
     decided[0] &= ~uint64_t{1};  // the direction is done
     std::array<bool, kPhysicalCount> isGiven{};
-    if (given) {
-      for (const Prop p : *given->props) {
-        const auto i = static_cast<size_t>(p);
+    if (given && !given->isOnlyCustom) {
+      for (const Animated& a : *given->props) {
+        if (a.prop == Prop::Custom) continue;
+        const auto i = static_cast<size_t>(a.prop);
         isGiven[i] = true;
         decided[i / 64] |= uint64_t{1} << (i % 64);
       }
@@ -839,6 +893,7 @@ struct StyleEngine::Impl {
     computeIfDeclared(Prop::FontSize);
     context.lengths.em = style.fontSize;
     if (!parent) context.lengths.rem = style.fontSize;
+    if (customUsesFont) custom = cascadeCustom(inherited.custom, context.lengths, customUsesFont, given);
     computeIfDeclared(Prop::Color);
     style.border.top.color = style.border.right.color = style.border.bottom.color =
         style.border.left.color = style.textDecoration.color = style.color;
@@ -870,15 +925,18 @@ struct StyleEngine::Impl {
       Again(const Impl& impl, const Element& e, const ComputedStyle* parent, bool& hasContent)
           : impl_(impl), e_(e), parent_(parent), hasContent_(hasContent) {}
 
-      ComputedStyle with(const DeclarationBlock& extra) const override {
+      ComputedStyle with(const DeclarationBlock& extra, const ComputedStyle& values, const std::vector<Animated>& props) const override {
+        const Given given{&values, &props, true};
         const auto at = std::find_if(impl_.steps.begin(), impl_.steps.end(), [](const Step& s) { return !s.important; }) - impl_.steps.begin();
         impl_.steps.insert(impl_.steps.begin() + at, {&extra, kAnimationLevel, false});
         bool unused = false;
-        ComputedStyle out = impl_.cascade(e_, parent_, true, unused);
+        ComputedStyle out = impl_.cascade(e_, parent_, true, unused, &given);
         impl_.steps.erase(impl_.steps.begin() + at);
         return out;
       }
-      ComputedStyle over(const ComputedStyle& values, const std::vector<Prop>& props) const override {
+      const PropertyRule* registration(const Atom& name) const override { return impl_.currentRegistry().find(name); }
+      const Registry& registry() const override { return impl_.currentRegistry(); }
+      ComputedStyle over(const ComputedStyle& values, const std::vector<Animated>& props) const override {
         const Given given{&values, &props};
         return impl_.cascade(e_, parent_, true, hasContent_, &given);
       }
@@ -985,6 +1043,7 @@ StyleEngine::StyleEngine(const dom::Document& document, UrlResolver resolve)
 StyleEngine::~StyleEngine() = default;
 
 void StyleEngine::setViewport(const Viewport& viewport) {
+  if (viewport.width != impl_->viewport.width || viewport.height != impl_->viewport.height) impl_->isRegistryOld = true;
   impl_->viewport = viewport;
   impl_->author->mediaMayHaveChanged(viewport);
   for (const auto& [shadow, scope] : impl_->shadows) scope->mediaMayHaveChanged(viewport);
@@ -998,6 +1057,17 @@ void StyleEngine::setInteraction(const Interaction& interaction) {
   impl_->interaction = interaction;
 }
 
+std::shared_ptr<const TokenList> customValue(const ComputedStyle& style, const Atom& name) {
+  const auto& custom = internalOf(&style).custom;
+  return custom ? custom->share(name) : nullptr;
+}
+void setCustomValue(ComputedStyle& style, const Atom& name, std::shared_ptr<const TokenList> value) {
+  auto internal = std::make_shared<Internal>(internalOf(&style));
+  internal->custom = CustomProperties::extend(std::move(internal->custom), {{name, std::move(value)}});
+  style.internal = std::move(internal);
+}
+bool hasSameCustoms(const ComputedStyle& a, const ComputedStyle& b) { return internalOf(&a).custom == internalOf(&b).custom; }
+
 std::string customProperty(const ComputedStyle& style, std::string_view name) {
   const auto& custom = internalOf(&style).custom;
   const TokenList* const value = custom ? custom->find(Atom(name)) : nullptr;
@@ -1008,6 +1078,7 @@ void StyleEngine::setAuthorSheets(std::vector<AuthorSheet> sheets) {
   std::erase_if(sheets, [](const AuthorSheet& s) { return !s.sheet; });
   impl_->resolved.clear();
   impl_->recentCustom.clear();
+  impl_->isRegistryOld = true;
   if (!impl_->author->isFrom(sheets)) impl_->author = std::make_shared<Scope>(std::move(sheets));
 }
 
@@ -1019,6 +1090,7 @@ void StyleEngine::setShadowSheets(ShadowSheets sheets) {
     if (std::none_of(range.first, range.second, [&](const auto& k) { return k.second == scope; })) known.emplace(scope->sheets[0].sheet.get(), scope);
   }
   impl_->shadows.clear();
+  impl_->isRegistryOld = true;
   for (auto& [shadow, list] : sheets) {
     std::erase_if(list, [](const AuthorSheet& s) { return !s.sheet; });
     if (list.empty()) continue;
@@ -1029,6 +1101,13 @@ void StyleEngine::setShadowSheets(ShadowSheets sheets) {
     if (it == range.second) known.emplace(first, scope);
     impl_->shadows.emplace(shadow, std::move(scope));
   }
+}
+
+bool StyleEngine::registerProperty(std::shared_ptr<const PropertyRule> rule) {
+  const Atom name = rule->name;
+  if (!impl_->registered.emplace(name, std::move(rule)).second) return false;
+  impl_->isRegistryOld = true;
+  return true;
 }
 
 std::vector<std::shared_ptr<const FontFaceRule>> StyleEngine::fontFaces() const {

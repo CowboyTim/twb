@@ -505,6 +505,36 @@ void Loader::respond() {
   if (!buffer_.empty()) delegate_->onBody(std::exchange(buffer_, {}));
 }
 
+namespace {
+constexpr size_t kMaxAbandoned = 100;
+constexpr std::chrono::seconds kAbandonedTime{60};
+
+class Nobody final : public Loader::Delegate {
+ public:
+  Nobody(Session& session, uint64_t id, std::unique_ptr<Loader> loader) : session_(session), id_(id), loader_(std::move(loader)) {}
+  void onResponse(const Response&) override {}
+  void onBody(std::span<const uint8_t>) override {}
+  void onEnd(const std::string&, const std::string&) override { session_.abandoned.erase(id_); }  // destroys this
+
+ private:
+  Session& session_;
+  const uint64_t id_;
+  const std::unique_ptr<Loader> loader_;
+};
+}  // namespace
+
+void Loader::letGo(std::unique_ptr<Loader> loader) {
+  Session& session = loader->session_;
+  if (session.abandoned.size() >= kMaxAbandoned) return;
+  Loader& l = *loader;
+  const uint64_t id = ++session.lastAbandoned;
+  const auto nobody = std::make_shared<Nobody>(session, id, std::move(loader));
+  l.delegate_ = nobody.get();
+  session.abandoned.emplace(id, nobody);
+  session.loop.addTimer(kAbandonedTime, [&session, id] { session.abandoned.erase(id); });
+  l.resume();
+}
+
 void Loader::release(Delegate* delegate) {
   TWB_CHECK(phase_ == Phase::Held);
   delegate_ = delegate;

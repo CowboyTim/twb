@@ -8,7 +8,9 @@
 #include <vector>
 
 #include "bindings/context.h"
+#include "bindings/streams.h"
 #include "bindings/wrapper.h"
+#include "html/encoding.h"
 #include "url/url.h"
 
 // The classes behind the interfaces that are no nodes.
@@ -52,7 +54,12 @@ class AbortSignal final : public EventTarget {
   void trace(js::Tracer& t) override;
   bool isAborted = false;
   js::Value reason;
-  std::vector<std::function<void()>> algorithms;  // must not hold values
+  // Done when it is aborted, before the event. What `run` works with has to be in `kept`.
+  struct Algorithm {
+    js::Value kept;
+    std::function<void()> run;
+  };
+  std::vector<Algorithm> algorithms;
   std::vector<AbortSignal*> dependents;
 };
 void abortSignal(Context& c, AbortSignal& s, js::Value reason);
@@ -281,6 +288,13 @@ class Walker final : public Wrapper {  // also NodeIterator
     t.visit(current);
     t.visit(filter);
   }
+  ~Walker() override {
+    if (known) known->erase(this);
+  }
+  // A node has gone from its parent, where that came before `next`.
+  void removed(dom::Node& gone, dom::Node& parent, dom::Node* previous, dom::Node* next);
+  // Those that there are, for a NodeIterator. It stays in what is left of the tree.
+  std::shared_ptr<std::set<Walker*>> known;
   NodeWrapper *const root, *current;
   const uint32_t whatToShow;
   const js::Value filter;
@@ -551,6 +565,8 @@ class BodyObject : public Wrapper {
     Wrapper::trace(t);
     t.visit(headers);
     t.visit(error);
+    t.visit(stream);
+    t.visit(source);
     for (const Waiting& w : waiting) t.visit(w.promise);
   }
   enum class Form : uint8_t { Text, Json, Buffer, Bytes, Blob, FormData };
@@ -564,6 +580,10 @@ class BodyObject : public Wrapper {
   bool isLoading = false;
   js::Value error;  // if loading has failed
   std::vector<Waiting> waiting;  // until everything is there
+  // What is in the body, instead of `body`, once a script has asked for it as a stream or has given one.
+  ReadableStream* stream = nullptr;
+  ReadableStream* source = nullptr;  // that is to be filled while it loads; another one after clone()
+  uint32_t fetch = 0;                // that brings it; 0 if others need that as well
 };
 class Request final : public BodyObject {
  public:
@@ -571,7 +591,9 @@ class Request final : public BodyObject {
   void trace(js::Tracer& t) override {
     BodyObject::trace(t);
     t.visit(signal);
+    t.visit(blob);
   }
+  const Blob* blob = nullptr;  // what the URL stands for, if that is known here
   std::string method = "GET", url;
   std::string mode = "cors", credentials = "same-origin", cache = "default", redirect = "follow", integrity;
   std::string referrer = "about:client", referrerPolicy;
@@ -610,14 +632,27 @@ class Xhr final : public EventTarget {
   double lastProgress = 0;
   js::Value response;  // made from the body, the first time
 };
+class FileReader final : public EventTarget {
+ public:
+  enum State : uint32_t { kEmpty, kLoading, kDone };
+  using EventTarget::EventTarget;
+  void trace(js::Tracer& t) override {
+    EventTarget::trace(t);
+    t.visit(result);
+  }
+  uint32_t state = kEmpty;
+  js::Value result = js::Value::null();
+  uint32_t run = 0;  // grows with every read, so that the end of older ones is ignored
+};
 class TextDecoder final : public Wrapper {
  public:
-  TextDecoder(js::Shape* shape, Id i, std::string e, bool f, bool b) : Wrapper(shape, i), encoding(std::move(e)), isFatal(f), ignoresBom(b) {}
-  const std::string encoding;
+  TextDecoder(js::Shape* shape, Id i, std::string n, bool f, bool b);
+  void restart() { decoder = std::make_unique<html::StreamDecoder>(name, isFatal, ignoresBom); }
+  const std::string name, encoding;  // the latter for scripts
   const bool isFatal, ignoresBom;
-  std::string pending;  // a character that is not complete yet
-  bool hasStarted = false;
+  std::unique_ptr<html::StreamDecoder> decoder;
 };
+TextDecoder* TextDecoder_new(Context& c, const std::string& label, js::Value options);
 
 // ---- Copies of values, as structuredClone() makes them ----
 

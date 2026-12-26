@@ -5,6 +5,7 @@
 #include <cmath>
 
 #include "js/builtins/builtins.h"
+#include "js/builtins/intl.h"
 #include "js/numbers.h"
 
 namespace twb::js {
@@ -94,6 +95,12 @@ String* needle(VM& vm, Value v) {
 bool isAscii(const Chars& c) {
   if (c.isWide) return false;
   return std::all_of(c.narrow(), c.narrow() + c.size, [](uint8_t b) { return b < 128; });
+}
+
+template <bool IsUpper>
+Value changeCaseIn(VM& vm, Args& args) {
+  TRY(String* s, self(vm, args));
+  return intl::changeCaseIn(vm, s, args[0], IsUpper);
 }
 
 template <bool IsUpper>
@@ -296,6 +303,7 @@ Value normalize(VM& vm, Args& args) {
 Value localeCompare(VM& vm, Args& args) {
   TRY(String* s, self(vm, args));
   TRY(String* other, toString(vm, args[0]));
+  if (!args[1].isUndefined() || !args[2].isUndefined()) return intl::compareIn(vm, s, other, args[1], args[2]);
   struct Closer {
     void operator()(UCollator* c) const { ucol_close(c); }
   };
@@ -536,8 +544,8 @@ void setupString(VM& v) {
          to = std::clamp<double>(to, 0, s->length());
          return vm.substring(s, static_cast<uint32_t>(std::min(from, to)), static_cast<uint32_t>(std::max(from, to)));
        }, 2},
-      {"toLocaleLowerCase", changeCase<false>, 0},
-      {"toLocaleUpperCase", changeCase<true>, 0},
+      {"toLocaleLowerCase", changeCaseIn<false>, 0},
+      {"toLocaleUpperCase", changeCaseIn<true>, 0},
       {"toLowerCase", changeCase<false>, 0},
       {"toString", stringValue, 0},
       {"toUpperCase", changeCase<true>, 0},

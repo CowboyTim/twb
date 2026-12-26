@@ -27,13 +27,15 @@ DIRECTORIES = ["dom", "domparsing", "webstorage", "html/webappapis", "html/seman
                "css/css-align", "css/css-font-loading", "css/css-fonts", "css/css-conditional", "css/css-sizing", "css/css-display", "css/css-tables",
                "css/css-backgrounds", "css/css-masking", "css/filter-effects", "css/compositing", "css/css-images", "css/css-transforms",
                "css/geometry", "html/canvas/element", "html/canvas/offscreen/manual",
-               "css/css-text-decor", "css/css-ui", "css/css-overflow", "css/css-position", "css/css-values", "css/css-color", "css/css-easing",
+               "css/css-text-decor", "css/css-ui", "css/css-overflow", "css/css-position", "css/css-properties-values-api", "css/css-values", "css/css-color", "css/css-easing",
                "css/css-variables", "css/css-cascade", "css/selectors", "css/mediaqueries", "css/cssom-view", "css/geometry",
                "css/css-transitions", "css/css-animations", "css/cssom", "css/css-nesting", "css/css-syntax", "svg", "intersection-observer", "resize-observer",
-               "shadow-dom", "custom-elements", "css/css-shadow", "import-maps"]
+               "shadow-dom", "custom-elements", "css/css-shadow", "import-maps", "webmessaging",
+               "html/infrastructure/safe-passing-of-structured-data", "streams", "compression", "encoding", "selection"]
+# The tests of old encodings in forms and links are by the ten thousand, and TWB sends UTF-8 always.
 # Tests that need workers, certificates, a remote control, or a person; and
 # suggestions that are not in a standard. Registries for one shadow tree are not there yet.
-LEFT_OUT = re.compile(r"/intersection-observer/v2/|/resize-observer/fragments|/custom-elements/registries/|\.(https|tentative|serviceworker|sharedworker|worker)\.|-manual\.|/(resources|support|tools|crashtests)/|"
+LEFT_OUT = re.compile(r"/intersection-observer/v2/|/encoding/legacy-mb-|/resize-observer/fragments|/custom-elements/registries/|\.(https|tentative|serviceworker|sharedworker|worker)\.|-manual\.|/(resources|support|tools|crashtests)/|"
                       r"/tentative/|/(grid-lanes|stream-html|all-stream-methods|idlharness|customizable-select|customizable-combobox|parts|moveBefore)|\.tentative/|"
                       r"(Dedicated|Shared|Service)Worker|/gen/.*worker|/README\.html")
 # Made by a program, by the thousand and all alike: one in so many is enough.

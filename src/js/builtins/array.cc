@@ -637,7 +637,8 @@ Value sort(VM& vm, Args& args) {
 // Those that are being joined right now. An array within itself is empty.
 thread_local std::vector<const Object*> joining;
 
-String* join(VM& vm, Object* o, double length, String* separator, bool isLocale) {
+// With `locale`, those are the arguments of toLocaleString().
+String* join(VM& vm, Object* o, double length, String* separator, const Args* locale) {
   if (!vm.checkStack()) return nullptr;
   if (std::find(joining.begin(), joining.end(), o) != joining.end()) return vm.emptyString();
   joining.push_back(o);
@@ -647,8 +648,8 @@ String* join(VM& vm, Object* o, double length, String* separator, bool isLocale)
       if (k > 0) b.add(separator);
       TRY(Value v, at(vm, o, k));
       if (!v.isNullish()) {
-        if (isLocale) {
-          TRY(v, callMethod(vm, v, vm.key("toLocaleString"), {}));
+        if (locale) {
+          TRY(v, callMethod(vm, v, vm.key("toLocaleString"), {(*locale)[0], (*locale)[1]}));
         }
         TRY(const String* s, toString(vm, v));
         b.add(s);
@@ -752,7 +753,7 @@ void setupArray(VM& v) {
          if (!args[0].isUndefined()) {
            TRY(separator, toString(vm, args[0]));
          }
-         TRY(const String* s, join(vm, t.object, t.length, separator, false));
+         TRY(const String* s, join(vm, t.object, t.length, separator, nullptr));
          return s;
        }, 1},
       {"keys", iterator<ArrayIterator::Keys>, 0},
@@ -798,7 +799,7 @@ void setupArray(VM& v) {
       {"splice", splice, 2},
       {"toLocaleString", [](VM& vm, Args& args) -> Value {
          TRY(const Target t, target(vm, args));
-         TRY(const String* s, join(vm, t.object, t.length, vm.character(u','), true));
+         TRY(const String* s, join(vm, t.object, t.length, vm.character(u','), &args));
          return s;
        }, 0},
       {"toReversed", [](VM& vm, Args& args) -> Value {

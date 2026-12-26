@@ -1,0 +1,10 @@
+<style>.n{user-select:none}</style><body><p id=a>one <b>two</b> three</p><p id=b class=n>four<i>five</i></p><textarea id=t>text</textarea><script>
+const $=i=>document.getElementById(i),a=$('a'),b=$('b'),s=getSelection(),r=document.createRange();
+r.setStart(a.firstChild,2);r.setEnd(b.lastChild,1);s.addRange(r);document.title=s+'|'+r;r.getClientRects();
+for(const u of ['character','word','line','lineboundary','sentence','paragraph','documentboundary'])for(const d of ['forward','backward','left','right'])s.modify('extend',d,u);
+document.onselectionchange=()=>{s.isCollapsed||s.collapseToEnd()};
+r.insertNode(new Text('x'));r.cloneContents();const f=r.extractContents();a.firstChild.splitText(1);a.normalize();b.append(f);
+r.selectNodeContents(b);r.surroundContents(document.createElement('u'));s.setBaseAndExtent(b,1,a,0);s.deleteFromDocument();b.replaceChild(b.firstChild,b.firstChild);
+const h=document.createElement('div');a.append(h);h.attachShadow({mode:'open'}).innerHTML='shade<br><s>d</s>';s.setBaseAndExtent(h.shadowRoot.firstChild,2,b,0);s.getComposedRanges({shadowRoots:[h.shadowRoot]});
+const c=document.caretPositionFromPoint(20,20);c&&s.collapse(c.offsetNode,c.offset);
+$('t').setSelectionRange(1,3);$('t').setRangeText('zz',0,2,'select');s.selectAllChildren(document.body);document.body.replaceChildren();s.toString()</script>

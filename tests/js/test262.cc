@@ -40,7 +40,7 @@ const std::set<std::string, std::less<>> kExcludedFeatures = {
     // Needs threads that share memory, which TWB does not allow.
     "Atomics", "Atomics.pause", "Atomics.waitAsync", "SharedArrayBuffer",
     // Not done yet.
-    "Temporal", "explicit-resource-management",
+    "Temporal", "explicit-resource-management", "Intl.DurationFormat",
     // No other browser but Safari has it.
     "tail-call-optimization"};
 
@@ -462,7 +462,7 @@ int main(int argc, char** argv) {
     return 2;
   }
   std::vector<std::string> tests;
-  for (const char* part : {"annexB", "built-ins", "language"}) {
+  for (const char* part : {"annexB", "built-ins", "intl402", "language"}) {
     std::error_code problem;
     for (const auto& e : std::filesystem::recursive_directory_iterator(root + "/test/" + part, problem)) {
       const std::string path = e.path().string().substr(root.size() + 1);

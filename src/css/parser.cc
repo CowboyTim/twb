@@ -150,6 +150,13 @@ class SheetParser {
     if (!hasBlock || scope.depth >= kMaxRuleDepth) return;
     if (name == "keyframes" || name == "-webkit-keyframes" || name == "-moz-keyframes") return keyframesRule(prelude, blockContents(tokens, end), scope);
     if (name == "font-face") return fontFaceRule(blockContents(tokens, end), scope);
+    if (name == "property") {
+      if (scope.selectors) return;
+      const std::string which = propertyRuleName(prelude);
+      auto rule = which.empty() ? nullptr : parsePropertyRule(which, blockContents(tokens, end), context_);
+      if (rule) rules_.properties.push_back({std::move(rule), scope.condition, scope.layer});
+      return;
+    }
     Scope inner = scope;
     ++inner.depth;
     if (name == "media") {
