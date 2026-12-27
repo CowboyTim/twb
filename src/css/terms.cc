@@ -183,7 +183,8 @@ constexpr std::pair<std::string_view, std::string_view> kProductions[] = {
      "-webkit-linear-gradient( <old-linear> ) | -webkit-repeating-linear-gradient( <old-linear> ) | "
      "-webkit-radial-gradient( <old-radial> ) | -webkit-repeating-radial-gradient( <old-radial> )"},
     {"image-option", "[ <url> | <string> | <gradient> ] [ <resolution> || type( <string> ) ]?"},
-    {"image", "<url> | <gradient> | image-set( <image-option># ) | -webkit-image-set( <image-option># )"},
+    {"image-basic", "none | <url> | <gradient> | image-set( <image-option># ) | -webkit-image-set( <image-option># )"},
+    {"image", "<image-basic> | light-dark( <image-basic> , <image-basic> )"},
     {"amount", "<number+> | <percentage+>"},
     {"filter",
      "blur( <length+>? ) | brightness( <amount>? ) | contrast( <amount>? ) | grayscale( <amount>? ) | "
@@ -786,6 +787,8 @@ Term computed(const Term& t, const LengthContext& context) {
       return p;
     }
     case Kind::Function: {
+      // There is only a light scheme, so the light image is the one.
+      if (t.text == "light-dark" && t.parts.size() == 3) return computed(t.parts[0], context);
       Term f;
       f.kind = Kind::Function;
       f.text = t.text;

@@ -262,9 +262,11 @@ bool parseComponent(Reader& c, ParseContext& context, const Relative& rel, Compo
   context.channels = rel.on ? &rel.channels : nullptr;
   Value v;
   const bool parsed = parseNumeric(c, kNumber, context, v) || parseNumeric(c, kPercent, context, v);
+  // An angle from calc(), as the hue of hsl() and hwb(), is in degrees.
+  const bool angle = !parsed && parseNumeric(c, kAngle, context, v);
   context.channels = outer;
-  if (!parsed) return false;
-  out = {v.number, v.unit == Unit::Percent ? Component::Kind::Percent : Component::Kind::Number};
+  if (!parsed && !angle) return false;
+  out = {v.number, angle ? Component::Kind::Angle : v.unit == Unit::Percent ? Component::Kind::Percent : Component::Kind::Number};
   return true;
 }
 
@@ -607,6 +609,12 @@ bool parseColorFunction(std::string_view name, Reader c, ParseContext& context, 
     out.none = p.none;
     out.alpha = p.alpha;
     plain = p.none == 0 && !rel.on;
+    if (rel.on && out.none == 0) {
+      // Without `none`, a relative hsl() or hwb() is kept as sRGB, as rgb() is: that is its computed value.
+      const Vec3 result = srgbOf(out);
+      out.space = Space::Srgb;
+      for (size_t i = 0; i < 3; ++i) out.c[i] = std::clamp(result[i], 0.0, 1.0);
+    }
     if (rel.on) text = relativeText(hwb ? "hwb" : "hsl", originText, "", p);
     return true;
   }
@@ -853,6 +861,9 @@ bool parseColorMix(Reader c, ParseContext& context, int depth, Value& out) {
   uint8_t noneA = 0, noneB = 0;
   channelsIn(items[0].color, space, a, alphaA, noneA);
   channelsIn(items[1].color, space, b, alphaB, noneB);
+  // A missing alpha takes the alpha of the other colour.
+  if (noneA & 8 && !(noneB & 8)) alphaA = alphaB;
+  if (noneB & 8 && !(noneA & 8)) alphaB = alphaA;
   // A channel that is `none` in one colour takes the value of the other.
   const int hue = hueIndex(space);
   for (size_t i = 0; i < 3; ++i) {
@@ -883,6 +894,8 @@ bool parseColorMix(Reader c, ParseContext& context, int depth, Value& out) {
     }
   }
   mix.alpha = mixedAlpha * std::min(total / 100, 1.0);
+  // Missing in both, the alpha is missing too.
+  if (noneA & 8 && noneB & 8) mix.none |= 8;
   // A legacy hsl() or hwb() that has nothing missing is an sRGB colour.
   if ((space == Space::Hsl || space == Space::Hwb) && mix.none == 0) {
     const Vec3 rgb = srgbOf(mix);
@@ -988,6 +1001,48 @@ bool parseColorAt(Reader& c, ParseContext& context, int depth, Value& out) {
       auto data = std::make_shared<ValueData>();
       data->text = "contrast-color(" + colorText(of) + ")";
       out.data = std::move(data);
+      c.next();
+      return true;
+    } else if (isFunction(t, "alpha")) {
+      // alpha(from <color> / <alpha>): the colour in its own space, with its alpha changed.
+      Reader inside(c.contents());
+      if (!inside.consumeIdent("from")) return false;
+      Value origin;
+      if (!parseColorAt(inside, context, depth + 1, origin) || !inside.consumeDelim('/')) return false;
+      // As written, before a currentcolor that is not known yet is made transparent below.
+      const std::string originText = colorText(origin);
+      // A currentcolor not known yet is transparent here, and the colour is worked out when used.
+      if (origin.kind == Value::Kind::CurrentColor) origin = Value::ofColor(gfx::Color{});
+      ColorData data;
+      if (origin.data && origin.data->color) {
+        data = *origin.data->color;
+      } else {
+        data.c[0] = origin.color.r / 255.0;
+        data.c[1] = origin.color.g / 255.0;
+        data.c[2] = origin.color.b / 255.0;
+        data.alpha = origin.color.a / 255.0;
+      }
+      // Only the alpha is a channel here; the origin's alpha is what `alpha` means.
+      Relative rel;
+      rel.on = true;
+      rel.channels.names[3] = "alpha";
+      rel.channels.values[3] = data.none & 8 ? 0 : data.alpha;
+      rel.none = data.none & 8;
+      Component alpha;
+      const Tokens before = inside.rest();
+      if (!parseComponent(inside, context, rel, alpha) || alpha.kind == Component::Kind::Angle || !inside.done()) return false;
+      const std::string alphaText = partText(before.subspan(0, before.size() - inside.rest().size()));
+      if (alpha.kind == Component::Kind::None) {
+        data.none |= 8;
+      } else {
+        data.none &= static_cast<uint8_t>(~8);
+        data.alpha = std::clamp(scaled(alpha, 1), 0.0, 1.0);
+      }
+      auto extra = std::make_shared<ValueData>();
+      extra->color = std::make_shared<const ColorData>(data);
+      extra->text = "alpha(from " + originText + " / " + alphaText + ")";
+      out = Value::ofColor(toRgba(data));
+      out.data = std::move(extra);
       c.next();
       return true;
     } else {

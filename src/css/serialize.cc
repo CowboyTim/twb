@@ -497,6 +497,11 @@ std::string normalized(const TokenList& list, Tokens tokens, Prop prop, const st
     return d.value.kind == Value::Kind::Numeric && d.value.unit == Unit::Px && d.value.number == 0;
   });
   const bool keepsCase = prop == Prop::FontFamily || prop == Prop::Font;
+  // A percentage is a number: opacity is written as the number that it is.
+  if (prop == Prop::Opacity && tokens.size() == 1 && parsed.size() == 1 && parsed[0].value.kind == Value::Kind::Numeric &&
+      (tokens[0].is(TokenType::Number) || tokens[0].is(TokenType::Percentage))) {
+    return serialize(parsed[0].value.number);
+  }
   std::string out;
   ParseContext context;
   context.text = list.texts[0];

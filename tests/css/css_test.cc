@@ -709,6 +709,48 @@ TEST(deferred_colors) {
             serialize(Prop::BackgroundColor, styled("")));
 }
 
+// A currentcolor that is not known when the style is written is kept as written, so that the text
+// parses to the same colour when it is read again.
+TEST(currentcolor_round_trip) {
+  constexpr std::pair<std::string_view, std::string_view> kCases[] = {
+      {"alpha(from currentcolor / 0.5)", "color(srgb 1 0 0 / 0.5)"},
+      {"rgb(from currentcolor r g b / 0.5)", "color(srgb 1 0 0 / 0.5)"},
+      {"color-mix(in srgb, currentcolor, blue)", "color(srgb 0.5 0 0.5)"},
+      {"light-dark(currentcolor, blue)", "rgb(255, 0, 0)"},
+      {"contrast-color(currentcolor)", "rgb(0, 0, 0)"},
+  };
+  for (const auto& [written, computed] : kCases) {
+    InlineStyle inline_;
+    EXPECT(inline_.set("background-color", written, false));
+    const std::string text = inline_.text();
+    EXPECT(text.find("currentcolor") != std::string::npos);
+    // Read again, from the text as it is written.
+    Page again("<div id='x' style='color:red;" + text + "'></div>", "");
+    EXPECT_EQ(serialize(Prop::BackgroundColor, again.style(again["x"])), std::string(computed));
+  }
+}
+
+// alpha(from) keeps the colour and its space, and changes only the alpha.
+TEST(alpha_function) {
+  EXPECT_EQ(serialize(Prop::Color, styled("color:alpha(from red / 0.5)")), std::string("color(srgb 1 0 0 / 0.5)"));
+  EXPECT_EQ(serialize(Prop::Color, styled("color:alpha(from red / 50%)")), std::string("color(srgb 1 0 0 / 0.5)"));
+  EXPECT_EQ(serialize(Prop::Color, styled("color:alpha(from red / none)")), std::string("color(srgb 1 0 0 / none)"));
+  EXPECT_EQ(serialize(Prop::Color, styled("color:alpha(from lab(50 40 30) / 0.25)")), std::string("lab(50 40 30 / 0.25)"));
+  // A missing alpha takes the other colour's alpha in a mix.
+  EXPECT_EQ(serialize(Prop::Color, styled("color:color-mix(in srgb, rgb(255 0 0 / 0.5), alpha(from red / none))")),
+            std::string("color(srgb 1 0 0 / 0.501961)"));
+}
+
+// opacity is written as the number that it is.
+TEST(opacity_as_written) {
+  InlineStyle a;
+  EXPECT(a.set("opacity", "-100%", false));
+  EXPECT_EQ(a.text(), std::string("opacity: -1;"));
+  InlineStyle b;
+  EXPECT(b.set("opacity", "2.5e1%", false));
+  EXPECT_EQ(b.text(), std::string("opacity: 0.25;"));
+}
+
 // Colours in lists, such as shadows and gradients, keep their space, and are worked out when used.
 TEST(colors_in_terms) {
   EXPECT_EQ(serialize(Prop::BoxShadow, styled("color:rebeccapurple;box-shadow:0 0 1px light-dark(currentcolor, red)")), "rgb(102, 51, 153) 0px 0px 1px 0px");
