@@ -53,6 +53,13 @@ class Host final : public renderer::PageHost {
   bool waitForFont() override { return false; }
   void followLink(ipc::FollowLink) override {}
   void askForFiles(ipc::AskForFiles) override {}
+  // Answers every question the same way, as the input says.
+  ipc::UserAnswered askUser(ipc::AskUser m) override {
+    questions++;
+    return {m.request, acceptsQuestions};
+  }
+  bool acceptsQuestions = false;
+  uint32_t questions = 0;
   void saveBytes(const std::string&, const std::string&, std::string_view) override {}
   void wentToPart(ipc::WentToPart) override {}
   void goInHistory(int) override {}
@@ -144,6 +151,21 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
     h.page.onPointer({ipc::PointerAction::Release, ipc::PointerButton::Left, at, at});
   }
   h.page.onKey({ipc::Key::End});
+  // Between events the browser may ask whether the page can be left, hide or show the tab, or leave it. What it does
+  // then comes from the input, and a page that was left may go on, as after a Stop.
+  h.acceptsQuestions = size > 0 && (data[size - 1] & 1);
+  h.page.onText("x");  // the user has used the page
+  for (size_t i = 0; i < std::min<size_t>(size, 12); ++i) {
+    switch (data[i] % 6) {
+      case 0: h.page.askToLeave(); break;
+      case 1: h.page.setVisible(false); break;
+      case 2: h.page.setVisible(true); break;
+      case 3: h.page.unload(); break;
+      case 4: h.page.onKey({ipc::Key::End}); break;
+      default: h.settle(); break;
+    }
+  }
+  h.paint();
   if (kHasScripts) {
     // What a page has kept in the history comes back to it as bytes.
     h.page.returnTo("https://example.com/#a", 0, 0, {reinterpret_cast<const char*>(data), size});

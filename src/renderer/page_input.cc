@@ -280,7 +280,10 @@ void Page::pointerGone() {
 }
 
 void Page::onPointer(const ipc::PointerEvent& m) {
-  if (m.action == ipc::PointerAction::Press || m.action == ipc::PointerAction::Release) lastAction_ = Clock::now();
+  if (m.action == ipc::PointerAction::Press || m.action == ipc::PointerAction::Release) {
+    lastAction_ = Clock::now();
+    tab_->isUsed = true;
+  }
   // Until the button is released, all goes to where it was pressed.
   if (ChildFrame* c = childOf(framePressed_); c && m.action != ipc::PointerAction::Leave) {
     pointer_ = {m.x, m.y};
@@ -625,6 +628,8 @@ void Page::follow(const Element& link, bool inNewTab) {
 }
 
 bool Page::download(const url::Url& target, const std::string& name, url::ReferrerPolicy policy) {
+  // Nothing is saved while the page is left; the link does nothing then.
+  if (tab_->leaving > 0) return true;
   const std::string scheme = target.scheme();
   // Other origins decide themselves what is to be saved of theirs.
   const bool isOwn = target.isHttp() && target.origin() == origin() && origin() == tab_->origin;
@@ -1142,6 +1147,7 @@ void Page::onText(const std::string& text) {
   }
   if (dropsText_ || text.empty()) return;
   lastAction_ = Clock::now();
+  tab_->isUsed = true;
   if (overlay_.control) closeOverlay();
   Element* e = focused();
   const bool isAllowed = sendKey("keypress", {}, text);
@@ -1183,6 +1189,7 @@ void Page::onPaste(const std::string& text) {
   const bool isEditable = e && dom::isEditable(*e);
   if (dropsText_) return afterTask();
   lastAction_ = Clock::now();
+  tab_->isUsed = true;
   cursorX_.reset();
   if (context_ && !context_->paste(text, isEditable)) return afterTask();
   if (isEditable && e->isConnected()) {
@@ -1256,6 +1263,7 @@ bool Page::onKey(const ipc::KeyPressed& m) {
     return true;
   }
   lastAction_ = Clock::now();
+  tab_->isUsed = true;
   dropsText_ = !sendKey("keydown", m);
   if (dropsText_) return afterTask(), true;
   if (overlay_.control) closeOverlay();

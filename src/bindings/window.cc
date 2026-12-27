@@ -64,17 +64,29 @@ Plain* Window_navigator(Context& c, EventTarget&) {
 Plain* Window_clientInformation(Context& c, EventTarget& self) { return Window_navigator(c, self); }
 bool Window_originAgentCluster(Context&, EventTarget&) { return false; }
 
-// Pages cannot stop the user with dialogs.
+// Dialogs are the client's to show, or not; a line break is the same in all of them.
+std::string lineBreaks(const std::string& s) {
+  std::string out;
+  for (size_t i = 0; i < s.size(); ++i) {
+    if (s[i] != '\r') {
+      out += s[i];
+    } else {
+      out += '\n';
+      if (i + 1 < s.size() && s[i + 1] == '\n') ++i;
+    }
+  }
+  return out;
+}
 void Window_alert(Context& c, EventTarget&, Value message) {
-  c.client().console("info", "alert: " + (message.isUndefined() ? "" : text(c, message)));
+  c.client().ask(DialogKind::Alert, lineBreaks(message.isUndefined() ? "" : text(c, message)), "");
 }
 bool Window_confirm(Context& c, EventTarget&, const std::string& message) {
-  c.client().console("info", "confirm: " + message);
-  return false;
+  return c.client().ask(DialogKind::Confirm, lineBreaks(message), "").isAccepted;
 }
-std::optional<std::string> Window_prompt(Context& c, EventTarget&, const std::string& message, const std::string&) {
-  c.client().console("info", "prompt: " + message);
-  return std::nullopt;
+std::optional<std::string> Window_prompt(Context& c, EventTarget&, const std::string& message, const std::string& initial) {
+  const DialogAnswer answer = c.client().ask(DialogKind::Prompt, lineBreaks(message), lineBreaks(initial));
+  if (!answer.isAccepted) return std::nullopt;
+  return lineBreaks(answer.text);
 }
 void Window_print(Context&, EventTarget&) {}
 

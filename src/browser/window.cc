@@ -1,6 +1,7 @@
 #include "browser/window.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <ctime>
 #include <fstream>
@@ -44,6 +45,14 @@ constexpr float kIconSize = 16;
 
 constexpr char kNewTab[] = "twb:newtab";
 
+// A question of a page, as it is drawn.
+constexpr float kQuestionWidth = 420;
+constexpr size_t kQuestionLines = 12;  // at most; the last one ends with an ellipsis if there are more
+constexpr float kQuestionLineHeight = 18;
+// A click on one of its buttons that began sooner than this after it appeared does not answer it.
+constexpr auto kQuestionTooSoon = std::chrono::milliseconds(300);
+constexpr const char* kKindNames[] = {"alert", "confirm", "prompt", "leave"};
+
 struct Theme {
   Color strip, toolbar, field, border, text, dim, accent, hover;
 };
@@ -76,6 +85,25 @@ void collect(const std::vector<Bookmark>& in, std::string_view query, std::vecto
   }
 }
 
+// The text as one line: line breaks and other control characters are spaces.
+std::string oneLine(std::string text) {
+  for (char& c : text) {
+    if (static_cast<unsigned char>(c) < 0x20) c = ' ';
+  }
+  return text;
+}
+
+// What the question says. The browser says what a question to leave says.
+std::string bodyOf(const Tab::Question& q) {
+  return q.kind == QuestionKind::Leave ? "Changes that you made may not be saved." : q.text;
+}
+
+// The host of the page, as the browser knows it: not something the page says.
+std::string titleOf(const Tab::Question& q) {
+  if (q.kind == QuestionKind::Leave) return "Leave this page?";
+  return (q.host.empty() ? std::string("This page") : q.host) + " says";
+}
+
 }  // namespace
 
 Window::Window(Browser& browser, std::shared_ptr<Session> session, bool incognito)
@@ -98,6 +126,11 @@ void Window::close(int code) {
   gpu_ = nullptr;
   for (const auto& t : tabs_) t->close();
   browser_.onWindowClosed(*this, code);
+}
+
+std::vector<std::shared_ptr<Tab>> Window::takeTabs() {
+  active_ = 0;
+  return std::exchange(tabs_, {});
 }
 
 // ---- The GPU process ----
@@ -269,6 +302,22 @@ std::string Window::describe() const {
                                      {"x", static_cast<int64_t>(s.rect.x + s.rect.w / 2)},
                                      {"y", static_cast<int64_t>(s.rect.y + s.rect.h / 2)}});
   }
+  Json question;  // null
+  if (const Tab::Question* q = isQuestionShown() ? activeTab()->question() : nullptr) {
+    Json::Object buttons;
+    const auto at = [&](Part part, const char* name) {
+      const Spot* s = find(part);
+      if (s) buttons.emplace_back(name, Json::Object{{"x", static_cast<int64_t>(s->rect.x + s->rect.w / 2)},
+                                                     {"y", static_cast<int64_t>(s->rect.y + s->rect.h / 2)}});
+    };
+    at(Part::QuestionAccept, "accept");
+    at(Part::QuestionCancel, "cancel");
+    at(Part::QuestionBlock, "block");
+    question = Json::Object{{"kind", kKindNames[static_cast<size_t>(q->kind)]},
+                            {"text", bodyOf(*q)},
+                            {"host", q->host},
+                            {"buttons", Json(std::move(buttons))}};
+  }
   return Json(Json::Object{{"incognito", isIncognito_},
                            {"active", static_cast<int64_t>(active_)},
                            {"tabs", std::move(tabs)},
@@ -279,7 +328,8 @@ std::string Window::describe() const {
                            {"downloads", std::move(saved)},
                            {"files", std::move(files)},
                            {"menu", menuIsOpen_},
-                           {"prompt", prompt_ ? prompt_->label : ""}})
+                           {"prompt", prompt_ ? prompt_->label : ""},
+                           {"question", std::move(question)}})
       .toString();
 }
 
@@ -313,12 +363,16 @@ void Window::activate(size_t index) {
     if (active_ < tabs_.size()) tabs_[active_]->onInput(leave);
     pointerIsInPage_ = false;
   }
+  // Only the page of the active tab is visible.
+  if (Tab* previous = activeTab(); previous && previous != tabs_[index].get()) previous->setVisible(false);
   active_ = index;
+  tabs_[index]->setVisible(true);
   children_ = 0;
   pageHasPointer_ = false;
   keysInPage_.clear();
   dismissOverlays();
   leaveAddress();
+  syncQuestion();
   updateTitle();
   updateCursor();
   update();
@@ -326,23 +380,46 @@ void Window::activate(size_t index) {
 
 void Window::closeTab(size_t index) {
   if (index >= tabs_.size()) return;
-  if (tabs_.size() == 1) return close();
+  if (tabs_.size() == 1) return browser_.closeWindow(*this, 0);
   const auto tab = tabs_[index];
+  // Nothing to ask (or a question to leave is shown already, which closes it without asking).
+  if (!tab->mustAskToLeave()) return removeTab(tab);
+  if (tab->isBeingUsed()) showTab(*tab);  // so that the user sees what it asks
+  tab->askToLeave([this, alive = std::weak_ptr(alive_), tab](bool isAllowed) {
+    if (isAllowed && !alive.expired()) removeTab(tab);
+  });
+}
+
+void Window::removeTab(std::shared_ptr<Tab> tab) {
+  const auto it = std::find(tabs_.begin(), tabs_.end(), tab);
+  if (it == tabs_.end()) return;  // it has gone already
+  if (tabs_.size() == 1) return browser_.closeWindow(*this, 0);
   if (!isIncognito_ && !tab->url().empty() && tab->url() != kNewTab) {
     closedTabs_.push_back(tab->url());
     if (closedTabs_.size() > kMaxClosedTabs) closedTabs_.erase(closedTabs_.begin());
   }
-  tab->close();
-  browser_.loop().post([tab] {});  // it may be the caller
+  const auto index = static_cast<size_t>(it - tabs_.begin());
   const bool wasActive = index == active_;
-  tabs_.erase(tabs_.begin() + static_cast<std::ptrdiff_t>(index));
+  tabs_.erase(it);
   if (index < active_ || active_ == tabs_.size()) --active_;
   if (wasActive) {
     pointerIsInPage_ = false;
     activate(active_);
   }
   update();
+  // The tab lives on in the background until its page has been told, and is closed then.
+  // The window is kept until the page has been told: its tab still uses it.
+  tab->unload([tab, keep = shared_from_this()] { tab->close(); });
 }
+
+void Window::showTab(Tab& tab) {
+  const auto it = std::find_if(tabs_.begin(), tabs_.end(), [&](const auto& t) { return t.get() == &tab; });
+  if (it == tabs_.end()) return;
+  const auto index = static_cast<size_t>(it - tabs_.begin());
+  if (index != active_) activate(index);
+}
+
+void Window::on(WindowClosed) { browser_.closeWindow(*this, 0); }
 
 void Window::reopenTab() {
   if (closedTabs_.empty()) return;
@@ -362,6 +439,7 @@ void Window::openInternalPage(const std::string& url) {
 void Window::onTabChanged(Tab& tab) {
   if (&tab == activeTab()) {
     if (const Chooser* const c = chooser(); c && !tab.hasPage(c->page)) dismissOverlays();
+    syncQuestion();
     showAddress();
     updateTitle();
     updateCursor();
@@ -448,6 +526,21 @@ void Window::layOut() {
     add(Part::PromptField, {all.x + 14, all.y + 38, all.w - 28, 30});
     add(Part::PromptAccept, {all.right() - 94, all.y + 78 + more, 80, 30});
     add(Part::PromptCancel, {all.right() - 182, all.y + 78 + more, 80, 30});
+  }
+  // A question of the active tab is on top of everything, below the chrome.
+  if (const Tab::Question* question = isQuestionShown() ? activeTab()->question() : nullptr) {
+    const float width = std::min(kQuestionWidth, w - 16);
+    const bool isPrompt = question->kind == QuestionKind::Prompt;
+    questionLines_ = wrapText(bodyOf(*question), width - 28);
+    const float top = chrome + 12, textTop = top + 40;
+    const float fieldTop = textTop + kQuestionLineHeight * static_cast<float>(questionLines_.size()) + 8;
+    const float buttonsTop = isPrompt ? fieldTop + 38 : fieldTop;
+    const Rect all{(w - width) / 2, top, width, buttonsTop + 42 - top};
+    add(Part::QuestionPanel, all);
+    if (isPrompt) add(Part::QuestionField, {all.x + 14, fieldTop, all.w - 28, 30});
+    add(Part::QuestionAccept, {all.right() - 94, buttonsTop, 80, 30});
+    if (question->kind != QuestionKind::Alert) add(Part::QuestionCancel, {all.right() - 182, buttonsTop, 80, 30});
+    if (question->canBlock) add(Part::QuestionBlock, {all.x + 14, buttonsTop, 110, 30});
   }
 }
 
@@ -823,6 +916,37 @@ void Window::paint(gfx::Canvas& c) {
         c.fillRoundedRect(scaled(r), 5 * s, theme.hover);
         drawLine(c, "Cancel", kTextSize, r, theme.text, true);
         break;
+      case Part::QuestionPanel: {
+        const Tab::Question* question = tab.question();
+        drawPanel(r);
+        if (question) drawLine(c, titleOf(*question), kTextSize, {r.x + 14, r.y + 8, r.w - 28, 26}, theme.text);
+        for (size_t i = 0; i < questionLines_.size(); ++i) {
+          const float y = r.y + 40 + kQuestionLineHeight * static_cast<float>(i);
+          drawLine(c, questionLines_[i], kTextSize, {r.x + 14, y, r.w - 28, kQuestionLineHeight}, theme.text);
+        }
+        break;
+      }
+      case Part::QuestionField:
+        c.fillRoundedRect(scaled(r), 5 * s, theme.field);
+        c.strokeRect(scaled(r), 5 * s, std::max(1.f, 2 * s), theme.accent);
+        drawField(c, questionField_, true, inset(r, 8), questionView_);
+        break;
+      case Part::QuestionAccept: {
+        const bool isLeave = tab.question() && tab.question()->kind == QuestionKind::Leave;
+        c.fillRoundedRect(scaled(r), 5 * s, theme.accent);
+        drawLine(c, isLeave ? "Leave" : "OK", kTextSize, r, theme.field, true);
+        break;
+      }
+      case Part::QuestionCancel: {
+        const bool isLeave = tab.question() && tab.question()->kind == QuestionKind::Leave;
+        c.fillRoundedRect(scaled(r), 5 * s, theme.hover);
+        drawLine(c, isLeave ? "Stay" : "Cancel", kTextSize, r, theme.text, true);
+        break;
+      }
+      case Part::QuestionBlock:
+        c.fillRoundedRect(scaled(r), 5 * s, isHovered ? theme.hover : theme.toolbar);
+        drawLine(c, "Block more", kTextSize, r, theme.dim, true);
+        break;
       case Part::None: break;
     }
   }
@@ -846,7 +970,7 @@ void Window::updateTitle() {
 void Window::updateCursor() {
   const bool isInField = hovered_.part == Part::Address || hovered_.part == Part::PromptField;
   const Cursor cursor = isInField                      ? Cursor::Text
-                        : hovered_.part == Part::None && activeTab() ? activeTab()->cursor()
+                        : hovered_.part == Part::None && activeTab() && !isQuestionShown() ? activeTab()->cursor()
                                                                      : Cursor::Default;
   if (cursor == shownCursor_ || !gpuChannel_) return;
   shownCursor_ = cursor;
@@ -857,7 +981,11 @@ void Window::updateTextInput() {
   if (!gpuChannel_) return;
   const float s = viewport_.scale;
   std::optional<Rect> field;
-  if (isEditing()) {
+  if (questionFocus()) {
+    // Only a prompt has a field; the spots are of the current layout.
+    layOut();
+    if (const Spot* f = find(Part::QuestionField)) field = Rect{f->rect.x * s, f->rect.y * s, f->rect.w * s, f->rect.h * s};
+  } else if (isEditing()) {
     const Rect r = addressRect();
     field = Rect{r.x * s, r.y * s, std::max(1.f, r.w) * s, r.h * s};
   } else if (activeTab() && activeTab()->textField()) {
@@ -957,6 +1085,120 @@ void Window::answerPrompt(bool accept) {
   const Prompt p = std::move(*prompt_);
   dismissOverlays();
   if (accept && p.field.text().find_first_not_of(' ') != std::string::npos) p.onAnswer(p.field.text());
+}
+
+// ---- Questions of pages ----
+
+// Shows the question that the active tab has now, if it is not the one that is shown.
+void Window::syncQuestion() {
+  const Tab::Question* question = activeTab() ? activeTab()->question() : nullptr;
+  const uint32_t id = question ? question->id : 0;
+  if (id == shownQuestion_) return;
+  shownQuestion_ = id;
+  pressed_ = {};  // what began before it was there does not answer it
+  questionShownAt_ = EventLoop::Clock::now();
+  questionField_.setText(question ? question->initial : "");
+  questionField_.selectAll();
+  if (question) {
+    browser_.onEvent("question " + std::string(kKindNames[static_cast<size_t>(question->kind)]) + " " + oneLine(bodyOf(*question)));
+  }
+  layOut();
+  updateTextInput();
+}
+
+void Window::answerQuestion(bool accept, bool blockMore) {
+  if (Tab* tab = activeTab(); tab && tab->question()) tab->answerQuestion(accept, questionField_.text(), blockMore);
+  update();
+}
+
+bool Window::isTooSoonForQuestion() const {
+  return !browser_.options().headless && EventLoop::Clock::now() - questionShownAt_ < kQuestionTooSoon;
+}
+
+void Window::onQuestionKey(const KeyPressed& m) {
+  // Enter that came just as the question did may have been typed for the page: it does not answer.
+  if (m.key == Key::Enter) {
+    if (!isTooSoonForQuestion()) answerQuestion(true, false);
+    return;
+  }
+  if (m.key == Key::Escape) return answerQuestion(false, false);
+  const Tab::Question* question = activeTab()->question();
+  if (!question || question->kind != QuestionKind::Prompt) return;
+  if (onClipboardKey(m, questionField_, false, question->id)) return update();
+  questionField_.onKey(m);
+  update();
+}
+
+bool Window::onClipboardKey(const KeyPressed& m, TextField& field, bool isAddress, uint32_t question) {
+  if (!m.ctrl || m.alt || m.key != Key::Character) return false;
+  if (m.character == 'a') field.selectAll();
+  if ((m.character == 'c' || m.character == 'x') && field.hasSelection()) {
+    gpuChannel_->send(SetClipboard{field.selectedText().substr(0, kMaxText)});
+    if (m.character == 'x') {
+      field.insert("");
+      if (isAddress) setSuggestions();
+    }
+  }
+  if (m.character == 'v') readClipboard(nullptr, question);
+  return true;
+}
+
+// The text in lines that fit the width. The last of the lines that may be shown ends with an ellipsis.
+std::vector<std::string> Window::wrapText(const std::string& text, float width) {
+  const auto measure = [&](const std::string& s) {
+    return browser_.fonts().shape(s, kTextSize * viewport_.scale).width / viewport_.scale;
+  };
+  std::vector<std::string> lines;
+  const auto isFull = [&] { return lines.size() > kQuestionLines; };
+  // The length of the character that starts at `i`, in UTF-8.
+  const auto charLength = [](const std::string& s, size_t i) {
+    size_t n = 1;
+    while (i + n < s.size() && (static_cast<unsigned char>(s[i + n]) & 0xC0) == 0x80) ++n;
+    return n;
+  };
+  // Adds a word to the line, or to lines of its own where it does not fit. A word too wide for a line is
+  // broken between characters.
+  const auto addWord = [&](std::string& line, const std::string& word) {
+    if (line.empty() || measure(line + " " + word) <= width) {
+      line = line.empty() ? word : line + " " + word;
+      return;
+    }
+    lines.push_back(std::exchange(line, ""));
+    if (isFull()) return;
+    std::string piece;
+    for (size_t i = 0; i < word.size() && !isFull();) {
+      const size_t n = charLength(word, i);
+      std::string next = piece + word.substr(i, n);
+      if (piece.empty() || measure(next) <= width) {
+        piece = std::move(next);
+        i += n;
+      } else {
+        lines.push_back(std::exchange(piece, ""));
+      }
+    }
+    line = std::move(piece);
+  };
+  // Each line of the text is wrapped on its own, so that its own line breaks are kept, and empty lines too.
+  size_t at = 0;
+  while (!isFull()) {
+    const size_t end = std::min(text.find('\n', at), text.size());
+    const std::string_view paragraph = std::string_view(text).substr(at, end - at);
+    std::string line;
+    for (size_t i = paragraph.find_first_not_of(' '); i != std::string_view::npos && !isFull();) {
+      size_t e = paragraph.find(' ', i);
+      if (e == std::string_view::npos) e = paragraph.size();
+      addWord(line, std::string(paragraph.substr(i, e - i)));
+      i = paragraph.find_first_not_of(' ', e);
+    }
+    if (!isFull()) lines.push_back(std::move(line));
+    if (end >= text.size()) break;
+    at = end + 1;
+  }
+  if (isFull()) {
+    lines.resize(kQuestionLines);
+    lines.back() += "\u2026";
+  }
+  return lines;
 }
 
 void Window::dismissOverlays() {
@@ -1067,7 +1309,7 @@ void Window::runMenuItem(size_t index) {
     case kMenuBookmarks: return openInternalPage("twb:bookmarks");
     case kMenuDownloads: return showDownloads();
     case kMenuSettings: return openInternalPage("twb:settings");
-    case kMenuQuit: return browser_.quit(0);
+    case kMenuQuit: return browser_.closeAllWindows(0);
     default: return;
   }
 }
@@ -1096,10 +1338,11 @@ void Window::onInput(const PointerEvent& m) {
 
   // Whatever began in a field or in the page stays there until the release.
   if (isSelecting_ && m.action == PointerAction::Move) {
-    focusedField().moveTo(offsetIn(prompt_ ? promptView_ : addressView_, focusedField()), true);
+    focusedField().moveTo(offsetIn(focusedView(), focusedField()), true);
     return update();
   }
-  const bool isForPage = pageHasPointer_ || spot.part == Part::None;
+  // While a question is shown, nothing in the page reacts to the pointer.
+  const bool isForPage = !isQuestionShown() && (pageHasPointer_ || spot.part == Part::None);
   if (!pageHasPointer_ && !(spot == hovered_)) {
     hovered_ = spot;
     updateCursor();
@@ -1112,6 +1355,8 @@ void Window::onInput(const PointerEvent& m) {
   }
 
   if (m.action == PointerAction::Press) {
+    // The page under a question does nothing, but the panels that were open still close.
+    if (spot.part == Part::None && isQuestionShown()) return dismissOverlays();
     const bool isInOverlay = spot.part >= Part::MenuItem && spot.part <= Part::Overlay;
     // These close what they opened when they are clicked again.
     const bool isOpener = spot.part == Part::Menu || spot.part == Part::Downloads || spot.part == Part::BarItem || spot.part == Part::BarMore;
@@ -1130,6 +1375,7 @@ void Window::onInput(const PointerEvent& m) {
     return activeTab()->onInput(inPage);
   }
   if (m.action == PointerAction::Release) {
+    pageHasPointer_ = false;  // a question may have come between the press and this
     const bool wasSelecting = std::exchange(isSelecting_, false);
     if (std::exchange(pressed_, {}) == spot && !wasSelecting) click(spot, m);
   }
@@ -1144,16 +1390,23 @@ void Window::press(const Spot& spot, const PointerEvent& m) {
     if (std::find(c->chosen.begin(), c->chosen.end(), spot.index - 1) == c->chosen.end()) c->chosen.push_back(spot.index - 1);
     return answerPrompt(true);
   }
+  // A button of a question does not answer it if the press began too soon after it appeared.
+  const bool isQuestionButton = spot.part == Part::QuestionAccept || spot.part == Part::QuestionCancel || spot.part == Part::QuestionBlock;
+  if (isQuestionButton && isTooSoonForQuestion()) {
+    pressed_ = {};
+    return;
+  }
   if (spot.part == Part::Tab && spot.index != active_) return activate(spot.index);
-  if (spot.part != Part::Address && spot.part != Part::PromptField) return;
+  if (spot.part == Part::QuestionField) leaveAddress();
+  if (spot.part != Part::Address && spot.part != Part::PromptField && spot.part != Part::QuestionField) return;
   if (spot.part == Part::Address && !addressHasFocus_) return focusAddress();
   TextField& field = focusedField();
   if (m.clicks == 2) {
-    field.selectWord(offsetIn(prompt_ ? promptView_ : addressView_, field));
+    field.selectWord(offsetIn(focusedView(), field));
   } else if (m.clicks > 2) {
     field.selectAll();
   } else {
-    field.moveTo(offsetIn(prompt_ ? promptView_ : addressView_, field), m.shift);
+    field.moveTo(offsetIn(focusedView(), field), m.shift);
     isSelecting_ = true;
   }
   update();
@@ -1201,6 +1454,9 @@ void Window::click(const Spot& spot, const PointerEvent& m) {
     case Part::FileRow: return clickFile(spot.index);
     case Part::PromptAccept: return answerPrompt(true);
     case Part::PromptCancel: return answerPrompt(false);
+    case Part::QuestionAccept: return answerQuestion(true, false);
+    case Part::QuestionCancel: return answerQuestion(false, false);
+    case Part::QuestionBlock: return answerQuestion(false, true);
     case Part::NoticeButton:
       if (tab.notice()) return openTyped(tab.notice()->buttonUrl);
       return;
@@ -1245,7 +1501,7 @@ void Window::onInput(const WheelEvent& m) {
     c->first = static_cast<size_t>(std::clamp(to, 0.f, static_cast<float>(c->rows() - kFileRows)));
     return update();
   }
-  if (spotAt(m.x / viewport_.scale, m.y / viewport_.scale).part != Part::None) return;
+  if (isQuestionShown() || spotAt(m.x / viewport_.scale, m.y / viewport_.scale).part != Part::None) return;
   WheelEvent inPage = m;
   inPage.y -= static_cast<float>(viewport_.height - pageViewport().height);
   activeTab()->onInput(inPage);
@@ -1262,6 +1518,8 @@ void Window::onInput(const KeyPressed& m) {
     return;
   }
   if (!activeTab() || onShortcut(m)) return;
+  // A question takes the keys, unless the user is typing in the address bar.
+  if (questionFocus()) return onQuestionKey(m);
   if (isEditing()) return onFieldKey(m);
   if (m.key == Key::Escape) {
     if (menuIsOpen_ || openFolder_ || downloadsAreOpen_) return dismissOverlays();
@@ -1309,7 +1567,7 @@ bool Window::onShortcut(const KeyPressed& m) {
       if (!m.shift) return false;
       settings.set("showBookmarksBar", settings.showsBookmarksBar() ? "no" : "yes");
       return browser_.onSettingsChanged(), true;
-    case 'q': return browser_.quit(0), true;
+    case 'q': return browser_.closeAllWindows(0), true;
     case '9': return activate(count - 1), true;
     default:
       if (m.character >= '1' && m.character <= '8') return activate(m.character - '1'), true;
@@ -1331,18 +1589,7 @@ void Window::onFieldKey(const KeyPressed& m) {
     return update();
   }
   if (isAddress && (m.key == Key::Up || m.key == Key::Down)) return chooseSuggestion(m.key == Key::Up ? -1 : 1);
-  if (m.ctrl && !m.alt && m.key == Key::Character) {
-    if (m.character == 'a') field.selectAll();
-    if ((m.character == 'c' || m.character == 'x') && field.hasSelection()) {
-      gpuChannel_->send(SetClipboard{field.selectedText().substr(0, kMaxText)});
-      if (m.character == 'x') {
-        field.insert("");
-        if (isAddress) setSuggestions();
-      }
-    }
-    if (m.character == 'v') readClipboard(nullptr);
-    return update();
-  }
+  if (onClipboardKey(m, field, isAddress, 0)) return update();
   const std::string before = field.text();
   if (field.onKey(m)) {
     if (Chooser* const c = chooser(); c && field.text() != before) c->chosen.clear();
@@ -1352,6 +1599,14 @@ void Window::onFieldKey(const KeyPressed& m) {
 }
 
 void Window::onInput(const TextInput& m) {
+  if (questionFocus()) {
+    // Only a prompt takes text; nothing of it goes to the page.
+    if (activeTab()->question()->kind == QuestionKind::Prompt) {
+      questionField_.insert(m.text);
+      update();
+    }
+    return;
+  }
   if (!isEditing()) {
     if (activeTab()) activeTab()->onInput(m);
     return;
@@ -1362,18 +1617,25 @@ void Window::onInput(const TextInput& m) {
   update();
 }
 
-void Window::readClipboard(std::shared_ptr<Tab> tab) {
+void Window::readClipboard(std::shared_ptr<Tab> tab, uint32_t question) {
   if (!gpuChannel_) return;
-  pastes_.push_back(std::move(tab));
+  pastes_.push_back(Paste{std::move(tab), question});
   gpuChannel_->send(ReadClipboard{});
 }
 
 void Window::on(ClipboardText m) {
   if (pastes_.empty()) return;
-  const std::shared_ptr<Tab> tab = std::move(pastes_.front());
+  const Paste paste = std::move(pastes_.front());
   pastes_.pop_front();
-  if (tab) {
-    if (tab.get() == activeTab()) tab->paste(std::move(m.text));
+  if (paste.question) {
+    // Only into the prompt that asked for it, if it is still shown: never into a page.
+    const Tab::Question* question = isQuestionShown() ? activeTab()->question() : nullptr;
+    if (question && question->id == paste.question && question->kind == QuestionKind::Prompt) {
+      questionField_.insert(m.text);
+      update();
+    }
+  } else if (paste.tab) {
+    if (paste.tab.get() == activeTab()) paste.tab->paste(std::move(m.text));
   } else if (isEditing()) {
     onInput(TextInput{std::move(m.text)});
   }

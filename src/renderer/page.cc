@@ -5,6 +5,8 @@
 #include <cmath>
 
 #include "base/strings.h"
+#include "bindings/glue.h"
+#include "bindings/objects.h"
 #include "csp/sandbox.h"
 #include "renderer/child_frame.h"
 #include "renderer/data_url.h"
@@ -106,6 +108,7 @@ Page::Page(PageHost& host, const ipc::Viewport& viewport, PageOptions options)
     tab_->historyLength = options_.historyLength;
     frame_->owner = this;
   }
+  isHidden_ = tab_->isHidden;
   // Its context does this if it has scripts.
   document_.selection().onChange = [this] { selectionChanged(); };
   styles_.setAnimator(&animator_);
@@ -1045,7 +1048,7 @@ void Page::removeFrame(const dom::Element& iframe) {
   if (!child) return;
   if (framePressed_ == &iframe) framePressed_ = nullptr;
   if (frameHovered_ == &iframe) frameHovered_ = nullptr;
-  child.mapped()->close();
+  child.mapped()->removed();
   tab_->bury(std::shared_ptr<ChildFrame>(std::move(child.mapped())));
   // The page may have waited for it.
   runAfter(0ms, [] {});
@@ -1108,6 +1111,118 @@ void Page::surfaceLost() {
     if (c->page()) c->page()->surfaceLost();
   }
   needsPaint_ = true;
+}
+
+// ---- Leaving, dialogs and visibility ----
+
+namespace {
+
+// At most `most` bytes, cut where no character is cut.
+std::string shortenedText(const std::string& s, size_t most) {
+  size_t end = std::min(s.size(), most);
+  while (end > 0 && end < s.size() && (static_cast<uint8_t>(s[end]) & 0xC0) == 0x80) --end;
+  return s.substr(0, end);
+}
+
+}  // namespace
+
+std::vector<const dom::Element*> Page::frameElements() const {
+  std::vector<const dom::Element*> out;
+  for (const auto& [e, child] : frames_) out.push_back(e);
+  // The frames are in the order of the document, as they are told about the leaving; the map has no such order.
+  std::sort(out.begin(), out.end(), [](const dom::Element* a, const dom::Element* b) { return a->precedes(*b); });
+  return out;
+}
+
+bool Page::mayShowDialogs() const {
+  const Page* top = tab_->page ? tab_->page : this;
+  return !(sandbox_ & csp::kNoModals) && origin() == top->origin();
+}
+
+bindings::DialogAnswer Page::ask(bindings::DialogKind kind, const std::string& text, const std::string& initial) {
+  if (tab_->leaving > 0 || !mayShowDialogs()) {
+    host_.console("info", tab_->leaving > 0 ? "A dialog is not shown while the page is left: " + text
+                                            : "A dialog is not shown in this frame: " + text);
+    return {};
+  }
+  const uint32_t request = ++lastRequest_;
+  const ipc::QuestionKind question = kind == bindings::DialogKind::Alert     ? ipc::QuestionKind::Alert
+                                     : kind == bindings::DialogKind::Confirm ? ipc::QuestionKind::Confirm
+                                                                             : ipc::QuestionKind::Prompt;
+  const ipc::UserAnswered answer =
+      host_.askUser({request, question, shortenedText(text, ipc::kMaxQuestion), shortenedText(initial, ipc::kMaxQuestion)});
+  if (answer.request != request) return {};
+  return {answer.isAccepted, answer.text};
+}
+
+Page::Objection Page::beforeUnload() {
+  Objection out;
+  if (context_) {
+    const bindings::Context::Entry entry(*context_);
+    bindings::Event* made = context_->event(bindings::Id::BeforeUnloadEvent, "beforeunload", false, true);
+    // What the listeners do may run a script that makes garbage.
+    js::Handle<bindings::Event> kept(context_->vm(), made);
+    const bool isAllowed = context_->dispatch(*kept.get(), context_->window());
+    const std::string answer = bindings::text(*context_, bindings::field(*context_, *kept.get(), "returnValue"));
+    out.objects = !isAllowed || !answer.empty();
+    // Even a frame of another origin is asked, though without the text of the page.
+    out.canAsk = out.objects && !(sandbox_ & csp::kNoModals);
+  }
+  for (const dom::Element* e : frameElements()) {
+    ChildFrame* const child = childOf(e);  // a listener may have removed it
+    if (!child || !child->page()) continue;
+    const Objection inner = child->page()->beforeUnload();
+    out.objects |= inner.objects;
+    out.canAsk |= inner.canAsk;
+  }
+  return out;
+}
+
+bool Page::askToLeave() {
+  if (isUnloaded_) return true;
+  ++tab_->leaving;
+  const Objection objection = beforeUnload();
+  --tab_->leaving;
+  // Without a question for a page the user has not touched, it is left.
+  if (!objection.objects || !objection.canAsk || !tab_->isUsed) return true;
+  const uint32_t request = ++lastRequest_;
+  const ipc::UserAnswered answer = host_.askUser({request, ipc::QuestionKind::Leave, "", ""});
+  return answer.request == request && answer.isAccepted;
+}
+
+void Page::unload() {
+  if (std::exchange(isUnloaded_, true)) return;
+  ++tab_->leaving;
+  if (context_) {
+    const bindings::Context::Entry entry(*context_);
+    context_->dispatch(*context_->event(bindings::Id::PageTransitionEvent, "pagehide", false, false,
+                                        {{"persisted", js::Value(false)}}),
+                       context_->window());
+    isHidden_ = true;
+    context_->fire(document_, "visibilitychange", true);
+    context_->fire(context_->window(), "unload");
+  }
+  isHidden_ = true;
+  for (const dom::Element* e : frameElements()) {
+    if (ChildFrame* const child = childOf(e); child && child->page()) child->page()->unload();
+  }
+  --tab_->leaving;
+}
+
+void Page::setVisible(bool isVisible) {
+  tab_->isHidden = !isVisible;
+  if (tab_->page) tab_->page->refreshVisibility();
+}
+
+void Page::refreshVisibility() {
+  const bool isHidden = tab_->isHidden;
+  if (std::exchange(isHidden_, isHidden) != isHidden && context_) {
+    const bindings::Context::Entry entry(*context_);
+    context_->fire(document_, "visibilitychange", true);
+  }
+  for (const dom::Element* e : frameElements()) {
+    if (ChildFrame* const child = childOf(e); child && child->page()) child->page()->refreshVisibility();
+  }
 }
 
 }  // namespace twb::renderer

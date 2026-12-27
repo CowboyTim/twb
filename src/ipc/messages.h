@@ -311,10 +311,37 @@ struct FilesGiven {
   template <typename V> void visit(V& v) { v(request, isCancelled); }
 };
 
+// The page is about to be left, for another one or because its tab closes. Its scripts may object.
+// Leads to a MayLeave.
+struct AskToLeave {
+  uint32_t request = 0;
+  template <typename V> void visit(V& v) { v(request); }
+};
+
+// It is over now. Leads to an Unloaded, after which the process will be ended.
+struct Unload {
+  template <typename V> void visit(V&) {}
+};
+
+// The answer to AskUser.
+struct UserAnswered {
+  uint32_t request = 0;
+  bool isAccepted = false;  // OK, or leave the page
+  std::string text;         // for a prompt
+  template <typename V> void visit(V& v) { v(request, isAccepted, text); }
+};
+
+// Whether the user can see the tab. It is so at the start.
+struct VisibilityChanged {
+  bool isVisible = true;
+  template <typename V> void visit(V& v) { v(isVisible); }
+};
+
 using BrowserToRenderer =
     std::variant<Start, Resize, ReplaceGpu, ReturnTo, FontFound, FontMissing, PointerEvent, WheelEvent, KeyPressed,
                  TextInput, PasteText, HistoryChanged, StorageContents, StorageChanged, StorageSynced,
-                 StorageMissed, Broadcast, GiveFile, FilesGiven>;
+                 StorageMissed, Broadcast, GiveFile, FilesGiven, AskToLeave, Unload, UserAnswered,
+                 VisibilityChanged>;
 
 // The surface shows a frame for this viewport.
 struct Painted {
@@ -398,9 +425,30 @@ struct RequestFont {
   template <typename V> void visit(V& v) { v(request, families, codepoint, weight, italic, isExact); }
 };
 
+// A dialog, for which the page waits. Leads to a UserAnswered, unless the page goes away.
+enum class QuestionKind : uint8_t { Alert, Confirm, Prompt, Leave, kLast = Leave };
+inline constexpr size_t kMaxQuestion = 10'000;  // bytes of each text; the page shortens it
+struct AskUser {
+  uint32_t request = 0;
+  QuestionKind kind = QuestionKind::Alert;
+  std::string text;     // empty for Leave: what pages say there is not shown
+  std::string initial;  // for a prompt
+  template <typename V> void visit(V& v) { v(request, kind, text, initial); }
+};
+
+struct MayLeave {
+  uint32_t request = 0;
+  bool isAllowed = true;  // false only after the user has said so
+  template <typename V> void visit(V& v) { v(request, isAllowed); }
+};
+
+struct Unloaded {
+  template <typename V> void visit(V&) {}
+};
+
 using RendererToBrowser =
     std::variant<Painted, Loaded, TitleChanged, FollowLink, WentToPart, SetCursor, RequestFont, SetTextInput,
                  SetClipboard, GoInHistory, ConsoleMessage, GetStorage, ChangeStorage,
-                 SyncStorage, Broadcast, SaveBytes, AskForFiles>;
+                 SyncStorage, Broadcast, SaveBytes, AskForFiles, AskUser, MayLeave, Unloaded>;
 
 }  // namespace twb::ipc

@@ -223,6 +223,13 @@ class FontBook {
   virtual bool isSettled() = 0;
 };
 
+// What alert(), confirm() and prompt() ask the user.
+enum class DialogKind : uint8_t { Alert, Confirm, Prompt };
+struct DialogAnswer {
+  bool isAccepted = false;  // OK, or Cancel is not what it is for
+  std::string text;         // for a prompt, what was typed
+};
+
 // What the page around the scripts has to provide.
 class Client {
  public:
@@ -252,6 +259,13 @@ class Client {
   // No listener has taken care of it.
   virtual void scriptFailed(const ScriptError& /*error*/) {}
   virtual void console(const std::string& level, const std::string& text) = 0;
+  // Asks the user, and waits for the answer. Without a way to ask, nothing is accepted, and the console says what was asked.
+  virtual DialogAnswer ask(DialogKind kind, const std::string& text, const std::string& /*initial*/) {
+    console("info", std::string(kind == DialogKind::Alert ? "alert" : kind == DialogKind::Confirm ? "confirm" : "prompt") + ": " + text);
+    return {};
+  }
+  // Whether the user can see the document.
+  virtual bool isVisible() { return true; }
 
   // The tree or something about it is different.
   virtual void documentChanged() = 0;

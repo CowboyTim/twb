@@ -44,6 +44,10 @@ class Browser {
   int exitCode() const { return exitCode_; }
 
   void openWindow(bool incognito, const std::string& typedAddress = "");
+  // Closes a window, or all of them, once their tabs have been asked whether they may be left, one after the
+  // other: a Stay keeps them open. A second request while they are being asked closes them without asking.
+  void closeWindow(Window& window, int code);
+  void closeAllWindows(int code);
   // Without its last window, the browser ends.
   void onWindowClosed(Window& window, int code);
   const std::vector<std::shared_ptr<Window>>& windows() const { return windows_; }
@@ -95,6 +99,10 @@ class Browser {
   std::vector<std::shared_ptr<Session>> sessions() const;
   // Gives up all files of the user but the profile and the fonts.
   bool enterSandbox();
+  struct Closing;
+  void closeWindows(std::vector<std::shared_ptr<Window>> windows, int code);
+  void askTabs(const std::shared_ptr<Closing>& closing);
+  void finishClosing();
 
   EventLoop& loop_;
   const Options options_;
@@ -110,6 +118,8 @@ class Browser {
   // Belongs to the incognito windows, and goes with the last of them.
   std::weak_ptr<Session> incognitoSession_;
   std::vector<std::shared_ptr<Window>> windows_;
+  // The windows that are being closed, while their tabs are asked.
+  std::shared_ptr<Closing> closing_;
 };
 
 }  // namespace twb::browser

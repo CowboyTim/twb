@@ -287,6 +287,7 @@ bool Page::onSocket(const ipc::SocketClosed& m) {
 // ---- Files ----
 
 bool Page::chooseFiles(dom::Element& input) {
+  if (tab_->leaving > 0) return false;
   if (!mayUseClipboard()) {
     host_.console("warning", "Files can only be chosen in answer to something that the user does.");
     return false;
@@ -585,6 +586,8 @@ std::optional<Page::Place> Page::placeFor(const std::string& name, bool isByUser
 
 void Page::open(const url::Url& target, const Place& place, bool replace, url::ReferrerPolicy policy) {
   if (!isOutermost() && frame_->isClosed()) return;
+  // Nothing that a page starts while it is left may go out.
+  if (tab_->leaving > 0) return;
   if (place.frame) std::erase_if(tab_->plannedSubmits, [&](const Tab::Submit& one) { return one.frame == place.frame; });
   if (target.scheme() == "javascript") {
     if (!context_ || !place.frame) return;
@@ -602,6 +605,8 @@ void Page::open(const url::Url& target, const Place& place, bool replace, url::R
 }
 
 void Page::leave(ipc::FollowLink link, const Place& place) {
+  // Links, forms and planned submits all go this way.
+  if (tab_->leaving > 0) return;
   if (place.frame && place.frame->parent()) {
     return static_cast<ChildFrame*>(place.frame->owner)->navigate(std::move(link), *this);
   }
@@ -639,12 +644,14 @@ void Page::navigate(const std::string& address, bool replace) {
 // There is no history of what frames have shown yet, and going back must not
 // take the whole page away.
 void Page::go(int offset) {
+  if (tab_->leaving > 0) return;
   if (offset == 0) return reload();
   if (isOutermost()) return host_.goInHistory(offset);
   host_.console("warning", "TWB does not keep the history of frames yet.");
 }
 
 void Page::reload() {
+  if (tab_->leaving > 0) return;
   if (options_.holder) return options_.holder->reload();
   host_.goInHistory(0);
 }
@@ -669,6 +676,7 @@ void Page::setUrl(const std::string& address, bool replace) {
 
 void Page::submit(dom::Element& form, dom::Element* submitter) {
   if (sandbox_ & csp::kNoForms) return host_.console("error", "The sandbox of this frame forbids to send forms.");
+  if (tab_->leaving > 0) return;
   const dom::Submission s = dom::submissionOf(
       form, submitter,
       dom::entriesOf(form, submitter, static_cast<int>(imageX_), static_cast<int>(imageY_)), newBoundary());
@@ -707,7 +715,8 @@ void Page::submit(dom::Element& form, dom::Element* submitter) {
   context_->post([this, number, link = std::make_shared<ipc::FollowLink>(std::move(link)), place = *place,
                   frame = place->frame ? place->frame->shared_from_this() : nullptr] {
     const bool isWanted = std::erase_if(tab_->plannedSubmits, [&](const Tab::Submit& one) { return one.number == number; }) > 0;
-    if (isWanted && (!frame || !frame->isClosed())) leave(std::move(*link), place);
+    // A document that has been unloaded sends nothing that it had only planned.
+    if (isWanted && !isUnloaded_ && (!frame || !frame->isClosed())) leave(std::move(*link), place);
   });
 }
 

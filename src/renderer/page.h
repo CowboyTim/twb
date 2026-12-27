@@ -106,6 +106,13 @@ class Page final : private bindings::Client, private bindings::Frame::Owner, pri
                         const std::optional<std::u16string>& newValue, const std::string& url);
   // What was drawn before is gone, and has to be sent again.
   void surfaceLost();
+  // Whether the user lets the page be left, after beforeunload in it and in its frames; see ipc::AskToLeave. Asks
+  // the user if an objecting document is one that the user has used. Also for a frame that is replaced.
+  bool askToLeave();
+  // Its event handlers for the end: pagehide, visibilitychange and unload, in it and in its frames. Once.
+  void unload();
+  // Whether the user can see the tab; see ipc::VisibilityChanged.
+  void setVisible(bool isVisible);
 
   const dom::Document& document() const { return document_; }
   bindings::Context* context() { return context_.get(); }  // null without scripts
@@ -178,6 +185,20 @@ class Page final : private bindings::Client, private bindings::Frame::Owner, pri
   void watchImage(dom::Element& img);
   void settleImages();
   bool isDocumentDone() const { return kind_ != Kind::None && documentDone_; }
+
+  // ---- Leaving and visibility ----
+  // Whether a beforeunload handler objected, and whether the user can be asked about it: not in a sandbox.
+  struct Objection {
+    bool objects = false, canAsk = false;
+  };
+  Objection beforeUnload();  // here and in all frames
+  bool mayShowDialogs() const;
+  void refreshVisibility();  // as the tab is now, here and in all frames
+  // The <iframe>s as they are now. Scripts may remove them, so look each one up with childOf() before using it.
+  std::vector<const dom::Element*> frameElements() const;
+  bool isUnloaded_ = false;  // its end has been fired, and nothing may go out any more
+  bool isHidden_ = false;    // as the document shows it
+  uint32_t lastRequest_ = 0;  // of the questions that the page asks
 
   // ---- Frames ----
   static Page* of(bindings::Context& c);  // null if its document is gone
@@ -378,6 +399,8 @@ class Page final : private bindings::Client, private bindings::Frame::Owner, pri
   void sendForm(dom::Element& form, dom::Element* submitter);  // after checking it
 
   // ---- For scripts ----
+  bindings::DialogAnswer ask(bindings::DialogKind kind, const std::string& text, const std::string& initial) override;
+  bool isVisible() override { return !isHidden_; }
   uint32_t fetch(bindings::FetchRequest request, bindings::FetchHandler handler) override;
   void cancelFetch(uint32_t id) override;
   uint32_t openSocket(bindings::SocketRequest request, bindings::SocketHandler handler) override;

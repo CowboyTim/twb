@@ -71,6 +71,17 @@ class Host : public renderer::PageHost {
   std::string posted;
   void askForFiles(ipc::AskForFiles m) override { asked.push_back(std::move(m)); }
   std::vector<ipc::AskForFiles> asked;
+  // Answers the questions in order, if the test has prepared any. Otherwise the user does not accept.
+  ipc::UserAnswered askUser(ipc::AskUser m) override {
+    questions.push_back(m);
+    if (answers.empty()) return {m.request, false};
+    ipc::UserAnswered a = std::move(answers.front());
+    answers.pop_front();
+    a.request = m.request;
+    return a;
+  }
+  std::vector<ipc::AskUser> questions;
+  std::deque<ipc::UserAnswered> answers;
   void saveBytes(const std::string& name, const std::string& type, std::string_view bytes) override {
     saved.push_back(name + "|" + type + "|" + std::string(bytes));
   }
@@ -2256,4 +2267,281 @@ TEST(worker_crowd) {
          "  if (e.data != '2/1/2020,b,36') console.log(e.data); if (i % 2) w.terminate(); c.port1.close(); next() }; w.postMessage([c.port2, i], [c.port2]) }"
          "for (let i = 0; i < 5; ++i) next();</script>");
   EXPECT_EQ(h.hear(1), "done");
+}
+
+TEST(dialogs_ask_the_user_and_take_the_answer) {
+  Host h({400, 300, 1}, true);
+  h.answers = {{.isAccepted = true}, {.isAccepted = false}, {.isAccepted = true, .text = "typed"}};
+  h.load("<script>console.log(alert('a\\r\\nb'), confirm('c'), prompt('d', 'e'), prompt('f'))</script>");
+  EXPECT_EQ(h.said(), "undefined false typed null");
+  EXPECT_EQ(h.questions.size(), size_t{4});
+  if (h.questions.size() != 4) return;
+  EXPECT(h.questions[0].kind == QuestionKind::Alert && h.questions[0].text == "a\nb");
+  EXPECT(h.questions[2].kind == QuestionKind::Prompt && h.questions[2].text == "d" && h.questions[2].initial == "e");
+  EXPECT(h.questions[1].kind == QuestionKind::Confirm && h.questions[1].text == "c");
+}
+
+TEST(frames_that_may_not_ask_are_answered_without_asking) {
+  Host h({400, 300, 1}, true);
+  h.answers = {{.isAccepted = true}};
+  h.load("<iframe src=s sandbox=allow-scripts></iframe><iframe src='https://other.example.com/o'></iframe>"
+         "<iframe srcdoc=\"<script>parent.console.log(confirm('same'))</script>\"></iframe>");
+  const FetchId sandboxed = frameFetch(h, "https://example.com/dir/s");
+  const FetchId other = frameFetch(h, "https://other.example.com/o");
+  EXPECT(sandboxed != 0 && other != 0);
+  // Those frames may not reach the page, so they log by themselves.
+  h.respond(sandboxed, "text/html", "<script>console.log(alert('sandboxed'), confirm('sandboxed'))</script>");
+  h.respond(other, "text/html", "<script>console.log(prompt('other'))</script>");
+  h.settle();
+  // Only the frame that shares the origin of the page is asked.
+  EXPECT_EQ(h.questions.size(), size_t{1});
+  if (h.questions.empty()) return;
+  EXPECT(h.questions[0].text == "same");
+  const std::string logs = h.said();
+  EXPECT(logs.find("info: A dialog is not shown in this frame: sandboxed") != std::string::npos);
+  EXPECT(logs.find("info: A dialog is not shown in this frame: other") != std::string::npos);
+  EXPECT(logs.find("true") != std::string::npos);
+}
+
+TEST(leaving_asks_only_when_an_objection_meets_a_used_page) {
+  Host h({400, 300, 1}, true);
+  h.load("<script>onbeforeunload = e => { console.log('bu', e.type, e.cancelable, e.returnValue === ''); return 'stay?' }</script>");
+  // Nobody has touched the page, so it may be left without a question.
+  EXPECT(h.page.askToLeave());
+  EXPECT_EQ(h.said(), "bu beforeunload true true");
+  EXPECT(h.questions.empty());
+  // The user has used it: now the question comes, and a refusal keeps the page.
+  h.click(10, 10);
+  h.answers = {{.isAccepted = false}};
+  EXPECT(!h.page.askToLeave());
+  EXPECT_EQ(h.said(), "bu beforeunload true true");
+  EXPECT_EQ(h.questions.size(), size_t{1});
+  if (h.questions.empty()) return;
+  EXPECT(h.questions[0].kind == QuestionKind::Leave && h.questions[0].text.empty());
+  h.answers = {{.isAccepted = true}};
+  EXPECT(h.page.askToLeave());
+  EXPECT_EQ(h.questions.size(), size_t{2});
+}
+
+TEST(leaving_by_preventdefault_and_returnvalue) {
+  Host h({400, 300, 1}, true);
+  h.load("<script>addEventListener('beforeunload', e => { e.returnValue = 'x'; console.log('first') });"
+         "addEventListener('beforeunload', e => { e.preventDefault(); console.log(e.defaultPrevented) });"
+         "const e = document.createEvent('BeforeUnloadEvent'); console.log(e.returnValue === '', e instanceof Event, e.cancelable)</script>");
+  EXPECT_EQ(h.said(), "true true false");
+  h.click(10, 10);
+  h.answers = {{.isAccepted = true}};
+  EXPECT(h.page.askToLeave());
+  EXPECT_EQ(h.said(), "first|true");
+  EXPECT_EQ(h.questions.size(), size_t{1});
+  // Without an objection, the page is left and nobody is asked.
+  Host quiet({400, 300, 1}, true);
+  quiet.load("<script>addEventListener('beforeunload', e => console.log('no'))</script>");
+  quiet.click(10, 10);
+  EXPECT(quiet.page.askToLeave());
+  EXPECT_EQ(quiet.said(), "no");
+  EXPECT(quiet.questions.empty());
+}
+
+TEST(frames_objecting_together_ask_once) {
+  Host h({400, 300, 1}, true);
+  h.load("<iframe srcdoc=\"<script>onbeforeunload = () => { parent.console.log('one'); return 'x' }</script>\"></iframe>"
+         "<iframe srcdoc=\"<script>onbeforeunload = () => { parent.console.log('two'); return 'y' }</script>\"></iframe>");
+  EXPECT_EQ(h.said(), "");
+  h.click(10, 10);
+  h.answers = {{.isAccepted = false}};
+  EXPECT(!h.page.askToLeave());
+  EXPECT_EQ(h.said(), "one|two");
+  EXPECT_EQ(h.questions.size(), size_t{1});
+}
+
+TEST(leaving_ignores_dialogs_and_navigation_of_its_handlers) {
+  Host h({400, 300, 1}, true);
+  h.load("<script>onbeforeunload = () => { alert('no'); console.log(confirm('still')); location.href = 'https://example.com/next'; return 'stay' }</script>");
+  h.said();
+  h.click(10, 10);
+  h.answers = {{.isAccepted = true}};
+  EXPECT(h.page.askToLeave());
+  EXPECT(h.links.empty());
+  // Only the question of the user about leaving: the dialogs of the handler are not shown.
+  EXPECT_EQ(h.questions.size(), size_t{1});
+  if (h.questions.empty()) return;
+  EXPECT(h.questions[0].kind == QuestionKind::Leave);
+  EXPECT_EQ(h.said(), "info: A dialog is not shown while the page is left: no|info: A dialog is not shown while the page is left: still|false");
+}
+
+TEST(unload_fires_its_events_in_page_and_frames_and_only_once) {
+  Host h({400, 300, 1}, true);
+  h.load("<script>addEventListener('pagehide', e => console.log('pagehide', e.persisted, document.hidden));"
+         "document.addEventListener('visibilitychange', () => console.log('visibility', document.visibilityState, document.hidden));"
+         "addEventListener('unload', () => console.log('unload'))</script>"
+         "<iframe srcdoc=\"<script>addEventListener('pagehide', () => parent.console.log('frame pagehide'));"
+         "addEventListener('unload', () => parent.console.log('frame unload'))</script>\"></iframe>");
+  h.said();
+  h.page.unload();
+  EXPECT_EQ(h.said(), "pagehide false false|visibility hidden true|unload|frame pagehide|frame unload");
+  h.page.unload();
+  EXPECT_EQ(h.said(), "");
+  // The user may press Stop, and then the page goes on: it shows itself again, and may navigate.
+  h.page.setVisible(true);
+  EXPECT_EQ(h.said(), "visibility visible false");
+  h.page.context()->runUrl("javascript:location.href = 'https://example.com/late'; undefined");
+  EXPECT_EQ(h.links.size(), size_t{1});
+  EXPECT(!h.links.empty() && h.links[0] == "https://example.com/late");
+}
+
+TEST(a_frame_of_another_origin_that_objects_leads_to_the_question) {
+  Host h({400, 300, 1}, true);
+  h.load("<iframe src='https://other.example.com/o'></iframe>");
+  const FetchId other = frameFetch(h, "https://other.example.com/o");
+  EXPECT(other != 0);
+  h.respond(other, "text/html", "<script>onbeforeunload = () => 'x'</script>");
+  h.settle();
+  // Not used yet: no question.
+  EXPECT(h.page.askToLeave());
+  EXPECT(h.questions.empty());
+  h.click(10, 10);
+  h.answers = {{.isAccepted = false}};
+  EXPECT(!h.page.askToLeave());
+  EXPECT_EQ(h.questions.size(), size_t{1});
+  if (h.questions.empty()) return;
+  EXPECT(h.questions[0].kind == QuestionKind::Leave && h.questions[0].text.empty());
+}
+
+TEST(leaving_sends_nothing_out) {
+  Host h({400, 300, 1}, true);
+  h.load("<form action=/send method=post><input name=a value=1></form><a id=d href=/file download=f.txt>file</a>"
+         "<input id=p type=file><script>"
+         "addEventListener('pagehide', () => { document.forms[0].submit(); document.getElementById('d').click();"
+         "  window.open('/win'); document.getElementById('p').click(); console.log('pagehide') });"
+         "addEventListener('unload', () => { document.forms[0].requestSubmit(); console.log('unload') })</script>");
+  h.said();
+  h.click(10, 10);
+  h.said();
+  h.page.unload();
+  h.runPosted();
+  h.settle();
+  EXPECT_EQ(h.said(), "pagehide|unload");
+  EXPECT(h.links.empty());
+  EXPECT(h.asked.empty());
+  EXPECT(h.saved.empty());
+  EXPECT(h.posted.empty());
+}
+
+TEST(a_frame_removed_by_its_own_handler_while_it_is_navigated) {
+  Host h({400, 300, 1}, true);
+  h.load("<iframe id=f src=in></iframe>");
+  h.respond(frameFetch(h, "https://example.com/dir/in"), "text/html",
+            "<script>addEventListener('pagehide', () => { parent.console.log('hide');"
+            " parent.document.getElementById('f').remove() })</script>");
+  h.settle();
+  h.said();
+  h.page.context()->runUrl("javascript:f.src = 'data:text/html,next'; undefined");
+  h.settle();
+  EXPECT_EQ(h.said(), "hide");
+  EXPECT(h.page.document().elementById("f") == nullptr);
+  h.page.context()->runUrl("javascript:console.log('alive')");
+  EXPECT_EQ(h.said(), "alive");
+}
+
+TEST(a_frame_removed_by_its_parent_while_the_parent_is_left) {
+  Host h({400, 300, 1}, true);
+  h.load("<script>addEventListener('unload', () => document.getElementById('f').remove())</script>"
+         "<iframe id=f srcdoc=\"<script>addEventListener('unload', () => parent.console.log('child gone'))</script>\"></iframe>");
+  h.said();
+  h.page.unload();
+  EXPECT_EQ(h.said(), "child gone");
+  EXPECT(h.page.document().elementById("f") == nullptr);
+}
+
+TEST(a_frame_put_back_by_its_own_handler_while_it_is_removed) {
+  Host h({400, 300, 1}, true);
+  h.load("<script>var kept = null; function keep(e) { kept = e }</script>"
+         "<iframe id=f srcdoc=\"<script>addEventListener('pagehide', () => { parent.console.log('hide');"
+         " if (!parent.placed) { parent.placed = true; parent.document.body.append(parent.kept) } })</script>\"></iframe>"
+         "<script>keep(document.getElementById('f'))</script>");
+  h.said();
+  h.page.context()->runUrl("javascript:f.remove(); undefined");
+  h.settle();
+  EXPECT_EQ(h.said(), "hide");
+  EXPECT(h.page.document().elementById("f") != nullptr);
+  h.page.context()->runUrl("javascript:console.log('alive')");
+  EXPECT_EQ(h.said(), "alive");
+}
+
+TEST(unload_sends_what_it_started_before_it_ends) {
+  Host h({400, 300, 1}, true);
+  h.load("<script>addEventListener('unload', () => { fetch('/beacon'); location.href = '/next' })</script>");
+  h.page.unload();
+  EXPECT(h.links.empty());
+  bool sent = false;
+  for (const StartFetch& f : h.fetches) sent |= f.url == "https://example.com/beacon";
+  EXPECT(sent);
+}
+
+TEST(pages_without_scripts_answer_at_once) {
+  Host h;
+  h.load("<p>text");
+  EXPECT(h.page.askToLeave());
+  h.page.unload();
+  h.page.unload();
+  EXPECT(h.questions.empty());
+}
+
+TEST(frames_that_are_replaced_or_removed_are_left) {
+  Host h({400, 300, 1}, true);
+  h.load("<iframe id=f src=in></iframe><iframe id=g srcdoc=\"<script>onbeforeunload = () => { parent.console.log('before'); return 'x' };"
+         "addEventListener('pagehide', () => parent.console.log('hide'));"
+         "addEventListener('unload', () => parent.console.log('gone'))</script>\"></iframe>");
+  h.respond(frameFetch(h, "https://example.com/dir/in"), "text/html",
+            "<script>onbeforeunload = () => { parent.console.log('before in'); return 'x' };"
+            "addEventListener('unload', () => parent.console.log('replaced'))</script>");
+  h.settle();
+  h.said();
+  // The user has not used the page: the replaced one is left without a question, and its own frames too.
+  h.page.context()->runUrl("javascript:f.src = 'data:text/html,next'; undefined");
+  h.settle();
+  EXPECT_EQ(h.said(), "before in|replaced");
+  EXPECT(h.questions.empty());
+  // A removed <iframe> gets no beforeunload, only its end.
+  h.page.context()->runUrl("javascript:g.remove(); undefined");
+  EXPECT_EQ(h.said(), "hide|gone");
+  EXPECT(h.questions.empty());
+}
+
+TEST(frames_kept_when_the_user_says_so) {
+  Host h({400, 300, 1}, true);
+  h.load("<iframe id=f src=in></iframe>");
+  h.respond(frameFetch(h, "https://example.com/dir/in"), "text/html",
+            "<script>onbeforeunload = () => { parent.console.log('before'); return 'x' };"
+            "addEventListener('unload', () => parent.console.log('gone'))</script>");
+  h.settle();
+  h.said();
+  h.type("x");
+  h.answers = {{.isAccepted = false}};
+  h.page.context()->runUrl("javascript:f.src = 'data:text/html,next'; undefined");
+  h.settle();
+  EXPECT_EQ(h.said(), "before");
+  EXPECT_EQ(h.questions.size(), size_t{1});
+  if (h.questions.empty()) return;
+  EXPECT(h.questions[0].kind == QuestionKind::Leave);
+  // Still there: the frame has not been replaced, nor left.
+  h.answers = {{.isAccepted = true}};
+  h.page.context()->runUrl("javascript:f.src = 'data:text/html,later'; undefined");
+  h.settle();
+  EXPECT_EQ(h.said(), "before|gone");
+}
+
+TEST(visibility_follows_the_tab_in_all_frames) {
+  Host h({400, 300, 1}, true);
+  h.load("<script>document.addEventListener('visibilitychange', () => console.log('visible', document.hidden, document.visibilityState));"
+         "console.log(document.hidden, document.visibilityState)</script>"
+         "<iframe srcdoc=\"<script>document.addEventListener('visibilitychange', () => parent.console.log('frame', document.hidden))</script>\"></iframe>");
+  EXPECT_EQ(h.said(), "false visible");
+  h.page.setVisible(false);
+  EXPECT_EQ(h.said(), "visible true hidden|frame true");
+  h.page.setVisible(false);
+  EXPECT_EQ(h.said(), "");
+  h.page.setVisible(true);
+  EXPECT_EQ(h.said(), "visible false visible|frame false");
 }

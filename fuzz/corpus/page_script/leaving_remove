@@ -1,0 +1,1 @@
+<body><iframe id=f srcdoc='<p>a<iframe srcdoc=b></iframe>'></iframe><iframe id=g srcdoc=c></iframe><script>onload=()=>{f.contentWindow.addEventListener('beforeunload',e=>{e.preventDefault();f.remove()});f.contentWindow.onpagehide=()=>{f.remove()};f.srcdoc='<p>new';setTimeout(()=>f.remove())}</script>

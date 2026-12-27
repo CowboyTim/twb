@@ -109,6 +109,25 @@ onclick = () => { console.log('busy'); const end = Date.now() + 2500; while (Dat
     "/storm": ("text/html", b"""<script>for (let i = 0; i < 9000; ++i) localStorage['k' + i % 100] = i
 localStorage.last = 'yes'; console.log('done')</script>"""),
     "/zone": ("text/html", b"<script>console.log(new Date().getTimezoneOffset())</script>"),
+    "/alert": ("text/html", b"<title>Alert</title><script>alert('Hello\\nthere'); console.log('after alert')</script>"),
+    "/confirm": ("text/html", b"<script>console.log('answer', confirm('Sure?'))</script>"),
+    "/prompt": ("text/html", b"<script>console.log('name', prompt('Name?', 'Bob'))</script>"),
+    "/alerts": ("text/html", b"<script>alert('one'); alert('two'); alert('three'); console.log('done')</script>"),
+    "/later": ("text/html", b"<title>Later</title><script>setTimeout(() => alert('later'), 1000)</script>"),
+    "/prompt-later": ("text/html", b"<script>setTimeout(() => console.log(location.search, prompt('Name?', 'Bob')), 1500)</script>"),
+    "/hidden": ("text/html", b"""<title>Hidden</title><script>
+console.log('start', document.visibilityState, document.hidden)
+addEventListener('visibilitychange', () => console.log('visibility', document.visibilityState, document.hidden))</script>"""),
+    "/unsaved": ("text/html", b"""<title>Unsaved</title><a href=/second style='display:block; height:40px'>next</a><script>
+onbeforeunload = e => { e.preventDefault(); e.returnValue = '' }</script>"""),
+    "/navigating": ("text/html", b"""<title>Navigating</title><script>
+onbeforeunload = e => { e.preventDefault(); e.returnValue = ''; location = '/second' }</script>"""),
+    "/tight": ("text/html", b"<title>Tight</title><script>let n = 0; setInterval(() => location.href = '/tight?' + ++n, 50)</script>"),
+    "/spin": ("text/html", b"<title>Spin</title><script>addEventListener('click', () => { for (;;); })</script>"),
+    "/beacon": ("text/html", b"<title>Beacon</title><script>addEventListener('pagehide', () => navigator.sendBeacon('/beacon-report', 'bye'))</script>"),
+    "/storage-hide": ("text/html", b"""<title>Hide</title><script>
+console.log('saved', localStorage.saved ?? 'none')
+addEventListener('pagehide', () => localStorage.saved = location.search || 'x')</script>"""),
     "/cors": ("text/html", b"""<title>CORS</title><meta name=referrer content=no-referrer><script type=module>
 const other = `http://localhost:${location.port}`
 const tell = p => p.then(async r => `${r.type} ${r.status} ${r.headers.get('x-secret')} ${await r.text()}`, e => e.name)
@@ -195,6 +214,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         body = self.rfile.read(int(self.headers["Content-Length"]))
+        if self.path == "/beacon-report":
+            type(self).seen["beacon"] = body.decode()
+            return self.answer(204, {}, b"")
         if self.path == "/uploaded":
             boundary = self.headers["Content-Type"].split("boundary=")[1].encode()
             parts = [p.split(b"\r\n\r\n", 1) for p in body.split(b"--" + boundary)[1:-1]]
@@ -1499,6 +1521,314 @@ class BrowserTest(unittest.TestCase):
         finally:
             server.terminate()
             server.wait()
+
+
+    # ---- Questions and leaving pages ----
+
+    def click_button(self, b, name, window=-1):
+        if window >= 0:
+            b.send(f"window {window}")  # the window that the commands and clicks go to
+        button = b.state(window)["question"]["buttons"][name]
+        b.send(f"click {button['x']} {button['y']}")
+
+    def wait_shown(self, b):
+        """Until the page is painted in its tab: before that, input does not reach it."""
+        wait_until(lambda: not b.tab()["loading"], "the page to be shown")
+
+    def window_count(self, b):
+        b.send("state")
+        return len(json.loads(b.expect("state (.*)")[1]))
+
+    def test_alert_shows_its_lines_and_is_answered(self):
+        with Browser("--headless", self.url + "/alert") as b:
+            b.expect("question alert Hello there")
+            question = b.state()["question"]
+            self.assertEqual(question["kind"], "alert")
+            self.assertEqual(question["text"], "Hello\nthere")
+            self.assertEqual(question["host"], f"127.0.0.1:{self.server.server_port}")
+            self.assertEqual(set(question["buttons"]), {"accept"})
+            b.send("key enter")
+            b.expect("console log after alert")
+            self.assertIsNone(b.state()["question"])
+
+    def test_confirm_is_answered_both_ways(self):
+        for button, answer in (("cancel", "false"), ("accept", "true")):
+            with Browser("--headless", self.url + "/confirm") as b:
+                b.expect("question confirm Sure\\?")
+                self.assertEqual(set(b.state()["question"]["buttons"]), {"accept", "cancel"})
+                self.click_button(b, button)
+                b.expect(f"console log answer {answer}")
+
+    def test_prompt_takes_the_typed_text(self):
+        with Browser("--headless", self.url + "/prompt") as b:
+            b.expect("question prompt Name\\?")
+            b.send("text Alice")
+            b.send("key enter")
+            b.expect("console log name Alice")
+
+    def test_block_more_refuses_the_rest(self):
+        with Browser("--headless", self.url + "/alerts") as b:
+            b.expect("question alert one")
+            self.assertNotIn("block", b.state()["question"]["buttons"])
+            b.send("key enter")
+            b.expect("question alert two")
+            self.click_button(b, "block")
+            b.expect("console log done")
+            self.assertIsNone(b.state()["question"])
+
+    def test_dialog_of_a_background_tab_waits_for_its_tab(self):
+        with Browser("--headless", self.url + "/later") as b:
+            b.expect("loaded .*")
+            b.send("key ctrl+t")
+            b.expect("loaded twb:newtab")
+            time.sleep(1.5)
+            self.assertIsNone(b.state()["question"])
+            b.send("click 50 20")  # the first tab
+            b.expect("question alert later")
+
+    def test_typing_an_address_keeps_the_dialog(self):
+        with Browser("--headless", self.url + "/alert") as b:
+            b.expect("question alert Hello there")
+            b.send("key ctrl+l")
+            b.send("text second")
+            self.assertTrue(b.state()["typing"])
+            self.assertIsNotNone(b.state()["question"])
+            b.send("key escape")  # clears what was typed
+            b.send("key escape")  # leaves the address bar
+            self.assertFalse(b.state()["typing"])
+            self.assertIsNotNone(b.state()["question"])
+            b.send("key enter")
+            b.expect("console log after alert")
+
+    def test_a_used_page_is_asked_before_a_link_leaves_it(self):
+        with self.open("/unsaved") as b:
+            self.wait_shown(b)
+            b.click(10, 10)
+            b.expect("question leave Changes that you made may not be saved.")
+            question = b.state()["question"]
+            self.assertEqual(question["kind"], "leave")
+            self.assertEqual(question["text"], "Changes that you made may not be saved.")
+            self.click_button(b, "cancel")  # Stay
+            self.assertIsNone(b.state()["question"])
+            self.assertEqual(b.tab()["url"], self.url + "/unsaved")
+            b.click(10, 10)
+            b.expect("question leave .*")
+            self.click_button(b, "accept")  # Leave
+            b.expect("loaded .*second")
+
+    def test_a_used_tab_is_asked_on_close_and_quit(self):
+        with self.open("/unsaved") as b:
+            self.wait_shown(b)
+            b.click(10, 300)  # uses it, without following the link
+            b.send("key ctrl+t")
+            b.expect("loaded twb:newtab")
+            b.send("click 50 20")
+            b.send("key ctrl+w")
+            b.expect("question leave .*")
+            self.click_button(b, "cancel")
+            self.assertEqual(len(b.state()["tabs"]), 2)
+            b.send("key ctrl+w")
+            b.expect("question leave .*")
+            self.click_button(b, "accept")
+            wait_until(lambda: len(b.state()["tabs"]) == 1, "the tab to close")
+        with Browser("--headless", self.url + "/unsaved") as b:
+            b.expect("loaded .*")
+            self.wait_shown(b)
+            b.click(10, 300)
+            b.send("quit")
+            b.expect("question leave .*")
+            self.click_button(b, "cancel")
+            self.assertIsNone(b.state()["question"])
+            b.send("quit")
+            b.expect("question leave .*")
+            self.click_button(b, "accept")
+            self.assertEqual(b.process.wait(TIMEOUT), 0)
+
+    def test_a_page_that_was_never_used_is_not_asked(self):
+        with self.open("/unsaved") as b:
+            b.send("key ctrl+t")
+            b.expect("loaded twb:newtab")
+            b.send("click 50 20")
+            b.send("key ctrl+w")
+            wait_until(lambda: len(b.state()["tabs"]) == 1, "the tab to close")
+            self.assertIsNone(b.state()["question"])
+
+    def test_a_page_used_long_ago_is_still_asked(self):
+        with self.open("/unsaved") as b:
+            self.wait_shown(b)
+            b.click(10, 300)
+            b.send("key ctrl+t")
+            b.expect("loaded twb:newtab")
+            time.sleep(5.2)
+            b.send("click 50 20")
+            b.send("key ctrl+w")
+            b.expect("question leave .*")
+            self.click_button(b, "accept")
+
+    def test_a_page_that_navigates_when_asked_cannot_keep_its_tab(self):
+        with self.open("/navigating") as b:
+            self.wait_shown(b)
+            b.click(10, 300)
+            b.send("key ctrl+t")
+            b.expect("loaded twb:newtab")
+            b.send("click 50 20")
+            b.send("key ctrl+w")
+            b.expect("question leave .*")
+            time.sleep(0.5)
+            self.assertEqual(b.state()["question"]["kind"], "leave")
+            self.assertEqual(len(b.state()["tabs"]), 2)
+            self.click_button(b, "accept")
+            wait_until(lambda: len(b.state()["tabs"]) == 1, "the tab to close")
+
+    def test_a_page_that_navigates_on_a_timer_cannot_keep_its_tab(self):
+        with self.open("/tight") as b:
+            self.wait_shown(b)
+            b.click(10, 300)
+            b.send("key ctrl+t")
+            b.expect("loaded twb:newtab")
+            b.send("click 50 20")
+            b.send("key ctrl+w")
+            wait_until(lambda: len(b.state()["tabs"]) == 1, "the tab to close")
+
+    def test_a_page_that_loops_forever_can_be_closed(self):
+        with self.open("/spin") as b:
+            self.wait_shown(b)
+            b.click(10, 300)  # starts the loop
+            b.send("key ctrl+t")
+            b.expect("loaded twb:newtab")
+            b.send("click 50 20")
+            started = time.monotonic()
+            b.send("key ctrl+w")
+            wait_until(lambda: len(b.state()["tabs"]) == 1, "the tab to close")
+            self.assertLess(time.monotonic() - started, 2.5)
+
+    def test_pagehide_storage_is_there_after_a_navigation(self):
+        with Browser("--headless", self.url + "/storage-hide") as b:
+            b.expect("console log saved none")
+            b.expect("loaded .*")
+            b.send(f"go {self.url}/storage-hide?2")
+            b.expect("console log saved x")
+            b.expect("loaded .*")
+
+    def test_pagehide_runs_when_a_tab_closes(self):
+        Handler.seen.pop("beacon", None)
+        with self.open("/beacon") as b:
+            b.send("key ctrl+t")
+            b.expect("loaded twb:newtab")
+            b.send("click 50 20")
+            b.send("key ctrl+w")
+            wait_until(lambda: Handler.seen.get("beacon") == "bye", "the beacon of the closed tab")
+
+    def test_pagehide_runs_when_a_window_closes(self):
+        Handler.seen.pop("beacon", None)
+        with self.open("/second") as b:
+            b.send("key ctrl+n")
+            b.expect("loaded twb:newtab")
+            b.go(self.url + "/beacon")
+            self.assertEqual(self.window_count(b), 2)
+            b.send("key ctrl+w")
+            wait_until(lambda: Handler.seen.get("beacon") == "bye", "the beacon of the closed window")
+            wait_until(lambda: self.window_count(b) == 1, "the window to close")
+
+    def test_a_background_tab_is_hidden(self):
+        with Browser("--headless", self.url + "/hidden") as b:
+            b.expect("console log start visible false")
+            b.expect("loaded .*")
+            b.send("key ctrl+t")
+            b.expect("console log visibility hidden true")  # before the new tab has loaded
+            b.expect("loaded twb:newtab")
+            b.send("click 50 20")
+            b.expect("console log visibility visible false")
+
+
+    def test_a_renderer_killed_while_its_leave_is_asked_counts_as_yes(self):
+        with self.open("/unsaved") as b:
+            self.wait_shown(b)
+            b.click(10, 300)  # uses it
+            b.send("key ctrl+t")
+            b.expect("loaded twb:newtab")
+            b.send("click 100 20")  # the first tab
+            pid = b.renderer()
+            b.send("key ctrl+w")
+            b.expect("question leave .*")
+            os.kill(pid, signal.SIGKILL)
+            # The page is gone, so nothing is left to ask it: its tab closes.
+            wait_until(lambda: len(b.state()["tabs"]) == 1 and b.state()["question"] is None, "the tab to close")
+            self.assertIsNone(b.process.poll())
+            b.send("key ctrl+t")
+            b.expect("loaded twb:newtab")
+
+    def test_prompts_of_two_tabs_get_their_own_answers(self):
+        with Browser("--headless", self.url + "/prompt-later?one") as b:
+            b.expect("loaded .*")
+            b.send("key ctrl+t")
+            b.expect("loaded twb:newtab")
+            b.send(f"go {self.url}/prompt-later?two")
+            b.expect("loaded .*")
+            # Both prompts are asked; only the one of the shown tab is.
+            wait_until(lambda: b.state()["question"] is not None, "the prompt of the second tab")
+            self.assertEqual(b.state()["question"]["text"], "Name?")
+            b.send("text Alice")
+            b.send("key enter")
+            b.expect(r"console log \?two Alice")
+            b.send("click 100 20")  # the first tab: its own prompt, which did not get the text
+            b.expect(r"question prompt Name\?")
+            b.send("key enter")
+            b.expect(r"console log \?one Bob")
+
+    def test_closing_a_tab_with_an_alert_open_asks_nothing_more(self):
+        with Browser("--headless", self.url + "/second") as b:
+            b.expect("loaded .*")
+            b.send("key ctrl+t")
+            b.expect("loaded twb:newtab")
+            b.send(f"go {self.url}/alert")
+            b.expect("question alert Hello there")
+            self.assertEqual(len(b.state()["tabs"]), 2)
+            b.send("click 300 20 middle")  # closes the second tab, which has the alert open
+            wait_until(lambda: len(b.state()["tabs"]) == 1, "the tab to close")
+            time.sleep(0.5)
+            self.assertIsNone(b.state()["question"])
+            self.assertIsNone(b.process.poll())
+
+    def test_quit_asks_each_window_and_stay_keeps_both(self):
+        with self.open("/unsaved") as b:
+            self.wait_shown(b)
+            b.click(10, 300)  # uses it
+            b.send("key ctrl+n")
+            b.expect("loaded twb:newtab")
+            b.send(f"go {self.url}/unsaved")
+            b.expect("loaded .*")
+            self.wait_shown(b)
+            b.click(10, 300)  # uses the one in the second window
+            b.send("quit")
+            b.expect("question leave .*")
+            self.click_button(b, "accept", window=0)  # Leave the first
+            b.expect("question leave .*")
+            self.click_button(b, "cancel", window=1)  # Stay in the second
+            time.sleep(0.5)
+            self.assertIsNone(b.state(0)["question"])
+            self.assertEqual(self.window_count(b), 2)
+            self.assertEqual(b.state(0)["tabs"][0]["url"], self.url + "/unsaved")
+            self.assertEqual(b.state(1)["tabs"][0]["url"], self.url + "/unsaved")
+            b.send("quit")
+            b.expect("question leave .*")
+            self.click_button(b, "accept", window=0)
+            b.expect("question leave .*")
+            self.click_button(b, "accept", window=1)
+            self.assertEqual(b.process.wait(TIMEOUT), 0)
+
+    def test_copy_and_paste_within_a_prompt(self):
+        with Browser("--headless", self.url + "/prompt") as b:
+            b.expect(r"question prompt Name\?")
+            b.send("key ctrl+a")
+            b.send("key ctrl+c")  # Bob
+            b.send("text Zed")
+            self.assertEqual(b.state()["question"]["kind"], "prompt")
+            b.send("key ctrl+a")
+            b.send("key ctrl+v")
+            time.sleep(0.5)  # the clipboard answers later
+            b.send("key enter")
+            b.expect("console log name Bob")
 
 
 if __name__ == "__main__":

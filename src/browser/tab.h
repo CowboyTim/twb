@@ -2,6 +2,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
@@ -95,6 +96,32 @@ class Tab : public std::enable_shared_from_this<Tab> {
   // Something that a frame of this page was to show, but is to be saved. Returns false if it may not be.
   bool onDownloadFound(uint32_t id, const ipc::NavigationReady& ready);
 
+  // Asks the page whether it may be left. Calls `then(true)` at once if there is nothing to ask, and
+  // `then(false)` only if the user has said to stay.
+  void askToLeave(std::function<void(bool)> then);
+  // Whether askToLeave would ask the page.
+  bool mustAskToLeave() const;
+  // Whether the user has ever done something in the page, so that the page may ask the user.
+  bool isBeingUsed() const { return page_ && page_->lastInput.has_value(); }
+  // Tells the page that it is over, and calls `then` once it has answered, or after a while. A question
+  // of the page is answered no first, as it could not handle the page being told otherwise.
+  void unload(std::function<void()> then);
+  // Whether the user can see the tab.
+  void setVisible(bool isVisible);
+
+  // A dialog that the page waits for. The tab shows the first of them.
+  struct Question {
+    uint32_t id = 0;  // of the browser's, unique; the request is the page's own
+    uint32_t page = 0, request = 0;
+    ipc::QuestionKind kind = ipc::QuestionKind::Alert;
+    std::string text, initial;  // as the page said them, without control characters
+    std::string host;           // of its address, with the port unless it is the default
+    bool canBlock = false;      // whether "Block more" is offered
+  };
+  const Question* question() const { return questions_.empty() ? nullptr : &questions_.front(); }
+  // Answers the first question. `text` is for a prompt.
+  void answerQuestion(bool isAccepted, const std::string& text, bool blockMore);
+
  private:
   using Clock = std::chrono::steady_clock;
   struct Entry {
@@ -117,7 +144,10 @@ class Tab : public std::enable_shared_from_this<Tab> {
     std::optional<Clock::time_point> lastInput;
     bool mayOpenTab = false, mayAddVisit = false;
     int downloadsLeft = 1;  // until the user does something again
-    bool isUsed() const { return lastInput && Clock::now() - *lastInput < std::chrono::seconds(5); }
+    bool isUsed() const { return lastInput && Clock::now() - *lastInput < std::chrono::seconds(5); }  // lately
+    bool isUnloaded = false;       // it has been told that it is over
+    bool blocksQuestions = false;  // the user has chosen "Block more"
+    int questionsSinceUse = 0;     // until the user does something in the page
     bool hasScripts = false;
     std::string origin;
     std::shared_ptr<StorageArea> localStorage = {};  // once it has asked for it
@@ -139,20 +169,53 @@ class Tab : public std::enable_shared_from_this<Tab> {
     Target target;
     std::optional<ipc::NavigationReady> ready;  // waits for the window to have a size
   };
+  // A navigation or a close that waits for the page to say whether it may be left.
+  struct Leave {
+    uint32_t page = 0, request = 0;
+    std::function<void(bool)> then;
+    bool isByPage = false;    // the page itself asked for the navigation, rather than the user
+    bool userStayed = false;  // the user has answered a question to leave with Stay
+    Clock::time_point deadline;
+    std::optional<Clock::time_point> shownSince;  // while a question to leave is shown, no time runs
+  };
+  struct Unloading {
+    uint32_t page = 0;
+    std::function<void()> then;
+  };
 
+  void startOpen(Target target);
   void openInternal(Target target);
   void onReady(ipc::NavigationReady m);
+  void finishReady(const ipc::NavigationReady& ready);
   void onFailed(ipc::NavigationFailed m);
   void onDownload(ipc::NavigationReady m);
   void createPage(Target target, int32_t status, std::optional<std::string> html);
   // Makes the target the current entry.
   void commit(const Target& target, const std::string& title, uint32_t page);
   void fail(const Target& target, Notice notice);
+  // Shows the notice once the page has been unloaded; `event` is reported then, if not empty.
+  void failAfterUnload(Target target, Notice notice, std::string event);
+  // Calls `then` once the page has been unloaded, unless the tab has been stopped, opened or closed since.
+  void afterUnload(std::function<void(Tab&)> then);
   void cancelPending();
   Page* findPage(uint32_t id);
   void onPageGone(uint32_t id, const std::string& reason);
   void runAction(const InternalUrl& url);
 
+  void armLeave(uint32_t request, Clock::duration wait);
+  void checkLeave(uint32_t request);
+  void finishLeave(uint32_t request, bool isAllowed);
+  void cancelLeave();  // as if the user had said yes
+  void finishUnload(uint32_t page);
+  // Drops the questions of a page that is gone, and finishes a leave that waits for it.
+  void dropQuestions(uint32_t page);
+  bool hasQuestion(uint32_t page) const;
+  // Whether a question to leave of the user is waiting for this page: its own navigations wait too.
+  bool isLeftToUser(const Page& page) const;
+
+  void on(Page& page, ipc::AskUser m);
+  void on(Page& page, ipc::MayLeave m);
+  void on(Page& page, ipc::Unloaded);
   void on(Page& page, ipc::Painted m);
   void on(Page& page, ipc::Loaded m);
   void on(Page& page, ipc::TitleChanged m);
@@ -187,6 +250,13 @@ class Tab : public std::enable_shared_from_this<Tab> {
   std::unique_ptr<Page> nextPage_;  // replaces it once there is something to see
   std::optional<Notice> notice_;
   std::map<std::string, StorageArea> sessionStorage_;  // by origin
+  std::optional<Leave> leave_;
+  std::optional<Unloading> unloading_;
+  std::vector<Question> questions_;  // the first is shown
+  // Counts what has been cancelled, so that what waits for a page does not go on after that.
+  unsigned generation_ = 0;
+  // Set while a navigation of a page is handled, so that its question to leave is marked as the page's.
+  bool handlingPage_ = false;
 };
 
 }  // namespace twb::browser

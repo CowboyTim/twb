@@ -658,8 +658,10 @@ Element* Document_activeElement(Context& c, dom::Document& self) {
 Element* Document_scrollingElement(Context&, dom::Document& self) {
   return self.quirksMode == dom::QuirksMode::Full ? self.body() : self.documentElement();
 }
-bool Document_hidden(Context&, dom::Document&) { return false; }
-std::string Document_visibilityState(Context&, dom::Document&) { return "visible"; }
+bool Document_hidden(Context&, dom::Document& self) { return !Context::of(self).client().isVisible(); }
+std::string Document_visibilityState(Context&, dom::Document& self) {
+  return Context::of(self).client().isVisible() ? "visible" : "hidden";
+}
 Element* elementFromPoint(Context& c, Node& root, double x, double y) {
   const css::Viewport v = c.client().viewport();
   if (&root.document() != &c.document() || x < 0 || y < 0 || x > static_cast<double>(v.width) || y > static_cast<double>(v.height)) return nullptr;

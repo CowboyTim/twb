@@ -372,10 +372,18 @@ document, with the address and the policies that its script came with. A worker 
 is ended from outside, as the engine looks for that in every loop; a page that goes waits for its workers.
 Threads give no protection from each other, which does not matter here: a worker is always of the same site as its page.
 
+**Questions and leaving a page.** `alert()`, `confirm()` and `prompt()` stop the page until the user answers.
+The browser process draws the question inside the tab, under the host that asks, and the rest of the
+browser stays usable: other tabs work, and the tab can be closed. From the second question on, the user
+can block all others of that page. A question in a background tab waits until its tab is shown.
+Before a page is left, by a link, an address, closing or quitting, it gets `beforeunload`. Only a page that the
+user has used can have the user asked, always in the browser's own words. A page has one second to say
+whether it minds, not counting the time that the user takes, and half a second for `pagehide` and `unload`;
+after that it is left anyway, so no page can hold on to its tab.
+
 **What scripts cannot use yet** (each is simply not there, so that pages can
 tell): shared and service workers, IndexedDB, synchronous
-`XMLHttpRequest` in pages, `FontFace` in workers, `Intl.DurationFormat`, `navigator.clipboard`, and events for leaving a page. `alert()`, `confirm()` and `prompt()` only
-write to the console. `window.open()` opens a tab after the user has clicked, but
+`XMLHttpRequest` in pages, `FontFace` in workers, `Intl.DurationFormat` and `navigator.clipboard`. `window.open()` opens a tab after the user has clicked, but
 the page gets no handle to it. A stream that is uploaded is read to its end first, and
 `CompressionStream` does not know Brotli. A `Range` cannot be in an attribute, and moving
 a selection to the left or right goes by the order of the text, also in Arabic and Hebrew.
@@ -426,9 +434,9 @@ M0 to M7 are done, except for M6b, which is still to be investigated, and M6c: T
 is tested in an emulator, but the measurements on a Raspberry Pi 5 are on hold. M7b is under way:
 
 - Done: shadow DOM, custom elements, import maps, `Range`, selection and editing, streams,
-  `MessageChannel`, WebSocket, workers on threads of their own, downloads and uploads.
-- Next: events for leaving a page, and `alert()`, `confirm()` and `prompt()`.
-- After that: shared and service workers, and `FontFace` in workers.
+  `MessageChannel`, WebSocket, workers on threads of their own, downloads and uploads,
+  `alert()`, `confirm()` and `prompt()`, and the events for leaving a page.
+- Next: shared and service workers, and `FontFace` in workers.
 - On hold: IndexedDB, in a file format of its own and without SQLite.
 
 Each milestone ends with something that runs.

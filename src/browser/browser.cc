@@ -124,6 +124,86 @@ void Browser::openWindow(bool incognito, const std::string& typedAddress) {
   windows_.back()->open(typedAddress);
 }
 
+// What a close is waiting for.
+struct Browser::Closing {
+  std::vector<std::shared_ptr<Window>> windows;
+  std::vector<std::shared_ptr<Tab>> tabs;  // in the order to ask them
+  size_t next = 0;                         // of the tabs
+  int code = 0;
+};
+
+void Browser::closeWindow(Window& window, int code) {
+  const auto it = std::find_if(windows_.begin(), windows_.end(), [&](const auto& w) { return w.get() == &window; });
+  if (it != windows_.end()) closeWindows({*it}, code);
+}
+
+void Browser::closeAllWindows(int code) {
+  if (windows_.empty()) return quit(code);
+  closeWindows(windows_, code);
+}
+
+void Browser::closeWindows(std::vector<std::shared_ptr<Window>> windows, int code) {
+  // Asked again for windows that are all being asked already: they close without any more questions.
+  const bool isAgain = closing_ && std::all_of(windows.begin(), windows.end(), [&](const auto& w) {
+    return std::find(closing_->windows.begin(), closing_->windows.end(), w) != closing_->windows.end();
+  });
+  if (isAgain) return finishClosing();
+  // Otherwise an earlier request that is still being asked is dropped, and these windows are asked afresh.
+  auto closing = std::make_shared<Closing>();
+  closing->code = code;
+  for (const auto& w : windows) {
+    closing->windows.push_back(w);
+    for (const auto& t : w->tabs()) closing->tabs.push_back(t);
+  }
+  closing_ = closing;
+  askTabs(closing);
+}
+
+void Browser::askTabs(const std::shared_ptr<Closing>& closing) {
+  while (closing_ == closing && closing->next < closing->tabs.size()) {
+    const std::shared_ptr<Tab> tab = closing->tabs[closing->next++];
+    if (!tab->mustAskToLeave()) continue;
+    if (tab->isBeingUsed()) {
+      for (const auto& w : closing->windows) w->showTab(*tab);
+    }
+    tab->askToLeave([this, closing](bool isAllowed) {
+      if (closing_ != closing) return;  // closed again, or the close was stopped
+      if (!isAllowed) {
+        closing_.reset();
+        return;
+      }
+      askTabs(closing);
+    });
+    return;
+  }
+  if (closing_ == closing) finishClosing();
+}
+
+void Browser::finishClosing() {
+  const std::shared_ptr<Closing> closing = std::exchange(closing_, nullptr);
+  if (!closing) return;
+  const auto closeAll = [closing] {
+    for (const auto& w : closing->windows) w->close(closing->code);
+  };
+  if (closing->tabs.empty()) return closeAll();
+  // Quitting: the pages are all unloaded at once, and the windows close when the last one has been.
+  if (closing->windows.size() == windows_.size()) {
+    auto left = std::make_shared<size_t>(closing->tabs.size());
+    for (const auto& tab : closing->tabs) {
+      tab->unload([left, closeAll] {
+        if (--*left == 0) closeAll();
+      });
+    }
+    return;
+  }
+  // Other windows stay open, so these close now. Their tabs are taken out first, so that the pages are
+  // unloaded in the background rather than killed; each window is kept until its pages have been.
+  for (const auto& w : closing->windows) {
+    for (const auto& tab : w->takeTabs()) tab->unload([tab, w] { tab->close(); });
+    w->close(closing->code);
+  }
+}
+
 void Browser::onWindowClosed(Window& window, int code) {
   const auto it = std::find_if(windows_.begin(), windows_.end(), [&](const auto& w) { return w.get() == &window; });
   if (it == windows_.end()) return;

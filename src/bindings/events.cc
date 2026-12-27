@@ -84,6 +84,7 @@ constexpr FieldSpec kFields[] = {
     {Id::HashChangeEvent, "oldURL", FieldSpec::Text},
     {Id::HashChangeEvent, "newURL", FieldSpec::Text},
     {Id::PageTransitionEvent, "persisted", FieldSpec::False},
+    {Id::BeforeUnloadEvent, "returnValue", FieldSpec::Text},
     {Id::MediaQueryListEvent, "media", FieldSpec::Text},
     {Id::MediaQueryListEvent, "matches", FieldSpec::False},
     {Id::AnimationPlaybackEvent, "currentTime", FieldSpec::Null},
@@ -317,6 +318,11 @@ void Event_set_returnValue(Context& c, Event& self, bool value) {
 void Event_preventDefault(Context&, Event& self) {
   if (self.cancelable && !self.isInPassive) self.isCancelled = true;
 }
+// Unlike the legacy boolean of Event: the text that a page shows when it asks whether to leave.
+std::string BeforeUnloadEvent_returnValue(Context& c, Event& self) { return text(c, field(c, self, "returnValue")); }
+void BeforeUnloadEvent_set_returnValue(Context& c, Event& self, const std::string& value) {
+  self.setField("returnValue", c.vm().string(value));
+}
 bool Event_defaultPrevented(Context&, Event& self) { return self.isCancelled; }
 bool Event_composed(Context&, Event& self) { return self.composed; }
 bool Event_isTrusted(Context&, Event& self) { return self.isTrusted; }
@@ -370,7 +376,7 @@ bool KeyboardEvent_getModifierState(Context& c, Event& self, const std::string& 
 
 Event* Document_createEvent(Context& c, dom::Document&, const std::string& type) {
   static constexpr std::pair<const char*, Id> kTypes[] = {
-      {"beforeunloadevent", Id::Event}, {"compositionevent", Id::CompositionEvent}, {"customevent", Id::CustomEvent},
+      {"beforeunloadevent", Id::BeforeUnloadEvent}, {"compositionevent", Id::CompositionEvent}, {"customevent", Id::CustomEvent},
       {"event", Id::Event}, {"events", Id::Event}, {"focusevent", Id::FocusEvent}, {"hashchangeevent", Id::HashChangeEvent},
       {"htmlevents", Id::Event}, {"keyboardevent", Id::KeyboardEvent}, {"messageevent", Id::MessageEvent},
       {"mouseevent", Id::MouseEvent}, {"mouseevents", Id::MouseEvent}, {"storageevent", Id::StorageEvent},
@@ -581,6 +587,11 @@ void Context::invoke(Event& event, EventTarget& target, bool isCapturing) {
                                                                field(*this, event, "error")})
                                    : callback(function, self, {Value(&event)});
       if (isError ? result == Value(true) : result == Value(false)) Event_preventDefault(*this, event);
+      // For onbeforeunload, anything but null or undefined cancels, and is what the user is asked about.
+      if (&target == window_ && event.isA(Id::BeforeUnloadEvent) && !result.isNullish()) {
+        Event_preventDefault(*this, event);
+        if (text(*this, field(*this, event, "returnValue")).empty()) event.setField("returnValue", vm_.string(text(*this, result)));
+      }
     }
     event.isInPassive = false;
   }

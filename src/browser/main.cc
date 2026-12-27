@@ -66,8 +66,10 @@ class CommandReader {
     uint32_t w = 0, h = 0;
     float x = 0, y = 0, dx = 0, dy = 0;
     in >> command;
-    if (command == "quit" || !window) {
+    if (!window) {
       loop_.quit();
+    } else if (command == "quit") {
+      browser_.closeAllWindows(0);  // asks the pages first, as Ctrl+Q does
     } else if (command == "reload") {
       window->activeTab()->reload();
     } else if (command == "go" && std::getline(in >> std::ws, path)) {

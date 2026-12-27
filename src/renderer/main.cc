@@ -3,6 +3,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <chrono>
 #include <memory>
 #include <set>
 #include <string_view>
@@ -121,6 +122,20 @@ class RendererProcess final : public renderer::PageHost {
   void on(HistoryChanged m) {
     if (page_) page_->onHistoryChanged(m.length);
   }
+  // The browser asks whether the page may be left; the answer comes at once, unless the user is asked.
+  void on(AskToLeave m) {
+    const bool isAllowed = !page_ || page_->askToLeave();
+    browser_.send(MayLeave{m.request, isAllowed});
+  }
+  void on(Unload) {
+    if (page_) page_->unload();
+    sendQueued();
+    browser_.send(Unloaded{});
+  }
+  void on(UserAnswered) {}  // only as answers, see askUser()
+  void on(VisibilityChanged m) {
+    if (page_) page_->setVisible(m.isVisible);
+  }
   void on(StorageContents) {}  // only as answers
   void on(StorageSynced) {}
   void on(Broadcast m) {
@@ -227,6 +242,16 @@ class RendererProcess final : public renderer::PageHost {
     std::visit([this](auto&& message) { on(std::move(message)); }, std::move(*m));
     return true;
   }
+  // Blocks until the browser answers this one. Nothing comes if it has gone; then nothing is accepted.
+  UserAnswered askUser(AskUser m) override {
+    const uint32_t request = m.request;
+    browser_.send(std::move(m));
+    for (;;) {
+      auto answer = browser_.waitFor<UserAnswered>(std::chrono::hours(24));
+      if (!answer) return {request, false};
+      if (answer->request == request) return *answer;
+    }
+  }
   void followLink(FollowLink link) override {
     if (link.url.size() < kMaxMessageSize / 2) browser_.send(std::move(link));
   }
@@ -323,6 +348,16 @@ class RendererProcess final : public renderer::PageHost {
     if (++storageChanges_ % 256 != 0) return;
     browser_.send(SyncStorage{});
     browser_.waitFor<StorageSynced>();
+  }
+
+  // The browser may end this process as soon as it has Unloaded, so what is queued for the network process (beacons,
+  // for one) goes out first. The browser waits only 500 ms, so this gives up after 300. Waiting on the channel
+  // flushes its queue and runs no handler, unlike running the event loop here.
+  void sendQueued() {
+    const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(300);
+    while (network_ && network_->queued() > 0 && std::chrono::steady_clock::now() < end) {
+      network_->waitFor<Cookies>(std::chrono::milliseconds(10));
+    }
   }
 
   void reportLoaded() {

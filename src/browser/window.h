@@ -23,7 +23,7 @@ namespace twb::browser {
 class Browser;
 
 // A window with its tabs, and the GPU process that shows it.
-class Window {
+class Window : public std::enable_shared_from_this<Window> {
  public:
   Window(Browser& browser, std::shared_ptr<Session> session, bool incognito);
   ~Window();
@@ -31,6 +31,8 @@ class Window {
   // Opens the first tab; with an empty address, that is the new tab page.
   void open(const std::string& typedAddress);
   void close(int code = 0);
+  // Takes the tabs out, so that they can be unloaded after the window has gone.
+  std::vector<std::shared_ptr<Tab>> takeTabs();
 
   bool isIncognito() const { return isIncognito_; }
   Session& session() { return *session_; }
@@ -45,6 +47,8 @@ class Window {
   // Announces a page's surface. Returns the renderer's end of its channel.
   UniqueFd addSurface(uint32_t id);
   void openTab(Tab::Target target, bool inBackground);
+  // Makes the tab the active one, if it is not, so that the user sees what it asks.
+  void showTab(Tab& tab);
   void onTabChanged(Tab& tab);
   void onNothingToShow(Tab& tab);  // a new one, whose address led to a download
   void onCursorChanged(Tab& tab);
@@ -83,7 +87,9 @@ class Window {
   enum class Part {
     None, Tab, CloseTab, NewTab, Strip, Back, Forward, Reload, Address, Star, Downloads, Menu, Toolbar,
     BarItem, BarMore,
-    MenuItem, Suggestion, FolderItem, DownloadItem, DownloadStop, DownloadFolder, FileRow, PromptField, PromptAccept, PromptCancel, Overlay, NoticeButton
+    MenuItem, Suggestion, FolderItem, DownloadItem, DownloadStop, DownloadFolder, FileRow, PromptField, PromptAccept, PromptCancel,
+    QuestionPanel, QuestionField, QuestionAccept, QuestionCancel, QuestionBlock,  // before Overlay: they are overlays too
+    Overlay, NoticeButton
   };
   // Something that reacts to the pointer. In CSS pixels.
   struct Spot {
@@ -126,7 +132,7 @@ class Window {
   bool startGpu();
   void onGpuGone(const std::string& how);
   void on(ipc::WindowResized m);
-  void on(ipc::WindowClosed) { close(); }
+  void on(ipc::WindowClosed);
   void on(ipc::KeyPressed m) { onInput(m); }
   void on(ipc::TextInput m) { onInput(m); }
   void on(ipc::PointerEvent m) { onInput(m); }
@@ -140,6 +146,8 @@ class Window {
   void addTab(Tab::Target target, size_t at, bool inBackground);
   void activate(size_t index);
   void closeTab(size_t index);
+  // Takes the tab out of the window, and unloads its page in the background.
+  void removeTab(std::shared_ptr<Tab> tab);
   void reopenTab();
 
   // ---- What is where ----
@@ -167,7 +175,15 @@ class Window {
   void updateTitle();
   void updateCursor();
   void updateTextInput();
-  void readClipboard(std::shared_ptr<Tab> tab);
+  // What a paste goes to: a tab, or a question of the browser's (which is only the one that is shown, if it is still).
+  struct Paste {
+    std::shared_ptr<Tab> tab;
+    uint32_t question = 0;
+  };
+  void readClipboard(std::shared_ptr<Tab> tab, uint32_t question = 0);
+  // Ctrl+A, C, X and V in a text field. Returns false if the key is not one of those.
+  bool onClipboardKey(const ipc::KeyPressed& m, TextField& field, bool isAddress, uint32_t question);
+  bool isTooSoonForQuestion() const;
 
   // ---- Address bar, menu and prompt ----
   void focusAddress();
@@ -175,9 +191,25 @@ class Window {
   void acceptAddress(bool inNewTab);
   void setSuggestions();
   void chooseSuggestion(int step);
-  bool isEditing() const { return prompt_ || addressHasFocus_; }
-  TextField& focusedField() { return prompt_ ? prompt_->field : address_; }
+  // The question of the active tab is shown, and it takes the keys unless the user is in the address bar.
+  bool isQuestionShown() const { return activeTab() && activeTab()->question(); }
+  bool questionFocus() const { return isQuestionShown() && !addressHasFocus_; }
+  bool isEditing() const { return prompt_ || addressHasFocus_ || questionFocus(); }
+  TextField& focusedField() {
+    if (addressHasFocus_) return address_;
+    if (questionFocus()) return questionField_;
+    return prompt_ ? prompt_->field : address_;
+  }
+  FieldView& focusedView() {
+    if (addressHasFocus_) return addressView_;
+    if (questionFocus()) return questionView_;
+    return prompt_ ? promptView_ : addressView_;
+  }
   size_t offsetIn(const FieldView& view, const TextField& field) const;
+  void syncQuestion();  // shows the question that the active tab has now, if it is a new one
+  void answerQuestion(bool accept, bool blockMore);
+  void onQuestionKey(const ipc::KeyPressed& m);
+  std::vector<std::string> wrapText(const std::string& text, float width);
   void answerPrompt(bool accept);
   void dropPrompt();
   Chooser* chooser() { return prompt_ && prompt_->chooser ? &*prompt_->chooser : nullptr; }
@@ -224,8 +256,14 @@ class Window {
   float folderX_ = 0;
   bool hadBookmarksBar_ = false;  // when pages were last told their size
   std::optional<Prompt> prompt_;
+  // The question of the active tab that is shown, with its field and the lines of its text.
+  TextField questionField_;
+  FieldView questionView_;
+  uint32_t shownQuestion_ = 0;  // its id; 0 if none is shown
+  EventLoop::Clock::time_point questionShownAt_{};
+  std::vector<std::string> questionLines_;
   // Where the answers of the clipboard go: a tab, or null for the browser's own field.
-  std::deque<std::shared_ptr<Tab>> pastes_;
+  std::deque<Paste> pastes_;
   // Pressed in the page, which therefore also gets to know when they are released.
   std::vector<std::pair<ipc::Key, uint32_t>> keysInPage_;
 

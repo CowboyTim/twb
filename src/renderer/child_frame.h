@@ -24,6 +24,11 @@ class ChildFrame final : public bindings::Frame::Owner {
   void reload();
   // Its element has gone.
   void close();
+  // Its element has gone, and so has its document: that is left first, without asking.
+  void removed();
+  // The document that is shown is left before another one takes its place. Scripts may change the frame meanwhile,
+  // so the caller looks again afterwards.
+  void leaveDocument();
 
   bindings::Frame& frame() { return *frame_; }
   Page* page() { return page_.get(); }  // null if there is none yet

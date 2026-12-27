@@ -220,6 +220,10 @@ interface DataTransferItem {
   constructor(DOMString type, optional any init);
   readonly attribute any persisted;
 };
+// Its returnValue is a string, unlike the one of Event; see events.cc.
+[Cpp=Event] interface BeforeUnloadEvent : Event {
+  attribute DOMString returnValue;
+};
 [Cpp=Event, Fields, Exposed=Worker] interface ProgressEvent : Event {
   constructor(DOMString type, optional any init);
   readonly attribute any lengthComputable;

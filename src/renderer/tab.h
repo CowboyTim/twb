@@ -60,6 +60,13 @@ struct Tab : std::enable_shared_from_this<Tab> {
   std::vector<Submit> plannedSubmits;
   uint64_t lastSubmit = 0;
 
+  // The user has done something in the tab, which is what makes leaving it worth a question.
+  bool isUsed = false;
+  // How many documents here are in beforeunload, pagehide, visibilitychange or unload. Nothing that they start
+  // may navigate, and no dialog is shown meanwhile.
+  int leaving = 0;
+  bool isHidden = false;  // of the tab, which the documents in it follow
+
   uint32_t lastChoice = 0;  // of files, by the user
   uint32_t lastLocalFetch = 0x80000000;  // of what no other process sees
   ipc::ImageRequestId lastImage = 0;

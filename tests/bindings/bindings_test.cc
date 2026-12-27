@@ -1,4 +1,5 @@
 #include <cstdlib>
+#include <deque>
 #include <map>
 #include <set>
 
@@ -130,6 +131,16 @@ class Fake final : public Client {
   void console(const std::string& level, const std::string& text) override {
     if (!out.empty()) out += '\n';
     out += level == "log" ? text : level + ": " + text;
+  }
+  // What scripts ask, as "kind:text:initial", and the answers that the user gives, in order.
+  std::vector<std::string> asked;
+  std::deque<DialogAnswer> dialogAnswers;
+  DialogAnswer ask(DialogKind kind, const std::string& text, const std::string& initial) override {
+    asked.push_back(std::to_string(static_cast<int>(kind)) + ":" + text + ":" + initial);
+    if (dialogAnswers.empty()) return {};
+    const DialogAnswer answer = dialogAnswers.front();
+    dialogAnswers.pop_front();
+    return answer;
   }
   void documentChanged() override { ++changes; }
   void scheduleFrame() override {
@@ -293,6 +304,17 @@ TEST(events) {
             "5\ntrue");
   EXPECT_EQ(result("const c = new AbortController; p.addEventListener('a', () => console.log(1), {signal: c.signal}); c.abort(); p.dispatchEvent(new Event('a')); c.signal.reason.name", "<p id=p>"),
             "AbortError");
+}
+
+TEST(dialogs) {
+  Fake page("<!DOCTYPE html><body>");
+  page.dialogAnswers = {{.isAccepted = true}, {.isAccepted = false}, {.isAccepted = true, .text = "typed"}};
+  EXPECT_EQ(page.eval("[alert('a\\r\\nb\\rc'), confirm('c'), prompt('d', 'e'), prompt('f'), alert()].map(String).join()"),
+            "undefined,false,typed,null,undefined");
+  EXPECT_EQ(page.asked.size(), size_t{5});
+  EXPECT_EQ(page.asked[0], "0:a\nb\nc:");
+  EXPECT_EQ(page.asked[2], "2:d:e");
+  EXPECT_EQ(page.asked[4], "0::");
 }
 
 TEST(tasks) {

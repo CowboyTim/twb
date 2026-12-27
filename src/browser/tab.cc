@@ -24,6 +24,14 @@ constexpr size_t kMaxData = 32 * 1024;
 // A page needs a few dozen. More would only tie up this process.
 constexpr size_t kMaxFontRequests = 2000;
 
+// Marks that a page's own navigation is being handled, for as long as it is.
+struct PageCall {
+  bool& flag;
+  bool was;
+  explicit PageCall(bool& f) : flag(f), was(std::exchange(f, true)) {}
+  ~PageCall() { flag = was; }
+};
+
 // As one line for whoever reads the output.
 std::string oneLine(std::string text) {
   for (char& c : text) {
@@ -55,20 +63,67 @@ constexpr int kMaxDownloadsAtOnce = 20;
 
 std::string withoutFragment(const std::string& url) { return url.substr(0, url.find('#')); }
 
+// Without the bidi embedding, override and isolate controls (U+202A..U+202E, U+2066..U+2069), which would
+// turn the rest of the text around.
+std::string withoutBidi(std::string_view s) {
+  std::string out;
+  for (size_t i = 0; i < s.size(); ++i) {
+    if (static_cast<unsigned char>(s[i]) == 0xE2 && i + 2 < s.size()) {
+      const auto b1 = static_cast<unsigned char>(s[i + 1]), b2 = static_cast<unsigned char>(s[i + 2]);
+      if ((b1 == 0x80 && b2 >= 0xAA && b2 <= 0xAE) || (b1 == 0x81 && b2 >= 0xA6 && b2 <= 0xA9)) {
+        i += 2;
+        continue;
+      }
+    }
+    out += s[i];
+  }
+  return out;
+}
+
+// What the user may see of a question of a page: its text, shortened. Its line breaks are kept; other
+// control characters are spaces.
+std::string visibleText(std::string_view text, size_t maxBytes) {
+  std::string out;
+  bool isFirst = true;
+  for (size_t at = 0; at <= text.size() && out.size() < maxBytes;) {
+    const size_t end = std::min(text.find('\n', at), text.size());
+    if (!isFirst) out += '\n';
+    isFirst = false;
+    out += cleanText(withoutBidi(text.substr(at, end - at)), maxBytes - out.size());
+    at = end + 1;
+  }
+  return out;
+}
+
+// The host of an address, and its port unless that is the default.
+std::string hostAndPort(const std::string& address) {
+  const auto parsed = url::Url::parse(address);
+  if (!parsed || !parsed->hasHost()) return "";
+  return parsed->port() ? parsed->host() + ":" + std::to_string(*parsed->port()) : parsed->host();
+}
+
+// Pages that take longer than this to say whether they may be left, or to unload, are left anyway.
+constexpr auto kLeaveWait = std::chrono::milliseconds(1000);
+constexpr auto kUnloadWait = std::chrono::milliseconds(500);
+
 }  // namespace
 
 Tab::Tab(Browser& browser, Window& window) : browser_(browser), window_(window) {}
 
 void Tab::close() {
+  auto dropped = std::exchange(leave_, std::nullopt);  // its callback is not called any more
   cancelPending();
+  questions_.clear();
   page_ = nullptr;
 }
 
 // ---- Going to pages ----
 
 void Tab::cancelPending() {
+  ++generation_;
   if (pending_) window_.session().network.cancel(pending_->id);
   pending_.reset();
+  if (nextPage_) dropQuestions(nextPage_->id);
   nextPage_ = nullptr;
 }
 
@@ -77,18 +132,32 @@ void Tab::openTyped(const std::string& text) {
   Target target{.url = a.url, .isTyped = true, .isGuess = a.isGuess};
   if (a.kind == Address::Kind::Open) return open(std::move(target));
   cancelPending();
-  fail(target, {"This address cannot be opened", text.substr(0, kMaxTitle), "", ""});
-  browser_.onEvent("failed " + text + ": unsupported address");
+  askToLeave([weak = weak_from_this(), text, target](bool isAllowed) {
+    const auto tab = weak.lock();
+    if (!tab || !isAllowed) return;
+    tab->failAfterUnload(target, {"This address cannot be opened", text.substr(0, kMaxTitle), "", ""},
+                         "failed " + text + ": unsupported address");
+  });
 }
 
 void Tab::open(Target target) {
   cancelPending();
+  // Whatever the page says, the navigation goes on only if it may be left.
+  askToLeave([weak = weak_from_this(), target = std::move(target)](bool isAllowed) mutable {
+    const auto tab = weak.lock();
+    if (!tab) return;
+    if (isAllowed) return tab->startOpen(std::move(target));
+    tab->window_.onTabChanged(*tab);  // the address bar shows the page again
+  });
+}
+
+void Tab::startOpen(Target target) {
   const auto parsed = url::Url::parse(target.url);
   if (parsed && parsed->scheme() == "twb") return openInternal(std::move(target));
   if (!parsed || !parsed->isHttp() || target.url.size() > kMaxUrl) {
     const std::string shown = target.url.substr(0, kMaxTitle);
-    fail(target, {"This address cannot be opened", shown, "", ""});
-    return browser_.onEvent("failed " + shown + ": unsupported address");
+    return failAfterUnload(target, {"This address cannot be opened", shown, "", ""},
+                           "failed " + shown + ": unsupported address");
   }
   Navigate request{.url = target.url, .initiator = target.initiator, .cacheMode = target.cacheMode, .referrerPolicy = target.referrerPolicy};
   if (const auto post = std::exchange(target.post, nullptr)) {
@@ -112,11 +181,13 @@ void Tab::openInternal(Target target) {
   auto html = internalPage(*url, {profile.history(), profile.bookmarks(), profile.settings(), window_.isIncognito()},
                            std::time(nullptr));
   if (!html) {
-    fail(target, {"There is no such page", target.url.substr(0, kMaxTitle), "", ""});
-    return browser_.onEvent("failed " + target.url + ": no such page");
+    return failAfterUnload(target, {"There is no such page", target.url.substr(0, kMaxTitle), "", ""},
+                           "failed " + target.url + ": no such page");
   }
-  createPage(std::move(target), 200, std::move(html));
-  window_.onTabChanged(*this);
+  afterUnload([target, html = std::move(*html)](Tab& tab) mutable {
+    tab.createPage(std::move(target), 200, std::move(html));
+    tab.window_.onTabChanged(tab);
+  });
 }
 
 void Tab::onReady(NavigationReady m) {
@@ -129,11 +200,17 @@ void Tab::onReady(NavigationReady m) {
     window_.session().network.cancel(m.navigation);
     return onFailed({m.navigation, m.url.substr(0, kMaxUrl), "the address is too long", ""});
   }
+  // The old page is told first, so that what it has stored is there for the new one.
+  afterUnload([ready = std::move(m)](Tab& tab) { tab.finishReady(ready); });
+}
+
+void Tab::finishReady(const NavigationReady& ready) {
+  if (!pending_) return;
   Target target = std::move(pending_->target);
   pending_.reset();
-  target.url = m.url;
-  createPage(std::move(target), m.status, {});
-  if (nextPage_) window_.session().network.deliver(m.navigation, nextPage_->id);
+  target.url = ready.url;
+  createPage(std::move(target), ready.status, {});
+  if (nextPage_) window_.session().network.deliver(ready.navigation, nextPage_->id);
 }
 
 // The page stays, or if there is none, the tab goes.
@@ -164,11 +241,13 @@ bool Tab::onDownloadFound(uint32_t id, const NavigationReady& ready) {
 }
 
 void Tab::on(Page& page, SaveBytes m) {
+  if (page.isUnloaded) return;
   if (page.isInternal() || m.bytes.size() != 1 || m.bytes[0].size > kMaxSavedBytes) return onPageGone(page.id, "forbidden download");
   if (mayDownload(page)) browser_.downloads().saveBytes(window_.isIncognito(), m.fileName, m.type, std::move(m.bytes));
 }
 
 void Tab::on(Page& page, AskForFiles m) {
+  if (page.isUnloaded) return;
   if (page.isInternal()) return onPageGone(page.id, "forbidden question for files");
   // It was to check this itself.
   if (&page != page_.get() || !page.isUsed()) return filesGiven(page.id, m.request, true);
@@ -196,14 +275,28 @@ void Tab::onFailed(NavigationFailed m) {
     notice.buttonUrl = "http:" + asked.substr(6);
   }
   const std::string url = target.url;
-  fail(target, std::move(notice));
-  browser_.onEvent("failed " + url + ": " + m.error);
+  failAfterUnload(std::move(target), std::move(notice), "failed " + url + ": " + m.error);
 }
 
 void Tab::fail(const Target& target, Notice notice) {
+  if (page_) dropQuestions(page_->id);
   page_ = nullptr;
   notice_ = std::move(notice);
   commit(target, "", 0);
+}
+
+void Tab::failAfterUnload(Target target, Notice notice, std::string event) {
+  afterUnload([target = std::move(target), notice = std::move(notice), event = std::move(event)](Tab& tab) {
+    tab.fail(target, notice);
+    tab.browser_.onEvent(event);
+  });
+}
+
+void Tab::afterUnload(std::function<void(Tab&)> then) {
+  unload([weak = weak_from_this(), generation = generation_, then = std::move(then)] {
+    const auto tab = weak.lock();
+    if (tab && tab->generation_ == generation) then(*tab);
+  });
 }
 
 void Tab::commit(const Target& target, const std::string& title, uint32_t page) {
@@ -236,8 +329,11 @@ void Tab::reload(bool bypassCache) {
 }
 
 void Tab::stop() {
-  if (!isLoading()) return;
+  if (!isLoading() && !leave_) return;
   cancelPending();
+  cancelLeave();
+  // A page that was told it is over, and is still here, must work again: its links were not followed.
+  if (page_) page_->isUnloaded = false;
   window_.onTabChanged(*this);
 }
 
@@ -341,6 +437,9 @@ void Tab::createPage(Target target, int32_t status, std::optional<std::string> h
                          .historyLength = p->historyLength,
                          .state = Bytes::of(p->target.state),
                          .referrer = url && from ? url::referrerFor(*from, *url, p->target.referrerPolicy) : ""});
+  // A page in a tab that is not shown is not visible either.
+  if (window_.activeTab() != this) p->channel->send(VisibilityChanged{false});
+  if (nextPage_) dropQuestions(nextPage_->id);
   nextPage_ = std::move(p);
 }
 
@@ -359,6 +458,7 @@ bool Tab::onPageMisbehaved(uint32_t id, const std::string& reason) {
 void Tab::onPageGone(uint32_t id, const std::string& reason) {
   const Page* page = findPage(id);
   if (!page) return;  // both its channel and its exit report this
+  dropQuestions(id);
   TWB_LOG(Info) << "renderer " << page->process->pid() << " is gone: " << reason;
   const Notice notice{"This page has crashed", "Press F5 to load it again", "", ""};
   if (page == nextPage_.get()) {
@@ -378,6 +478,7 @@ void Tab::on(Page& page, Painted m) {
   page.scrollX = m.scrollX;
   page.scrollY = m.scrollY;
   if (&page == nextPage_.get()) {
+    if (page_) dropQuestions(page_->id);
     page_ = std::move(nextPage_);
     notice_.reset();
     commit(page_->target, page_->title, page_->id);
@@ -420,6 +521,8 @@ void Tab::on(Page& page, TitleChanged m) {
 }
 
 void Tab::on(Page& page, FollowLink m) {
+  if (page.isUnloaded) return;
+  const PageCall call(handlingPage_);
   const bool isNext = &page == nextPage_.get();  // which a script leaves before it is there
   const auto parsed = url::Url::parse(m.url);
   const bool isInternal = parsed && parsed->scheme() == "twb" && page.isInternal();
@@ -441,7 +544,7 @@ void Tab::on(Page& page, FollowLink m) {
   }
   if (!m.post.empty()) target.post = std::make_shared<Post>(Post{std::move(m.post[0]), std::move(m.contentType)});
   if (m.target == LinkTarget::Current) {
-    if (!mayNavigate(page)) return;
+    if (isLeftToUser(page) || !mayNavigate(page)) return;
     if (isNext) {
       target.entry = page.target.entry;
       target.replaces = target.entry.has_value();
@@ -457,6 +560,7 @@ void Tab::on(Page& page, FollowLink m) {
 }
 
 void Tab::on(Page& page, WentToPart m) {
+  if (page.isUnloaded) return;
   if (&page == nextPage_.get()) {
     auto& changes = page.historyChanges;
     auto* last = changes.empty() ? nullptr : std::get_if<WentToPart>(&changes.back());
@@ -527,8 +631,10 @@ void Tab::on(Page& page, SetClipboard m) {
 }
 
 void Tab::on(Page& page, GoInHistory m) {
+  if (page.isUnloaded) return;
+  const PageCall call(handlingPage_);
   if (!page.hasScripts) return onPageGone(page.id, "no scripts here");
-  if (!mayNavigate(page)) return;
+  if (isLeftToUser(page) || !mayNavigate(page)) return;
   if (m.offset != 0 && &page == nextPage_.get()) {
     if (page.historyChanges.size() < kMaxEntries) page.historyChanges.push_back(m);
     return;
@@ -546,6 +652,169 @@ bool Tab::mayNavigate(const Page& page) const {
   const bool isLeaving = &page == page_.get() && ((pending_ && pending_->target.isTyped) ||
                                                   (nextPage_ && nextPage_->target.isTyped));
   return !isLeaving || page.isUsed();
+}
+
+// ---- Leaving pages ----
+
+bool Tab::mustAskToLeave() const {
+  return page_ && !page_->isInternal() && page_->hasScripts && !page_->isUnloaded && !hasQuestion(page_->id);
+}
+
+void Tab::askToLeave(std::function<void(bool)> then) {
+  cancelLeave();  // a second question replaces the first, whose answer is no
+  if (!mustAskToLeave()) return then(true);
+  const uint32_t request = browser_.newId();
+  page_->channel->send(AskToLeave{request});
+  // A page that the user has never used cannot ask the user, so its answer is yes whatever it says. Its
+  // beforeunload handlers have run, and nothing is waited for: that keeps closing an idle tab immediate.
+  if (!page_->lastInput) return then(true);
+  leave_ = Leave{.page = page_->id,
+                 .request = request,
+                 .then = std::move(then),
+                 .isByPage = handlingPage_,
+                 .deadline = Clock::now() + kLeaveWait};
+  armLeave(request, kLeaveWait);
+}
+
+void Tab::armLeave(uint32_t request, Clock::duration wait) {
+  browser_.loop().addTimer(std::chrono::ceil<std::chrono::milliseconds>(std::max(Clock::duration::zero(), wait)),
+                           [weak = weak_from_this(), request] {
+                             if (const auto tab = weak.lock()) tab->checkLeave(request);
+                           });
+}
+
+void Tab::checkLeave(uint32_t request) {
+  // While the user answers a question to leave, no time runs.
+  if (!leave_ || leave_->request != request || leave_->shownSince) return;
+  const auto left = leave_->deadline - Clock::now();
+  if (left > Clock::duration::zero()) return armLeave(request, left);
+  finishLeave(request, true);  // no answer counts as yes
+}
+
+void Tab::finishLeave(uint32_t request, bool isAllowed) {
+  if (!leave_ || leave_->request != request) return;
+  const auto then = std::exchange(leave_, std::nullopt)->then;
+  then(isAllowed);
+}
+
+void Tab::cancelLeave() {
+  if (leave_) finishLeave(leave_->request, false);
+}
+
+void Tab::on(Page& page, MayLeave m) {
+  if (!leave_ || leave_->page != page.id || leave_->request != m.request) return;
+  // A no counts only if the user has said so as well.
+  const bool isAllowed = !(leave_->userStayed && !m.isAllowed);
+  // Posted, since the callback may close the page whose channel this is.
+  browser_.loop().post([weak = weak_from_this(), request = m.request, isAllowed] {
+    if (const auto tab = weak.lock()) tab->finishLeave(request, isAllowed);
+  });
+}
+
+void Tab::unload(std::function<void()> then) {
+  if (!page_ || page_->isInternal() || !page_->hasScripts || page_->isUnloaded) return then();
+  Page& page = *page_;
+  page.isUnloaded = true;
+  // A page with a question open is blocked, and could not handle the unload: the question is answered no.
+  for (const Question& q : questions_) {
+    if (q.page == page.id) page.channel->send(UserAnswered{q.request, false, ""});
+  }
+  // Nothing is asked of a page that is over, and its questions go with it.
+  auto dropped = std::exchange(leave_, std::nullopt);
+  dropQuestions(page.id);
+  if (unloading_) finishUnload(unloading_->page);  // the earlier wait is not needed any more
+  unloading_ = Unloading{.page = page.id, .then = std::move(then)};
+  page.channel->send(Unload{});
+  browser_.loop().addTimer(kUnloadWait, [weak = weak_from_this(), id = page.id] {
+    if (const auto tab = weak.lock()) tab->finishUnload(id);
+  });
+  window_.onTabChanged(*this);
+}
+
+void Tab::on(Page& page, Unloaded) {
+  // Posted, since the callback may close the page whose channel this is.
+  browser_.loop().post([weak = weak_from_this(), id = page.id] {
+    if (const auto tab = weak.lock()) tab->finishUnload(id);
+  });
+}
+
+void Tab::finishUnload(uint32_t id) {
+  if (!unloading_ || unloading_->page != id) return;
+  const auto then = std::exchange(unloading_, std::nullopt)->then;
+  then();
+}
+
+void Tab::setVisible(bool isVisible) {
+  for (Page* p : {page_.get(), nextPage_.get()}) {
+    if (p && !p->isUnloaded) p->channel->send(VisibilityChanged{isVisible});
+  }
+}
+
+// ---- Questions of pages ----
+
+bool Tab::hasQuestion(uint32_t page) const {
+  return std::any_of(questions_.begin(), questions_.end(), [&](const Question& q) { return q.page == page; });
+}
+
+bool Tab::isLeftToUser(const Page& page) const { return leave_ && leave_->page == page.id && !leave_->isByPage; }
+
+void Tab::dropQuestions(uint32_t page) {
+  std::erase_if(questions_, [&](const Question& q) { return q.page == page; });
+  // Nothing is left to ask a page that is gone, so its leave counts as yes. Posted, since the callers may be
+  // messages of the page, and the callback may close this tab.
+  if (leave_ && leave_->page == page) {
+    browser_.loop().post([weak = weak_from_this(), request = leave_->request] {
+      if (const auto tab = weak.lock()) tab->finishLeave(request, true);
+    });
+  }
+}
+
+void Tab::on(Page& page, AskUser m) {
+  if (page.isUnloaded) return;
+  // At most one per page, and none for internal pages or once the user has blocked them.
+  if (page.isInternal() || page.blocksQuestions || hasQuestion(page.id)) {
+    return page.channel->send(UserAnswered{m.request, false, ""});
+  }
+  ++page.questionsSinceUse;
+  if (m.kind == QuestionKind::Leave && leave_ && leave_->page == page.id && !leave_->shownSince) {
+    leave_->shownSince = Clock::now();
+  }
+  questions_.push_back(Question{.id = browser_.newId(),
+                                .page = page.id,
+                                .request = m.request,
+                                .kind = m.kind,
+                                .text = visibleText(m.text, kMaxQuestion),
+                                .initial = visibleText(m.initial, kMaxQuestion),
+                                .host = hostAndPort(page.target.url),
+                                // Only what the user does in the page makes "Block more" unnecessary.
+                                .canBlock = m.kind != QuestionKind::Leave && page.questionsSinceUse > 1});
+  window_.onTabChanged(*this);
+}
+
+void Tab::answerQuestion(bool isAccepted, const std::string& text, bool blockMore) {
+  if (questions_.empty()) return;
+  const Question q = questions_.front();
+  questions_.erase(questions_.begin());
+  if (Page* page = findPage(q.page)) {
+    if (blockMore) page->blocksQuestions = true;
+    uint32_t leaveRequest = 0;  // of the leave that this question is about, if it is one
+    if (q.kind == QuestionKind::Leave && leave_ && leave_->page == q.page) {
+      leaveRequest = leave_->request;
+      if (!isAccepted) leave_->userStayed = true;
+      if (leave_->shownSince) {
+        // The time that the user took to answer does not count.
+        leave_->deadline += Clock::now() - *leave_->shownSince;
+        leave_->shownSince.reset();
+        armLeave(leave_->request, leave_->deadline - Clock::now());
+      }
+    }
+    const bool isPrompt = q.kind == QuestionKind::Prompt && isAccepted;
+    page->channel->send(UserAnswered{q.request, isAccepted, isPrompt ? text : ""});
+    // Staying is the user's answer, so it does not wait for what the page says to it: a close or quit that
+    // comes next is asked again.
+    if (leaveRequest && !isAccepted) finishLeave(leaveRequest, false);
+  }
+  window_.onTabChanged(*this);
 }
 
 // ---- Storage ----
@@ -707,6 +976,7 @@ void Tab::onUsed() {
   page_->lastInput = Clock::now();
   page_->mayOpenTab = page_->mayAddVisit = true;
   page_->downloadsLeft = kMaxDownloadsAtOnce;
+  page_->questionsSinceUse = 0;
 }
 
 void Tab::onInput(const PointerEvent& m) {

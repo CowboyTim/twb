@@ -39,6 +39,15 @@ void ChildFrame::close() {
   frame_->close();
 }
 
+void ChildFrame::leaveDocument() {
+  if (page_) page_->unload();
+}
+
+void ChildFrame::removed() {
+  if (page_) page_->unload();  // while the frame still shows it; its handlers may remove it again
+  close();
+}
+
 void ChildFrame::stop() {
   if (!next_) return;
   // Ends the fetch, too. The document may be there already, as far as the
@@ -122,6 +131,14 @@ void ChildFrame::navigate(ipc::FollowLink link, Page& from, bool isReload) {
     if (isBusy_ && !next_ && page_->isLoadFired_) settle();
     return;
   }
+  // The document that is replaced is asked first, and kept if the user says so. The one that is still empty
+  // is not asked about.
+  if (page_ && page_->url_ && page_->url_->href(false) != "about:blank") {
+    Page* const asked = page_.get();
+    if (!asked->askToLeave()) return;
+    // Its handlers may have removed the frame, or changed what it shows.
+    if (frame_->isClosed() || page_.get() != asked) return;
+  }
   stop();
   isBusy_ = true;
   if (url->href(false) == "about:blank") return showLater(url->href(), "text/html", "", optionsFrom(from, false), from);
@@ -193,6 +210,8 @@ void ChildFrame::showLater(const std::string& url, std::string type, std::string
   tab_->host.runAfter(std::chrono::milliseconds(0), [this, url, type = std::move(type), body = std::move(body), document = next_->document,
                                                      alive = std::weak_ptr<int>(alive_)] {
     if (alive.expired() || !next_ || next_->document != document) return;
+    leaveDocument();
+    if (alive.expired() || !next_ || next_->document != document || frame_->isClosed()) return;
     PageOptions o = std::move(next_->options);
     next_.reset();
     fill(replacePage(std::move(o)), url, type, body);
@@ -244,6 +263,9 @@ bool ChildFrame::onResponseStart(const ipc::ResponseStart& m) {
     settle();
     return true;
   }
+  leaveDocument();
+  // Its handlers may have removed the frame, or stopped this navigation.
+  if (frame_->isClosed() || !next_ || next_->fetch != m.fetch) return true;
   PageOptions options = std::move(next_->options);
   options.document = next_->document;
   next_.reset();
