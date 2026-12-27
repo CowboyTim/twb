@@ -355,3 +355,19 @@ TEST(languages) {
             "en-US-u-ca-gregoryHansBelgium");
   EXPECT_EQ(run("'I'.toLocaleLowerCase('tr') + 'i'.toLocaleUpperCase('tr')"), "\u0131\u0130");
 }
+
+TEST(duration_format) {
+  EXPECT_EQ(run("new Intl.DurationFormat('en').format({hours: 1, minutes: 30})"), "1 hr, 30 min");
+  EXPECT_EQ(run("new Intl.DurationFormat('en', {style: 'long'}).format({days: 2, hours: 1, minutes: 0})"), "2 days, 1 hour");
+  EXPECT_EQ(run("new Intl.DurationFormat('en', {style: 'digital'}).format({hours: 1, minutes: 2, seconds: 3, milliseconds: 456})"), "1:02:03.456");
+  EXPECT_EQ(run("new Intl.DurationFormat('en', {seconds: 'numeric', fractionalDigits: 2}).format({seconds: 1, milliseconds: 999})"), "1.99");
+  EXPECT_EQ(run("new Intl.DurationFormat('en').format({hours: -1, minutes: -30})"), "-1 hr, 30 min");
+  EXPECT_EQ(run("const o = new Intl.DurationFormat('en', {hours: 'numeric'}).resolvedOptions(); [o.hours, o.hoursDisplay, o.minutes, o.minutesDisplay].join()"),
+            "numeric,always,2-digit,always");
+  EXPECT_EQ(run("new Intl.DurationFormat('en').formatToParts({hours: 1, minutes: 2}).map(p => p.type).join()"), "integer,literal,unit,literal,integer,literal,unit");
+  EXPECT_EQ(run("try { new Intl.DurationFormat('en').format({hours: 1, minutes: -1}); } catch (e) { e.name; }"), "RangeError");
+  EXPECT_EQ(run("try { new Intl.DurationFormat('en').format({years: 2 ** 32}); } catch (e) { e.name; }"), "RangeError");
+  EXPECT_EQ(run("try { new Intl.DurationFormat('en').format({seconds: 2 ** 53}); } catch (e) { e.name; }"), "RangeError");
+  EXPECT_EQ(run("typeof new Intl.DurationFormat('en').format({nanoseconds: Number.MAX_SAFE_INTEGER * 1e9})"), "string");
+  EXPECT_EQ(run("try { new Intl.DurationFormat('en').format({days: NaN}); } catch (e) { e.name; }"), "RangeError");
+}

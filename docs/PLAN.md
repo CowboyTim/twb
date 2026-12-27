@@ -372,6 +372,25 @@ document, with the address and the policies that its script came with. A worker 
 is ended from outside, as the engine looks for that in every loop; a page that goes waits for its workers.
 Threads give no protection from each other, which does not matter here: a worker is always of the same site as its page.
 
+**Shared and service workers** (being built) belong to several tabs, and tabs never share a process. So each
+gets a process of its own, a *worker host*: the renderer program with an empty page that is never shown, whose
+address is that of the script. The worker runs there on a thread as others do, and the empty page loads for
+it. Hosts belong to a session, so incognito has its own, and there is one for each origin, address and name.
+
+- The browser process starts and ends hosts, and derives the origin from the page that asks, never from what
+  it says. A shared worker ends when no page is connected any more; a service worker when it has
+  had nothing to do for 30 seconds, or when an event takes longer than five minutes.
+- A `MessagePort` to another process has a number on each side. The browser process knows which two belong
+  together, passes the messages on without reading them, and closes the other end when a process goes. A port
+  that is sent along gets new numbers. There are limits to the ports of a page and to what may wait.
+- Registrations of service workers, and their scripts, are kept in the profile: a record log per origin,
+  as localStorage has, and files for the bodies as in the HTTP cache. The same store carries the Cache API.
+- Fetches of a page with a service worker go from its renderer through a port to the host, and to the network process
+  only if the worker leaves them alone. For a navigation the browser process asks the worker
+  before the network process, and with a time limit: a broken worker must not make a site unreachable.
+- Order: worker hosts with ports and `SharedWorker`; registration, life cycle and messages of service workers;
+  the Cache API; then `fetch` events.
+
 **Questions and leaving a page.** `alert()`, `confirm()` and `prompt()` stop the page until the user answers.
 The browser process draws the question inside the tab, under the host that asks, and the rest of the
 browser stays usable: other tabs work, and the tab can be closed. From the second question on, the user
@@ -383,7 +402,8 @@ after that it is left anyway, so no page can hold on to its tab.
 
 **What scripts cannot use yet** (each is simply not there, so that pages can
 tell): shared and service workers, IndexedDB, synchronous
-`XMLHttpRequest` in pages, `FontFace` in workers, `Intl.DurationFormat` and `navigator.clipboard`. `window.open()` opens a tab after the user has clicked, but
+`XMLHttpRequest` in pages, `FontFace` in workers and `navigator.clipboard`. `Intl.DurationFormat`
+takes objects, but no texts such as "PT1H" yet. `window.open()` opens a tab after the user has clicked, but
 the page gets no handle to it. A stream that is uploaded is read to its end first, and
 `CompressionStream` does not know Brotli. A `Range` cannot be in an attribute, and moving
 a selection to the left or right goes by the order of the text, also in Arabic and Hebrew.

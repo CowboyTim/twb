@@ -90,7 +90,6 @@ test/built-ins/RegExp/property-escapes/generated/Uppercase.js
 test/built-ins/RegExp/property-escapes/generated/XID_Continue.js
 test/built-ins/RegExp/property-escapes/generated/XID_Start.js
 test/intl402/DateTimeFormat/prototype/formatToParts/era.js
-test/intl402/DurationFormat/prototype/resolvedOptions/resolved-numbering-system-unicode-extensions-and-options.js
 test/intl402/Intl/getCanonicalLocales/unicode-ext-canonicalize-yes-to-true.js
 test/intl402/Locale/constructor-options-firstDayOfWeek-valid.js
 test/intl402/Locale/constructor-unicode-extension-uvalue-yes.js

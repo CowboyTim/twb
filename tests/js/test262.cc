@@ -40,7 +40,7 @@ const std::set<std::string, std::less<>> kExcludedFeatures = {
     // Needs threads that share memory, which TWB does not allow.
     "Atomics", "Atomics.pause", "Atomics.waitAsync", "SharedArrayBuffer",
     // Not done yet.
-    "Temporal", "explicit-resource-management", "Intl.DurationFormat",
+    "Temporal", "explicit-resource-management",
     // No other browser but Safari has it.
     "tail-call-optimization"};
 

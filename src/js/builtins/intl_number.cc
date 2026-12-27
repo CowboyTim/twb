@@ -1,4 +1,5 @@
 #include <unicode/decimfmt.h>
+#include <unicode/listformatter.h>
 #include <unicode/numberformatter.h>
 #include <unicode/numberrangeformatter.h>
 #include <unicode/numfmt.h>
@@ -9,6 +10,7 @@
 #include <unicode/ucurr.h>
 #include <unicode/unumberformatter.h>
 #include <unicode/unumberrangeformatter.h>
+#include <unicode/ulistformatter.h>
 
 #include <algorithm>
 #include <cmath>
@@ -568,6 +570,320 @@ void setupRelative(VM& v, Object* intl) {
   });
 }
 
+// ---- DurationFormat ----
+
+// Wide enough for 2^53 seconds in nanoseconds; GCC and Clang have it outside ISO C++.
+__extension__ typedef __int128 Wide;
+
+enum Unit : int { kYears, kMonths, kWeeks, kDays, kHours, kMinutes, kSeconds, kMilliseconds, kMicroseconds, kNanoseconds, kUnitCount };
+struct UnitNames {
+  const char* plural;    // the option, and the key of the result
+  const char* singular;  // the unit of ICU
+};
+constexpr UnitNames kNames[kUnitCount] = {
+    {"years", "year"},       {"months", "month"},           {"weeks", "week"},       {"days", "day"},
+    {"hours", "hour"},       {"minutes", "minute"},         {"seconds", "second"},   {"milliseconds", "millisecond"},
+    {"microseconds", "microsecond"}, {"nanoseconds", "nanosecond"}};
+
+// Nanoseconds in a day, hour, ..., nanosecond.
+Wide nanosIn(int unit) {
+  constexpr int64_t kNanos[] = {86400000000000, 3600000000000, 60000000000, 1000000000, 1000000, 1000, 1};
+  return kNanos[unit - kDays];
+}
+// The longest duration in nanoseconds: 2^53 seconds, less one nanosecond.
+const Wide kMaxNanos = (static_cast<Wide>(1) << 53) * 1000000000 - 1;
+
+bool isNumericStyle(const std::string& s) { return s == "numeric" || s == "2-digit"; }
+
+class DurationFormat final : public IntlObject {
+ public:
+  static constexpr Kind kKind = Kind::DurationFormat;
+  static constexpr const char* kName = "DurationFormat";
+  explicit DurationFormat(Shape* shape) : IntlObject(shape, kKind) {}
+  std::string locale, numbering, style;
+  std::string styles[kUnitCount], displays[kUnitCount];
+  std::optional<int> fractionalDigits;
+  icu::Locale formatLocale;  // with the numbering system
+  std::unique_ptr<icu::ListFormatter> list;
+};
+
+// The units of a duration, as they were given.
+struct Duration {
+  double value[kUnitCount] = {};  // whole numbers, all of one sign, without -0
+  bool negative = false;
+};
+
+// Reads a duration like the spec's ToDurationRecord; throws if it is not one.
+bool readDuration(VM& vm, Value v, Duration& d) {
+  if (v.isString()) return static_cast<bool>(vm.throwRangeError("a text is no duration: give the units as an object"));
+  if (!v.isObject()) return static_cast<bool>(vm.throwTypeError("the duration has to be an object"));
+  Object* const o = v.asObject();
+  bool any = false;
+  for (int i = 0; i < kUnitCount; ++i) {
+    TRY(const Value x, o->get(vm, vm.key(kNames[i].plural)));
+    if (x.isUndefined()) continue;
+    any = true;
+    TRY(const double n, toNumber(vm, x));
+    if (!std::isfinite(n) || std::trunc(n) != n) return static_cast<bool>(vm.throwRangeError("the units of a duration are whole numbers"));
+    // Anything above these is too long, and the time units are checked below.
+    const bool tooLong = i < kDays ? std::fabs(n) >= 4294967296.0 : std::fabs(n) > 1e26;
+    if (tooLong) return static_cast<bool>(vm.throwRangeError("the duration is too long"));
+    d.value[i] = n == 0 ? 0 : n;
+  }
+  if (!any) return static_cast<bool>(vm.throwTypeError("the duration has no units"));
+  bool positive = false, negative = false;
+  for (const double x : d.value) {
+    positive = positive || x > 0;
+    negative = negative || x < 0;
+  }
+  if (positive && negative) return static_cast<bool>(vm.throwRangeError("the units of a duration have different signs"));
+  d.negative = negative;
+  Wide total = 0;
+  for (int i = kDays; i < kUnitCount; ++i) {
+    const auto whole = static_cast<Wide>(std::fabs(d.value[i]));
+    if (whole > kMaxNanos / nanosIn(i)) return static_cast<bool>(vm.throwRangeError("the duration is too long"));
+    total += whole * nanosIn(i);
+  }
+  if (total > kMaxNanos) return static_cast<bool>(vm.throwRangeError("the duration is too long"));
+  return true;
+}
+
+std::string digitsOf(Wide w) {
+  std::string s;
+  do {
+    s.insert(s.begin(), static_cast<char>('0' + static_cast<int>(w % 10)));
+    w /= 10;
+  } while (w != 0);
+  return s;
+}
+
+// Nanoseconds, written in seconds with 10^exponent of them in a unit: "1.5", "-0.001".
+std::string fractionText(Wide ns, int exponent) {
+  const bool negative = ns < 0;
+  Wide rest = negative ? -ns : ns;
+  Wide scale = 1;
+  for (int k = 0; k < exponent; ++k) scale *= 10;
+  const Wide whole = rest / scale;
+  rest %= scale;
+  std::string frac(static_cast<size_t>(exponent), '0');
+  for (size_t k = frac.size(); k-- > 0;) {
+    frac[k] = static_cast<char>('0' + static_cast<int>(rest % 10));
+    rest /= 10;
+  }
+  while (!frac.empty() && frac.back() == '0') frac.pop_back();
+  return (negative ? "-" : "") + digitsOf(whole) + (frac.empty() ? "" : "." + frac);
+}
+
+// One piece of the text, with the unit that it belongs to.
+struct Bit {
+  const char* type;
+  icu::UnicodeString text;
+  const char* unit;  // nullptr for the separators
+};
+using Bits = std::vector<Bit>;
+
+// Adds the parts of one number, with the unit that it is in.
+bool numberBits(Bits& out, const DurationFormat& f, int unit, bool first, bool combined, bool twoDigits, const Number& n) {
+  const bool numeric = isNumericStyle(f.styles[unit]);
+  UErrorCode status = U_ZERO_ERROR;
+  // Combined numbers keep the digits asked for, and are cut rather than rounded.
+  const Precision precision = combined ? Precision::minMaxFraction(f.fractionalDigits.value_or(0), f.fractionalDigits.value_or(9))
+                                       : Precision::minMaxFraction(0, 3);
+  icu::number::UnlocalizedNumberFormatter nf = icu::number::NumberFormatter::with()
+                                                   .sign(first ? UNUM_SIGN_AUTO : UNUM_SIGN_NEVER)
+                                                   .roundingMode(combined ? UNUM_ROUND_DOWN : UNUM_ROUND_HALFUP)
+                                                   .precision(precision);
+  if (numeric) {
+    nf = nf.grouping(UNUM_GROUPING_OFF);
+    if (twoDigits) nf = nf.integerWidth(icu::number::IntegerWidth::zeroFillTo(2));
+  } else {
+    const std::string& style = f.styles[unit];
+    const UNumberUnitWidth width =
+        style == "long" ? UNUM_UNIT_WIDTH_FULL_NAME : style == "narrow" ? UNUM_UNIT_WIDTH_NARROW : UNUM_UNIT_WIDTH_SHORT;
+    nf = nf.unit(icu::MeasureUnit::forIdentifier(kNames[unit].singular, status)).unitWidth(width);
+  }
+  const icu::number::LocalizedNumberFormatter localized = nf.locale(f.formatLocale);
+  const icu::number::FormattedNumber made = format(localized, n, status);
+  const icu::UnicodeString text = made.toString(status);
+  if (U_FAILURE(status)) return false;
+  for (const Part& p : partsIn(made, n, n, true, text.length(), nullptr, nullptr)) {
+    out.push_back({p.type, icu::UnicodeString(text, p.start, p.end - p.start), kNames[unit].singular});
+  }
+  return true;
+}
+
+// The units as groups, one for each entry of the list: "1:02" is one group of numbers.
+bool partition(const DurationFormat& f, const Duration& d, std::vector<Bits>& groups) {
+  bool needSeparator = false, signShown = false;
+  for (int i = 0; i < kUnitCount; ++i) {
+    // Seconds and smaller units with a numeric unit after them are one number.
+    const bool combines = i >= kSeconds && i <= kMicroseconds && f.styles[i + 1] == "numeric";
+    Wide fraction = 0;
+    if (combines) {
+      for (int j = i; j < kUnitCount; ++j) fraction += static_cast<Wide>(d.value[j]) * nanosIn(j);
+    }
+    const bool hasValue = combines ? fraction != 0 : d.value[i] != 0;
+    // Zero minutes are shown before non-zero seconds, when the hours are numeric.
+    const bool subSecondsSet =
+        d.value[kSeconds] != 0 || d.value[kMilliseconds] != 0 || d.value[kMicroseconds] != 0 || d.value[kNanoseconds] != 0;
+    const bool required = i == kMinutes && needSeparator && (f.displays[kSeconds] == "always" || subSecondsSet);
+    if (hasValue || f.displays[i] != "auto" || required) {
+      const bool first = !signShown;  // the sign is shown once
+      signShown = true;
+      Number n{d.value[i], {}};
+      if (combines) {
+        const int exponent = i == kSeconds ? 9 : i == kMilliseconds ? 6 : 3;
+        n = fraction == 0 ? Number{first && d.negative ? -0.0 : 0.0, {}} : Number{0, fractionText(fraction, exponent)};
+      } else if (first && d.negative && d.value[i] == 0) {
+        n.value = -0.0;  // so that the sign is shown
+      }
+      if (needSeparator) {
+        groups.back().push_back({"literal", icu::UnicodeString(u":"), nullptr});
+      } else {
+        groups.emplace_back();
+      }
+      // Minutes and seconds after a shown hour or minute have two digits, even when numeric.
+      const bool twoDigits = f.styles[i] == "2-digit" || (needSeparator && (i == kMinutes || i == kSeconds));
+      if (!numberBits(groups.back(), f, i, first, combines, twoDigits, n)) return false;
+      if (!needSeparator && isNumericStyle(f.styles[i])) needSeparator = true;
+    }
+    if (combines) break;
+  }
+  return true;
+}
+
+Value formatDuration(VM& vm, const DurationFormat& f, Value duration, bool asParts) {
+  Duration d;
+  TRY_VOID(readDuration(vm, duration, d));
+  std::vector<Bits> groups;
+  if (!partition(f, d, groups)) return failed(vm);
+  std::vector<icu::UnicodeString> items;
+  for (const Bits& g : groups) {
+    icu::UnicodeString s;
+    for (const Bit& b : g) s.append(b.text);
+    items.push_back(s);
+  }
+  UErrorCode status = U_ZERO_ERROR;
+  const icu::FormattedList list = f.list->formatStringsToValue(items.data(), static_cast<int32_t>(items.size()), status);
+  const icu::UnicodeString text = list.toString(status);
+  if (U_FAILURE(status)) return failed(vm);
+  if (!asParts) return textOf(vm, text);
+  // The list's own text, between the entries, is a literal; each entry is its groups.
+  ValueList out(vm);
+  const auto push = [&](const char* type, const icu::UnicodeString& value, const char* unit) {
+    Object* const o = vm.object();
+    out.push(o);
+    put(vm, o, "type", std::string(type));
+    put(vm, o, "value", textOf(vm, value));
+    if (unit) put(vm, o, "unit", std::string(unit));
+  };
+  int32_t end = 0;
+  size_t entry = 0;
+  icu::ConstrainedFieldPosition at;
+  at.constrainCategory(UFIELD_CATEGORY_LIST);
+  while (list.nextPosition(at, status)) {
+    if (at.getField() != ULISTFMT_ELEMENT_FIELD || entry >= groups.size()) continue;
+    if (at.getStart() > end) push("literal", icu::UnicodeString(text, end, at.getStart() - end), nullptr);
+    for (const Bit& b : groups[entry]) push(b.type, b.text, b.unit);
+    ++entry;
+    end = at.getLimit();
+  }
+  if (text.length() > end) push("literal", icu::UnicodeString(text, end, text.length() - end), nullptr);
+  return vm.arrayFrom(out);
+}
+
+Value newDurationFormat(VM& vm, Args& args) {
+  if (!args.isConstruct()) return vm.throwTypeError("Intl.DurationFormat has to be called with 'new'");
+  TRY(Shape* shape, shapeForNew(vm, args, Intrinsic::IntlDurationFormatPrototype));
+  std::vector<std::string> requested;
+  TRY_VOID(readLocales(vm, args[0], requested));
+  TRY(Object* o, optionsFrom(vm, args[1], false));
+  TRY_VOID(readMatcher(vm, o));
+  TRY(const auto numbering, typeOption(vm, o, "numberingSystem"));
+  std::vector<Extension> extensions = {{"nu", numbering, numberingSystems}};
+  const Resolved r = resolveLocale(requested, extensions);
+  TRY(const auto style, textOption(vm, o, "style", {"long", "short", "narrow", "digital"}, "short"));
+  // Each unit has a style and a display; a numeric unit makes the next ones numeric too.
+  std::string styles[kUnitCount], displays[kUnitCount];
+  bool prevNumeric = false;
+  for (int i = 0; i < kUnitCount; ++i) {
+    const char* const name = kNames[i].plural;
+    TRY(const auto given, i < kHours   ? textOption(vm, o, name, {"long", "short", "narrow"})
+                          : i <= kSeconds ? textOption(vm, o, name, {"long", "short", "narrow", "numeric", "2-digit"})
+                                          : textOption(vm, o, name, {"long", "short", "narrow", "numeric"}));
+    std::string unitStyle;
+    if (given) {
+      if (prevNumeric && !isNumericStyle(*given)) return vm.throwRangeError("after a numeric unit, only numeric units can follow");
+      unitStyle = *given;
+    } else if (*style == "digital") {
+      unitStyle = i == kHours ? "numeric" : (i == kMinutes || i == kSeconds) ? "2-digit" : i < kMilliseconds ? "short" : "numeric";
+    } else if (prevNumeric && i >= kMinutes) {
+      unitStyle = (i == kMinutes || i == kSeconds) ? "2-digit" : "numeric";
+    } else {
+      unitStyle = *style;
+    }
+    prevNumeric = isNumericStyle(unitStyle);
+    // A unit whose style was not asked for is hidden when it is zero, except in the digital
+    // hours, minutes and seconds, and the numeric units.
+    const char* displayDefault = "always";
+    if (!given) {
+      if (*style == "digital") {
+        displayDefault = i < kHours ? "auto" : "always";
+      } else {
+        displayDefault = prevNumeric ? "always" : "auto";
+      }
+    }
+    TRY(const auto display, textOption(vm, o, (std::string(name) + "Display").c_str(), {"always", "auto"}, displayDefault));
+    styles[i] = unitStyle;
+    displays[i] = *display;
+  }
+  TRY(const auto fractional, numberOption(vm, o, "fractionalDigits", 0, 9, {}));
+  auto* const f = vm.heap().make<DurationFormat>(shape);
+  f->locale = r.locale;
+  f->numbering = extensions[0].value;
+  f->style = *style;
+  for (int i = 0; i < kUnitCount; ++i) {
+    f->styles[i] = styles[i];
+    f->displays[i] = displays[i];
+  }
+  f->fractionalDigits = fractional;
+  UErrorCode status = U_ZERO_ERROR;
+  icu::Locale l = toIcu(r.data);
+  f->formatLocale = l;
+  f->formatLocale.setUnicodeKeywordValue("nu", f->numbering, status);
+  const UListFormatterWidth width =
+      *style == "long" ? ULISTFMT_WIDTH_WIDE : *style == "narrow" ? ULISTFMT_WIDTH_NARROW : ULISTFMT_WIDTH_SHORT;
+  f->list.reset(icu::ListFormatter::createInstance(l, ULISTFMT_TYPE_UNITS, width, status));
+  return U_FAILURE(status) ? Value(failed(vm)) : Value(f);
+}
+
+void setupDuration(VM& v, Object* intl) {
+  defineClass(v, intl, "DurationFormat", newDurationFormat, Intrinsic::IntlDurationFormatPrototype);
+  defineFunctions(v, v.intrinsic(Intrinsic::IntlDurationFormatPrototype), {
+      {"format", [](VM& vm, Args& args) -> Value {
+         TRY(const auto* f, thisAsIntl<DurationFormat>(vm, args));
+         return formatDuration(vm, *f, args[0], false);
+       }, 1},
+      {"formatToParts", [](VM& vm, Args& args) -> Value {
+         TRY(const auto* f, thisAsIntl<DurationFormat>(vm, args));
+         return formatDuration(vm, *f, args[0], true);
+       }, 1},
+      {"resolvedOptions", [](VM& vm, Args& args) -> Value {
+         TRY(const auto* f, thisAsIntl<DurationFormat>(vm, args));
+         Object* const o = vm.object();
+         put(vm, o, "locale", f->locale);
+         put(vm, o, "numberingSystem", f->numbering);
+         put(vm, o, "style", f->style);
+         for (int i = 0; i < kUnitCount; ++i) {
+           put(vm, o, kNames[i].plural, f->styles[i]);
+           put(vm, o, (std::string(kNames[i].plural) + "Display").c_str(), f->displays[i]);
+         }
+         if (f->fractionalDigits) put(vm, o, "fractionalDigits", *f->fractionalDigits);
+         return o;
+       }, 0},
+  });
+}
+
 }  // namespace
 
 Value formatNumber(VM& vm, Value number, Value locales, Value options) {
@@ -587,6 +903,7 @@ void setupNumberFormat(VM& vm, Object* intl) {
   setupFormat(vm, intl);
   setupPluralRules(vm, intl);
   setupRelative(vm, intl);
+  setupDuration(vm, intl);
 }
 
 }  // namespace twb::js::intl

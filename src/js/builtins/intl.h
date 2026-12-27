@@ -18,7 +18,7 @@
 // languages there are, and what scripts may ask for.
 namespace twb::js::intl {
 
-enum class Kind : uint8_t { Locale, Collator, NumberFormat, DateTimeFormat, PluralRules, RelativeTimeFormat, ListFormat, DisplayNames, Segmenter, Segments, SegmentIterator };
+enum class Kind : uint8_t { Locale, Collator, NumberFormat, DateTimeFormat, PluralRules, RelativeTimeFormat, ListFormat, DurationFormat, DisplayNames, Segmenter, Segments, SegmentIterator };
 
 class IntlObject : public Object {
  public:
