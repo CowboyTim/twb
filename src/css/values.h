@@ -56,6 +56,19 @@ struct RawValue : std::enable_shared_from_this<RawValue> {
 struct GridData;  // see grid_values.h
 struct Term;      // see terms.h
 
+// A colour where gfx::Color would lose something: another space, channels outside
+// sRGB, or `none`. Plain rgb() and hsl() colours are only gfx::Color.
+struct ColorData {
+  enum class Space : uint8_t { Srgb, SrgbLinear, DisplayP3, XyzD50, XyzD65, Hsl, Hwb, Lab, Lch, Oklab, Oklch };
+  Space space = Space::Srgb;
+  // As written: sRGB from 0 to 1, hue in degrees, hsl and hwb saturation and
+  // lightness from 0 to 100, lab and oklab from their own ranges.
+  double c[3] = {};
+  double alpha = 1;
+  uint8_t none = 0;  // bit i for channel i, bit 3 for the alpha
+  bool operator==(const ColorData&) const = default;
+};
+
 struct ValueData {
   std::vector<CalcOp> calc;
   std::vector<std::string> strings;  // font families, or one URL
@@ -63,6 +76,7 @@ struct ValueData {
   std::vector<double> numbers;
   std::shared_ptr<const GridData> grid;
   std::shared_ptr<const std::vector<Term>> terms;
+  std::shared_ptr<const ColorData> color;  // of a colour that gfx::Color cannot hold
 };
 
 // A specified value.
@@ -127,6 +141,8 @@ enum NumericFlags : unsigned {
 // These consume from the cursor only on success.
 bool parseNumeric(Reader& c, unsigned flags, ParseContext& context, Value& out);
 bool parseColor(Reader& c, ParseContext& context, Value& out);
+// The sRGB colour that a colour in any space is painted with.
+gfx::Color toRgba(const ColorData& color);
 // url() in both forms. Gives the resolved URL, empty if it is to be ignored.
 bool parseUrl(Reader& c, const ParseContext& context, std::string& out);
 

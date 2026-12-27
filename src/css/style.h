@@ -99,9 +99,12 @@ constexpr bool isGrid(Display d) { return d == Display::Grid || d == Display::In
 
 struct TermSet;
 
+struct ColorData;  // see values.h
+
 struct ComputedStyle {
   // ---- Inherited ----
   gfx::Color color;
+  std::shared_ptr<const ColorData> colorData;  // if `color` is not plain sRGB
   // In order of preference, unquoted. Generic names such as "serif" and
   // "monospace" are in lower case.
   std::vector<std::string> fontFamilies{"serif"};
@@ -164,6 +167,7 @@ struct ComputedStyle {
   Edges<BorderSide> border;
   std::shared_ptr<const TermSet> terms;
   gfx::Color backgroundColor{0, 0, 0, 0};
+  std::shared_ptr<const ColorData> backgroundColorData;  // if `backgroundColor` is not plain sRGB
   TextDecoration textDecoration;  // the element's own; propagation is up to layout
   VerticalAlign verticalAlign = VerticalAlign::Baseline;
   Length verticalAlignLength;  // percentages refer to the line height

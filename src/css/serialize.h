@@ -9,7 +9,10 @@
 // Styles as text, the way scripts see them.
 namespace twb::css {
 
+struct ColorData;
+
 std::string serialize(gfx::Color c);
+std::string serialize(const ColorData& color);  // a colour in its own space
 std::string serialize(double number);
 std::string quoted(std::string_view text);
 std::string serialize(const Length& length, std::string_view automatic = "auto");

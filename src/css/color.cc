@@ -216,10 +216,26 @@ struct Component {
   enum class Kind { None, Number, Percent, Angle } kind = Kind::None;
 };
 
-bool parseComponent(Reader& c, ParseContext& context, Component& out) {
+// Channel keywords of a relative colour: `from` names the channels of the origin colour.
+struct Relative {
+  bool on = false;
+  std::string_view names[4];  // the last is alpha
+  double values[4] = {};
+};
+
+bool parseComponent(Reader& c, ParseContext& context, const Relative& rel, Component& out) {
   if (c.consumeIdent("none")) {
     out = {};
     return true;
+  }
+  if (rel.on && !c.done() && c.peek()->is(TokenType::Ident)) {
+    for (size_t i = 0; i < 4; ++i) {
+      if (equalsIgnoreAsciiCase(c.peek()->text, rel.names[i])) {
+        out = {rel.values[i], Component::Kind::Number};
+        c.next();
+        return true;
+      }
+    }
   }
   if (!c.done() && c.peek()->is(TokenType::Dimension)) {
     const Token& t = *c.peek();
@@ -255,14 +271,16 @@ double scaled(const Component& c, double full) {
 struct Components {
   Component c[3];
   double alpha = 1;
+  uint8_t none = 0;  // bit i for channel i, bit 3 for the alpha
   bool legacy = false;  // comma-separated
 };
 
-bool parseComponents(Reader& c, ParseContext& context, bool allowLegacy, Components& out) {
+bool parseComponents(Reader& c, ParseContext& context, const Relative& rel, bool allowLegacy, Components& out) {
   for (int i = 0; i < 3; ++i) {
     if (i == 1 && allowLegacy) out.legacy = c.consume(TokenType::Comma);
     if (i == 2 && out.legacy && !c.consume(TokenType::Comma)) return false;
-    if (!parseComponent(c, context, out.c[i])) return false;
+    if (!parseComponent(c, context, rel, out.c[i])) return false;
+    if (out.c[i].kind == Component::Kind::None) out.none |= uint8_t(1 << i);
   }
   if (out.legacy) {
     for (const Component& x : out.c) {
@@ -272,9 +290,10 @@ bool parseComponents(Reader& c, ParseContext& context, bool allowLegacy, Compone
   if (c.done()) return true;
   if (!(out.legacy ? c.consume(TokenType::Comma) : c.consumeDelim('/'))) return false;
   Component alpha;
-  if (!parseComponent(c, context, alpha) || alpha.kind == Component::Kind::Angle || !c.done()) {
+  if (!parseComponent(c, context, rel, alpha) || alpha.kind == Component::Kind::Angle || !c.done()) {
     return false;
   }
+  if (alpha.kind == Component::Kind::None) out.none |= 8;
   out.alpha = std::clamp(scaled(alpha, 1), 0.0, 1.0);
   return true;
 }
@@ -282,84 +301,211 @@ bool parseComponents(Reader& c, ParseContext& context, bool allowLegacy, Compone
 bool isHueKind(const Component& c) { return c.kind != Component::Kind::Percent; }
 bool isPlain(const Component& c) { return c.kind != Component::Kind::Angle; }
 
-bool parseColorFunction(std::string_view name, Reader c, ParseContext& context, gfx::Color& out) {
+void invert3(const double (&m)[3][3], double (&out)[3][3]) {
+  const double det = m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1]) - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0]) +
+                     m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]);
+  for (size_t i = 0; i < 3; ++i) {
+    for (size_t j = 0; j < 3; ++j) {
+      const size_t r0 = (j + 1) % 3, r1 = (j + 2) % 3, c0 = (i + 1) % 3, c1 = (i + 2) % 3;
+      out[i][j] = (m[r0][c0] * m[r1][c1] - m[r0][c1] * m[r1][c0]) / det;
+    }
+  }
+}
+
+// The channels that `space` has for the sRGB colour `srgb`, from 0 to 1, with hue in degrees.
+void channelsOf(ColorData::Space space, const Vec3& srgb, double (&out)[3]) {
+  using Space = ColorData::Space;
+  Vec3 v{};
+  double xyzToP3[3][3];
+  invert3(kP3ToXyz, xyzToP3);
+  switch (space) {
+    case Space::Srgb: v = srgb; break;
+    case Space::SrgbLinear: v = decode(srgb); break;
+    case Space::DisplayP3: v = encode(multiply(xyzToP3, multiply(kLinearToXyz, decode(srgb)))); break;
+    case Space::XyzD65: v = multiply(kLinearToXyz, decode(srgb)); break;
+    case Space::XyzD50: v = multiply(kD65ToD50, multiply(kLinearToXyz, decode(srgb))); break;
+    case Space::Hsl: {
+      v = srgbToHsl(srgb);
+      v[1] *= 100;
+      v[2] *= 100;
+      break;
+    }
+    case Space::Hwb: {
+      v = {srgbToHsl(srgb)[0], 100 * std::min({srgb[0], srgb[1], srgb[2]}), 100 * (1 - std::max({srgb[0], srgb[1], srgb[2]}))};
+      break;
+    }
+    case Space::Lab: v = srgbToLab(srgb); break;
+    case Space::Lch: v = toPolar(srgbToLab(srgb)); break;
+    case Space::Oklab: v = srgbToOklab(srgb); break;
+    case Space::Oklch: v = toPolar(srgbToOklab(srgb)); break;
+  }
+  for (size_t i = 0; i < 3; ++i) out[i] = v[i];
+}
+
+// The sRGB colour of a colour in any space, from 0 to 1 and not clamped.
+Vec3 srgbOf(const ColorData& d) {
+  using Space = ColorData::Space;
+  const auto ch = [&](int i) { return d.none >> i & 1 ? 0.0 : d.c[i]; };
+  const Vec3 v{ch(0), ch(1), ch(2)};
+  Vec3 srgb;
+  switch (d.space) {
+    case Space::Srgb: srgb = v; break;
+    case Space::SrgbLinear: srgb = encode(v); break;
+    case Space::DisplayP3: srgb = encode(multiply(kXyzToLinear, multiply(kP3ToXyz, decode(v)))); break;
+    case Space::XyzD65: srgb = encode(multiply(kXyzToLinear, v)); break;
+    case Space::XyzD50: srgb = encode(multiply(kXyzToLinear, multiply(kD50ToD65, v))); break;
+    case Space::Hsl: srgb = hslToSrgb(v[0], v[1] / 100, v[2] / 100); break;
+    case Space::Hwb: {
+      const double w = v[1] / 100, b = v[2] / 100;
+      if (w + b >= 1) {
+        const double gray = w / (w + b);
+        srgb = {gray, gray, gray};
+        break;
+      }
+      srgb = hslToSrgb(v[0], 1, 0.5);
+      for (double& x : srgb) x = x * (1 - w - b) + w;
+      break;
+    }
+    case Space::Lab: srgb = labToSrgb(v); break;
+    case Space::Lch: srgb = labToSrgb(fromPolar({v[0], std::max(v[1], 0.0), v[2]})); break;
+    case Space::Oklab: srgb = oklabToSrgb(v); break;
+    case Space::Oklch: srgb = oklabToSrgb(fromPolar({v[0], std::max(v[1], 0.0), v[2]})); break;
+  }
+  return srgb;
+}
+
+bool parseColorAt(Reader& c, ParseContext& context, int depth, Value& out);
+
+// The colour as written, in its own space. `plain` is set for the colours that
+// gfx::Color holds exactly: legacy rgb() and hsl() without `none`.
+bool parseColorFunction(std::string_view name, Reader c, ParseContext& context, int depth, ColorData& out, bool& plain) {
   Components p;
   const auto is = [&](std::string_view s) { return equalsIgnoreAsciiCase(name, s); };
   using Kind = Component::Kind;
+  using Space = ColorData::Space;
+  plain = false;
+
+  // `from` takes the colour that the channel keywords refer to.
+  Relative rel;
+  if (c.consumeIdent("from")) {
+    Value origin;
+    if (!parseColorAt(c, context, depth + 1, origin) || origin.kind != Value::Kind::Color) return false;
+    rel.on = true;
+    rel.values[3] = origin.data && origin.data->color ? origin.data->color->alpha : origin.color.a / 255.0;
+    // The origin's channels are taken in the space of the function, below.
+    out = origin.data && origin.data->color ? *origin.data->color : ColorData{};
+    if (!origin.data || !origin.data->color) {
+      out.c[0] = origin.color.r / 255.0;
+      out.c[1] = origin.color.g / 255.0;
+      out.c[2] = origin.color.b / 255.0;
+      out.alpha = origin.color.a / 255.0;
+    }
+  }
+  const Vec3 srgb = rel.on ? srgbOf(out) : Vec3{};
+  // Sets the names and values of the channels of `space`, the way they are written.
+  const auto relative = [&](Space space, std::string_view a, std::string_view b, std::string_view z, double scale) {
+    if (!rel.on) return;
+    double v[3];
+    channelsOf(space, srgb, v);
+    rel.names[0] = a;
+    rel.names[1] = b;
+    rel.names[2] = z;
+    rel.names[3] = "alpha";
+    for (size_t i = 0; i < 3; ++i) rel.values[i] = v[i] * scale;
+  };
 
   if (is("rgb") || is("rgba")) {
-    if (!parseComponents(c, context, true, p)) return false;
-    Vec3 rgb;
+    relative(Space::Srgb, "r", "g", "b", 255);
+    if (!parseComponents(c, context, rel, true, p)) return false;
     for (size_t i = 0; i < 3; ++i) {
       if (!isPlain(p.c[i]) || (p.legacy && p.c[i].kind != p.c[0].kind)) return false;
-      rgb[i] = scaled(p.c[i], 255) / 255;
+      out.c[i] = std::clamp(scaled(p.c[i], 255) / 255, 0.0, 1.0);
     }
-    out = toColor(rgb, p.alpha);
+    out.space = Space::Srgb;
+    out.none = p.none;
+    out.alpha = p.alpha;
+    plain = p.none == 0 && !rel.on;
     return true;
   }
   if (is("hsl") || is("hsla") || is("hwb")) {
     const bool hwb = is("hwb");
-    if (!parseComponents(c, context, !hwb, p) || !isHueKind(p.c[0])) return false;
-    double v[2];
+    if (hwb) {
+      relative(Space::Hwb, "h", "w", "b", 1);
+    } else {
+      relative(Space::Hsl, "h", "s", "l", 1);
+    }
+    if (!parseComponents(c, context, rel, !hwb, p) || !isHueKind(p.c[0])) return false;
     for (int i = 0; i < 2; ++i) {
       const Component& x = p.c[i + 1];
       if (!isPlain(x) || (p.legacy && x.kind != Kind::Percent)) return false;
-      v[i] = std::clamp(x.value / 100, 0.0, 1.0);
     }
-    const double hue = normalizeHue(p.c[0].value);
-    if (!hwb) {
-      out = toColor(hslToSrgb(hue, v[0], v[1]), p.alpha);
-    } else if (v[0] + v[1] >= 1) {
-      const double gray = v[0] / (v[0] + v[1]);
-      out = toColor({gray, gray, gray}, p.alpha);
-    } else {
-      Vec3 rgb = hslToSrgb(hue, 1, 0.5);
-      for (double& x : rgb) x = x * (1 - v[0] - v[1]) + v[0];
-      out = toColor(rgb, p.alpha);
-    }
+    out.space = hwb ? Space::Hwb : Space::Hsl;
+    out.c[0] = normalizeHue(p.c[0].value);
+    out.c[1] = std::clamp(scaled(p.c[1], 100), 0.0, 100.0);
+    out.c[2] = std::clamp(scaled(p.c[2], 100), 0.0, 100.0);
+    out.none = p.none;
+    out.alpha = p.alpha;
+    plain = p.none == 0 && !rel.on;
     return true;
   }
   const bool ok = is("oklab") || is("oklch");
   if (ok || is("lab") || is("lch")) {
-    if (!parseComponents(c, context, false, p) || !isPlain(p.c[0]) || !isPlain(p.c[1])) {
+    const bool polar = is("oklch") || is("lch");
+    if (ok) {
+      relative(polar ? Space::Oklch : Space::Oklab, "l", polar ? "c" : "a", polar ? "h" : "b", 1);
+    } else {
+      relative(polar ? Space::Lch : Space::Lab, "l", polar ? "c" : "a", polar ? "h" : "b", 1);
+    }
+    if (!parseComponents(c, context, rel, false, p) || !isPlain(p.c[0]) || !isPlain(p.c[1])) {
       return false;
     }
-    const bool polar = is("oklch") || is("lch");
     const double full = ok ? 0.4 : polar ? 150 : 125;
-    Vec3 v{std::clamp(scaled(p.c[0], ok ? 1 : 100), 0.0, ok ? 1.0 : 100.0), scaled(p.c[1], full),
-           0};
+    out.space = ok ? (polar ? Space::Oklch : Space::Oklab) : (polar ? Space::Lch : Space::Lab);
+    out.c[0] = std::clamp(scaled(p.c[0], ok ? 1 : 100), 0.0, ok ? 1.0 : 100.0);
+    out.c[1] = scaled(p.c[1], full);
     if (polar) {
       if (!isHueKind(p.c[2])) return false;
-      v = fromPolar({v[0], std::max(v[1], 0.0), normalizeHue(p.c[2].value)});
+      out.c[1] = std::max(out.c[1], 0.0);
+      out.c[2] = normalizeHue(p.c[2].value);
     } else {
       if (!isPlain(p.c[2])) return false;
-      v[2] = scaled(p.c[2], full);
+      out.c[2] = scaled(p.c[2], full);
     }
-    out = toColor(ok ? oklabToSrgb(v) : labToSrgb(v), p.alpha);
+    out.none = p.none;
+    out.alpha = p.alpha;
     return true;
   }
   if (is("color")) {
     if (c.done() || !c.peek()->is(TokenType::Ident)) return false;
     const std::string space = toAsciiLower(c.peek()->text);
     c.next();
-    if (!parseComponents(c, context, false, p)) return false;
-    Vec3 v;
-    for (size_t i = 0; i < 3; ++i) {
-      if (!isPlain(p.c[i])) return false;
-      v[i] = scaled(p.c[i], 1);
-    }
-    if (space == "srgb-linear") {
-      v = encode(v);
+    Space target;
+    if (space == "srgb") {
+      target = Space::Srgb;
+    } else if (space == "srgb-linear") {
+      target = Space::SrgbLinear;
     } else if (space == "display-p3") {
-      v = encode(multiply(kXyzToLinear, multiply(kP3ToXyz, decode(v))));
+      target = Space::DisplayP3;
     } else if (space == "xyz" || space == "xyz-d65") {
-      v = encode(multiply(kXyzToLinear, v));
+      target = Space::XyzD65;
     } else if (space == "xyz-d50") {
-      v = encode(multiply(kXyzToLinear, multiply(kD50ToD65, v)));
-    } else if (space != "srgb") {
+      target = Space::XyzD50;
+    } else {
       return false;
     }
-    out = toColor(v, p.alpha);
+    if (target == Space::XyzD65 || target == Space::XyzD50) {
+      relative(target, "x", "y", "z", 1);
+    } else {
+      relative(target, "r", "g", "b", 1);
+    }
+    if (!parseComponents(c, context, rel, false, p)) return false;
+    for (size_t i = 0; i < 3; ++i) {
+      if (!isPlain(p.c[i])) return false;
+      out.c[i] = scaled(p.c[i], 1);
+    }
+    out.space = target;
+    out.none = p.none;
+    out.alpha = p.alpha;
     return true;
   }
   return false;
@@ -521,8 +667,19 @@ bool parseColorAt(Reader& c, ParseContext& context, int depth, Value& out) {
       out = light;
       c.next();
       return true;
-    } else if (!parseColorFunction(t.text, Reader(c.contents()), context, color)) {
-      return false;
+    } else {
+      ColorData data;
+      bool plain = false;
+      if (!parseColorFunction(t.text, Reader(c.contents()), context, depth, data, plain)) return false;
+      color = toRgba(data);
+      if (!plain) {
+        auto extra = std::make_shared<ValueData>();
+        extra->color = std::make_shared<const ColorData>(data);
+        out = Value::ofColor(color);
+        out.data = std::move(extra);
+        c.next();
+        return true;
+      }
     }
   } else if (isIdent(t, "currentcolor")) {
     out = Value();
@@ -562,6 +719,10 @@ std::optional<gfx::Color> namedColor(std::string_view name) {
 
 bool parseColor(Reader& c, ParseContext& context, Value& out) {
   return parseColorAt(c, context, 0, out);
+}
+
+gfx::Color toRgba(const ColorData& d) {
+  return toColor(srgbOf(d), d.none & 8 ? 0 : d.alpha);
 }
 
 }  // namespace twb::css

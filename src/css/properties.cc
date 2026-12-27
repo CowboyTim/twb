@@ -1779,7 +1779,10 @@ void applyValue(Prop prop, const Value& v, ComputeContext& c, ComputedStyle& s) 
     case Prop::FontFamily: s.fontFamilies = v.data->strings; return;
     case Prop::FontSize: s.fontSize = fontSizeFor(v, c, s); return;
     case Prop::Color:
-      if (v.kind != Value::Kind::CurrentColor) s.color = v.color;
+      if (v.kind != Value::Kind::CurrentColor) {
+        s.color = v.color;
+        s.colorData = v.data ? v.data->color : nullptr;
+      }
       return;
     case Prop::FontWeight:
       s.fontWeight = fontWeightFor(v, c.parent ? c.parent->fontWeight : uint16_t{400});
@@ -1891,7 +1894,10 @@ void applyValue(Prop prop, const Value& v, ComputeContext& c, ComputedStyle& s) 
     case Prop::BorderRightColor: s.border.right.color = color(); return;
     case Prop::BorderBottomColor: s.border.bottom.color = color(); return;
     case Prop::BorderLeftColor: s.border.left.color = color(); return;
-    case Prop::BackgroundColor: s.backgroundColor = color(); return;
+    case Prop::BackgroundColor:
+      s.backgroundColor = color();
+      s.backgroundColorData = v.kind == Value::Kind::CurrentColor || !v.data ? nullptr : v.data->color;
+      return;
     case Prop::TextDecorationLine:
       s.textDecoration.underline = v.keyword & 1;
       s.textDecoration.overline = v.keyword & 2;

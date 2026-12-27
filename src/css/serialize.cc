@@ -59,7 +59,7 @@ std::string longhand(Prop p, const ComputedStyle& s) {
     case Prop::Direction: return keyword(p, s.direction);
     case Prop::FontFamily: return families(s.fontFamilies);
     case Prop::FontSize: return pixels(s.fontSize);
-    case Prop::Color: return serialize(s.color);
+    case Prop::Color: return s.colorData ? serialize(*s.colorData) : serialize(s.color);
     case Prop::FontWeight: return std::to_string(s.fontWeight);
     case Prop::FontStyle: return s.italic ? "italic" : "normal";
     case Prop::LineHeight:
@@ -153,7 +153,7 @@ std::string longhand(Prop p, const ComputedStyle& s) {
     case Prop::BorderRightColor: return side(s.border.right, 2);
     case Prop::BorderBottomColor: return side(s.border.bottom, 2);
     case Prop::BorderLeftColor: return side(s.border.left, 2);
-    case Prop::BackgroundColor: return serialize(s.backgroundColor);
+    case Prop::BackgroundColor: return s.backgroundColorData ? serialize(*s.backgroundColorData) : serialize(s.backgroundColor);
     case Prop::TextDecorationLine:
       return decorationLines((s.textDecoration.underline ? 1u : 0u) | (s.textDecoration.overline ? 2u : 0u) |
                              (s.textDecoration.lineThrough ? 4u : 0u));
@@ -451,7 +451,9 @@ std::string specified(const Declaration& d) {
   if (d.raw) return "";  // only known when it is used
   switch (d.value.kind) {
     case Value::Kind::Numeric: return serialize(d.value.number) + std::string(unitName(d.value.unit));
-    case Value::Kind::Color: return d.value.keyword ? std::string(colorName(d.value.keyword)) : serialize(d.value.color);
+    case Value::Kind::Color:
+      if (d.value.data && d.value.data->color) return serialize(*d.value.data->color);
+      return d.value.keyword ? std::string(colorName(d.value.keyword)) : serialize(d.value.color);
     case Value::Kind::CurrentColor: return "currentcolor";
     case Value::Kind::Terms: return serialize(*d.value.data->terms);
     default: break;
@@ -506,7 +508,7 @@ std::string normalized(const TokenList& list, Tokens tokens, Prop prop, const st
     Value color;
     Reader inner(r.current());
     if ((t.is(TokenType::Hash) || t.is(TokenType::Function)) && parseColor(inner, context, color) && color.kind == Value::Kind::Color) {
-      piece = serialize(color.color);
+      piece = color.data && color.data->color ? serialize(*color.data->color) : serialize(color.color);
     } else if (t.is(TokenType::Ident)) {
       piece = keepsCase ? std::string(t.text) : toAsciiLower(t.text);
     } else if (t.is(TokenType::Dimension)) {
@@ -640,6 +642,37 @@ std::string serialize(const Length& l, std::string_view automatic) {
   if (l.percent == 0) return pixels(l.px);
   if (l.px == 0) return serialize(static_cast<double>(l.percent)) + "%";
   return "calc(" + serialize(static_cast<double>(l.percent)) + "% " + (l.px < 0 ? "- " : "+ ") + pixels(std::abs(l.px)) + ")";
+}
+
+std::string serialize(const ColorData& d) {
+  using Space = ColorData::Space;
+  const auto channel = [&](int i) { return d.none >> i & 1 ? std::string("none") : serialize(d.c[i]); };
+  std::string name, args;
+  switch (d.space) {
+    case Space::Srgb: name = "srgb"; break;
+    case Space::SrgbLinear: name = "srgb-linear"; break;
+    case Space::DisplayP3: name = "display-p3"; break;
+    case Space::XyzD50: name = "xyz-d50"; break;
+    case Space::XyzD65: name = "xyz-d65"; break;
+    case Space::Hsl: name = "hsl"; break;
+    case Space::Hwb: name = "hwb"; break;
+    case Space::Lab: name = "lab"; break;
+    case Space::Lch: name = "lch"; break;
+    case Space::Oklab: name = "oklab"; break;
+    case Space::Oklch: name = "oklch"; break;
+  }
+  const bool color = d.space <= Space::XyzD65;
+  const bool percent = d.space == Space::Hsl || d.space == Space::Hwb;
+  for (int i = 0; i < 3; ++i) {
+    args += (i ? " " : "") + channel(i);
+    if (percent && i > 0 && !(d.none >> i & 1)) args += "%";
+  }
+  if (d.none & 8) {
+    args += " / none";
+  } else if (d.alpha != 1) {
+    args += " / " + serialize(d.alpha);
+  }
+  return (color ? "color(" + name + " " : name + "(") + args + ")";
 }
 
 std::string serialize(gfx::Color c) {

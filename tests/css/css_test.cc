@@ -531,6 +531,64 @@ TEST(colors) {
       kRed);
 }
 
+// Each space keeps what it was written with, and is painted in sRGB.
+TEST(color_spaces) {
+  constexpr std::pair<std::string_view, std::string_view> kCases[] = {
+      {"lab(20 0 10/50%)", "lab(20 0 10 / 0.5)"},
+      {"lab(400 0 10)", "lab(100 0 10)"},
+      {"lab(50% 50% -20%)", "lab(50 62.5 -25)"},
+      {"lab(none none none / none)", "lab(none none none / none)"},
+      {"lab(20 none 10 / 1)", "lab(20 none 10)"},
+      {"lch(50 -20 370)", "lch(50 0 10)"},
+      {"oklab(4 0 0.1/50%)", "oklab(1 0 0.1 / 0.5)"},
+      {"oklch(0.5 0.1 120)", "oklch(0.5 0.1 120)"},
+      {"color(display-p3 1 0 0)", "color(display-p3 1 0 0)"},
+      {"color(srgb 1.5 -200% 0 / 110%)", "color(srgb 1.5 -2 0)"},
+      {"color(xyz 0.2 0.5 0.3)", "color(xyz-d65 0.2 0.5 0.3)"},
+      {"color(xyz-d50 1.00 0.50 0.200)", "color(xyz-d50 1 0.5 0.2)"},
+      {"color(srgb-linear 0 0 0 / 0.5)", "color(srgb-linear 0 0 0 / 0.5)"},
+      {"rgb(none 0 0)", "color(srgb none 0 0)"},
+      {"rgb(128 none none / none)", "color(srgb 0.501961 none none / none)"},
+      {"rgb(255 0 0 / 0.5)", "rgba(255, 0, 0, 0.5)"},
+      {"hsl(120 30% 50%)", "rgb(89, 166, 89)"},
+      {"hsl(none none none)", "hsl(none none none)"},
+  };
+  for (const auto& [written, expected] : kCases) {
+    EXPECT_EQ(serialize(Prop::Color, styled("color:" + std::string(written))), std::string(expected));
+  }
+  EXPECT_EQ(value("lab(100 0 0)"), 0xffffffff);
+  EXPECT_EQ(value("color(srgb 1.5 0 0)"), kRed);
+  EXPECT_EQ(value("oklch(1 0 0)"), 0xffffffff);
+}
+
+// Channel keywords take the channels of the origin colour, in the space of the function.
+TEST(relative_colors) {
+  constexpr std::pair<std::string_view, std::string_view> kCases[] = {
+      {"rgb(from red r g b)", "color(srgb 1 0 0)"},
+      {"rgb(from red r g b / 0.5)", "color(srgb 1 0 0 / 0.5)"},
+      {"rgb(from red r g b / alpha)", "color(srgb 1 0 0)"},
+      {"rgb(from rgb(0 0 255 / 50%) r g b)", "color(srgb 0 0 1)"},
+      {"rgb(from transparent r g b / 1)", "color(srgb 0 0 0)"},
+      {"color(from red srgb r g b / 0.5)", "color(srgb 1 0 0 / 0.5)"},
+      {"color(from red srgb-linear r g b)", "color(srgb-linear 1 0 0)"},
+      {"rgb(from lab(50 0 0) r g b)", "color(srgb 0.466327 0.466327 0.466327)"},
+      {"rgb(from red none g b)", "color(srgb none 0 0)"},
+  };
+  for (const auto& [written, expected] : kCases) {
+    EXPECT_EQ(serialize(Prop::Color, styled("color:" + std::string(written))), std::string(expected));
+  }
+  // Inline styles keep the space too, as they are kept as text.
+  InlineStyle written;
+  EXPECT(written.set("color", "lab(0 0 0 / 0.5)", false));
+  EXPECT_EQ(written.text(), std::string("color: lab(0 0 0 / 0.5);"));
+  // Round trips through the other spaces paint the origin again.
+  EXPECT_EQ(value("lab(from red l a b)"), kRed);
+  EXPECT_EQ(value("oklch(from red l c h)"), kRed);
+  EXPECT_EQ(value("hsl(from red h s l)"), kRed);
+  EXPECT_EQ(value("hwb(from red h w b)"), kRed);
+  EXPECT_EQ(value("color(from red xyz-d50 x y z)"), kRed);
+}
+
 TEST(lengths) {
   constexpr std::pair<std::string_view, float> kCases[] = {
       {"5px", 5}, {"5PX", 5}, {"+.5px", .5f}, {"1e2px", 100}, {"0", 0}, {"1in", 96}, {"72pt", 96},
