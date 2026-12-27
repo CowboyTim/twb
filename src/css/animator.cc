@@ -192,7 +192,9 @@ class Sampler {
     double at = distance > 0 ? (progress_ - a.offset) / distance : 1;
     const Term& easing = a.frame ? a.frame->easing : a_.easing;
     if (distance > 0) at = ease(easing, at, isBefore_);
-    if (at == 0 || at == 1) return copy(p, value(p, at == 0 ? a : b, first_), out);
+    // Colours that are not plain sRGB are mixed even at the ends, to come out in oklab.
+    if ((at == 0 || at == 1) && !hasOklabColor(p.prop, value(p, a, first_)) && !hasOklabColor(p.prop, value(p, b, first_)))
+      return copy(p, value(p, at == 0 ? a : b, first_), out);
     mix(p, value(p, a, first_), value(p, b, second_), at, out, cascade_);
   }
 
@@ -205,6 +207,8 @@ class Sampler {
     if (how == Composite::Replace) return *styles_[i];
     if (!room) room = under_;
     room->color = styles_[i]->color;
+    room->colorData = styles_[i]->colorData;
+    room->backgroundColorData = styles_[i]->backgroundColorData;
     combine(p, under_, *styles_[i], how, *room, cascade_);
     return *room;
   }
@@ -223,6 +227,7 @@ class Sampler {
 std::shared_ptr<const ComputedStyle> only(const Animated& p, const ComputedStyle& s) {
   auto out = std::make_shared<ComputedStyle>();
   out->color = s.color;
+  out->colorData = s.colorData;
   copy(p, s, *out);
   return out;
 }

@@ -514,7 +514,7 @@ TEST(colors) {
       {"redd", kGreen},
       {"color(foo 1 1 1)", kGreen},
       {"f00", kGreen},
-      {"color-mix(in srgb, red)", kGreen},
+      {"color-mix(in srgb, red)", kRed},
       {"rgb()", kGreen},
       {"red()", kGreen},
   };
@@ -561,13 +561,36 @@ TEST(color_spaces) {
   EXPECT_EQ(value("oklch(1 0 0)"), 0xffffffff);
 }
 
+// The RGB spaces of color() keep their names, and paint white for their white.
+TEST(color_rgb_spaces) {
+  constexpr std::pair<std::string_view, std::string_view> kCases[] = {
+      {"color(a98-rgb 0 1 0)", "color(a98-rgb 0 1 0)"},
+      {"color(rec2020 1 0 0)", "color(rec2020 1 0 0)"},
+      {"color(prophoto-rgb 0 0 1)", "color(prophoto-rgb 0 0 1)"},
+      {"color(display-p3-linear 1 0 0 / 0.5)", "color(display-p3-linear 1 0 0 / 0.5)"},
+  };
+  for (const auto& [written, expected] : kCases) {
+    EXPECT_EQ(serialize(Prop::Color, styled("color:" + std::string(written))), std::string(expected));
+  }
+  EXPECT_EQ(value("color(a98-rgb 1 1 1)"), 0xffffffff);
+  EXPECT_EQ(value("color(rec2020 1 1 1)"), 0xffffffff);
+  EXPECT_EQ(value("color(display-p3-linear 1 1 1)"), 0xffffffff);
+  // Mixing in a space mixes the channels of that space: here the encoded ProPhoto values, halfway.
+  EXPECT_EQ(value("color-mix(in rec2020, white, white)"), 0xffffffff);
+  const uint32_t grey = value("color-mix(in prophoto-rgb, black, white)") >> 8 & 0xff;
+  EXPECT(grey > 140 && grey < 150);
+  EXPECT_EQ(value("color(from red a98-rgb r g b)"), kRed);
+  EXPECT_EQ(value("color(from red prophoto-rgb r g b)"), kRed);
+  EXPECT_EQ(value("color(from red rec2020 r g b)"), kRed);
+}
+
 // Channel keywords take the channels of the origin colour, in the space of the function.
 TEST(relative_colors) {
   constexpr std::pair<std::string_view, std::string_view> kCases[] = {
       {"rgb(from red r g b)", "color(srgb 1 0 0)"},
       {"rgb(from red r g b / 0.5)", "color(srgb 1 0 0 / 0.5)"},
       {"rgb(from red r g b / alpha)", "color(srgb 1 0 0)"},
-      {"rgb(from rgb(0 0 255 / 50%) r g b)", "color(srgb 0 0 1)"},
+      {"rgb(from rgb(0 0 255 / 50%) r g b)", "color(srgb 0 0 1 / 0.501961)"},
       {"rgb(from transparent r g b / 1)", "color(srgb 0 0 0)"},
       {"color(from red srgb r g b / 0.5)", "color(srgb 1 0 0 / 0.5)"},
       {"color(from red srgb-linear r g b)", "color(srgb-linear 1 0 0)"},
@@ -587,6 +610,183 @@ TEST(relative_colors) {
   EXPECT_EQ(value("hsl(from red h s l)"), kRed);
   EXPECT_EQ(value("hwb(from red h w b)"), kRed);
   EXPECT_EQ(value("color(from red xyz-d50 x y z)"), kRed);
+}
+
+// Without an alpha of its own, a relative colour takes the alpha of its origin, and `none` is carried.
+TEST(relative_colors_alpha_and_none) {
+  constexpr std::pair<std::string_view, std::string_view> kCases[] = {
+      {"rgb(from rgb(0 0 0 / .5) r g b)", "color(srgb 0 0 0 / 0.501961)"},
+      {"rgb(from rgb(0 0 0 / 50%) r g b / alpha)", "color(srgb 0 0 0 / 0.501961)"},
+      {"rgb(from rgb(20% 40% 60% / none) r g b)", "color(srgb 0.2 0.4 0.6 / none)"},
+      {"rgb(from rgb(20% 40% 60% / none) r g b / alpha)", "color(srgb 0.2 0.4 0.6 / none)"},
+      {"rgb(from rebeccapurple r g b / none)", "color(srgb 0.4 0.2 0.6 / none)"},
+      {"rgb(from rgb(20% none 60%) r g b)", "color(srgb 0.2 none 0.6)"},
+      {"rgb(from rgb(none none none) r g b)", "color(srgb none none none)"},
+      {"rgb(from rebeccapurple none none none / none)", "color(srgb none none none / none)"},
+  };
+  for (const auto& [written, expected] : kCases) {
+    EXPECT_EQ(serialize(Prop::Color, styled("color:" + std::string(written))), std::string(expected));
+  }
+  EXPECT_EQ(value("rgb(from rgb(0 0 0 / .5) r g b)") & 0xff, 128u);
+  EXPECT_EQ(value("rgb(from rgb(0 0 255 / 0) r g b)") & 0xff, 0u);
+}
+
+// calc() in the channels of a relative colour may name the channels of the origin.
+TEST(relative_colors_calc) {
+  constexpr std::pair<std::string_view, std::string_view> kCases[] = {
+      {"rgb(from rebeccapurple r calc(g * 2) 10)", "color(srgb 0.4 0.4 0.039216)"},
+      {"rgb(from rebeccapurple b calc(r * .5) 10)", "color(srgb 0.6 0.2 0.039216)"},
+      {"rgb(from rebeccapurple r calc(b * .5 - g * .5) 10)", "color(srgb 0.4 0.2 0.039216)"},
+      {"rgb(from rebeccapurple calc(r) calc(g) calc(b))", "color(srgb 0.4 0.2 0.6)"},
+      {"rgb(from rgb(100 110 120 / 0.8) calc(r + 1) calc(g + 1) calc(b + 1) / calc(alpha + 0.01))",
+       "color(srgb 0.396078 0.435294 0.47451 / 0.81)"},
+      {"rgb(from rgb(from rebeccapurple r g b / calc(alpha + 0.5)) r g b / calc(alpha - 0.5))",
+       "color(srgb 0.4 0.2 0.6 / 0.5)"},
+      {"rgb(from red calc(r * 2) g b)", "color(srgb 1 0 0)"},
+      {"rgb(from rebeccapurple 0 0 calc(infinity))", "color(srgb 0 0 1)"},
+  };
+  for (const auto& [written, expected] : kCases) {
+    EXPECT_EQ(serialize(Prop::Color, styled("color:" + std::string(written))), std::string(expected));
+  }
+}
+
+// color-mix() keeps the space it mixes in, and is written as the function.
+TEST(color_mix) {
+  constexpr std::pair<std::string_view, std::string_view> kCases[] = {
+      {"color-mix(in a98-rgb, color(a98-rgb 0 1 0), color(a98-rgb 0 1 0))", "color(a98-rgb 0 1 0)"},
+      {"color-mix(in hsl, hsl(none none none), hsl(none none none))", "hsl(none none none)"},
+      {"color-mix(in hsl, white, blue)", "color(srgb 0.625 0.625 0.875)"},
+      {"color-mix(in hsl, hsl(none none none), hsl(30deg 40% 80%))", "color(srgb 0.878431 0.8 0.721569)"},
+      {"color-mix(in lab, lab(10 20 30) 12.5%, lab(50 60 70) 37.5%)", "lab(40 50 60 / 0.5)"},
+      {"color-mix(in lab, lab(10 20 30 / .4), lab(50 60 70 / .8))", "lab(36.6667 46.6667 56.6667 / 0.6)"},
+      {"color-mix(in hsl shorter hue, red, transparent)", "color(srgb 1 0 0 / 0.5)"},
+      {"color-mix(in srgb, color(srgb 0.1 0.2 0.3) 0%, color(srgb 0.5 0.6 0.7) 0%)", "color(srgb 0.3 0.4 0.5 / 0)"},
+      {"color-mix(in hsl, hsl(180 50% none))", "hsl(180 50% none)"},
+      {"color-mix(in hsl, red)", "color(srgb 1 0 0)"},
+      {"color-mix(in hsl longer hue, red, transparent)", "color(srgb 0 1 1 / 0.5)"},
+      {"color-mix(in hsl decreasing hue, hsl(40deg 50% 50%), hsl(60deg 50% 50%))", "color(srgb 0.25098 0.333333 0.74902)"},
+  };
+  for (const auto& [written, expected] : kCases) {
+    EXPECT_EQ(serialize(Prop::Color, styled("color:" + std::string(written))), std::string(expected));
+  }
+  // As written, with the default space and the percentages that are not 50%.
+  constexpr std::pair<std::string_view, std::string_view> kWritten[] = {
+      {"color-mix(in srgb, 70% red, 50% blue)", "color-mix(in srgb, red 70%, blue 50%)"},
+      {"color-mix(in hsl, red 50%, blue)", "color-mix(in hsl, red, blue)"},
+      {"color-mix(in hsl, hsl(120, 100%, 50%), red)", "color-mix(in hsl, rgb(0, 255, 0), red)"},
+      {"color-mix(in hsl, red)", "color-mix(in hsl, red)"},
+      {"color-mix(in lch decreasing hue, red, hsl(120, 100%, 50%))", "color-mix(in lch decreasing hue, red, rgb(0, 255, 0))"},
+      {"color-mix(red, blue)", "color-mix(in oklab, red, blue)"},
+      {"color-mix(in hsl, hsl(180 50% none))", "color-mix(in hsl, hsl(180 50% none))"},
+  };
+  for (const auto& [written, expected] : kWritten) {
+    InlineStyle inline_;
+    EXPECT(inline_.set("color", std::string(written), false));
+    EXPECT_EQ(inline_.text(), "color: " + std::string(expected) + ";");
+  }
+}
+
+// Colours that need the colour of the element, or lengths, are worked out when they are used.
+TEST(deferred_colors) {
+  constexpr std::pair<std::string_view, std::string_view> kCases[] = {
+      {"color-mix(in srgb, currentcolor, red)", "color(srgb 0.7 0.1 0.3)"},
+      {"rgb(from currentcolor r g b)", "color(srgb 0.4 0.2 0.6)"},
+      {"rgb(from color-mix(in srgb, currentcolor, red) r g b / alpha)", "color(srgb 0.7 0.1 0.3)"},
+      {"color(srgb calc(0.5 + (sign(1em - 10px) * 0.1)) 0 0)", "color(srgb 0.6 0 0)"},
+      {"color(srgb calc(0.5 + (sign(1em - 20px) * 0.1)) 0 0)", "color(srgb 0.4 0 0)"},
+      {"color(srgb 0.5 0 0 / calc(0.5 + (sign(1em - 10px) * 0.1)))", "color(srgb 0.5 0 0 / 0.6)"},
+  };
+  for (const auto& [written, expected] : kCases) {
+    EXPECT_EQ(serialize(Prop::BackgroundColor, styled("color:rebeccapurple;background-color:" + std::string(written))),
+              std::string(expected));
+  }
+  // As written, until it is used.
+  InlineStyle inline_;
+  EXPECT(inline_.set("color", "color-mix(in srgb, currentcolor, red)", false));
+  EXPECT_EQ(inline_.text(), std::string("color: color-mix(in srgb, currentcolor, red);"));
+  // A length in a channel is not a number, so the colour is invalid.
+  EXPECT_EQ(serialize(Prop::BackgroundColor, styled("background-color:color(srgb 0.5 0 calc(1px * 2))")),
+            serialize(Prop::BackgroundColor, styled("")));
+}
+
+// Colours in lists, such as shadows and gradients, keep their space, and are worked out when used.
+TEST(colors_in_terms) {
+  EXPECT_EQ(serialize(Prop::BoxShadow, styled("color:rebeccapurple;box-shadow:0 0 1px light-dark(currentcolor, red)")), "rgb(102, 51, 153) 0px 0px 1px 0px");
+  EXPECT_EQ(serialize(Prop::BoxShadow, styled("box-shadow:0 0 1px color(srgb 1 0 0)")), "color(srgb 1 0 0) 0px 0px 1px 0px");
+  EXPECT_EQ(serialize(Prop::BoxShadow, styled("color:rebeccapurple;box-shadow:0 0 1px currentcolor")), "rgb(102, 51, 153) 0px 0px 1px 0px");
+}
+
+// Two computed styles with the same colour are the same, though their colours are new objects.
+TEST(computed_colors_compare_by_value) {
+  const std::string declaration = "box-shadow:0 0 1px rgb(from currentcolor r g b / 0.5)";
+  EXPECT(isSame(Prop::BoxShadow, styled(declaration), styled(declaration)));
+  EXPECT(!isSame(Prop::BoxShadow, styled(declaration), styled("box-shadow:0 0 1px rgb(from currentcolor r g b / 0.4)")));
+}
+
+// Where the two ends cannot be mixed, the value at each end is the one that it is.
+TEST(mix_at_the_ends_with_oklab_colors) {
+  const ComputedStyle shadowA = styled("box-shadow:inset 0 0 1px lab(50 40 30)"), shadowB = styled("box-shadow:0 0 1px red");
+  const ComputedStyle imageA = styled("background-image:none"), imageB = styled("background-image:linear-gradient(lab(50 40 30), red)");
+  for (const auto& [from, to, p] : {std::tuple{shadowA, shadowB, Prop::BoxShadow}, std::tuple{imageA, imageB, Prop::BackgroundImage}}) {
+    ComputedStyle out;
+    EXPECT(mix(p, from, to, 0, out));
+    EXPECT_EQ(valueOf(out, p), valueOf(from, p));
+    EXPECT(mix(p, from, to, 1, out));
+    EXPECT_EQ(valueOf(out, p), valueOf(to, p));
+  }
+}
+
+// `currentcolor` is the colour of the element as it is, including its space.
+TEST(background_currentcolor_keeps_space) {
+  EXPECT_EQ(serialize(Prop::BackgroundColor, styled("color:lab(50 40 30);background-color:currentcolor")), std::string("lab(50 40 30)"));
+}
+
+// A missing component is carried over only where it is analogous: lightness, a and b to oklab,
+// and the same kinds of channel between colour spaces.
+TEST(none_is_carried_by_analogous_channels) {
+  // Lch's hue is not b, so it is not missing from the mix in oklab.
+  ComputedStyle out;
+  const ComputedStyle lch = styled("color:lch(50 30 none)");
+  EXPECT(mix(Prop::Color, lch, lch, 0.5, out));
+  EXPECT(serialize(Prop::Color, out).find("none") == std::string::npos);
+  // Nor is hsl's hue a lightness.
+  const ComputedStyle hsl = styled("color:hsl(none 50% 50%)");
+  EXPECT(mix(Prop::Color, hsl, hsl, 0.5, out));
+  EXPECT(serialize(Prop::Color, out).find("none") == std::string::npos);
+  // Saturation is carried to chroma, so the missing chroma stays missing in lch.
+  EXPECT(serialize(Prop::Color, styled("color:color-mix(in lch, hsl(120 none 50%), hsl(120 none 50%))")).find("none") != std::string::npos);
+}
+
+// A colour that is worked out later keeps its own text, so that the text it was read from can go.
+TEST(deferred_colors_own_text) {
+  Value v;
+  {
+    const std::string text = "rgb(from currentcolor r g b)";
+    const TokenList list = tokenize(text);
+    Reader c(list.tokens);
+    ParseContext context;
+    EXPECT(parseColor(c, context, v));
+    EXPECT(v.data && v.data->deferred);
+  }
+  const Value out = resolveColor(v, CurrentColorValue{gfx::Color{0, 0, 255, 255}, nullptr}, LengthContext{});
+  EXPECT(out.data && out.data->color);
+  EXPECT_EQ(serialize(*out.data->color), std::string("color(srgb 0 0 1)"));
+}
+
+// A relative colour is written as its function, with its origin and the parts as they are.
+TEST(relative_colors_as_written) {
+  constexpr std::pair<std::string_view, std::string_view> kCases[] = {
+      {"rgba(from rebeccapurple r g b / .25)", "rgb(from rebeccapurple r g b / 0.25)"},
+      {"rgb(from rgb(20%, 40%, 60%, 80%) r g b / alpha)", "rgb(from rgba(51, 102, 153, 0.8) r g b / alpha)"},
+      {"rgb(from rebeccapurple 20% g b / 20%)", "rgb(from rebeccapurple 20% g b / 20%)"},
+      {"rgb(from red calc(g * 2) none b)", "rgb(from red calc(g * 2) none b)"},
+      {"rgb(from currentColor r g b)", "rgb(from currentcolor r g b)"},
+  };
+  for (const auto& [written, expected] : kCases) {
+    InlineStyle inline_;
+    EXPECT(inline_.set("color", std::string(written), false));
+    EXPECT_EQ(inline_.text(), "color: " + std::string(expected) + ";");
+  }
 }
 
 TEST(lengths) {
@@ -1202,6 +1402,8 @@ TEST(values_in_between) {
   EXPECT_EQ(between("background-color:transparent", "background-color:red", 0.5, Prop::BackgroundColor), "rgba(255, 0, 0, 0.5)");
   EXPECT_EQ(between("transform:none", "transform:translate(10px) rotate(90deg)", 0.5, Prop::Transform), "translate(5px, 0px) rotate(45deg)");
   EXPECT_EQ(between("box-shadow:none", "box-shadow:black 2px 4px", 0.5, Prop::BoxShadow), "rgba(0, 0, 0, 0.5) 1px 2px 0px 0px");
+  // Worked out first, not mixed as transparent black.
+  EXPECT_EQ(between("box-shadow:light-dark(currentcolor, red) 0 0", "box-shadow:light-dark(currentcolor, red) 2px 4px", 0.5, Prop::BoxShadow), "rgb(0, 0, 0) 1px 2px 0px 0px");
   EXPECT_EQ(between("float:left", "float:right", 0.5, Prop::Float), "nothing");
 }
 

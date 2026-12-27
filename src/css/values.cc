@@ -194,6 +194,7 @@ class CalcParser {
   enum class Type { Invalid, Number, Length, Angle, Time };
 
   std::vector<CalcOp> ops;
+  const ChannelNames* channels = nullptr;  // the keywords of a relative colour
   bool relative = false;  // the result depends on the element or viewport
   bool hasPercent = false;
   bool hasLength = false;
@@ -243,10 +244,13 @@ class CalcParser {
     }
     if (isFunction(name, "abs") || isFunction(name, "sign")) {
       if (args.size() != 1) return Type::Invalid;
+      // The lengths in a sign() are only its sign, so they do not make the rest a length.
+      const bool hadLength = hasLength;
       const Type type = sum(args[0], depth);
       if (type == Type::Invalid) return type;
       const bool sign = isFunction(name, "sign");
       emit(sign ? Code::Sign : Code::Abs);
+      if (sign) hasLength = hadLength;
       return sign ? Type::Number : type;
     }
     constexpr std::pair<std::string_view, Code> kUnary[] = {{"sin", Code::Sin},   {"cos", Code::Cos},   {"tan", Code::Tan},
@@ -398,6 +402,14 @@ class CalcParser {
       }
       case TokenType::Ident: {
         double n = 0;
+        if (channels) {
+          for (size_t k = 0; k < 4; ++k) {
+            if (equalsIgnoreAsciiCase(t.text, channels->names[k])) {
+              push(channels->values[k], Unit::Number);
+              return Type::Number;
+            }
+          }
+        }
         if (isIdent(t, "pi")) {
           n = std::numbers::pi;
         } else if (isIdent(t, "e")) {
@@ -424,10 +436,27 @@ class CalcParser {
   int stack_ = 0, maxStack_ = 0;
 };
 
-bool parseCalc(Tokens tokens, unsigned flags, Value& out) {
+bool parseCalc(Tokens tokens, unsigned flags, ParseContext& context, Value& out) {
   CalcParser p;
+  p.channels = context.channels;
   const CalcParser::Type type = p.function(tokens, 0);
   if (type == CalcParser::Type::Invalid) return false;
+  if (p.relative && (context.lengths || context.deferring)) {
+    // Lengths in a colour: only sign() of them is a number, and the rest is known when used.
+    const bool percent = p.hasPercent;
+    if (type == CalcParser::Type::Number ? !(flags & kNumber) : !percent || !(flags & kPercent) || p.hasLength) {
+      return false;
+    }
+    double n = 0;
+    if (context.lengths) {
+      const CalcValue v = evaluate(p.ops, *context.lengths);
+      n = percent ? v.percent : v.v;
+    } else {
+      context.deferred = true;
+    }
+    out = Value::numeric(std::isnan(n) ? 0 : n, percent ? Unit::Percent : Unit::Number);
+    return true;
+  }
   if (type == CalcParser::Type::Number) {
     if (!(flags & kNumber) || p.relative || p.hasPercent) return false;
     double n = evaluate(p.ops, {}).v;
@@ -499,7 +528,7 @@ bool parseNumeric(Reader& c, unsigned flags, ParseContext& context, Value& out) 
       break;
     }
     case TokenType::Function:
-      if (!CalcParser::isMathFunction(t) || !parseCalc(c.current(), flags, out)) return false;
+      if (!CalcParser::isMathFunction(t) || !parseCalc(c.current(), flags, context, out)) return false;
       c.next();
       return true;
     default: return false;

@@ -25,6 +25,9 @@ struct Term {
   Unit unit = Unit::Number;   // Length: px if computed
   bool nonNegative = false;   // of a calc()
   gfx::Color color;
+  std::shared_ptr<const ColorData> colorData;  // if `color` is not plain sRGB
+  // A colour worked out when it is used (see resolveDeferredColors); `text` is as written.
+  std::shared_ptr<const ValueData> deferredColor;
   double number = 0;          // in pixels, degrees, milliseconds or dppx
   float percent = 0;          // is added to a computed length
   std::string text;           // the word, string, address or name; of specified numbers the unit
@@ -55,7 +58,14 @@ struct Term {
   bool isFunction(std::string_view s) const { return kind == Kind::Function && text == s; }
   // Of a computed length.
   Length toLength() const { return {false, finite(number), percent}; }
-  bool operator==(const Term&) const = default;
+  // Colours are compared by what they are, not by where they are kept: a style computed again
+  // has new ones. A deferred colour is equal to another with the same text.
+  bool operator==(const Term& o) const {
+    const auto same = [](const auto& x, const auto& y) { return x == y || (x && y && *x == *y); };
+    return kind == o.kind && unit == o.unit && nonNegative == o.nonNegative && color == o.color &&
+           same(colorData, o.colorData) && !deferredColor == !o.deferredColor && number == o.number &&
+           percent == o.percent && text == o.text && parts == o.parts && calc == o.calc;
+  }
 };
 
 using Terms = std::vector<Term>;
@@ -94,6 +104,10 @@ const Terms& initialTerms(Prop prop);
 // Of no property in particular.
 Terms computeValue(const Terms& specified, const LengthContext& context);
 Terms computeTerms(Prop prop, const Terms& specified, const LengthContext& context);
+// Whether any colour in the terms, or in their parts, is worked out when used.
+bool hasDeferredColor(const Terms& terms);
+// The colours that are worked out when used, with the colour of the element and its lengths.
+Terms resolveDeferredColors(const Terms& terms, const CurrentColorValue& current, const LengthContext& lengths);
 
 // Leaves out what goes without saying, in computed values that did not come from there.
 void shorten(Prop prop, Terms& terms);

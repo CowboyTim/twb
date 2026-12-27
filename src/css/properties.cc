@@ -1766,7 +1766,16 @@ const ComputedStyle& initialStyle() {
 }
 
 void applyValue(Prop prop, const Value& v, ComputeContext& c, ComputedStyle& s) {
-  if (v.kind == Value::Kind::Terms) return setTerms(s, prop, computeTerms(prop, *v.data->terms, c.lengths));
+  if (v.data && v.data->deferred) {
+    // A colour that is worked out with the colour of the element, which is set before the others.
+    applyValue(prop, resolveColor(v, CurrentColorValue{s.color, s.colorData}, c.lengths), c, s);
+    return;
+  }
+  if (v.kind == Value::Kind::Terms) {
+    if (!hasDeferredColor(*v.data->terms)) return setTerms(s, prop, computeTerms(prop, *v.data->terms, c.lengths));
+    const Terms terms = resolveDeferredColors(*v.data->terms, CurrentColorValue{s.color, s.colorData}, c.lengths);
+    return setTerms(s, prop, computeTerms(prop, terms, c.lengths));
+  }
   const bool keyword = v.kind == Value::Kind::Keyword;
   const auto length = [&] { return keyword ? Length::automatic() : toLength(v, c.lengths); };
   const auto size = [&] {
@@ -1896,7 +1905,8 @@ void applyValue(Prop prop, const Value& v, ComputeContext& c, ComputedStyle& s) 
     case Prop::BorderLeftColor: s.border.left.color = color(); return;
     case Prop::BackgroundColor:
       s.backgroundColor = color();
-      s.backgroundColorData = v.kind == Value::Kind::CurrentColor || !v.data ? nullptr : v.data->color;
+      // currentcolor is the colour of the element, in its own space.
+      s.backgroundColorData = v.kind == Value::Kind::CurrentColor ? s.colorData : !v.data ? nullptr : v.data->color;
       return;
     case Prop::TextDecorationLine:
       s.textDecoration.underline = v.keyword & 1;
@@ -1932,6 +1942,8 @@ void applyValue(Prop prop, const Value& v, ComputeContext& c, ComputedStyle& s) 
 
 void copyProperty(Prop prop, const ComputedStyle& from, ComputedStyle& to) {
   if (hasTerms(prop)) return copyTerms(prop, from, to);
+  if (prop == Prop::Color) to.colorData = from.colorData;
+  if (prop == Prop::BackgroundColor) to.backgroundColorData = from.backgroundColorData;
   switch (prop) {
 #define X(name, field) \
   case Prop::name: to.field = from.field; return;

@@ -59,7 +59,11 @@ struct Term;      // see terms.h
 // A colour where gfx::Color would lose something: another space, channels outside
 // sRGB, or `none`. Plain rgb() and hsl() colours are only gfx::Color.
 struct ColorData {
-  enum class Space : uint8_t { Srgb, SrgbLinear, DisplayP3, XyzD50, XyzD65, Hsl, Hwb, Lab, Lch, Oklab, Oklch };
+  // The RGB spaces come first, and the XYZ ones after them, as color() takes them.
+  enum class Space : uint8_t {
+    Srgb, SrgbLinear, DisplayP3, DisplayP3Linear, A98Rgb, Rec2020, ProPhotoRgb, XyzD50, XyzD65,
+    Hsl, Hwb, Lab, Lch, Oklab, Oklch
+  };
   Space space = Space::Srgb;
   // As written: sRGB from 0 to 1, hue in degrees, hsl and hwb saturation and
   // lightness from 0 to 100, lab and oklab from their own ranges.
@@ -67,6 +71,12 @@ struct ColorData {
   double alpha = 1;
   uint8_t none = 0;  // bit i for channel i, bit 3 for the alpha
   bool operator==(const ColorData&) const = default;
+};
+
+// The colour that currentcolor stands for, where it is known.
+struct CurrentColorValue {
+  gfx::Color color;
+  std::shared_ptr<const ColorData> data;  // if `color` is not plain sRGB
 };
 
 struct ValueData {
@@ -77,6 +87,10 @@ struct ValueData {
   std::shared_ptr<const GridData> grid;
   std::shared_ptr<const std::vector<Term>> terms;
   std::shared_ptr<const ColorData> color;  // of a colour that gfx::Color cannot hold
+  std::string text;  // of a colour that is not written as its colour: color-mix() and the like
+  // A colour that needs the colour of the element, or lengths, when it is used: its tokens.
+  bool deferred = false;
+  TokenList tokens;
 };
 
 // A specified value.
@@ -116,6 +130,12 @@ struct Value {
   bool isNumber() const { return kind == Kind::Numeric && unit == Unit::Number; }
 };
 
+// The channel keywords of a relative colour, for the calc() of its channels.
+struct ChannelNames {
+  std::string_view names[4];  // the last is alpha
+  double values[4] = {};
+};
+
 struct ParseContext {
   const UrlResolver* resolve = nullptr;  // null if URLs were already resolved
   std::shared_ptr<const TokenText> text;  // of the tokens
@@ -126,6 +146,13 @@ struct ParseContext {
   bool quirkUsed = false;
   bool allowsUnitless = false;  // lengths in the attributes of SVG are pixels
   bool ua = false;  // the built-in stylesheet has a few private keywords
+  const ChannelNames* channels = nullptr;  // set in the channels of a relative colour
+  // Colours: what currentcolor and lengths are, where they are known; and whether
+  // a colour is being parsed, and found something that is only known when used.
+  const CurrentColorValue* current = nullptr;
+  const LengthContext* lengths = nullptr;
+  bool deferring = false;
+  bool deferred = false;
 };
 
 enum NumericFlags : unsigned {
@@ -141,8 +168,14 @@ enum NumericFlags : unsigned {
 // These consume from the cursor only on success.
 bool parseNumeric(Reader& c, unsigned flags, ParseContext& context, Value& out);
 bool parseColor(Reader& c, ParseContext& context, Value& out);
+// A colour parsed when it is used, with the colour of the element and its lengths.
+Value resolveColor(const Value& v, const CurrentColorValue& current, const LengthContext& lengths);
 // The sRGB colour that a colour in any space is painted with.
 gfx::Color toRgba(const ColorData& color);
+// Colours mixed in oklab, as interpolation does when either is not plain sRGB: `da` and `db` are
+// their colours if they have one. Weights `wa` and `wb`; `none` is carried over and alpha
+// premultiplied. Nothing if both are plain sRGB, which are mixed as before.
+std::optional<ColorData> mixInOklab(gfx::Color a, const ColorData* da, gfx::Color b, const ColorData* db, double wa, double wb);
 // url() in both forms. Gives the resolved URL, empty if it is to be ignored.
 bool parseUrl(Reader& c, const ParseContext& context, std::string& out);
 
@@ -157,5 +190,7 @@ float finite(double v);
 std::optional<gfx::Color> namedColor(std::string_view name);
 // Of a value that is a colour: the name that it was written with, or "".
 std::string_view colorName(uint8_t keyword);
+// A colour as it is written: its text if it has one, else its colour in the usual form.
+std::string colorText(const Value& v);
 
 }  // namespace twb::css

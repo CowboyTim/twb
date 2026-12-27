@@ -53,7 +53,15 @@ struct TermMixer {
     if (isColor(a) && isColor(b)) {
       if (a.is(Kind::CurrentColor) && b.is(Kind::CurrentColor)) return a;
       Term c = Term::numeric(Kind::Color, 0);
-      c.color = mixColors(a.is(Kind::Color) ? a.color : fromColor, b.is(Kind::Color) ? b.color : toColor, w);
+      const gfx::Color ca = a.is(Kind::Color) ? a.color : fromColor, cb = b.is(Kind::Color) ? b.color : toColor;
+      const ColorData* da = a.is(Kind::Color) ? a.colorData.get() : nullptr;
+      const ColorData* db = b.is(Kind::Color) ? b.colorData.get() : nullptr;
+      if (const auto mixed = mixInOklab(ca, da, cb, db, w.from, w.to)) {
+        c.colorData = std::make_shared<const ColorData>(*mixed);
+        c.color = toRgba(*mixed);
+      } else {
+        c.color = mixColors(ca, cb, w);
+      }
       return c;
     }
     if (a.kind != b.kind) return std::nullopt;
@@ -593,6 +601,18 @@ bool mixFields(Prop p, const ComputedStyle& a, const ComputedStyle& b, Weights w
     r = mixColors(x, y, w);
     return true;
   };
+  // Colours that are not plain sRGB are mixed in oklab, and the result is kept as such.
+  const auto styledColor = [&](gfx::Color x, const ColorData* dx, gfx::Color y, const ColorData* dy, gfx::Color& r,
+                               std::shared_ptr<const ColorData>& rd) {
+    if (const auto mixed = mixInOklab(x, dx, y, dy, w.from, w.to)) {
+      rd = std::make_shared<const ColorData>(*mixed);
+      r = toRgba(*mixed);
+      return true;
+    }
+    rd = nullptr;
+    r = mixColors(x, y, w);
+    return true;
+  };
   const auto width = [&](BorderSide Edges<BorderSide>::* side) {
     (out.border.*side).width = std::max(0.f, w.of((a.border.*side).width, (b.border.*side).width));
     return true;
@@ -604,7 +624,7 @@ bool mixFields(Prop p, const ComputedStyle& a, const ComputedStyle& b, Weights w
   const auto whole = [&](int x, int y) { return static_cast<int>(std::floor(0.5 + kSlack + std::clamp(w.of(static_cast<double>(x), static_cast<double>(y)), -2147483647.0, 2147483647.0))); };
   using Sides = Edges<BorderSide>;
   switch (p) {
-    case Prop::Color: return color(a.color, b.color, out.color);
+    case Prop::Color: return styledColor(a.color, a.colorData.get(), b.color, b.colorData.get(), out.color, out.colorData);
     case Prop::FontSize: return number(&ComputedStyle::fontSize, 0);
     case Prop::FontWeight: out.fontWeight = static_cast<uint16_t>(std::clamp(whole(a.fontWeight, b.fontWeight), 1, 1000)); return true;
     case Prop::LineHeight:
@@ -673,7 +693,9 @@ bool mixFields(Prop p, const ComputedStyle& a, const ComputedStyle& b, Weights w
     case Prop::BorderRightColor: return borderColor(&Sides::right);
     case Prop::BorderBottomColor: return borderColor(&Sides::bottom);
     case Prop::BorderLeftColor: return borderColor(&Sides::left);
-    case Prop::BackgroundColor: return color(a.backgroundColor, b.backgroundColor, out.backgroundColor);
+    case Prop::BackgroundColor:
+      return styledColor(a.backgroundColor, a.backgroundColorData.get(), b.backgroundColor, b.backgroundColorData.get(),
+                         out.backgroundColor, out.backgroundColorData);
     case Prop::TextDecorationColor: return color(a.textDecoration.color, b.textDecoration.color, out.textDecoration.color);
     case Prop::VerticalAlign:
       // The baseline is where 0 is.
@@ -760,7 +782,22 @@ bool isSame(Prop p, const ComputedStyle& a, const ComputedStyle& b) {
   }
 }
 
+namespace {
+bool hasOklabTerm(const Terms& terms) {
+  return std::any_of(terms.begin(), terms.end(), [](const Term& t) { return t.colorData || hasOklabTerm(t.parts); });
+}
+}  // namespace
+
+bool hasOklabColor(Prop p, const ComputedStyle& s) {
+  if (p == Prop::Color) return s.colorData != nullptr;
+  if (p == Prop::BackgroundColor) return s.backgroundColorData != nullptr;
+  return hasTerms(p) && hasOklabTerm(termsOf(s, p));
+}
+
 bool mix(Prop p, const ComputedStyle& from, const ComputedStyle& to, double at, ComputedStyle& out) {
+  // A colour that is not plain sRGB is in oklab even at the ends.
+  const bool styled = hasOklabColor(p, from) || hasOklabColor(p, to);
+  if ((at == 0 || at == 1) && styled && mixFields(p, from, to, {1 - at, at}, out)) return true;
   if (at == 0 || at == 1) {
     copyProperty(p, at == 0 ? from : to, out);
     return true;
@@ -821,17 +858,26 @@ static std::optional<Terms> weighted(std::string_view grammar, const Terms& a, c
   return out;
 }
 std::optional<Terms> mixValues(std::string_view grammar, const Terms& from, const Terms& to, double at, gfx::Color current) {
-  return weighted(grammar, from, to, {1 - at, at}, current);
+  // Colours that are worked out when used are worked out before they are mixed.
+  const CurrentColorValue now{current, nullptr};
+  std::optional<Terms> fromNow, toNow;
+  if (hasDeferredColor(from)) fromNow = resolveDeferredColors(from, now, {});
+  if (hasDeferredColor(to)) toNow = resolveDeferredColors(to, now, {});
+  return weighted(grammar, fromNow ? *fromNow : from, toNow ? *toNow : to, {1 - at, at}, current);
 }
 std::optional<Terms> combineValues(std::string_view grammar, const Terms& under, const Terms& value, Composite how, gfx::Color current) {
   if (how == Composite::Replace) return value;
+  const CurrentColorValue now{current, nullptr};
+  std::optional<Terms> underNow, valueNow;
+  if (hasDeferredColor(under)) underNow = resolveDeferredColors(under, now, {});
+  if (hasDeferredColor(value)) valueNow = resolveDeferredColors(value, now, {});
   constexpr size_t kMost = 5000;
   if (grammar == "<transform>+" && how == Composite::Add && under.size() + value.size() < kMost) {
     Terms both = under;
     both.insert(both.end(), value.begin(), value.end());
     return both;
   }
-  return weighted(grammar, under, value, {1, 1}, current);
+  return weighted(grammar, underNow ? *underNow : under, valueNow ? *valueNow : value, {1, 1}, current);
 }
 
 // ---- Timing functions ----

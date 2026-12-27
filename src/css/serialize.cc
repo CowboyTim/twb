@@ -451,9 +451,7 @@ std::string specified(const Declaration& d) {
   if (d.raw) return "";  // only known when it is used
   switch (d.value.kind) {
     case Value::Kind::Numeric: return serialize(d.value.number) + std::string(unitName(d.value.unit));
-    case Value::Kind::Color:
-      if (d.value.data && d.value.data->color) return serialize(*d.value.data->color);
-      return d.value.keyword ? std::string(colorName(d.value.keyword)) : serialize(d.value.color);
+    case Value::Kind::Color: return colorText(d.value);
     case Value::Kind::CurrentColor: return "currentcolor";
     case Value::Kind::Terms: return serialize(*d.value.data->terms);
     default: break;
@@ -508,7 +506,7 @@ std::string normalized(const TokenList& list, Tokens tokens, Prop prop, const st
     Value color;
     Reader inner(r.current());
     if ((t.is(TokenType::Hash) || t.is(TokenType::Function)) && parseColor(inner, context, color) && color.kind == Value::Kind::Color) {
-      piece = color.data && color.data->color ? serialize(*color.data->color) : serialize(color.color);
+      piece = colorText(color);
     } else if (t.is(TokenType::Ident)) {
       piece = keepsCase ? std::string(t.text) : toAsciiLower(t.text);
     } else if (t.is(TokenType::Dimension)) {
@@ -652,6 +650,10 @@ std::string serialize(const ColorData& d) {
     case Space::Srgb: name = "srgb"; break;
     case Space::SrgbLinear: name = "srgb-linear"; break;
     case Space::DisplayP3: name = "display-p3"; break;
+    case Space::DisplayP3Linear: name = "display-p3-linear"; break;
+    case Space::A98Rgb: name = "a98-rgb"; break;
+    case Space::Rec2020: name = "rec2020"; break;
+    case Space::ProPhotoRgb: name = "prophoto-rgb"; break;
     case Space::XyzD50: name = "xyz-d50"; break;
     case Space::XyzD65: name = "xyz-d65"; break;
     case Space::Hsl: name = "hsl"; break;

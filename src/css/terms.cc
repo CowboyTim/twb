@@ -539,6 +539,13 @@ class Matcher {
       Term color;
       color.kind = v.kind == Value::Kind::CurrentColor ? Kind::CurrentColor : Kind::Color;
       color.color = v.color;
+      if (v.data && v.data->deferred) {
+        // Worked out with the colour of the element, when it is computed.
+        color.deferredColor = v.data;
+        color.text = v.data->text;
+      } else if (v.data) {
+        color.colorData = v.data->color;
+      }
       if (t.is(TokenType::Ident)) color.text = toAsciiLower(t.text);
       out.push_back(std::move(color));
       return true;
@@ -765,6 +772,8 @@ Term computed(const Term& t, const LengthContext& context) {
       Term c;
       c.kind = t.kind;
       c.color = t.color;
+      c.colorData = t.colorData;
+      c.deferredColor = t.deferredColor;
       return c;
     }
     case Kind::Position: {
@@ -1142,7 +1151,9 @@ std::string write(const Term& t, const gfx::Color* current, bool keepsCase) {
       if (t.is(Kind::Resolution)) return serialize(t.number) + "dppx";
       return serialize(t.is(Kind::Time) ? t.number / 1000 : t.number) + std::string(writtenUnit(t.unit));
     }
-    case Kind::Color: return t.text.empty() ? serialize(t.color) : t.text;
+    case Kind::Color:
+      if (t.colorData) return serialize(*t.colorData);
+      return t.text.empty() ? serialize(t.color) : t.text;
     case Kind::CurrentColor: return current ? serialize(*current) : "currentcolor";
     case Kind::Url: return "url(" + quoted(t.text) + ")";
     case Kind::String: return quoted(t.text);
@@ -1244,6 +1255,43 @@ Terms computeValue(const Terms& specified, const LengthContext& context) {
   Terms out;
   out.reserve(specified.size());
   for (const Term& t : specified) out.push_back(computed(t, context));
+  return out;
+}
+
+namespace {
+
+Term resolvedColor(const Term& t, const CurrentColorValue& current, const LengthContext& lengths) {
+  if (!t.deferredColor) return t;
+  Value v;
+  v.kind = Value::Kind::Color;
+  v.data = t.deferredColor;
+  const Value out = resolveColor(v, current, lengths);
+  Term c = t;
+  c.deferredColor = nullptr;
+  c.text.clear();
+  c.color = out.kind == Value::Kind::CurrentColor ? current.color : out.color;
+  c.colorData = out.data ? out.data->color : nullptr;
+  if (out.kind == Value::Kind::CurrentColor) c.kind = Term::Kind::CurrentColor;
+  return c;
+}
+
+}  // namespace
+
+bool hasDeferredColor(const Terms& terms) {
+  return std::any_of(terms.begin(), terms.end(), [](const Term& t) { return t.deferredColor || hasDeferredColor(t.parts); });
+}
+
+Terms resolveDeferredColors(const Terms& terms, const CurrentColorValue& current, const LengthContext& lengths) {
+  Terms out;
+  out.reserve(terms.size());
+  for (const Term& t : terms) {
+    Term r = t.kind == Term::Kind::Color ? resolvedColor(t, current, lengths) : t;
+    if (!t.parts.empty()) {
+      // Colours can be in functions, such as gradients and filters.
+      r.parts = resolveDeferredColors(t.parts, current, lengths);
+    }
+    out.push_back(std::move(r));
+  }
   return out;
 }
 

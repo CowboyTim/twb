@@ -19,6 +19,8 @@ bool isSame(Prop longhand, const ComputedStyle& a, const ComputedStyle& b);
 // for `to`, and may be beyond them. Returns false if there is nothing in between, so that the
 // value changes half-way.
 bool mix(Prop longhand, const ComputedStyle& from, const ComputedStyle& to, double at, ComputedStyle& out);
+// Whether the property has a colour that is not plain sRGB, which is mixed in oklab.
+bool hasOklabColor(Prop longhand, const ComputedStyle& s);
 
 enum class Composite : uint8_t { Replace, Add, Accumulate };
 // `value` on top of `under`.
