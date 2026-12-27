@@ -143,6 +143,12 @@ for (const k of ['a', 'b']) try { localStorage[k] = big; console.log(k) } catch 
     "/pushy": ("text/html", b"""<title>Pushy</title><body><script>
 for (let i = 0; i < 5; ++i) document.body.append(Object.assign(document.createElement('iframe'), { src: '/attached?' + i }))
 console.log('asked')</script>"""),
+    "/upload": ("text/html", b"""<title>Upload</title><style>body{margin:0}input,button{display:block;height:50px}</style>
+<form action=/uploaded method=post enctype=multipart/form-data><input type=file name=one onchange='chosen(this)' oncancel='console.log("cancelled")'>
+<input type=file name=many multiple accept=.txt onchange='chosen(this)'><button>Send</button></form>
+<script>async function chosen(i) {
+  console.log('chosen', i.value, ...await Promise.all(Array.from(i.files, async f => f.name + '=' + (await f.slice(0, 9).text()))))
+}</script>"""),
     "/": ("text/html", ARTICLE.encode()),
     "/style.css": ("text/css", STYLE.encode()),
     "/picture.png": ("image/png", png(200, 100, PICTURE)),
@@ -188,7 +194,13 @@ class Handler(BaseHTTPRequestHandler):
     do_OPTIONS = do_PUT = shared
 
     def do_POST(self):
-        body = self.rfile.read(int(self.headers["Content-Length"])).decode()
+        body = self.rfile.read(int(self.headers["Content-Length"]))
+        if self.path == "/uploaded":
+            boundary = self.headers["Content-Type"].split("boundary=")[1].encode()
+            parts = [p.split(b"\r\n\r\n", 1) for p in body.split(b"--" + boundary)[1:-1]]
+            says = [re.search(b'filename="(.*?)"', head)[1] + b":%d" % (len(content) - 2) for head, content in parts]
+            return self.answer(200, {"Content-Type": "text/html"}, b"<title>Got %s</title>" % b" ".join(says))
+        body = body.decode()
         if self.path == "/report":
             self.reports.append((self.headers["Content-Type"], json.loads(body)["csp-report"]))
             return self.answer(204, {}, b"")
@@ -266,6 +278,75 @@ class Handler(BaseHTTPRequestHandler):
 def environment():
     # Leaks within graphics drivers and libraries are not ours to fix.
     return os.environ | {"TWB_VULKAN_VALIDATION": "1", "ASAN_OPTIONS": "detect_leaks=0"}
+
+
+class Desktop:
+    """A D-Bus with nothing on it but a file chooser, which answers with `answer`: (response, urls), or an error if it is None."""
+
+    def __init__(self, directory):
+        self.path, self.answer, self.asked = os.path.join(directory, "bus"), None, []
+        self.listener = socket.socket(socket.AF_UNIX)
+        self.listener.bind(self.path)
+        self.listener.listen()
+        threading.Thread(target=self.serve, daemon=True).start()
+
+    def serve(self):
+        while True:
+            try:
+                s = self.listener.accept()[0]
+            except OSError:
+                return
+            threading.Thread(target=self.talk, args=(s,), daemon=True).start()
+
+    @staticmethod
+    def message(kind, serial, fields, signature="", body=b""):
+        out = b"l" + bytes([kind, 0, 1]) + struct.pack("<II", len(body), serial)
+        array = b""
+        for code, sign, value in fields + ([(8, "g", signature)] if signature else []):
+            array += b"\0" * (-len(array) % 8) + bytes([code, 1]) + sign.encode() + b"\0"
+            if sign == "u":
+                array += struct.pack("<I", value)
+            elif sign == "g":
+                array += bytes([len(value)]) + value.encode() + b"\0"
+            else:
+                array += struct.pack("<I", len(value)) + value.encode() + b"\0"
+        out += struct.pack("<I", len(array)) + array
+        return out + b"\0" * (-len(out) % 8) + body
+
+    def talk(self, s):
+        f = s.makefile("rwb")
+        def say(data):
+            f.write(data)
+            f.flush()
+        f.read(1)
+        while (line := f.readline()) and not line.startswith(b"BEGIN"):
+            say({b"AUTH": b"OK " + b"0" * 32, b"NEGO": b"AGREE_UNIX_FD"}.get(line[:4], b"ERROR") + b"\r\n")
+        serial = 0
+        while head := f.read(16):
+            size, asked, fields = struct.unpack("<III", head[4:])
+            f_ = f.read(fields + -fields % 8)
+            body = f.read(size)
+            serial += 2
+            reply = [(5, "u", asked), (7, "s", "org.freedesktop.DBus"), (6, "s", ":1.7")]
+            if b"\0OpenFile\0" not in f_:
+                text = struct.pack("<I", 4) + b":1.7\0"
+                say(self.message(2, serial, reply, "s", text) if b"\0Hello\0" in f_ else self.message(2, serial, reply))
+                continue
+            self.asked.append(body)
+            if not self.answer:
+                say(self.message(3, serial, [(4, "s", "org.freedesktop.DBus.Error.ServiceUnknown")] + reply))
+                continue
+            path = "/org/freedesktop/portal/desktop/request/1_7/" + re.search(rb"twb\d+", body)[0].decode()
+            say(self.message(2, serial, reply, "o", struct.pack("<I", len(path)) + path.encode() + b"\0"))
+            response, urls = self.answer
+            strings = b""
+            for u in urls:
+                strings += b"\0" * (-len(strings) % 4) + struct.pack("<I", len(u)) + u.encode() + b"\0"
+            entry = struct.pack("<I", 4) + b"uris\0" + b"\2as\0"
+            entry += b"\0" * (-len(entry) % 4) + struct.pack("<I", len(strings)) + strings
+            result = struct.pack("<III", response, len(entry), 0)[:8] + entry
+            say(self.message(4, serial + 1, [(1, "o", path), (2, "s", "org.freedesktop.portal.Request"), (3, "s", "Response"),
+                                              (7, "s", ":1.8")], "ua{sv}", result))
 
 
 def read_png(path):
@@ -500,6 +581,62 @@ class BrowserTest(unittest.TestCase):
         # Without a place for it, there is an error.
         with Browser("--headless", self.url + "/report.zip") as b:
             b.expect("download-failed report.zip: there is no folder for downloads")
+
+    def test_uploads(self):
+        with tempfile.TemporaryDirectory() as directory:
+            for name, text in {"b.txt": "second", "a.txt": "first one", "big.bin": "x" * 3000000, ".hidden": ""}.items():
+                with open(os.path.join(directory, name), "w") as f:
+                    f.write(text)
+            os.mkdir(os.path.join(directory, "more"))
+            with self.open("/upload") as b:
+                def choose(path):
+                    b.send("key ctrl+a")
+                    b.send("text " + path)
+                    b.send("key enter")
+
+                b.click(20, 20)
+                b.expect("chooser")
+                choose(directory)
+                files = wait_until(lambda: [f for f in b.state()["files"] if f["name"] == "big.bin"] and b.state()["files"], "the list")
+                self.assertEqual([f["name"] for f in files if f["name"] != ".."], ["more", "a.txt", "b.txt", "big.bin"])
+                b.send("key escape")
+                b.expect("console log cancelled")
+
+                b.click(20, 20)
+                b.expect("chooser")
+                choose(os.path.join(directory, "big.bin"))
+                b.expect(r"console log chosen C:\\fakepath\\big.bin big.bin=xxxxxxxxx")
+                b.click(20, 70)
+                b.expect("chooser")
+                choose(directory)
+                files = wait_until(lambda: [f for f in b.state()["files"] if f["name"] == "b.txt"], "the list")
+                b.send(f"click {files[0]['x']} {files[0]['y']} double")
+                b.expect(r"console log chosen C:\\fakepath\\b.txt b.txt=second")
+                b.click(20, 120)
+                b.expect("loaded .*/uploaded")
+                self.assertEqual(b.tab()["title"], "Got big.bin:3000000 b.txt:6")
+
+    def test_uploads_through_the_desktop(self):
+        with tempfile.TemporaryDirectory() as directory:
+            desktop = Desktop(directory)
+            for name in ("a b.txt", "c.txt"):
+                with open(os.path.join(directory, name), "w") as f:
+                    f.write(name)
+            url = "file://" + urllib.parse.quote(directory)
+            env = environment() | {"DBUS_SESSION_BUS_ADDRESS": "unix:path=" + desktop.path}
+            with Browser("--headless", "--desktop", self.url + "/upload", env=env) as b:
+                b.expect("loaded .*")
+                desktop.answer = (0, [url + "/a%20b.txt", url + "/c.txt"])
+                b.click(20, 70)
+                b.expect("console log chosen .* a b.txt=a b.txt c.txt=c.txt")
+                self.assertIn(b"*.[tT][xX][tT]\0", desktop.asked[0])
+                desktop.answer = (1, [])
+                b.click(20, 20)
+                b.expect("console log cancelled")
+                self.assertNotIn(b"filters", desktop.asked[1])
+                desktop.answer = None
+                b.click(20, 20)
+                b.expect("chooser")
 
     def test_incognito_downloads(self):
         with tempfile.TemporaryDirectory() as directory, self.open("/", "--downloads", directory) as b:

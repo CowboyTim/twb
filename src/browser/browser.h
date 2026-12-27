@@ -8,6 +8,7 @@
 
 #include "base/event_loop.h"
 #include "browser/downloads.h"
+#include "browser/uploads.h"
 #include "browser/files.h"
 #include "browser/profile.h"
 #include "browser/ui_text.h"
@@ -21,6 +22,7 @@ class Window;
 
 struct Options {
   bool headless = false;
+  bool usesDesktop = false;  // also without windows
   sandbox::Strictness sandbox = sandbox::Strictness::Full;
   std::string url;  // to open at the start; may be empty
   bool incognito = false;
@@ -63,6 +65,7 @@ class Browser {
   void onSettingsChanged();
   void onBookmarksChanged();
   Downloads& downloads() { return downloads_; }
+  Uploads& uploads() { return uploads_; }
   void onDownloadsChanged();
   // By a frame of this page. Returns false if it is not to be saved.
   bool onDownloadFound(uint32_t page, const ipc::NavigationReady& ready);
@@ -84,7 +87,8 @@ class Browser {
 
   // Progress for headless callers: "ready", "painted 800x600", "loaded URL", "title T",
   // "failed URL: why", "crashed", "saved FILE", "console LEVEL TEXT",
-  // "download NAME", "downloaded NAME", "download-failed NAME: why", "download-cancelled NAME".
+  // "download NAME", "downloaded NAME", "download-failed NAME: why", "download-cancelled NAME",
+  // "chooser" once the browser's own chooser for files is there.
   std::function<void(const std::string&)> onEvent = [](const std::string&) {};
 
  private:
@@ -101,6 +105,7 @@ class Browser {
   std::unique_ptr<Profile> profile_;
   Files files_;
   Downloads downloads_;
+  Uploads uploads_;
   std::shared_ptr<Session> session_;
   // Belongs to the incognito windows, and goes with the last of them.
   std::weak_ptr<Session> incognitoSession_;

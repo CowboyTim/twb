@@ -109,17 +109,17 @@ struct RuleIndex {
   }
 };
 
-enum class Target { Element, Before, After };
+enum class Target { Element, Before, After, FileButton };
 
 struct Index {
   bool quirks = false;
   bool usesHover = false;
-  std::array<std::array<RuleIndex, 3>, 4> rules;  // by SubjectKind and Target
+  std::array<std::array<RuleIndex, 4>, 4> rules;  // by SubjectKind and Target
 
   const RuleIndex& of(SubjectKind kind, Target target) const { return rules[static_cast<size_t>(kind)][static_cast<size_t>(target)]; }
   void add(const Selector& s, const DeclarationBlock& block, uint32_t level, uint32_t order) {
     if (s.pseudo == PseudoTarget::Unknown) return;
-    const size_t target = s.pseudo == PseudoTarget::Before ? 1 : s.pseudo == PseudoTarget::After ? 2 : 0;
+    const size_t target = s.pseudo == PseudoTarget::Before ? 1 : s.pseudo == PseudoTarget::After ? 2 : s.pseudo == PseudoTarget::FileButton ? 3 : 0;
     const Entry entry{&s, &block, level, order, requiredAncestors(s, quirks)};
     usesHover = usesHover || s.usesHover;
     if (s.subject == SubjectKind::Host) {
@@ -1144,7 +1144,7 @@ ComputedStyle StyleEngine::styleFor(const Element& element, const ComputedStyle*
 std::optional<ComputedStyle> StyleEngine::styleForPseudo(const Element& element,
                                                          PseudoElement pseudo,
                                                          const ComputedStyle& style) const {
-  impl_->collect(element, pseudo == PseudoElement::Before ? Target::Before : Target::After);
+  impl_->collect(element, pseudo == PseudoElement::Before ? Target::Before : pseudo == PseudoElement::After ? Target::After : Target::FileButton);
   if (impl_->matched.empty()) return std::nullopt;
   impl_->orderSteps(nullptr, nullptr);
   const bool hasDirection =
@@ -1152,9 +1152,15 @@ std::optional<ComputedStyle> StyleEngine::styleForPseudo(const Element& element,
                   [](const Step& s) { return s.block->hasDirection; });
   bool hasContent = false;
   ComputedStyle out = impl_->cascade(element, &style, hasDirection, hasContent);
+  // This one has what it shows from elsewhere.
+  hasContent |= pseudo == PseudoElement::FileButton;
   if (hasContent && out.display != Display::None) out = impl_->animated(element, pseudo, &style, std::move(out), hasContent);
   if (!hasContent || out.display == Display::None) return std::nullopt;
   return out;
+}
+
+std::string_view nameOf(PseudoElement e) {
+  return e == PseudoElement::Before ? "::before" : e == PseudoElement::After ? "::after" : "::file-selector-button";
 }
 
 bool StyleEngine::dependsOnHover() const {

@@ -59,8 +59,9 @@ struct ChooseFiles {
 // For the browser's own chooser. The first leads to a DirectoryListed, with an empty path for the
 // user's home; the second is answered as ChooseFiles is.
 struct ListDirectory {
+  ChoiceId choice = 0;
   std::string path;
-  template <typename V> void visit(V& v) { v(path); }
+  template <typename V> void visit(V& v) { v(choice, path); }
 };
 struct OpenFiles {
   ChoiceId choice = 0;
@@ -93,10 +94,10 @@ struct DownloadFailed {
 struct FileChosen {
   ChoiceId choice = 0;
   std::string name;
+  std::string type;  // going by the name; may be empty
   UniqueFd file;  // for reading only
-  uint64_t size = 0;
   int64_t modified = 0;  // milliseconds since 1970
-  template <typename V> void visit(V& v) { v(choice, name, file, size, modified); }
+  template <typename V> void visit(V& v) { v(choice, name, type, file, modified); }
 };
 enum class ChoiceResult : uint8_t {
   Done,
@@ -116,11 +117,12 @@ struct DirectoryEntry {
   template <typename V> void visit(V& v) { v(name, isDirectory); }
 };
 struct DirectoryListed {
+  ChoiceId choice = 0;
   std::string path;  // without . and ..
   std::string error;
   std::vector<DirectoryEntry> entries;  // sorted
   bool isCut = false;                   // there are more
-  template <typename V> void visit(V& v) { v(path, error, entries, isCut); }
+  template <typename V> void visit(V& v) { v(choice, path, error, entries, isCut); }
 };
 
 using FilesToBrowser = std::variant<DownloadCreated, DownloadFinished, DownloadFailed, FileChosen, ChoiceEnded, DirectoryListed>;

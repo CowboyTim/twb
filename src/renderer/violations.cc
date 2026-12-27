@@ -103,7 +103,7 @@ std::vector<ipc::StartFetch> violationReports(const csp::Violation& v, const Vio
     const auto target = url::Url::parse(to, page ? &*page : nullptr);
     if (!target || !target->isHttp() || ++reports > kMaxReports) continue;
     ipc::StartFetch m{.kind = ipc::FetchKind::Report, .url = target->href(false), .credentials = ipc::Credentials::SameOrigin, .method = "POST"};
-    m.body.push_back(ipc::SharedBlob::create({reinterpret_cast<const uint8_t*>(body.data()), body.size()}));
+    m.body.push_back(*ipc::RequestBody::of(body));
     out.push_back(std::move(m));
   }
   return out;

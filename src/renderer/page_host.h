@@ -44,6 +44,8 @@ class PageHost {
   virtual void followLink(ipc::FollowLink link) = 0;
   // Puts something that the page has made among the user's files. The name may be empty.
   virtual void saveBytes(const std::string& name, const std::string& type, std::string_view bytes) = 0;
+  // Leads to Page::onFile() and onFilesGiven().
+  virtual void askForFiles(ipc::AskForFiles m) = 0;
   // The document has another address now; see ipc::WentToPart.
   virtual void wentToPart(ipc::WentToPart m) = 0;
   virtual void goInHistory(int offset) = 0;  // 0: load again

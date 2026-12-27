@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdio>
 #include <ctime>
+#include <utility>
 
 #include "base/strings.h"
 
@@ -323,7 +324,8 @@ std::string valueOf(const Element& e) {
     const std::string* v = e.attribute("value");
     return v ? *v : isCheckable(e) ? "on" : "";
   }
-  if (inputType(e) == InputType::File) return "";
+  // Scripts have never been told the real path.
+  if (inputType(e) == InputType::File) return filesOf(e).empty() ? "" : "C:\\fakepath\\" + filesOf(e)[0]->name;
   return c && c->hasValue ? c->value : sanitized(e, defaultValue(e));
 }
 
@@ -540,6 +542,17 @@ std::string labelOf(const Element& option) {
   return label.empty() ? collapsed(option.textContent()) : label;
 }
 
+void setFiles(Element& input, std::vector<std::shared_ptr<const File>> files) {
+  input.control().files = std::move(files);
+  input.document().touch();
+}
+
+const std::vector<std::shared_ptr<const File>>& filesOf(const Element& input) {
+  static const std::vector<std::shared_ptr<const File>> kNone;
+  const ControlState* const c = input.controlState();
+  return c && isInput(input, InputType::File) ? c->files : kNone;
+}
+
 void resetControl(Element& e) {
   if (e.isHtml("select")) {
     for (Element* o : optionsOf(e)) {
@@ -551,6 +564,7 @@ void resetControl(Element& e) {
     c.hasValue = c.hasChecked = c.isIndeterminate = c.isChangedByUser = false;
     c.value.clear();
     c.typed.clear();
+    c.files.clear();
     c.selectionStart = c.selectionEnd = valueOf(e).size();
     c.scrollX = c.scrollY = 0;
   }
@@ -670,7 +684,7 @@ Validity validityOf(const Element& e, const PatternMatcher& matches) {
   }
   const bool isRange = isInput(e, InputType::Range);
   if (!isTextControl(e) && !isRange) {
-    if (isInput(e, InputType::File) && isRequired) fail(v.valueMissing, "Please select a file.");
+    if (isInput(e, InputType::File) && isRequired && filesOf(e).empty()) fail(v.valueMissing, "Please select a file.");
     return v;
   }
   const std::string value = valueOf(e);
@@ -768,7 +782,9 @@ std::vector<FormEntry> entriesOf(const Element& form, const Element* submitter, 
         if (isSelected(*o) && !isDisabled(*o)) add(name, valueOf(*o));
       }
     } else if (isInput(*e, InputType::File)) {
-      out.push_back({name, "", true, "", "application/octet-stream"});
+      const auto& files = filesOf(*e);
+      if (files.empty()) out.push_back({name, "", true, "", "application/octet-stream"});
+      for (const auto& f : files) out.push_back({name, "", true, f->name, f->type, f->content});
     } else if (isInput(*e, InputType::Hidden) && equalsIgnoreAsciiCase(name, "_charset_")) {
       add(name, "UTF-8");
     } else {
@@ -838,7 +854,8 @@ std::string urlEncoded(const std::vector<FormEntry>& entries) {
   return out;
 }
 
-std::string multipart(const std::vector<FormEntry>& entries, const std::string& boundary) {
+Content multipart(const std::vector<FormEntry>& entries, const std::string& boundary) {
+  Content all;
   std::string out;
   for (const FormEntry& e : entries) {
     out += "--" + boundary + "\r\nContent-Disposition: form-data; name=\"" + headerValue(withCrLf(e.name)) + "\"";
@@ -846,9 +863,17 @@ std::string multipart(const std::vector<FormEntry>& entries, const std::string& 
       out += "; filename=\"" + headerValue(e.fileName) + "\"\r\nContent-Type: " +
              (e.fileType.empty() ? "application/octet-stream" : e.fileType);
     }
-    out += "\r\n\r\n" + (e.isFile ? e.value : withCrLf(e.value)) + "\r\n";
+    out += "\r\n\r\n";
+    if (e.isFile) {
+      all.append(std::exchange(out, {}));
+      all.append(e.content);
+    } else {
+      out += withCrLf(e.value);
+    }
+    out += "\r\n";
   }
-  return out + "--" + boundary + "--\r\n";
+  all.append(out + "--" + boundary + "--\r\n");
+  return all;
 }
 
 std::string plainText(const std::vector<FormEntry>& entries) {

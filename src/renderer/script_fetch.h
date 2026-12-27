@@ -10,7 +10,8 @@
 namespace twb::renderer {
 
 ipc::FetchKind kindOf(bindings::FetchRequest::Kind k);
-ipc::StartFetch messageFor(bindings::FetchRequest request, const url::Url& url);
+// Nothing if what it sends cannot be read.
+std::optional<ipc::StartFetch> messageFor(bindings::FetchRequest request, const url::Url& url);
 bindings::ResponseHead headFrom(const ipc::ResponseStart& m);
 
 // The answer for a URL that no other process has to be asked about: data: and blob:. Nullopt

@@ -20,10 +20,6 @@
 namespace twb::renderer {
 namespace {
 
-ipc::SharedBlob blobOf(const std::string& s) {
-  return ipc::SharedBlob::create({reinterpret_cast<const uint8_t*>(s.data()), s.size()});
-}
-
 // Must not occur in what is sent, so nobody may be able to guess it.
 std::string newBoundary() {
   uint8_t bytes[16];
@@ -195,6 +191,7 @@ void Page::sweep() {
     watchedImages_.erase(e);
     scrolledControls_.erase(e);
     scrolls_.erase(e);
+    if (choice_ && choice_->input == e) choice_.reset();
   });
   sweepAt_ = std::max<size_t>(2000, document_.nodeCount() * 2);
 }
@@ -212,8 +209,8 @@ void Page::runAfter(std::chrono::milliseconds delay, std::function<void()> task)
 uint32_t Page::fetch(bindings::FetchRequest request, bindings::FetchHandler handler) {
   const auto url = url::Url::parse(request.url);
   const auto own = std::make_shared<bindings::FetchHandler>(std::move(handler));
-  if (url && url->isHttp() && request.body.size() <= ipc::kMaxRequestBody) {
-    const ipc::FetchId id = load(messageFor(std::move(request), *url));
+  if (auto m = url && url->isHttp() ? messageFor(request, *url) : std::nullopt) {
+    const ipc::FetchId id = load(std::move(*m));
     scriptFetches_.emplace(id, own);
     return id;
   }
@@ -285,6 +282,59 @@ bool Page::onSocket(const ipc::SocketClosed& m) {
     if (!m.problem.empty()) host_.console("error", "a WebSocket has failed: " + m.problem);
     h.onClosed(m.code, m.reason, m.isClean);
   });
+}
+
+// ---- Files ----
+
+bool Page::chooseFiles(dom::Element& input) {
+  if (!mayUseClipboard()) {
+    host_.console("warning", "Files can only be chosen in answer to something that the user does.");
+    return false;
+  }
+  if (choice_) return true;  // the user is at it
+  std::vector<std::string> accept;
+  const std::string& all = input.attributeOrEmpty("accept");
+  for (size_t at = 0; at < all.size() && accept.size() < 100;) {
+    const size_t end = std::min(all.find(',', at), all.size());
+    std::string one(trimHttpSpace(std::string_view(all).substr(at, end - at)));
+    if (!one.empty() && one.size() <= 200) accept.push_back(std::move(one));
+    at = end + 1;
+  }
+  choice_ = Choice{.id = ++tab_->lastChoice, .input = &input, .kept = nullptr, .files = {}};
+  if (context_) choice_->kept = std::make_shared<js::Handle<bindings::NodeWrapper>>(context_->vm(), context_->wrap(input));
+  host_.askForFiles({.request = choice_->id, .isMultiple = input.hasAttribute("multiple"), .accept = std::move(accept)});
+  return true;
+}
+
+bool Page::onFile(ipc::GiveFile m) {
+  if (choice_ && choice_->id == m.request) {
+    if (auto file = Content::File::of(std::move(m.file))) {
+      choice_->files.push_back(std::make_shared<const dom::File>(dom::File{Content(std::move(file)), std::move(m.name), std::move(m.type), static_cast<double>(m.modified)}));
+    }
+    return true;
+  }
+  const auto frames = children();
+  return std::any_of(frames.begin(), frames.end(), [&](ChildFrame* c) { return c->page() && c->page()->onFile(std::move(m)); });
+}
+
+bool Page::onFilesGiven(const ipc::FilesGiven& m) {
+  if (choice_ && choice_->id == m.request) {
+    Choice done = std::move(*choice_);
+    choice_.reset();
+    dom::Element& input = *done.input;
+    if (!dom::isInput(input, dom::InputType::File)) return true;  // any more
+    if (m.isCancelled || done.files.empty()) {
+      send("cancel", input, true);
+    } else {
+      if (!input.hasAttribute("multiple")) done.files.resize(1);
+      dom::setFiles(input, std::move(done.files));
+      controlChanged(input, true, true);
+    }
+    afterTask();
+    return true;
+  }
+  const auto frames = children();
+  return std::any_of(frames.begin(), frames.end(), [&](ChildFrame* c) { return c->page() && c->page()->onFilesGiven(m); });
 }
 
 // ---- Images ----
@@ -637,9 +687,10 @@ void Page::submit(dom::Element& form, dom::Element* submitter) {
   if (!target->isHttp()) return;
   ipc::FollowLink link;
   if (s.isPost) {
-    if (s.body.size() > ipc::kMaxRequestBody) return host_.console("error", "The form is too large to be sent.");
+    auto body = ipc::RequestBody::of(s.body);
+    if (!body) return host_.console("error", "The form is too large to be sent, or a file in it cannot be read.");
     link.url = target->href();
-    link.post.push_back(blobOf(s.body));
+    link.post.push_back(std::move(*body));
     link.contentType = s.contentType;
   } else {
     // The entries take the place of what the address had there.

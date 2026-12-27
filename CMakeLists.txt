@@ -64,7 +64,7 @@ foreach(lib curl ngtcp2_crypto_ossl ngtcp2 nghttp3 nghttp2 ssl crypto brotlidec 
 endforeach()
 target_link_libraries(curl INTERFACE Threads::Threads ${CMAKE_DL_LIBS})
 
-add_library(twb_base STATIC src/base/atom.cc src/base/event_loop.cc src/base/form_header.cc src/base/log.cc src/base/sha2.cc src/base/strings.cc)
+add_library(twb_base STATIC src/base/atom.cc src/base/content.cc src/base/event_loop.cc src/base/form_header.cc src/base/log.cc src/base/sha2.cc src/base/strings.cc)
 target_link_libraries(twb_base PUBLIC twb_flags Threads::Threads)
 
 add_library(icu INTERFACE)
@@ -76,7 +76,7 @@ target_link_libraries(icu INTERFACE "${TWB_DEPS}/lib/libicui18n.a" "${TWB_DEPS}/
 add_library(twb_dom STATIC src/dom/dom.cc src/dom/editing.cc src/dom/forms.cc src/dom/range.cc)
 target_link_libraries(twb_dom PUBLIC twb_base)
 
-add_library(twb_ipc STATIC src/ipc/channel.cc src/ipc/shared_blob.cc)
+add_library(twb_ipc STATIC src/ipc/channel.cc src/ipc/request_body.cc src/ipc/shared_blob.cc)
 target_link_libraries(twb_ipc PUBLIC twb_base)
 
 add_subdirectory(src/storage)
@@ -155,7 +155,7 @@ if(TWB_ALL_MODULES)
   target_link_libraries(twb_files PUBLIC twb_storage twb_url ${CMAKE_DL_LIBS})
   add_executable(twb-files src/files/main.cc)
   target_link_libraries(twb-files PRIVATE twb_files twb_ipc twb_sandbox)
-  add_executable(twb src/browser/browser.cc src/browser/downloads.cc src/browser/files.cc src/browser/main.cc src/browser/network.cc src/browser/tab.cc
+  add_executable(twb src/browser/browser.cc src/browser/downloads.cc src/browser/uploads.cc src/browser/files.cc src/browser/main.cc src/browser/network.cc src/browser/tab.cc
     src/browser/window.cc)
   target_link_libraries(twb PRIVATE twb_browser twb_files twb_sandbox)
   add_library(twb_page STATIC src/renderer/child_frame.cc src/renderer/data_url.cc src/renderer/font_set.cc

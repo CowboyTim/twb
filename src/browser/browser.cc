@@ -31,9 +31,14 @@ Browser::Browser(EventLoop& loop, Options options)
     : loop_(loop),
       options_(std::move(options)),
       files_(*this, {[this](ipc::DownloadCreated m) { downloads_.on(std::move(m)); }, [this](const ipc::DownloadFinished& m) { downloads_.on(m); },
-                     [this](const ipc::DownloadFailed& m) { downloads_.on(m); }, [](const ipc::DirectoryListed&) {}, [](const ipc::FileChosen&) {},
-                     [](const ipc::ChoiceEnded&) {}, [this] { downloads_.onFilesGone(); }}),
-      downloads_(*this, files_) {}
+                     [this](const ipc::DownloadFailed& m) { downloads_.on(m); }, [this](ipc::DirectoryListed m) { uploads_.on(std::move(m)); },
+                     [this](ipc::FileChosen m) { uploads_.on(std::move(m)); }, [this](const ipc::ChoiceEnded& m) { uploads_.on(m); },
+                     [this] {
+                       downloads_.onFilesGone();
+                       uploads_.onFilesGone();
+                     }}),
+      downloads_(*this, files_),
+      uploads_(*this, files_) {}
 Browser::~Browser() = default;
 
 std::unique_ptr<sandbox::Process> Browser::launch(const char* name, Isolation isolation,

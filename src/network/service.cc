@@ -81,12 +81,12 @@ void Service::on(ipc::Navigate m) {
                       .referrerPolicy = m.referrerPolicy,
                       .cacheMode = m.cacheMode};
   if (!m.post.empty()) {
-    const auto body = m.post[0].map(ipc::kMaxRequestBody);
+    auto body = m.post[0].take();
     if (!body) {
-      return browser_.send(ipc::NavigationFailed{m.navigation, std::move(m.url), "the form is too large", ""});
+      return browser_.send(ipc::NavigationFailed{m.navigation, std::move(m.url), "the form cannot be read", ""});
     }
     request.method = "POST";
-    request.body.assign(body->bytes().begin(), body->bytes().end());
+    request.body = std::move(*body);
     if (!m.contentType.empty()) request.headers.push_back({"Content-Type", std::move(m.contentType)});
   }
   navigations_.insert_or_assign(m.navigation, std::make_unique<Navigation>(*this, m.navigation, std::move(request)));

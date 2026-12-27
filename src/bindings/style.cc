@@ -259,6 +259,7 @@ StyleDeclaration* Window_getComputedStyle(Context& c, EventTarget&, dom::Element
   const std::string name = pseudo ? toAsciiLower(*pseudo) : "";
   if (name == ":before" || name == "::before") which = css::PseudoElement::Before;
   if (name == ":after" || name == "::after") which = css::PseudoElement::After;
+  if (name == "::file-selector-button") which = css::PseudoElement::FileButton;
   auto* s = c.make<StyleDeclaration>(Id::CSSStyleDeclaration, c.wrap(*element), true, which);
   s->isEmpty = name.starts_with(':') && !which;
   return s;

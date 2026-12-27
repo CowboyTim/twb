@@ -172,12 +172,13 @@ std::string URL_createObjectURL(Context& c, Value object) {
   const auto* const blob = objectOf<Blob>(c, object, Id::Blob);
   if (!blob) return typeError(c, "only a Blob can have a URL"), "";
   const std::string url = "blob:" + c.origin() + "/" + randomUuid();
-  c.world().blobs->add(url, {blob->type, blob->bytes}, &c);
+  c.world().blobs->add(url, {blob->type, blob->content}, &c);
   return url;
 }
 std::optional<std::pair<std::string, std::shared_ptr<const std::string>>> Context::blobAt(const std::string& url) {
   const auto blob = world_.blobs->find(url);
-  return blob ? std::optional(std::pair(blob->type, blob->bytes)) : std::nullopt;
+  auto bytes = blob ? blob->content.all(kMaxBody) : nullptr;
+  return bytes ? std::optional(std::pair(blob->type, std::move(bytes))) : std::nullopt;
 }
 void URL_revokeObjectURL(Context& c, const std::string& url) { c.world().blobs->remove(url); }
 std::string URL_href(Context&, UrlObject& self) { return self.url.href(); }

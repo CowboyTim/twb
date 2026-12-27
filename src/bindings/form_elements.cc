@@ -8,6 +8,7 @@
 #include "bindings/custom_elements.h"
 #include "bindings/glue.h"
 #include "bindings/node_util.h"
+#include "bindings/transfer.h"
 
 namespace twb::bindings {
 
@@ -238,6 +239,17 @@ void TextControl_setRangeText(Context& c, Element& self, const std::string& text
 
 // ---- <input> ----
 
+namespace {
+// Where its FileList is, or null if there is none yet.
+Object*& filesPart(Context& c, Element& input) {
+  auto& parts = c.wrap(input)->parts;
+  for (auto& [name, o] : parts) {
+    if (name == std::string_view("files")) return o;
+  }
+  return parts.emplace_back("files", nullptr).second;
+}
+}  // namespace
+
 bool HTMLInputElement_checked(Context&, Element& self) {
   const dom::ControlState* s = self.controlState();
   return s && s->hasChecked ? s->isChecked : self.hasAttribute("checked");
@@ -247,7 +259,36 @@ void HTMLInputElement_set_checked(Context& c, Element& self, bool value) {
   c.client().documentChanged();
 }
 Value HTMLInputElement_files(Context& c, Element& self) {
-  return dom::isInput(self, dom::InputType::File) ? Value(c.vm().array()) : Value::null();
+  if (!dom::isInput(self, dom::InputType::File)) return Value::null();
+  const auto& files = dom::filesOf(self);
+  auto& known = filesPart(c, self);
+  if (known && static_cast<FileList*>(known)->from == files) return known;
+  // Another one, as scripts may go on with the old one.
+  auto* const list = c.make<FileList>(Id::FileList);
+  known = list;
+  list->from = files;
+  for (const auto& f : files) {
+    auto* const file = c.make<Blob>(Id::File, f->content, f->type);
+    file->name = f->name;
+    file->lastModified = f->modified;
+    list->files.push_back(file);
+  }
+  return list;
+}
+void HTMLInputElement_set_files(Context& c, Element& self, Value value) {
+  if (value.isNullish()) return;
+  auto* const list = objectOf<FileList>(c, value, Id::FileList);
+  if (!list) return typeError(c, "that is no FileList");
+  if (!dom::isInput(self, dom::InputType::File)) return;
+  std::vector<std::shared_ptr<const dom::File>> files;
+  for (const Value v : list->files) {
+    const auto& file = *static_cast<Blob*>(v.asObject());
+    files.push_back(std::make_shared<const dom::File>(dom::File{file.content, file.name, file.type, file.lastModified}));
+  }
+  list->from = files;
+  filesPart(c, self) = list;
+  dom::setFiles(self, std::move(files));
+  c.client().documentChanged();
 }
 std::string HTMLInputElement_formAction(Context& c, Element& self) { return actionOf(c, self, "formaction"); }
 void HTMLInputElement_set_formAction(Context&, Element& self, const std::string& value) { self.setAttribute(Atom("formaction"), value); }
@@ -266,8 +307,9 @@ void HTMLInputElement_set_type(Context&, Element& self, const std::string& value
 std::string HTMLInputElement_value(Context&, Element& self) { return dom::valueOf(self); }
 void HTMLInputElement_set_value(Context& c, Element& self, const std::string& value) {
   if (dom::isInput(self, dom::InputType::File)) {
-    if (!value.empty()) domError(c, "InvalidStateError", "a script cannot choose files");
-    return;
+    if (!value.empty()) return domError(c, "InvalidStateError", "a script cannot choose files");
+    dom::setFiles(self, {});
+    return c.client().documentChanged();
   }
   dom::setValue(self, value);
   if (self.controlState()) self.control().isChangedByUser = false;
@@ -357,7 +399,11 @@ void HTMLInputElement_set_valueAsNumber(Context& c, Element& self, double value)
 }
 void HTMLInputElement_stepUp(Context& c, Element& self, int32_t n) { step(c, self, n); }
 void HTMLInputElement_stepDown(Context& c, Element& self, int32_t n) { step(c, self, -n); }
-void HTMLInputElement_showPicker(Context&, Element&) {}
+void HTMLInputElement_showPicker(Context& c, Element& self) {
+  if (dom::isDisabled(self) || self.hasAttribute("readonly")) return domError(c, "InvalidStateError", "the control cannot be changed");
+  const bool isAllowed = dom::isInput(self, dom::InputType::File) ? c.client().showPicker(self) : c.client().mayUseClipboard();
+  if (!isAllowed) domError(c, "NotAllowedError", "this is only possible in answer to something that the user does");
+}
 
 // ---- <textarea> and <button> ----
 

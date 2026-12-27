@@ -54,8 +54,9 @@ struct FetchRequest {
   std::string method = "GET";
   std::string url;
   std::vector<HttpHeader> headers;
-  std::string body;
+  Content body;
   bool hasBody = false;
+  bool wantsProgress = false;  // of sending it
   enum class Mode : uint8_t { NoCors, Cors, SameOrigin } mode = Mode::Cors;
   enum class Credentials : uint8_t { Omit, SameOrigin, Include } credentials = Credentials::SameOrigin;
   url::ReferrerPolicy referrerPolicy = url::ReferrerPolicy::Default;  // that of the page
@@ -77,6 +78,7 @@ struct ResponseHead {
   std::shared_ptr<const void> document = nullptr;  // for WorkerSetup
 };
 struct FetchHandler {
+  std::function<void(uint64_t bytes)> onSent = {};  // of the body, if it wants that
   std::function<void(const ResponseHead&)> onStart;
   std::function<void(std::span<const uint8_t>)> onData;
   std::function<void(const std::string& error)> onEnd;  // empty if complete
@@ -345,6 +347,8 @@ class Client {
   virtual void showCaret() {}  // scrolls to it
   // Whether the user has just done something that this could be the answer to.
   virtual bool mayUseClipboard() { return false; }
+  // Lets the user choose files. Returns false if they have not done anything that this could be for.
+  virtual bool showPicker(dom::Element& /*input*/) { return false; }
   virtual void setClipboard(const std::string& /*text*/) {}
 
   virtual void setFocus(dom::Element* e) = 0;  // null: none

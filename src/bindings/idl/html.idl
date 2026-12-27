@@ -367,7 +367,7 @@ interface HTMLInputElement : HTMLElement {
   attribute boolean checked;
   [Reflect] attribute DOMString dirName;
   [Reflect] attribute boolean disabled;
-  readonly attribute any files;
+  attribute any files;
   attribute USVString formAction;
   [Reflect, Values="application/x-www-form-urlencoded|multipart/form-data|text/plain", Invalid="application/x-www-form-urlencoded"] attribute DOMString formEnctype;
   [Reflect, Values="get|post|dialog", Invalid="get"] attribute DOMString formMethod;

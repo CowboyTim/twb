@@ -74,7 +74,10 @@ class Page final : private bindings::Client, private bindings::Frame::Owner, pri
   // The response to fetch 0 is the document itself. These return whether it was
   // about this document, or one in a frame of it.
   bool onResponseStart(const ipc::ResponseStart& m);
+  bool onFetchProgress(const ipc::FetchProgress& m);
   bool onResponseData(const ipc::ResponseData& m);
+  bool onFile(ipc::GiveFile m);
+  bool onFilesGiven(const ipc::FilesGiven& m);
   bool onResponseEnd(const ipc::ResponseEnd& m);
   // The same for WebSockets.
   bool onSocket(const ipc::SocketOpened& m);
@@ -459,6 +462,7 @@ class Page final : private bindings::Client, private bindings::Frame::Owner, pri
   bool showsFocus() override { return interaction_.showsFocus; }
   void reportInvalid(dom::Element& control) override;
   dom::Element* beforeClick(dom::Node& target) override;
+  bool showPicker(dom::Element& input) override { return chooseFiles(input); }
   void afterClick(dom::Element& activated, bool isCancelled, bool isTrusted, float x, float y) override;
   void submit(dom::Element& form, dom::Element* submitter) override;
   void navigate(const std::string& url, bool replace) override;
@@ -503,6 +507,16 @@ class Page final : private bindings::Client, private bindings::Frame::Owner, pri
   size_t sweepAt_ = 2000;         // nodes
   std::unordered_map<ipc::FetchId, std::shared_ptr<bindings::FetchHandler>> scriptFetches_;
   std::unordered_map<ipc::SocketId, std::shared_ptr<bindings::SocketHandler>> sockets_;
+  // The user is choosing files.
+  struct Choice {
+    uint32_t id = 0;
+    dom::Element* input = nullptr;
+    std::shared_ptr<js::Handle<bindings::NodeWrapper>> kept;  // it need not be in the document
+    std::vector<std::shared_ptr<const dom::File>> files;
+  };
+  std::optional<Choice> choice_;
+  // Returns false if the user has not done anything that this could be the answer to.
+  bool chooseFiles(dom::Element& input);
   std::shared_ptr<PageLink> workerLink_;  // null: there were no workers yet
   std::unique_ptr<WorkerSet> workers_;
   std::map<ipc::DocumentId, ipc::DocumentId> workerDocuments_;      // with who has made them

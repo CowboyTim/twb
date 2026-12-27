@@ -113,9 +113,8 @@ the origin from that, never from what a renderer claims.
 **Sandbox (Linux):** `no_new_privs` and Landlock everywhere, and seccomp-bpf in all
 but the browser process. That one gives up the user's files too, except for the
 profile, the cache and the fonts, before it starts the others. It needs what they
-need, as nobody gets more rights than the process that started it. Downloads and
-uploads will need a way around this, such as the desktop's file chooser portal. The
-renderer also gets its own user, PID, network, IPC and UTS namespaces, a short
+need, as nobody gets more rights than the process that started it. Only the files process
+is started before that, see below. The renderer also gets its own user, PID, network, IPC and UTS namespaces, a short
 list of allowed system calls, and no executable memory. The GPU process keeps
 access to drivers and the display server, so its filter lists what is forbidden
 instead: user files, other processes in `/proc`, the network, and starting programs.
@@ -129,6 +128,28 @@ including Ubuntu 24.04, restrict unprivileged user namespaces, so an AppArmor
 profile is needed there. If a required layer is unavailable, TWB refuses to
 start unless `--no-sandbox` is given, or `--allow-partial-sandbox` when only
 namespaces are missing.
+
+**Files of the user.** Downloads and uploads go through a process of their own, `twb-files`, which
+never sees anything that a page says except names and the types that it asks for. It can read
+what the user can, write only to the folder for downloads, and has no network. Pages get open files
+and never a path.
+
+- *Downloads:* the network process gets an open file and writes what arrives to it. Until all is there
+  the name ends in `.part`. Names from a site lose everything that is a path, hidden or misleading, and
+  nothing gets overwritten. A page may start one download without a click, not a series.
+- *Uploads:* the user chooses in the file chooser of the desktop (the XDG portal, over D-Bus), or
+  in a simple one of our own if there is none. The page gets those files open for reading, and
+  only after a click or key. They are sent from disk as they are read, whatever their size. A file that
+  changed after it was chosen can no longer be read.
+
+Our own chooser trusts that clicks and keys come from the user, and those arrive through the GPU
+process. If a page took over that process, it could choose files by itself. The portal does not have
+this problem. For the same reason, files cannot be dropped on a page yet: which
+files those are would come from the GPU process too.
+
+Also lacking: resuming downloads, a warning about running ones when the last window closes, and
+choosing whole folders (`webkitdirectory`). Without Landlock the files process can
+write wherever the user can.
 
 **Namespaces and Landlock (M5b).** Two ways to limit files, from one list of paths for
 each process:
@@ -327,7 +348,8 @@ src/storage   JSON, atomic files, record log
 src/url       URLs, sites and the Public Suffix List
 src/csp       Content Security Policy and Subresource Integrity
 src/net       transport
-src/network   the network process: fetch policy, cookies, cache
+src/network   the network process: fetch policy, cookies, cache, downloads
+src/files     the files process: folders, the desktop's file chooser
 src/html      tokenizer, tree construction, encodings
 src/dom
 src/css       parser, cascade, computed styles
@@ -404,9 +426,10 @@ M0 to M7 are done, except for M6b, which is still to be investigated, and M6c: T
 is tested in an emulator, but the measurements on a Raspberry Pi 5 are on hold. M7b is under way:
 
 - Done: shadow DOM, custom elements, import maps, `Range`, selection and editing, streams,
-  `MessageChannel`, WebSocket, and workers on threads of their own.
-- Next: IndexedDB, in a file format of its own and without SQLite; then downloads and uploads.
-- After that: shared and service workers, `FontFace` in workers, and events for leaving a page.
+  `MessageChannel`, WebSocket, workers on threads of their own, downloads and uploads.
+- Next: events for leaving a page, and `alert()`, `confirm()` and `prompt()`.
+- After that: shared and service workers, and `FontFace` in workers.
+- On hold: IndexedDB, in a file format of its own and without SQLite.
 
 Each milestone ends with something that runs.
 

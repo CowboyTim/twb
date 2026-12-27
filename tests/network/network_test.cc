@@ -84,7 +84,7 @@ struct Renderer {
     std::optional<ResponseStart> start;
     std::string body;
     std::optional<std::string> error;  // set at the end
-    uint64_t forbiddenBy = 0;
+    uint64_t forbiddenBy = 0, sent = 0;
     size_t messages = 0, largest = 0;
   };
 
@@ -114,6 +114,12 @@ struct Renderer {
     EXPECT(!r.error);
     r.error = std::move(m.error);
     r.forbiddenBy = m.forbiddenBy;
+  }
+
+  void on(FetchProgress m) {
+    Result& r = results[m.fetch];
+    EXPECT(!r.start && m.sent >= r.sent);
+    r.sent = m.sent;
   }
 
   void on(Cookies m) { cookies.push_back(std::move(m.text)); }
@@ -984,12 +990,10 @@ TEST(profile_survives_the_process) {
 
 namespace {
 
-SharedBlob blob(std::string_view s) { return SharedBlob::create({reinterpret_cast<const uint8_t*>(s.data()), s.size()}); }
-
 StartFetch request(const std::string& url, const std::string& method = "GET", std::vector<HttpHeader> headers = {},
                    std::optional<std::string_view> body = {}) {
   StartFetch m{.kind = FetchKind::Fetch, .url = url, .mode = RequestMode::Cors, .credentials = Credentials::SameOrigin, .method = method, .headers = std::move(headers)};
-  if (body) m.body.push_back(blob(*body));
+  if (body) m.body.push_back(*RequestBody::of(std::string(*body)));
   return m;
 }
 
@@ -1323,7 +1327,7 @@ TEST(forms_are_posted) {
   const auto post = [&](const std::string& initiator) {
     const NavigationId id = ++f.lastNavigation;
     Navigate m{.navigation = id, .url = https("/echo"), .initiator = initiator, .contentType = "text/form"};
-    m.post.push_back(blob("a=1"));
+    m.post.push_back(*RequestBody::of(std::string("a=1")));
     f.channel->send(std::move(m));
     EXPECT(f.wait([&] { return f.ready.contains(id); }));
     const auto r = f.addRenderer();
@@ -1505,7 +1509,7 @@ TEST(documents_that_go_while_others_load) {
   StartFetch m{.kind = FetchKind::Document, .url = https("/hello"), .document = first};
   m.frame = ++f.last;
   const FetchId next = r->start(std::move(m));
-  StartFetch image{.kind = FetchKind::Image, .url = https("/hello"), .document = first};
+  StartFetch image{.kind = FetchKind::Image, .url = https("/silent"), .document = first};
   const FetchId dropped = r->start(std::move(image));
   r->channel.send(RemoveDocument{first});
   EXPECT_EQ(*f.finish(*r, next).error, "");
@@ -1566,7 +1570,7 @@ TEST(web_socket_ends) {
   EXPECT_EQ(after("/ws?send=8100c10178", ""), "1006 : the server does not keep to the protocol");
   EXPECT_EQ(after("/ws?send=8800", ""), "1005 ");
   // Before it is open, and when the server does not care.
-  SocketId s = r->connect(webSocket(http("/ws")));
+  SocketId s = r->connect(webSocket(http("/silent")));
   r->channel.send(CloseSocket{s, 1005, ""});
   EXPECT(endOf(f, *r, s).starts_with("1006 : "));
   s = r->connect(webSocket(http("/ws?ignores=1")));
@@ -1637,4 +1641,42 @@ TEST(web_sockets_of_bad_renderers) {
   EXPECT(isCutOff(SendToSocket{1, true, Bytes::of("x")}));
   EXPECT(isCutOff(CloseSocket{1, 1000, ""}));
   EXPECT(isCutOff(SocketDataUsed{1, 1}));
+}
+
+TEST(files_are_sent_as_they_are_read) {
+  Fixture f;
+  const auto r = f.open(https("/hello"));
+  char path[] = "/tmp/twb-upload-XXXXXX";
+  UniqueFd fd(::mkstemp(path));
+  std::string text(3'000'000, 'x');
+  text += "end";
+  EXPECT_EQ(::write(fd.get(), text.data(), text.size()), static_cast<ssize_t>(text.size()));
+  Content content(std::string("start"));
+  content.append(Content(Content::File::of(UniqueFd(::open(path, O_RDONLY | O_CLOEXEC)))));
+  content.append(std::string("!"));
+
+  StartFetch m = request(https("/echo"), "POST");
+  m.body.push_back(*RequestBody::of(content));
+  m.wantsProgress = true;
+  const auto& got = f.finish(*r, r->start(std::move(m)));
+  EXPECT(contains(got.body, "\"body\": \"startxxx") && contains(got.body, "xend!\""));
+  EXPECT_EQ(got.sent, uint64_t{3'000'009});
+
+  // It is shorter now than when the user chose it.
+  EXPECT_EQ(::ftruncate(fd.get(), 10), 0);
+  EXPECT(!RequestBody::of(content));
+
+  // What a page claims that is not so.
+  StartFetch lie = request(https("/echo"), "POST");
+  RequestBody body;
+  body.files.push_back(UniqueFd(::open(path, O_RDONLY | O_CLOEXEC)));
+  body.pieces.push_back({1, 5, 6});
+  lie.body.push_back(std::move(body));
+  EXPECT(contains(*f.finish(*r, r->start(std::move(lie))).error, "cannot be read"));
+  ::unlink(path);
+
+  // Another origin is asked before anybody listens to what goes there.
+  StartFetch far = request(elsewhere(https("/cors?key=progress")), "POST", {}, "data");
+  far.wantsProgress = true;
+  EXPECT(contains(f.finish(*r, r->start(std::move(far))).body, "\"preflights\": 1"));
 }

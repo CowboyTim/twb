@@ -67,6 +67,10 @@ void select(Element& select, int index);  // -1: none
 void setSelected(Element& option, bool selected);
 std::string labelOf(const Element& option);
 
+// Of <input type=file>, whose value is only a name.
+void setFiles(Element& input, std::vector<std::shared_ptr<const File>> files);
+const std::vector<std::shared_ptr<const File>>& filesOf(const Element& input);
+
 void resetControl(Element& e);
 
 // The control that a <label> is for, or null.
@@ -96,7 +100,7 @@ Validity validityOf(const Element& e, const PatternMatcher& matches);
 std::vector<FormEntry> entriesOf(const Element& form, const Element* submitter, int x = 0, int y = 0);
 
 std::string urlEncoded(const std::vector<FormEntry>& entries);
-std::string multipart(const std::vector<FormEntry>& entries, const std::string& boundary);
+Content multipart(const std::vector<FormEntry>& entries, const std::string& boundary);
 std::string plainText(const std::vector<FormEntry>& entries);
 
 struct Submission {
@@ -104,7 +108,7 @@ struct Submission {
   bool isPost = false;
   bool isDialog = false;
   std::string query;        // for a GET
-  std::string body;         // for a POST
+  Content body;             // for a POST
   std::string contentType;  // likewise
   std::string target;
 };

@@ -16,7 +16,6 @@ using namespace js;
 namespace {
 
 // More than a page can reasonably hold.
-constexpr size_t kMaxBody = size_t{512} << 20;
 
 std::span<const uint8_t> asBytes(std::string_view s) { return {reinterpret_cast<const uint8_t*>(s.data()), s.size()}; }
 
@@ -97,10 +96,23 @@ void fillHeaders(Context& c, Headers& h, Value init) {
   }
 }
 
+}  // namespace
+
+Value unreadable(Context& c) { return c.domException("NotReadableError", "the file cannot be read, or is too large, or has been changed"); }
+
+std::shared_ptr<const std::string> readAll(Context& c, const Content& content) {
+  auto all = content.all(kMaxBody);
+  if (!all) c.vm().throwValue(unreadable(c));
+  return all;
+}
+
+namespace {
+
 // ---- Bodies ----
 
 struct Body {
-  std::string bytes, type;
+  Content bytes;
+  std::string type;
   ReadableStream* stream = nullptr;  // instead of the bytes
 };
 // What can be sent. Returns false after an exception.
@@ -112,7 +124,7 @@ bool extractBody(Context& c, Value v, Body& out) {
     return true;
   }
   if (const auto* b = objectOf<Blob>(c, v, Id::Blob)) {
-    out = {*b->bytes, b->type};
+    out = {b->content, b->type};
     return true;
   }
   if (const auto* p = objectOf<URLSearchParams>(c, v, Id::URLSearchParams)) {
@@ -123,7 +135,7 @@ bool extractBody(Context& c, Value v, Body& out) {
     std::vector<dom::FormEntry> entries;
     for (const auto& [name, value] : f->entries) {
       if (const auto* b = objectOf<Blob>(c, value, Id::Blob)) {
-        entries.push_back({name, *b->bytes, true, b->name, b->type});
+        entries.push_back({name, "", true, b->name, b->type, b->content});
       } else {
         entries.push_back({name, value.asString()->toUtf8(), false, {}, {}});
       }
@@ -156,7 +168,7 @@ std::optional<std::string> parameter(std::string_view header, std::string_view n
   return std::nullopt;
 }
 
-Blob* makeFile(Context& c, std::string bytes, std::string type, std::string name) {
+Blob* makeFile(Context& c, Content bytes, std::string type, std::string name) {
   Blob* b = c.make<Blob>(Id::File, std::move(bytes), std::move(type));
   b->name = std::move(name);
   b->lastModified = wallTime();  // the clock of Date.now()
@@ -202,13 +214,17 @@ FormData* parseFormData(Context& c, const std::string& body, const std::string& 
 
 std::string_view withoutBom(std::string_view s) { return s.starts_with("\xEF\xBB\xBF") ? s.substr(3) : s; }
 
-Value converted(Context& c, const std::string& body, BodyObject::Form form, const std::string& type) {
+Value converted(Context& c, const Content& content, BodyObject::Form form, const std::string& type) {
+  if (form == BodyObject::Form::Blob) return c.make<Blob>(Id::Blob, content, toAsciiLower(type));
+  const auto all = readAll(c, content);
+  if (!all) return {};
+  const std::string& body = *all;
   switch (form) {
     case BodyObject::Form::Text: return c.vm().string(std::string(withoutBom(body)));
     case BodyObject::Form::Json: return c.parseJson(std::string(withoutBom(body)));
     case BodyObject::Form::Buffer: return bufferFrom(c, body);
     case BodyObject::Form::Bytes: return bytesArray(c, body);
-    case BodyObject::Form::Blob: return c.make<Blob>(Id::Blob, body, toAsciiLower(type));
+    case BodyObject::Form::Blob: break;
     case BodyObject::Form::FormData: {
       const FormData* f = parseFormData(c, body, type);
       return f ? Value(f) : Value();
@@ -217,7 +233,7 @@ Value converted(Context& c, const std::string& body, BodyObject::Form form, cons
   return {};
 }
 
-void settle(Context& c, BodyObject& b, const std::string& body, const BodyObject::Waiting& w) {
+void settle(Context& c, BodyObject& b, const Content& body, const BodyObject::Waiting& w) {
   VM& vm = c.vm();
   if (!b.error.isUndefined()) return rejectPromise(vm, w.promise, b.error);
   const Value v = converted(c, body, w.form, headerValue(b.headers->list, "content-type").value_or(""));
@@ -260,7 +276,7 @@ Value consume(Context& c, BodyObject& b, BodyObject::Form form) {
   } else {
     settle(c, b, b.body, {p, form});
     // It cannot be asked for again.
-    if (b.hasBody) b.body = std::string();
+    if (b.hasBody) b.body = {};
   }
   return p;
 }
@@ -281,7 +297,7 @@ ReadableStream* streamOf(Context& c, BodyObject& b) {
     finishBytes(c, *s);
     return s;
   }
-  static_cast<ByteController*>(s->controller)->enqueueBytes(c, std::exchange(b.body, {}));
+  if (const auto all = readAll(c, std::exchange(b.body, {}))) static_cast<ByteController*>(s->controller)->enqueueBytes(c, *all);
   if (c.vm().hasException()) s->controller->error(c, c.vm().takeException());
   if (!b.error.isUndefined()) {
     s->controller->error(c, b.error);
@@ -502,11 +518,7 @@ Request* Request_new(Context& c, Value input, Value init) {
   if (from) r->blob = from->blob;
   if (!from && r->url.starts_with("blob:")) {
     // It stays, even if the URL is revoked.
-    if (const auto known = c.blobAt(r->url.substr(0, r->url.find('#')))) {
-      auto* const blob = c.make<Blob>(Id::Blob, "", known->first);
-      blob->bytes = known->second;
-      r->blob = blob;
-    }
+    if (const auto known = c.world().blobs->find(r->url.substr(0, r->url.find('#')))) r->blob = c.make<Blob>(Id::Blob, known->content, known->type);
   }
   r->headers = c.make<Headers>(Id::Headers);
   r->headers->guard = r->mode == "no-cors" ? Headers::Guard::NoCors : Headers::Guard::Request;
@@ -687,7 +699,7 @@ void finishBody(Context& c, Response& r, Value error) {
   for (const auto& w : r.waiting) kept.push(w.promise);
   if (r.source) error.isUndefined() ? finishBytes(c, *r.source) : r.source->controller->error(c, error);
   for (const auto& w : std::exchange(r.waiting, {})) settle(c, r, r.body, w);
-  if (r.isUsed) r.body = std::string();
+  if (r.isUsed) r.body = {};
 }
 
 template <typename F>
@@ -817,7 +829,7 @@ Value WindowOrWorker_fetch(Context& c, EventTarget&, Value input, Value init) {
       rejectPromise(vm, p, failed(c, "there is nothing at this URL"));
       return p;
     }
-    const Body b{*blob->bytes, "", nullptr};
+    const Body b{blob->content, "", nullptr};
     Response* r = makeResponse(c, &b, {});
     r->headers->list.push_back({"content-type", blob->type});
     r->url = request->url;
@@ -854,8 +866,9 @@ Value WindowOrWorker_fetch(Context& c, EventTarget&, Value input, Value init) {
       return fail(c, *l, failed(c, "the response is too large"));
     }
     const std::string_view piece(reinterpret_cast<const char*>(data.data()), data.size());
+    const Content more{std::string(piece)};
     withCopies(r, [&](Response& one) {
-      if (!one.source) return void(one.body.append(piece));
+      if (!one.source) return one.body.append(more);
       ReadableStreamController* const k = one.source->controller;
       static_cast<ByteController*>(k)->enqueueBytes(c, piece);
       if (c.vm().hasException()) k->error(c, c.vm().takeException());
@@ -901,22 +914,33 @@ std::string withNewlines(const std::string& s) {
 
 struct BlobPart {
   std::string bytes;
-  bool isText;
+  bool isText = false;
+  const Blob* blob = nullptr;  // instead of the bytes
 };
-std::string joined(const std::vector<BlobPart>& parts, bool isNative) {
-  std::string out;
-  for (const BlobPart& p : parts) out += p.isText && isNative ? withNewlines(p.bytes) : p.bytes;
-  return out;
+Content joined(const std::vector<BlobPart>& parts, bool isNative) {
+  Content all;
+  std::string between;
+  for (const BlobPart& p : parts) {
+    if (p.blob) {
+      all.append(std::exchange(between, {}));
+      all.append(p.blob->content);
+    } else {
+      between += p.isText && isNative ? withNewlines(p.bytes) : p.bytes;
+    }
+  }
+  all.append(std::move(between));
+  return all;
 }
 // Returns false after an exception.
-bool readParts(Context& c, Value parts, std::vector<BlobPart>& out) {
+bool readParts(Context& c, Value parts, std::vector<BlobPart>& out, ValueList& kept) {
   size_t size = 0;
   if (parts.isUndefined()) return true;
   if (!parts.isObject()) return typeError(c, "the parts must be in a list"), false;
   return iterate(c.vm(), parts, [&](Value v) {
     std::span<uint8_t> bytes;
     if (const auto* b = objectOf<Blob>(c, v, Id::Blob)) {
-      out.push_back({*b->bytes, false});
+      out.push_back({.bytes = {}, .blob = b});
+      kept.push(v);
     } else if (js::bytesOf(v, bytes)) {
       out.push_back({bytesText(bytes), false});
     } else {
@@ -946,9 +970,17 @@ std::string blobType(Context& c, Value options) {
   return cleanType(s);
 }
 
-Value soon(Context& c, Value v) {
-  PromiseObject* p = newPromise(c.vm());
-  resolvePromise(c.vm(), p, v);
+template <typename Make>
+Value soon(Context& c, const Blob& b, Make make) {
+  VM& vm = c.vm();
+  PromiseObject* const p = newPromise(vm);
+  const auto all = readAll(c, b.content);
+  const Value v = all ? Value(make(*all)) : Value();
+  if (vm.hasException()) {
+    if (!vm.isTerminating()) rejectPromise(vm, p, vm.takeException());
+  } else {
+    resolvePromise(vm, p, v);
+  }
   return p;
 }
 
@@ -957,60 +989,65 @@ Value soon(Context& c, Value v) {
 Blob* Blob_new(Context& c, Value parts, Value options) {
   VM& vm = c.vm();
   std::vector<BlobPart> all;
-  if (!readParts(c, parts, all)) return nullptr;
+  ValueList kept(vm);
+  if (!readParts(c, parts, all, kept)) return nullptr;
   TRY(const bool isNative, hasNativeEndings(c, options));
   TRY(std::string type, blobType(c, options));
   return c.make<Blob>(Id::Blob, joined(all, isNative), std::move(type));
 }
-double Blob_size(Context&, Blob& self) { return static_cast<double>(self.bytes->size()); }
+double Blob_size(Context&, Blob& self) { return static_cast<double>(self.content.size()); }
 std::string Blob_type(Context&, Blob& self) { return self.type; }
 Blob* Blob_slice(Context& c, Blob& self, const std::optional<double>& start, const std::optional<double>& end, const std::string& type) {
-  const auto size = static_cast<double>(self.bytes->size());
+  const auto size = static_cast<double>(self.content.size());
   const auto place = [&](const std::optional<double>& d, double other) {
     const double at = d.value_or(other);
-    return static_cast<size_t>(at < 0 ? std::max(size + at, 0.0) : std::min(at, size));
+    return static_cast<uint64_t>(at < 0 ? std::max(size + at, 0.0) : std::min(at, size));
   };
-  const size_t from = place(start, 0), to = std::max(from, place(end, size));
-  return c.make<Blob>(Id::Blob, self.bytes->substr(from, to - from), cleanType(type));
+  const uint64_t from = place(start, 0), to = std::max(from, place(end, size));
+  return c.make<Blob>(Id::Blob, self.content.slice(from, to - from), cleanType(type));
 }
 namespace {
 class BlobReading final : public Cell {
  public:
-  explicit BlobReading(std::shared_ptr<const std::string> b) : Cell(CellKind::Other), bytes(std::move(b)) {}
-  const std::shared_ptr<const std::string> bytes;
-  size_t at = 0;
+  explicit BlobReading(Content b) : Cell(CellKind::Other), content(std::move(b)) {}
+  const Content content;
+  uint64_t at = 0;
 };
 }  // namespace
 ReadableStream* Blob_stream(Context& c, Blob& self) {
-  if (self.bytes->empty()) {
+  if (self.content.empty()) {
     ReadableStream* s = makeByteStream(c, {}, {});
     finishBytes(c, *s);
     return s;
   }
-  const Value reading = Value::cell(c.vm().heap().make<BlobReading>(self.bytes));
+  const Value reading = Value::cell(c.vm().heap().make<BlobReading>(self.content));
   return makeByteStream(c, native(c, [](VM& vm, Args& args) -> Value {
     Context& cc = Context::of(vm);
     auto* r = static_cast<BlobReading*>(captured(args, 0).asCell());
     auto* b = static_cast<ByteController*>(args[0].asObject());
-    const std::string_view piece = std::string_view(*r->bytes).substr(r->at, 65536);
+    std::string piece(static_cast<size_t>(std::min<uint64_t>(r->content.size() - r->at, 65536)), '\0');
+    if (!r->content.read(r->at, piece)) return b->error(cc, unreadable(cc)), Value();
     r->at += piece.size();
     b->enqueueBytes(cc, piece);
-    if (!vm.hasException() && r->at == r->bytes->size()) finishBytes(cc, *b->stream);
+    if (!vm.hasException() && r->at == r->content.size()) finishBytes(cc, *b->stream);
     return {};
   }, {reading}), {});
 }
-Value Blob_text(Context& c, Blob& self) { return soon(c, c.vm().string(std::string(withoutBom(*self.bytes)))); }
+Value Blob_text(Context& c, Blob& self) {
+  return soon(c, self, [&](const std::string& all) { return c.vm().string(std::string(withoutBom(all))); });
+}
 ReadableStream* Blob_textStream(Context& c, Blob& self) {
   ReadableStream* const s = Blob_stream(c, self);
   return decodedText(c, *s);
 }
-Value Blob_arrayBuffer(Context& c, Blob& self) { return soon(c, bufferFrom(c, *self.bytes)); }
-Value Blob_bytes(Context& c, Blob& self) { return soon(c, bytesArray(c, *self.bytes)); }
+Value Blob_arrayBuffer(Context& c, Blob& self) { return soon(c, self, [&](const std::string& all) { return bufferFrom(c, all); }); }
+Value Blob_bytes(Context& c, Blob& self) { return soon(c, self, [&](const std::string& all) { return bytesArray(c, all); }); }
 
 Blob* File_new(Context& c, Value parts, const std::string& name, Value options) {
   VM& vm = c.vm();
   std::vector<BlobPart> all;
-  if (!readParts(c, parts, all)) return nullptr;
+  ValueList kept(vm);
+  if (!readParts(c, parts, all, kept)) return nullptr;
   TRY(const bool isNative, hasNativeEndings(c, options));
   TRY(std::string type, blobType(c, options));
   TRY(const Value modified, member(vm, options, "lastModified"));
@@ -1036,7 +1073,7 @@ Value entryValue(Context& c, Value v, const std::optional<std::string>& fileName
     return vm.string(s);
   }
   if (b->isA(Id::File) && !fileName) return b;
-  return makeFile(c, *b->bytes, b->type, fileName.value_or("blob"));
+  return makeFile(c, b->content, b->type, fileName.value_or("blob"));
 }
 }  // namespace
 
@@ -1047,7 +1084,7 @@ FormData* FormData_new(Context& c, dom::Element* form, dom::Element* submitter) 
   if (submitter && !dom::isSubmitButton(*submitter)) return typeError(c, "this is no button that submits"), nullptr;
   if (submitter && dom::formOwner(*submitter) != form) return c.throwDom("NotFoundError", "the button belongs to another form");
   for (dom::FormEntry& e : dom::entriesOf(*form, submitter)) {
-    f->entries.emplace_back(e.name, e.isFile ? Value(makeFile(c, e.value, e.fileType, e.fileName)) : Value(c.vm().string(e.value)));
+    f->entries.emplace_back(e.name, e.isFile ? Value(makeFile(c, e.content, e.fileType, e.fileName)) : Value(c.vm().string(e.value)));
   }
   return f;
 }
@@ -1106,16 +1143,24 @@ void tell(Context& c, FileReader& r, const char* type, size_t size, bool isDone)
 void read(Context& c, FileReader& self, const Blob& blob, std::function<Value(Context&, const std::string&)> make) {
   if (self.state == FileReader::kLoading) return domError(c, "InvalidStateError", "it is reading already");
   self.state = FileReader::kLoading;
-  self.result = Value::null();
+  self.result = self.error = Value::null();
   const uint32_t run = ++self.run;
   const auto r = std::make_shared<Handle<FileReader>>(c.vm(), &self);
-  c.post([&c, r, run, bytes = blob.bytes, make = std::move(make)] {
+  c.post([&c, r, run, content = blob.content, make = std::move(make)] {
     FileReader& reader = *r->get();
     if (reader.run != run) return;
     tell(c, reader, "loadstart", 0, false);
-    c.post([&c, r, run, bytes, make] {
+    c.post([&c, r, run, content, make] {
       FileReader& me = *r->get();
       if (me.run != run) return;
+      const auto bytes = readAll(c, content);
+      if (!bytes) {
+        me.state = FileReader::kDone;
+        me.error = c.vm().takeException();
+        tell(c, me, "error", 0, false);
+        if (me.state != FileReader::kLoading) tell(c, me, "loadend", 0, false);
+        return;
+      }
       if (!bytes->empty()) tell(c, me, "progress", bytes->size(), true);
       if (me.run != run) return;
       me.state = FileReader::kDone;
@@ -1134,16 +1179,24 @@ void read(Context& c, FileReader& self, const Blob& blob, std::function<Value(Co
 
 // The same for those who can wait, although there is nothing to wait for.
 Plain* FileReaderSync_new(Context& c) { return c.make<Plain>(Id::FileReaderSync); }
-Value FileReaderSync_readAsArrayBuffer(Context& c, Plain&, Blob* blob) { return bufferFrom(c, *blob->bytes); }
-std::string FileReaderSync_readAsBinaryString(Context&, Plain&, Blob* blob) {
-  return Chars(blob->bytes->data(), static_cast<uint32_t>(blob->bytes->size()), false).toUtf8();
+Value FileReaderSync_readAsArrayBuffer(Context& c, Plain&, Blob* blob) {
+  const auto all = readAll(c, blob->content);
+  return all ? Value(bufferFrom(c, *all)) : Value();
 }
-std::string FileReaderSync_readAsText(Context&, Plain&, Blob* blob, const std::optional<std::string>& encoding) {
+std::string FileReaderSync_readAsBinaryString(Context& c, Plain&, Blob* blob) {
+  const auto all = readAll(c, blob->content);
+  return all ? Chars(all->data(), static_cast<uint32_t>(all->size()), false).toUtf8() : "";
+}
+std::string FileReaderSync_readAsText(Context& c, Plain&, Blob* blob, const std::optional<std::string>& encoding) {
   const std::string label = encoding.value_or("");
-  return html::decodeText(asBytes(*blob->bytes), html::encodingFromLabel(label) ? label : parameter(blob->type, "charset").value_or(""));
+  const auto all = readAll(c, blob->content);
+  if (!all) return "";
+  return html::decodeText(asBytes(*all), html::encodingFromLabel(label) ? label : parameter(blob->type, "charset").value_or(""));
 }
-std::string FileReaderSync_readAsDataURL(Context&, Plain&, Blob* blob) {
-  return "data:" + (blob->type.empty() ? "application/octet-stream" : blob->type) + ";base64," + encodeBase64(*blob->bytes);
+std::string FileReaderSync_readAsDataURL(Context& c, Plain&, Blob* blob) {
+  const auto all = readAll(c, blob->content);
+  if (!all) return "";
+  return "data:" + (blob->type.empty() ? "application/octet-stream" : blob->type) + ";base64," + encodeBase64(*all);
 }
 
 FileReader* FileReader_new(Context& c) { return c.make<FileReader>(Id::FileReader); }
@@ -1174,7 +1227,7 @@ void FileReader_abort(Context& c, FileReader& self) {
 }
 uint32_t FileReader_readyState(Context&, FileReader& self) { return self.state; }
 Value FileReader_result(Context&, FileReader& self) { return self.result; }
-Value FileReader_error(Context&, FileReader&) { return Value::null(); }
+Value FileReader_error(Context&, FileReader& self) { return self.error; }
 
 // ---- Beacons ----
 
@@ -1237,8 +1290,10 @@ void endBadly(Context& c, Xhr& x, const char* type) {
   x.head = {};
   setState(c, x, kDone);
   if (x.run != run) return;
-  progress(c, *x.upload, type, 0, 0);
-  progress(c, *x.upload, "loadend", 0, 0);
+  if (!std::exchange(x.isUploaded, true)) {
+    progress(c, *x.upload, type, 0, 0);
+    progress(c, *x.upload, "loadend", 0, 0);
+  }
   if (x.run != run) return;
   progress(c, x, type, 0, 0);
   if (x.run == run) progress(c, x, "loadend", 0, 0);
@@ -1332,6 +1387,8 @@ void XMLHttpRequest_send(Context& c, Xhr& self, Value body) {
     if (!b.type.empty() && !headerValue(self.request.headers, "content-type")) self.request.headers.push_back({"content-type", b.type});
   }
   self.isSent = true;
+  self.isUploaded = !self.request.hasBody;
+  self.request.wantsProgress = self.request.hasBody && !self.upload->listeners.empty();
   self.error.clear();
   const uint32_t run = self.run;
   self.request.credentials = self.isWithCredentials ? FetchRequest::Credentials::Include : FetchRequest::Credentials::SameOrigin;
@@ -1358,13 +1415,21 @@ void XMLHttpRequest_send(Context& c, Xhr& self, Value body) {
   const auto x = std::make_shared<Handle<Xhr>>(c.vm(), &self);
   const auto isCurrent = [x, run] { return x->get()->run == run && x->get()->isSent; };
   FetchHandler h;
-  h.onStart = [&c, x, isCurrent, sent](const ResponseHead& head) {
-    Xhr& xhr = *x->get();
-    if (xhr.request.hasBody) {
-      progress(c, *xhr.upload, "progress", sent, sent);
-      progress(c, *xhr.upload, "load", sent, sent);
-      progress(c, *xhr.upload, "loadend", sent, sent);
+  const auto finishUpload = [&c, isCurrent, sent](Xhr& xhr) {
+    if (!isCurrent() || std::exchange(xhr.isUploaded, true)) return;
+    for (const char* type : {"progress", "load", "loadend"}) {
+      if (isCurrent()) progress(c, *xhr.upload, type, sent, sent);
     }
+  };
+  h.onSent = [&c, x, isCurrent, sent, finishUpload](uint64_t bytes) {
+    Xhr& xhr = *x->get();
+    const auto now = static_cast<double>(bytes);
+    if (now >= sent) return finishUpload(xhr);
+    if (isCurrent() && !xhr.isUploaded) progress(c, *xhr.upload, "progress", now, sent);
+  };
+  h.onStart = [&c, x, isCurrent, finishUpload](const ResponseHead& head) {
+    Xhr& xhr = *x->get();
+    finishUpload(xhr);
     if (!isCurrent()) return;
     xhr.head = head;
     setState(c, xhr, kHeaders);

@@ -10,6 +10,7 @@
 #include "gfx/display_list.h"
 #include "ipc/bytes.h"
 #include "ipc/channel.h"
+#include "ipc/request_body.h"
 #include "ipc/shared_blob.h"
 #include "url/url.h"
 
@@ -296,10 +297,24 @@ struct FontMissing {
   template <typename V> void visit(V& v) { v(request); }
 };
 
+// A file that the user has chosen in answer to AskForFiles, open for reading.
+struct GiveFile {
+  uint32_t request = 0;
+  std::string name, type;
+  UniqueFd file;
+  int64_t modified = 0;  // milliseconds since 1970
+  template <typename V> void visit(V& v) { v(request, name, type, file, modified); }
+};
+struct FilesGiven {
+  uint32_t request = 0;
+  bool isCancelled = false;  // then there were none
+  template <typename V> void visit(V& v) { v(request, isCancelled); }
+};
+
 using BrowserToRenderer =
     std::variant<Start, Resize, ReplaceGpu, ReturnTo, FontFound, FontMissing, PointerEvent, WheelEvent, KeyPressed,
                  TextInput, PasteText, HistoryChanged, StorageContents, StorageChanged, StorageSynced,
-                 StorageMissed, Broadcast>;
+                 StorageMissed, Broadcast, GiveFile, FilesGiven>;
 
 // The surface shows a frame for this viewport.
 struct Painted {
@@ -326,7 +341,7 @@ struct FollowLink {
   std::string url;
   LinkTarget target = LinkTarget::Current;
   bool replace = false;  // the entry in the history
-  std::vector<SharedBlob> post = {};  // at most one, for a POST
+  std::vector<RequestBody> post = {};  // at most one, for a POST
   std::string contentType = {};
   url::ReferrerPolicy referrerPolicy = url::ReferrerPolicy::Default;
   bool isDownload = false;    // the link is for saving, as far as that is up to the page
@@ -341,6 +356,14 @@ struct SaveBytes {
   std::string fileName, type;
   std::vector<SharedBlob> bytes;  // one
   template <typename V> void visit(V& v) { v(fileName, type, bytes); }
+};
+
+// The user is to choose files for the page. Leads to any number of GiveFile, and to a FilesGiven.
+struct AskForFiles {
+  uint32_t request = 0;
+  bool isMultiple = false;
+  std::vector<std::string> accept = {};  // types such as image/*, or endings such as .pdf
+  template <typename V> void visit(V& v) { v(request, isMultiple, accept); }
 };
 
 // The same document has another address now: a part of it, or what a script has
@@ -378,6 +401,6 @@ struct RequestFont {
 using RendererToBrowser =
     std::variant<Painted, Loaded, TitleChanged, FollowLink, WentToPart, SetCursor, RequestFont, SetTextInput,
                  SetClipboard, GoInHistory, ConsoleMessage, GetStorage, ChangeStorage,
-                 SyncStorage, Broadcast, SaveBytes>;
+                 SyncStorage, Broadcast, SaveBytes, AskForFiles>;
 
 }  // namespace twb::ipc

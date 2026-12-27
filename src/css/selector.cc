@@ -84,7 +84,7 @@ constexpr PseudoName kPseudoClasses[] = {
 
 bool isKnownPseudoElement(std::string_view name) {
   constexpr std::string_view kNames[] = {
-      "marker",      "selection", "placeholder", "backdrop",       "file-selector-button",
+      "marker",      "selection", "placeholder", "backdrop",
       "first-line",  "cue",       "first-letter", "target-text",   "spelling-error",
       "grammar-error", "details-content"};
   return std::find(std::begin(kNames), std::end(kNames), name) != std::end(kNames) ||
@@ -467,6 +467,8 @@ class SelectorParser {
         s.pseudo = PseudoTarget::Before;
       } else if (name == "after") {
         s.pseudo = PseudoTarget::After;
+      } else if (name == "file-selector-button" || name == "-webkit-file-upload-button") {
+        s.pseudo = PseudoTarget::FileButton;
       } else if (isKnownPseudoElement(name)) {
         s.pseudo = PseudoTarget::Unknown;
       } else {

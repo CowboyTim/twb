@@ -34,6 +34,7 @@ struct Message {
   };
   std::string bytes;
   std::vector<Given> given;
+  std::vector<Content> contents = {};  // of files and blobs, which may be large
 };
 
 // One end of a channel. It belongs to the object that scripts have, or to the message
@@ -114,7 +115,7 @@ class BroadcastChannel final : public EventTarget {
 bool readTransfer(Context& c, js::Value v, js::ValueList& out);
 // Copies the value, and takes from the script what it hands over. Throws a DataCloneError
 // for what cannot be copied, and then takes nothing.
-bool pack(Context& c, js::Value v, const js::ValueList& transfer, Message& out);
+bool pack(Context& c, js::Value v, const js::ValueList& transfer, Message& out, bool isForOthers = false);
 // The other way. The new ports go to `ports`, if that is asked for.
 js::Value unpack(Context& c, Message m, js::ValueList* ports = nullptr);
 // Sends the event for a message, or the one for a message that cannot be read.

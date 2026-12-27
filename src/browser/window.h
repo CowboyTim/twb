@@ -14,6 +14,7 @@
 #include "browser/text_field.h"
 #include "browser/ui_text.h"
 #include "gfx/canvas.h"
+#include "ipc/files_messages.h"
 #include "ipc/messages.h"
 #include "sandbox/process.h"
 
@@ -53,6 +54,12 @@ class Window {
   // answer is empty.
   void prompt(std::string label, std::string initial, std::function<void(const std::string&)> onAnswer);
 
+  // Our own chooser for files, in place of the desktop's. Uploads gets to know what the user does.
+  void openChooser(ipc::ChoiceId id, uint32_t page, bool isMultiple, std::vector<std::string> accept);
+  void onListed(ipc::DirectoryListed m);
+  void onChooserProblem(ipc::ChoiceId id, std::string text);
+  void closeChooser(ipc::ChoiceId id);
+
   void onBookmarksBarChanged();  // what is in it, or whether it is there
   void update();  // draws the browser's own part of the window soon
   bool onPageMisbehaved(uint32_t page, const std::string& reason);
@@ -76,7 +83,7 @@ class Window {
   enum class Part {
     None, Tab, CloseTab, NewTab, Strip, Back, Forward, Reload, Address, Star, Downloads, Menu, Toolbar,
     BarItem, BarMore,
-    MenuItem, Suggestion, FolderItem, DownloadItem, DownloadStop, DownloadFolder, PromptField, PromptAccept, PromptCancel, Overlay, NoticeButton
+    MenuItem, Suggestion, FolderItem, DownloadItem, DownloadStop, DownloadFolder, FileRow, PromptField, PromptAccept, PromptCancel, Overlay, NoticeButton
   };
   // Something that reacts to the pointer. In CSS pixels.
   struct Spot {
@@ -85,10 +92,24 @@ class Window {
     gfx::Rect rect;
     bool operator==(const Spot& o) const { return part == o.part && index == o.index; }
   };
+  struct Chooser {
+    ipc::ChoiceId id = 0;
+    uint32_t page = 0;
+    bool isMultiple = false;
+    std::vector<std::string> accept;
+    ipc::DirectoryListed listed;
+    std::string problem;
+    std::vector<size_t> chosen;  // of the entries
+    size_t first = 0;            // row that is shown
+    size_t clicked = 0;          // row of the file that was clicked last, if any
+    std::string pathOf(const std::string& name) const { return (listed.path == "/" ? "" : listed.path) + "/" + name; }
+    size_t rows() const { return listed.entries.size() + 1; }  // the first leads up
+  };
   struct Prompt {
     std::string label;
     TextField field;
     std::function<void(const std::string&)> onAnswer;
+    std::optional<Chooser> chooser = {};
   };
   struct Suggestion {
     std::string title, url;
@@ -158,6 +179,11 @@ class Window {
   TextField& focusedField() { return prompt_ ? prompt_->field : address_; }
   size_t offsetIn(const FieldView& view, const TextField& field) const;
   void answerPrompt(bool accept);
+  void dropPrompt();
+  Chooser* chooser() { return prompt_ && prompt_->chooser ? &*prompt_->chooser : nullptr; }
+  void acceptFiles();
+  void clickFile(size_t row);
+  bool isWanted(const Chooser& chooser, const std::string& name) const;
   void dismissOverlays();  // the menu, a folder, the downloads and the prompt
   void showDownloads();  // or closes them
   void showFolder(uint32_t id, float x);  // or closes it if it is open

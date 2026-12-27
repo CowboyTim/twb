@@ -66,7 +66,8 @@ struct Interaction {
   bool showsFocus = false;  // it was reached with the keyboard, or text goes there
 };
 
-enum class PseudoElement { Before, After };
+enum class PseudoElement { Before, After, FileButton };
+std::string_view nameOf(PseudoElement e);  // "::before"
 
 // Selects and cascades the rules for the elements of one document: the built-in
 // stylesheet, presentational attributes (such as bgcolor), author sheets and

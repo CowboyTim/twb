@@ -57,6 +57,7 @@ std::optional<css::PseudoElement> pseudoFrom(const std::string& text, bool& isVa
   isValid = true;
   if (text == "::before" || text == ":before") return css::PseudoElement::Before;
   if (text == "::after" || text == ":after") return css::PseudoElement::After;
+  if (text == "::file-selector-button") return css::PseudoElement::FileButton;
   isValid = text.empty();
   return std::nullopt;
 }
@@ -633,7 +634,7 @@ void KeyframeEffect_set_target(Context& c, EffectObject& self, dom::Element* tar
 }
 std::optional<std::string> KeyframeEffect_pseudoElement(Context&, EffectObject& self) {
   if (!self.data->pseudo) return std::nullopt;
-  return *self.data->pseudo == css::PseudoElement::Before ? "::before" : "::after";
+  return std::string(css::nameOf(*self.data->pseudo));
 }
 void KeyframeEffect_set_pseudoElement(Context& c, EffectObject& self, const std::optional<std::string>& value) {
   bool isValid = true;

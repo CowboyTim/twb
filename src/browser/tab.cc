@@ -168,6 +168,21 @@ void Tab::on(Page& page, SaveBytes m) {
   if (mayDownload(page)) browser_.downloads().saveBytes(window_.isIncognito(), m.fileName, m.type, std::move(m.bytes));
 }
 
+void Tab::on(Page& page, AskForFiles m) {
+  if (page.isInternal()) return onPageGone(page.id, "forbidden question for files");
+  // It was to check this itself.
+  if (&page != page_.get() || !page.isUsed()) return filesGiven(page.id, m.request, true);
+  browser_.uploads().ask(shared_from_this(), page.id, std::move(m));
+}
+
+void Tab::giveFile(uint32_t id, GiveFile m) {
+  if (Page* const page = findPage(id)) page->channel->send(std::move(m));
+}
+
+void Tab::filesGiven(uint32_t id, uint32_t request, bool isCancelled) {
+  if (Page* const page = findPage(id)) page->channel->send(FilesGiven{request, isCancelled});
+}
+
 void Tab::onFailed(NavigationFailed m) {
   Target target = std::move(pending_->target);
   pending_.reset();

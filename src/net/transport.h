@@ -8,6 +8,7 @@
 #include <string_view>
 #include <vector>
 
+#include "base/content.h"
 #include "base/event_loop.h"
 
 namespace twb::net {
@@ -44,7 +45,7 @@ struct Request {
   std::string method = "GET";
   std::string url;
   std::vector<Header> headers;
-  std::string body;
+  Content body;
   VersionPolicy version = VersionPolicy::Auto;
 };
 
@@ -61,13 +62,14 @@ struct ResponseHead {
 const char* toString(HttpVersion v);
 const char* toString(NetError e);
 
-// Receives one response. onHead comes at most once, then any onData, then
+// Receives one response. onSent may tell before it how much of the body is on its way. onHead comes at most once, then any onData, then
 // exactly one onDone, unless the request is cancelled. After cancel() returns
 // there are no more calls. Calling any Transport method from here is allowed,
 // except destroying the Transport.
 class TransportClient {
  public:
   virtual ~TransportClient() = default;
+  virtual void onSent(uint64_t /*bytes*/) {}
   virtual void onHead(const ResponseHead& head) = 0;
   // Content-Encoding has already been decoded.
   virtual void onData(std::span<const uint8_t> data) = 0;

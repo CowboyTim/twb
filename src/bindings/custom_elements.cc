@@ -527,7 +527,7 @@ void ElementInternals_setFormValue(Context& c, ElementInternals& self, Value val
   std::optional<std::string> own;
   std::vector<dom::FormEntry> entries;
   const auto fileEntry = [](const std::string& name, const Blob& b) {
-    return dom::FormEntry{name, *b.bytes, true, b.name.empty() ? "blob" : b.name, b.type.empty() ? "application/octet-stream" : b.type};
+    return dom::FormEntry{name, "", true, b.name.empty() ? "blob" : b.name, b.type.empty() ? "application/octet-stream" : b.type, b.content};
   };
   if (const auto* data = objectOf<FormData>(c, value, Id::FormData)) {
     for (const auto& [name, v] : data->entries) {

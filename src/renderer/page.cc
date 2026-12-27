@@ -203,6 +203,22 @@ bool Page::onResponseStart(const ipc::ResponseStart& m) {
   return true;
 }
 
+bool Page::onFetchProgress(const ipc::FetchProgress& m) {
+  if (const auto it = scriptFetches_.find(m.fetch); it != scriptFetches_.end()) {
+    const auto handler = it->second;
+    if (handler->onSent) handler->onSent(m.sent);
+    afterTask();
+    return true;
+  }
+  if (const auto it = workerFetches_.find(m.fetch); it != workerFetches_.end()) {
+    const auto handler = it->second;
+    if (handler->onSent) handler->onSent(m.sent);
+    return true;
+  }
+  const auto frames = children();
+  return std::any_of(frames.begin(), frames.end(), [&](ChildFrame* c) { return c->page() && c->page()->onFetchProgress(m); });
+}
+
 bool Page::onResponseData(const ipc::ResponseData& m) {
   if (m.fetch != 0) {
     if (images_.onResponseData(m.fetch, m.bytes) || webFonts_.onResponseData(m.fetch, m.bytes)) return true;
@@ -836,7 +852,7 @@ void Page::sendAnimationEvents() {
   for (const css::Animator::Event& e : events) {
     const bool isTransition = e.type.starts_with("transition");
     const js::Value name = context_->vm().string(e.name);
-    const js::Value pseudo = context_->vm().string(std::string_view(!e.pseudo ? "" : *e.pseudo == css::PseudoElement::Before ? "::before" : "::after"));
+    const js::Value pseudo = context_->vm().string(std::string_view(e.pseudo ? css::nameOf(*e.pseudo) : ""));
     auto* event = context_->event(isTransition ? bindings::Id::TransitionEvent : bindings::Id::AnimationEvent, e.type.c_str(), true, false,
                                   {{isTransition ? "propertyName" : "animationName", name}, {"elapsedTime", js::Value::number(e.elapsed)}, {"pseudoElement", pseudo},
                                    {"animation", e.animation ? context_->animationObject(e.animation) : js::Value::null()}});

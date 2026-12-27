@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "base/atom.h"
+#include "base/content.h"
 
 // The document tree. All text is UTF-8.
 //
@@ -150,6 +151,13 @@ struct Attribute {
 
 // What the user or a script has done to a form control, as opposed to what its
 // attributes say. See forms.h.
+// A file that the user has chosen. Of its path, only the name is known here.
+struct File {
+  Content content;
+  std::string name, type;
+  double modified = 0;  // milliseconds since 1970
+};
+
 struct ControlState {
   std::string value;
   bool hasValue = false;    // `value` counts, not the default
@@ -166,6 +174,7 @@ struct ControlState {
   float scrollX = 0, scrollY = 0;  // CSS pixels, of the text within the control
   bool isOpen = false;             // the list of a <select>
   std::string customError;
+  std::vector<std::shared_ptr<const File>> files;  // of <input type=file>
   // What the user can take back, and do again: whole texts with what was selected.
   struct Past {
     std::string text;
@@ -194,6 +203,7 @@ struct FormEntry {
   std::string name, value;
   bool isFile = false;
   std::string fileName, fileType;
+  Content content = {};  // of a file, instead of the value
 };
 
 // A custom element that is a control of a form. Its script says what it is worth.

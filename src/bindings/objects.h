@@ -542,11 +542,16 @@ class Headers final : public Wrapper {
 };
 class Blob final : public Wrapper {  // also File
  public:
-  Blob(js::Shape* shape, Id i, std::string b, std::string t) : Wrapper(shape, i), bytes(std::make_shared<std::string>(std::move(b))), type(std::move(t)) {}
-  std::shared_ptr<const std::string> bytes;
+  Blob(js::Shape* shape, Id i, Content b, std::string t) : Wrapper(shape, i), content(std::move(b)), type(std::move(t)) {}
+  const Content content;
   std::string type, name;
   double lastModified = 0;
 };
+// Of what scripts can have in memory at once.
+inline constexpr size_t kMaxBody = size_t{512} << 20;
+// All of it, or null after an exception.
+std::shared_ptr<const std::string> readAll(Context& c, const Content& content);
+
 class FormData final : public Wrapper {
  public:
   using Wrapper::Wrapper;
@@ -575,7 +580,7 @@ class BodyObject : public Wrapper {
     Form form;
   };
   Headers* headers = nullptr;
-  std::string body;
+  Content body;
   bool hasBody = false, isUsed = false;
   bool isLoading = false;
   js::Value error;  // if loading has failed
@@ -628,6 +633,7 @@ class Xhr final : public EventTarget {
   std::string body, responseType, overrideType, error;
   bool isSent = false, isWithCredentials = false;
   bool isSync = false;  // only in workers
+  bool isUploaded = false;  // so that nothing more is said about that
   uint32_t fetch = 0, timeout = 0;
   uint32_t run = 0;  // grows with every open(), so that old answers are ignored
   double lastProgress = 0;
@@ -640,9 +646,10 @@ class FileReader final : public EventTarget {
   void trace(js::Tracer& t) override {
     EventTarget::trace(t);
     t.visit(result);
+    t.visit(error);
   }
   uint32_t state = kEmpty;
-  js::Value result = js::Value::null();
+  js::Value result = js::Value::null(), error = js::Value::null();
   uint32_t run = 0;  // grows with every read, so that the end of older ones is ignored
 };
 class TextDecoder final : public Wrapper {

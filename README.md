@@ -74,6 +74,10 @@ can allow them. The address bar takes addresses, and suggests pages from the his
 and bookmarks on this computer. The settings page can turn that off, and have other words
 sent to a search engine.
 
+Downloads go to the desktop's folder for them, or where `--downloads DIR` says; Ctrl+J lists them.
+Files for a page are chosen in the desktop's own file chooser, or in a simple one if it has none.
+A page only ever gets the files that were chosen, not their folder. They cannot be dropped on a page yet.
+
 | Keys | |
 |---|---|
 | Ctrl+T, Ctrl+W, Ctrl+Shift+T | open, close and reopen a tab |
@@ -84,6 +88,7 @@ sent to a search engine.
 | F5 or Ctrl+R, with Ctrl or Shift | reload, without the cache |
 | Escape | stop loading |
 | Ctrl+D, Ctrl+Shift+O, Ctrl+H | bookmark this page, bookmarks, history |
+| Ctrl+J | downloads |
 | Ctrl+Shift+B | show or hide the bookmarks bar |
 | Ctrl+Q | quit |
 

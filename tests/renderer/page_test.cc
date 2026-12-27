@@ -3,6 +3,9 @@
 #include "html/serialize.h"
 #include "renderer/page.h"
 
+#include <fcntl.h>
+#include <unistd.h>
+
 #include <algorithm>
 #include <deque>
 #include <fstream>
@@ -62,11 +65,12 @@ class Host : public renderer::PageHost {
     if (link.isDownload) saved.push_back("link " + link.fileName);
     posted.clear();
     if (!link.post.empty()) {
-      const auto map = link.post[0].map(1000);
-      posted.assign(map->bytes().begin(), map->bytes().end());
+      if (const auto body = link.post[0].take()) posted = *body->all(100'000);
     }
   }
   std::string posted;
+  void askForFiles(ipc::AskForFiles m) override { asked.push_back(std::move(m)); }
+  std::vector<ipc::AskForFiles> asked;
   void saveBytes(const std::string& name, const std::string& type, std::string_view bytes) override {
     saved.push_back(name + "|" + type + "|" + std::string(bytes));
   }
@@ -400,6 +404,75 @@ TEST(links_that_download) {
   h.click(10, 50);
   EXPECT_EQ(h.saved.size(), size_t{3});
   EXPECT_EQ(h.saved.at(2), "d.txt|text/plain|hello");
+}
+
+TEST(files_that_the_user_chooses) {
+  Host h({400, 300, 1}, true);
+  h.load("<style>*{margin:0}input,div{display:block;height:20px}</style><div onclick='made.click()'>made</div>"
+         "<form action=/up method=post enctype=multipart/form-data><input type=file id=i name=f multiple accept=' image/*, .TXT,'></form>"
+         "<script>const made = document.createElement('input'); made.type = 'file';"
+         "for (const e of [i, made]) for (const t of ['input', 'change', 'cancel']) e.addEventListener(t, () => console.log((e.id || 'made') + ' ' + t));"
+         "const first = i.files; i.click(); try { i.showPicker() } catch (e) { console.log(e.name) }"
+         "console.log(first.length, i.files === first, i.value === '')</script>");
+  // Nobody has touched the page yet.
+  EXPECT(h.asked.empty());
+  EXPECT(h.said().find("NotAllowedError|0 true true") != std::string::npos);
+  h.click(10, 30);
+  EXPECT_EQ(h.asked.size(), size_t{1});
+  EXPECT(h.asked[0].isMultiple && h.asked[0].accept == (std::vector<std::string>{"image/*", ".TXT"}));
+
+  char path[] = "/tmp/twb-chosen-XXXXXX";
+  const UniqueFd fd(::mkstemp(path));
+  EXPECT_EQ(::write(fd.get(), "hello", 5), ssize_t{5});
+  const auto give = [&](uint32_t request, const char* name) {
+    h.page.onFile({request, name, "text/plain", UniqueFd(::open(path, O_RDONLY | O_CLOEXEC)), 1234});
+  };
+  give(h.asked[0].request, "a.txt");
+  give(h.asked[0].request, "b.txt");
+  EXPECT_EQ(h.said(), "");
+  h.page.onFilesGiven({h.asked[0].request, false});
+  EXPECT_EQ(h.said(), "i input|i change");
+  const auto run = [&](const std::string& script) {
+    h.page.context()->runUrl("javascript:" + script + ";undefined");
+    h.settle();
+    return h.said();
+  };
+  EXPECT_EQ(run("var l = i.files, f = l[0]; console.log(first.length, l.length, l === i.files, l.item(1).name, f.name, f.type, f.size, f.lastModified, i.value);"
+                "f.text().then(t => console.log(t)); f.slice(1, 3).text().then(t => console.log(t)); new File([f, '!'], 'x').text().then(t => console.log(t));"
+                "new Response(f).text().then(t => console.log(t)); structuredClone(f).text().then(t => console.log(t));"
+                "new FormData(i.form).getAll('f')[1].text().then(t => console.log(t))"),
+            "0 2 true b.txt a.txt text/plain 5 1234 C:\\fakepath\\a.txt|hello|el|hello!|hello|hello|hello");
+  // The list that a script has stays as it was.
+  EXPECT_EQ(run("i.value = ''; console.log(i.files.length, l.length); i.files = l; console.log(i.files === l, i.value); i.form.submit()"),
+            "0 2|true C:\\fakepath\\a.txt");
+  EXPECT_EQ(h.links.back(), "https://example.com/up");
+  EXPECT(h.posted.find("filename=\"b.txt\"\r\nContent-Type: text/plain\r\n\r\nhello\r\n") != std::string::npos);
+
+  // One that is in no document, with only one file.
+  h.click(10, 10);
+  EXPECT_EQ(h.asked.size(), size_t{2});
+  EXPECT(!h.asked[1].isMultiple && h.asked[1].accept.empty());
+  h.page.onFilesGiven({h.asked[1].request, true});
+  EXPECT_EQ(h.said(), "made cancel");
+  h.click(10, 10);
+  give(h.asked[2].request, "c.txt");
+  give(h.asked[2].request, "d.txt");
+  h.page.onFilesGiven({h.asked[2].request, false});
+  EXPECT_EQ(h.said(), "made input|made change");
+  // It is not what it was, so nobody gets to see half of the one and half of the other.
+  EXPECT_EQ(::write(fd.get(), " more", 5), ssize_t{5});
+  EXPECT_EQ(run("console.log(made.files.length); made.files[0].text().catch(e => console.log(e.name));"
+                "const r = new FileReader(); r.onerror = () => console.log(r.error.name, r.result, r.readyState); r.readAsText(made.files[0])"),
+            "1|NotReadableError|NotReadableError null 2");
+  ::unlink(path);
+}
+
+TEST(the_button_of_a_file_control) {
+  Host h({400, 300, 1}, true);
+  h.load("<style>*{margin:0}#a::file-selector-button{color:rgb(1,2,3);height:70px}#b::-webkit-file-upload-button{height:90px}"
+         "#c::file-selector-button{height:90px}</style><input type=file id=a><input type=file id=b><input id=c>"
+         "<script>console.log(getComputedStyle(a, '::file-selector-button').color, a.offsetHeight >= 70, b.offsetHeight >= 90, c.offsetHeight < 50)</script>");
+  EXPECT_EQ(h.said(), "rgb(1, 2, 3) true true true");
 }
 
 TEST(scrolls_within_limits_and_to_fragments) {
@@ -1221,8 +1294,7 @@ TEST(policies_that_only_report) {
   const StartFetch& f = g.h.fetches[0];
   EXPECT(f.kind == FetchKind::Report);
   EXPECT_EQ(f.url, "https://example.com/tell");
-  const auto map = f.body[0].map(10000);
-  const std::string body(map->bytes().begin(), map->bytes().end());
+  const std::string body = *RequestBody(std::move(g.h.fetches[0].body[0])).take()->all(10000);
   EXPECT_EQ(body,
             "{\"csp-report\":{\"document-uri\":\"https://example.com/dir/page\",\"referrer\":\"\",\"violated-directive\":\"script-src-elem\","
             "\"effective-directive\":\"script-src-elem\",\"original-policy\":\"script-src 'none'; report-uri /tell\",\"disposition\":\"report\","

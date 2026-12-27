@@ -160,6 +160,9 @@ class CurlTransport final : public Transport {
     bool added = false;
     bool triedHttp3 = false;
     bool headSent = false;
+    uint64_t bodyAt = 0;      // what curl reads next
+    uint64_t bodySent = 0;    // what the client knows
+    bool isBodyLost = false;  // a file of it cannot be read
     bool paused = false;      // what the client asked for
     bool curlPaused = false;  // what curl has been told
   };
@@ -244,7 +247,21 @@ class CurlTransport final : public Transport {
       if (!r.body.empty() || r.method == "POST") {
         setopt(e, CURLOPT_POST, 1L);
         setopt(e, CURLOPT_POSTFIELDSIZE_LARGE, static_cast<curl_off_t>(r.body.size()));
-        setopt(e, CURLOPT_POSTFIELDS, r.body.data());  // not copied; t owns it
+        if (const auto& parts = r.body.parts(); parts.empty()) {
+          setopt(e, CURLOPT_POSTFIELDS, "");
+        } else if (parts.size() == 1 && parts[0].bytes) {
+          setopt(e, CURLOPT_POSTFIELDS, parts[0].bytes->data() + parts[0].from);  // not copied; t owns it
+        } else {
+          setopt(e, CURLOPT_READFUNCTION, &CurlTransport::onRead);
+          setopt(e, CURLOPT_READDATA, &t);
+          setopt(e, CURLOPT_SEEKFUNCTION, &CurlTransport::onSeek);
+          setopt(e, CURLOPT_SEEKDATA, &t);
+        }
+        if (!r.body.empty()) {
+          setopt(e, CURLOPT_NOPROGRESS, 0L);
+          setopt(e, CURLOPT_XFERINFOFUNCTION, &CurlTransport::onProgress);
+          setopt(e, CURLOPT_XFERINFODATA, &t);
+        }
       }
       setopt(e, CURLOPT_CUSTOMREQUEST, r.method.c_str());
     }
@@ -264,6 +281,30 @@ class CurlTransport final : public Transport {
     if (!hasContentType) append("Content-Type:");
     append("Expect:");
     setopt(e, CURLOPT_HTTPHEADER, t.headers.get());
+  }
+
+  static size_t onRead(char* out, size_t, size_t size, void* user) {
+    auto& t = *static_cast<Transfer*>(user);
+    const auto n = t.client ? t.request.body.read(t.bodyAt, {out, size}) : std::nullopt;
+    if (!n) {
+      t.isBodyLost = true;
+      return CURL_READFUNC_ABORT;
+    }
+    t.bodyAt += *n;
+    return *n;
+  }
+  // If it has to be sent again, over another connection.
+  static int onSeek(void* user, curl_off_t offset, int origin) {
+    if (origin != SEEK_SET || offset < 0) return CURL_SEEKFUNC_FAIL;
+    static_cast<Transfer*>(user)->bodyAt = static_cast<uint64_t>(offset);
+    return CURL_SEEKFUNC_OK;
+  }
+  static int onProgress(void* user, curl_off_t, curl_off_t, curl_off_t, curl_off_t sent) {
+    auto& t = *static_cast<Transfer*>(user);
+    if (!t.client || t.headSent || sent <= 0 || static_cast<uint64_t>(sent) == t.bodySent) return 0;
+    t.bodySent = static_cast<uint64_t>(sent);
+    t.client->onSent(t.bodySent);
+    return 0;
   }
 
   static size_t onHeader(char* data, size_t, size_t size, void* user) {
@@ -342,7 +383,7 @@ class CurlTransport final : public Transport {
         continue;
       }
       const std::string detail =
-          code == CURLE_OK ? "" : t->error[0] ? t->error : curl_easy_strerror(code);
+          code == CURLE_OK ? "" : t->isBodyLost ? "a file that is to be sent cannot be read" : t->error[0] ? t->error : curl_easy_strerror(code);
       finish(id, mapError(code), detail);
     }
   }

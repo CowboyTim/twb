@@ -27,7 +27,7 @@ class BlobUrls {
  public:
   struct Entry {
     std::string type;
-    std::shared_ptr<const std::string> bytes;
+    Content content;
   };
   void add(const std::string& url, Entry entry, const void* owner);
   std::optional<Entry> find(const std::string& url) const;

@@ -79,6 +79,7 @@ Loader::Loader(Session& session, LoadRequest request, Delegate* delegate)
       method_(std::move(request.method)),
       extraHeaders_(std::move(request.headers)),
       body_(std::move(request.body)),
+      wantsProgress_(request.wantsProgress),
       mode_(request.mode),
       credentials_(request.credentials),
       referrerPolicy_(request.referrerPolicy),
@@ -123,7 +124,7 @@ void Loader::send() {
   }
   if (isCors()) {
     const std::vector<std::string> headers = unsafeHeaderNames(extraHeaders_);
-    if (!isSafelistedMethod(method_) || !headers.empty()) {
+    if (!isSafelistedMethod(method_) || !headers.empty() || wantsProgress_) {
       const Permission* known = session_.permissions.find(permissionKey(), currentTime());
       if (!known || known->problemWith(method_, headers)) return sendPreflight(headers);
     }
@@ -304,7 +305,7 @@ void Loader::followRedirect(int status, std::string_view location) {
   if ((status == 303 && method_ != "GET" && method_ != "HEAD") ||
       ((status == 301 || status == 302) && method_ == "POST")) {
     method_ = "GET";
-    body_.clear();
+    body_ = {};
     std::erase_if(extraHeaders_, [](const net::Header& h) { return toAsciiLower(h.name).starts_with("content-"); });
   }
   if (!isSameOrigin) {
@@ -338,6 +339,14 @@ bool Loader::isAllowedByPolicies() {
     if (!v.isReportOnly) forbiddenBy_ |= uint64_t{1} << v.index;
   }
   return false;
+}
+
+void Loader::onSent(uint64_t bytes) {
+  constexpr std::chrono::milliseconds kPause{50};
+  const auto now = EventLoop::Clock::now();
+  if (!wantsProgress_ || phase_ != Phase::Head || (bytes < body_.size() && now - lastSent_ < kPause)) return;
+  lastSent_ = now;
+  delegate_->onSent(bytes);
 }
 
 void Loader::onHead(const net::ResponseHead& head) {

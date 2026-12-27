@@ -261,7 +261,9 @@ Value WindowOrWorker_createImageBitmap(Context& c, EventTarget&, Value image, st
   };
   if (const auto* blob = objectOf<Blob>(c, image, Id::Blob)) {
     auto promise = std::make_shared<Handle<PromiseObject>>(vm, p);
-    c.client().decodeImage(*blob->bytes, [&c, promise, options, reject, alive = c.alive()](std::shared_ptr<const gfx::Bitmap> bitmap) {
+    const auto file = blob->content.all(kMaxBody);
+    if (!file) return reject(c, p), p;
+    c.client().decodeImage(*file, [&c, promise, options, reject, alive = c.alive()](std::shared_ptr<const gfx::Bitmap> bitmap) {
       if (alive.expired()) return;
       const Context::Entry entry(c);
       const auto out = bitmap ? cut(bitmap, options) : nullptr;

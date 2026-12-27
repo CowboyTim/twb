@@ -9,6 +9,7 @@
 #include "base/log.h"
 #include "base/strings.h"
 #include "browser/browser.h"
+#include "files/names.h"
 #include "gfx/png.h"
 #include "storage/json.h"
 
@@ -33,6 +34,8 @@ constexpr float kStripHeight = 36, kToolbarHeight = 40, kBookmarksBarHeight = 30
 constexpr float kRowHeight = 30;  // in the menu and in folders
 constexpr float kMaxBarItemWidth = 180;
 constexpr float kDownloadHeight = 46;
+constexpr size_t kFileRows = 12;
+constexpr float kFileRowHeight = 26;
 constexpr size_t kMaxDownloads = 10;  // of those that are shown
 constexpr float kMaxTabWidth = 220;
 constexpr float kTextSize = 13.5f;
@@ -223,7 +226,7 @@ void Window::on(Screenshot m) {
 
 std::string Window::describe() const {
   using storage::Json;
-  Json::Array tabs, bookmarks, suggestions, saved;
+  Json::Array tabs, bookmarks, suggestions, saved, files;
   for (const auto& t : tabs_) {
     const Tab::Notice* n = t->notice();
     tabs.push_back(Json::Object{{"title", t->title()},
@@ -247,6 +250,16 @@ std::string Window::describe() const {
                                  {"stopY", stop ? static_cast<int64_t>(stop->rect.y + stop->rect.h / 2) : -1}});
   }
   for (const Suggestion& s : suggestions_) suggestions.push_back(s.url);
+  if (prompt_ && prompt_->chooser) {
+    for (const Spot& s : spots_) {
+      if (s.part != Part::FileRow || s.index == 0) continue;
+      const DirectoryEntry& e = prompt_->chooser->listed.entries[s.index - 1];
+      files.push_back(Json::Object{{"name", e.name},
+                                   {"isDirectory", e.isDirectory},
+                                   {"x", static_cast<int64_t>(s.rect.x + s.rect.w / 2)},
+                                   {"y", static_cast<int64_t>(s.rect.y + s.rect.h / 2)}});
+    }
+  }
   // Those in the bar and in the open folder, and where to click on them.
   for (const Spot& s : spots_) {
     if (s.part != Part::BarItem && s.part != Part::FolderItem && s.part != Part::BarMore) continue;
@@ -264,6 +277,7 @@ std::string Window::describe() const {
                            {"suggestions", std::move(suggestions)},
                            {"bookmarks", std::move(bookmarks)},
                            {"downloads", std::move(saved)},
+                           {"files", std::move(files)},
                            {"menu", menuIsOpen_},
                            {"prompt", prompt_ ? prompt_->label : ""}})
       .toString();
@@ -347,6 +361,7 @@ void Window::openInternalPage(const std::string& url) {
 
 void Window::onTabChanged(Tab& tab) {
   if (&tab == activeTab()) {
+    if (const Chooser* const c = chooser(); c && !tab.hasPage(c->page)) dismissOverlays();
     showAddress();
     updateTitle();
     updateCursor();
@@ -423,12 +438,16 @@ void Window::layOut() {
   }
   if (downloadsAreOpen_) layOutDownloads();
   if (prompt_) {
-    const float width = std::min(420.f, w - 16);
-    const Rect all{(w - width) / 2, kStripHeight + kToolbarHeight + 8, width, 120};
+    const Chooser* const files = chooser();
+    const float width = std::min(files ? 620.f : 420.f, w - 16), more = files ? kFileRowHeight * static_cast<float>(kFileRows) + 8 : 0;
+    const Rect all{(w - width) / 2, kStripHeight + kToolbarHeight + 8, width, 120 + more};
     add(Part::Overlay, all);
+    for (size_t i = 0; files && i < kFileRows && files->first + i < files->rows(); ++i) {
+      add(Part::FileRow, {all.x + 14, all.y + 76 + kFileRowHeight * static_cast<float>(i), all.w - 28, kFileRowHeight}, files->first + i);
+    }
     add(Part::PromptField, {all.x + 14, all.y + 38, all.w - 28, 30});
-    add(Part::PromptAccept, {all.right() - 94, all.y + 78, 80, 30});
-    add(Part::PromptCancel, {all.right() - 182, all.y + 78, 80, 30});
+    add(Part::PromptAccept, {all.right() - 94, all.y + 78 + more, 80, 30});
+    add(Part::PromptCancel, {all.right() - 182, all.y + 78 + more, 80, 30});
   }
 }
 
@@ -744,7 +763,20 @@ void Window::paint(gfx::Canvas& c) {
         drawPanel(r);
         if (downloadsAreOpen_ && downloads().empty()) drawLine(c, "Nothing has been downloaded yet.", kTextSize, inset(r, 14), theme.dim);
         if (prompt_) drawLine(c, prompt_->label, kTextSize, {r.x + 14, r.y + 8, r.w - 28, 26}, theme.text);
+        if (const Chooser* const files = chooser(); files && !(files->problem.empty() && files->listed.error.empty())) {
+          drawLine(c, files->problem.empty() ? files->listed.error : files->problem, kTextSize - 1, {r.x + 14, r.bottom() - 42, r.w - 210, 30}, theme.dim);
+        }
         break;
+      case Part::FileRow: {
+        const Chooser& files = *chooser();
+        const DirectoryEntry* const e = spot.index == 0 ? nullptr : &files.listed.entries[spot.index - 1];
+        const bool isChosen = e && std::find(files.chosen.begin(), files.chosen.end(), spot.index - 1) != files.chosen.end();
+        if (isHovered || isChosen) c.fillRoundedRect(scaled(r), 4 * s, theme.hover);
+        if (isChosen) c.strokeRect(scaled(r), 4 * s, std::max(1.f, s), theme.accent);
+        if (!e || e->isDirectory) drawIcon(c, Icon::Folder, {r.x + 6, r.y, kIconSize, r.h}, true);
+        drawLine(c, e ? e->name : "..", kTextSize, {r.x + 30, r.y, r.w - 36, r.h}, !e || e->isDirectory || isWanted(files, e->name) ? theme.text : theme.dim);
+        break;
+      }
       case Part::BarItem:
       case Part::FolderItem: {
         const bool isOpen = openFolder_ == spot.index;
@@ -911,6 +943,7 @@ void Window::prompt(std::string label, std::string initial, std::function<void(c
   menuIsOpen_ = false;
   openFolder_.reset();
   downloadsAreOpen_ = false;
+  dropPrompt();
   prompt_ = Prompt{std::move(label), {}, std::move(onAnswer)};
   prompt_->field.setText(std::move(initial));
   prompt_->field.selectAll();
@@ -920,6 +953,7 @@ void Window::prompt(std::string label, std::string initial, std::function<void(c
 
 void Window::answerPrompt(bool accept) {
   if (!prompt_) return;
+  if (accept && chooser()) return acceptFiles();
   const Prompt p = std::move(*prompt_);
   dismissOverlays();
   if (accept && p.field.text().find_first_not_of(' ') != std::string::npos) p.onAnswer(p.field.text());
@@ -928,10 +962,87 @@ void Window::answerPrompt(bool accept) {
 void Window::dismissOverlays() {
   menuIsOpen_ = downloadsAreOpen_ = false;
   openFolder_.reset();
-  prompt_.reset();
+  dropPrompt();
   isSelecting_ = false;
   updateTextInput();
   update();
+}
+
+void Window::dropPrompt() {
+  const auto dropped = std::exchange(prompt_, std::nullopt);
+  if (dropped && dropped->chooser) browser_.uploads().cancel(dropped->chooser->id);
+}
+
+// ---- Our own chooser for files ----
+
+void Window::openChooser(ChoiceId id, uint32_t page, bool isMultiple, std::vector<std::string> accept) {
+  prompt(isMultiple ? "Choose files for this page" : "Choose a file for this page", "", [](const std::string&) {});
+  prompt_->chooser = Chooser{.id = id, .page = page, .isMultiple = isMultiple, .accept = std::move(accept), .listed = {}, .problem = {}, .chosen = {}};
+}
+
+void Window::onListed(DirectoryListed m) {
+  Chooser* const c = chooser();
+  if (!c || c->id != m.choice) return;
+  const bool isFirst = c->listed.path.empty();
+  if (!m.error.empty() && !isFirst) return onChooserProblem(m.choice, m.error);
+  c->listed = std::move(m);
+  c->chosen.clear();
+  c->clicked = 0;
+  c->problem.clear();
+  c->first = 0;
+  prompt_->field.setText(c->pathOf(""));
+  updateTextInput();
+  update();
+  if (isFirst) browser_.onEvent("chooser");
+}
+
+void Window::onChooserProblem(ChoiceId id, std::string text) {
+  Chooser* const c = chooser();
+  if (!c || c->id != id) return;
+  c->problem = std::move(text);
+  update();
+}
+
+void Window::closeChooser(ChoiceId id) {
+  if (Chooser* const c = chooser(); c && c->id == id) dismissOverlays();
+}
+
+void Window::acceptFiles() {
+  Chooser& c = *chooser();
+  c.problem.clear();
+  update();
+  const std::string& typed = prompt_->field.text();
+  if (!c.chosen.empty()) {
+    std::vector<std::string> paths;
+    for (const size_t i : c.chosen) paths.push_back(c.pathOf(c.listed.entries[i].name));
+    return browser_.uploads().open(c.id, std::move(paths));
+  }
+  if (!typed.empty() && typed != c.pathOf("")) browser_.uploads().openTyped(c.id, typed.starts_with('/') ? typed : c.pathOf(typed));
+}
+
+void Window::clickFile(size_t row) {
+  Chooser& c = *chooser();
+  c.problem.clear();
+  if (row == 0) return browser_.uploads().list(c.id, c.pathOf(".."));
+  const size_t i = row - 1;
+  if (i >= c.listed.entries.size()) return;
+  const DirectoryEntry& e = c.listed.entries[i];
+  if (e.isDirectory) return browser_.uploads().list(c.id, c.pathOf(e.name));
+  c.clicked = row;
+  const bool wasChosen = std::erase(c.chosen, i) > 0;
+  if (!c.isMultiple) c.chosen.clear();
+  if (!wasChosen) c.chosen.push_back(i);
+  prompt_->field.setText(c.pathOf(c.chosen.size() == 1 ? c.listed.entries[c.chosen[0]].name : ""));
+  update();
+}
+
+bool Window::isWanted(const Chooser& chooser, const std::string& name) const {
+  const std::string lower = toAsciiLower(name), type = files::typeOfFile(name);
+  return chooser.accept.empty() || std::any_of(chooser.accept.begin(), chooser.accept.end(), [&](const std::string& a) {
+    const std::string wanted = toAsciiLower(a);
+    if (wanted.starts_with('.')) return lower.ends_with(wanted);
+    return wanted.ends_with("/*") ? type.starts_with(std::string_view(wanted).substr(0, wanted.size() - 1)) : type == wanted;
+  });
 }
 
 void Window::toggleBookmark() {
@@ -1026,6 +1137,13 @@ void Window::onInput(const PointerEvent& m) {
 
 void Window::press(const Spot& spot, const PointerEvent& m) {
   if (m.button != PointerButton::Left) return;
+  if (Chooser* const c = chooser(); c && spot.part == Part::FileRow && m.clicks > 1) {
+    pressed_ = {};
+    // Only where the first click chose a file: it may have been meant for the page, or for another folder.
+    if (m.clicks != 2 || spot.index == 0 || c->clicked != spot.index) return;
+    if (std::find(c->chosen.begin(), c->chosen.end(), spot.index - 1) == c->chosen.end()) c->chosen.push_back(spot.index - 1);
+    return answerPrompt(true);
+  }
   if (spot.part == Part::Tab && spot.index != active_) return activate(spot.index);
   if (spot.part != Part::Address && spot.part != Part::PromptField) return;
   if (spot.part == Part::Address && !addressHasFocus_) return focusAddress();
@@ -1080,6 +1198,7 @@ void Window::click(const Spot& spot, const PointerEvent& m) {
     }
     case Part::BarMore: return showFolder(kNotInBar, spot.rect.x);
     case Part::MenuItem: return runMenuItem(spot.index);
+    case Part::FileRow: return clickFile(spot.index);
     case Part::PromptAccept: return answerPrompt(true);
     case Part::PromptCancel: return answerPrompt(false);
     case Part::NoticeButton:
@@ -1121,6 +1240,11 @@ void Window::clickBookmark(const Spot& spot, bool inNewTab, bool isMainButton) {
 
 void Window::onInput(const WheelEvent& m) {
   if (viewport_.width == 0 || !activeTab()) return;
+  if (Chooser* const c = chooser(); c && c->rows() > kFileRows) {
+    const auto to = static_cast<float>(c->first) + std::copysign(std::max(1.f, std::abs(m.dy) / kFileRowHeight), m.dy);
+    c->first = static_cast<size_t>(std::clamp(to, 0.f, static_cast<float>(c->rows() - kFileRows)));
+    return update();
+  }
   if (spotAt(m.x / viewport_.scale, m.y / viewport_.scale).part != Part::None) return;
   WheelEvent inPage = m;
   inPage.y -= static_cast<float>(viewport_.height - pageViewport().height);
@@ -1221,6 +1345,7 @@ void Window::onFieldKey(const KeyPressed& m) {
   }
   const std::string before = field.text();
   if (field.onKey(m)) {
+    if (Chooser* const c = chooser(); c && field.text() != before) c->chosen.clear();
     if (isAddress && field.text() != before) setSuggestions();
     update();
   }
@@ -1232,6 +1357,7 @@ void Window::onInput(const TextInput& m) {
     return;
   }
   focusedField().insert(m.text);
+  if (Chooser* const c = chooser()) c->chosen.clear();
   if (!prompt_) setSuggestions();
   update();
 }

@@ -49,6 +49,16 @@ const here = location.pathname + location.search  // tests may change it
 setup({ output: false, explicit_timeout: true })
 const stop = timeout  // which tests may call something else
 setTimeout(() => stop(), LIMIT)
+// A frame repeats what it has said when it is asked to, for those that come late. The harness then counts
+// some tests twice and waits forever, if the frame was faster than the question.
+const heard = new Map()
+addEventListener('message', e => {
+  if (e.data?.type !== 'result' || !e.source) return
+  if (!heard.has(e.source)) heard.set(e.source, new Set())
+  const of = heard.get(e.source), index = e.data.test?.index
+  if (of.has(index)) e.stopImmediatePropagation()
+  of.add(index)
+}, true)
 add_completion_callback((tests, harness) => {
   const send = (...a) => console.log('WPT', JSON.stringify([here, ...a]))
   for (const t of tests) send(t.status, t.name.slice(0, 500), String(t.message).slice(0, 300))

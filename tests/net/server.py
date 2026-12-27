@@ -97,6 +97,8 @@ async def handle(req, out):
         for _ in range(5):
             await out.send(b"tick\n")
             await asyncio.sleep(0.05)
+    elif req.path == "/silent":
+        await asyncio.sleep(3600)
     elif req.path == "/stall":
         await out.head(200, [])
         await out.send(b"start\n")

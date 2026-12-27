@@ -59,6 +59,7 @@ class FileList final : public Exotic {
   uint32_t size(Context&) override { return static_cast<uint32_t>(files.size()); }
   js::Value at(Context&, uint32_t i) override { return i < files.size() ? files[i] : js::Value(); }
   std::vector<js::Value> files;
+  std::vector<std::shared_ptr<const dom::File>> from;  // those of an <input>
 };
 
 }  // namespace twb::bindings

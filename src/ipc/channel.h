@@ -19,7 +19,7 @@ namespace twb::ipc {
 
 // Longest encoded message. Larger data goes in a SharedBlob.
 inline constexpr size_t kMaxMessageSize = 64 * 1024;
-inline constexpr size_t kMaxMessageFds = 8;
+inline constexpr size_t kMaxMessageFds = 72;  // more than a request needs that sends files
 
 std::pair<UniqueFd, UniqueFd> createSocketPair();
 

@@ -60,6 +60,7 @@ struct Tab : std::enable_shared_from_this<Tab> {
   std::vector<Submit> plannedSubmits;
   uint64_t lastSubmit = 0;
 
+  uint32_t lastChoice = 0;  // of files, by the user
   uint32_t lastLocalFetch = 0x80000000;  // of what no other process sees
   ipc::ImageRequestId lastImage = 0;
   ipc::DocumentId lastDocument = 0;

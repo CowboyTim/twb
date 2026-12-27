@@ -242,7 +242,11 @@ class Builder {
     addOwnDecoration(*box);
     box->inside = insideOf(*box->style);
     Box& added = add(parent, std::move(box));
-    addGenerated(added, e, added.style);
+    if (which == PseudoElement::FileButton) {
+      addText(added, e, "Browse\u2026");
+    } else {
+      addGenerated(added, e, added.style);
+    }
     if (!isInline) arrange(added);
   }
 
@@ -415,7 +419,7 @@ class Builder {
       box.hasMarker = false;
       addText(box, e, (box.marker.empty() ? counterText(style->listStyleType, 0) : box.marker) + "\u00a0");
     }
-    if (!addControl(box, e)) fill(box, e, depth);
+    if (!addControl(box, e, depth)) fill(box, e, depth);
     if (isInline) {
       wrapTableParts(box);
     } else {
@@ -627,7 +631,7 @@ class Builder {
 
   // Fills a control that has no content of its own to show. The painter adds what
   // is not text. Returns false for others.
-  bool addControl(Box& box, const dom::Element& e) {
+  bool addControl(Box& box, const dom::Element& e, int depth) {
     if (!isControl(e)) return false;
     if (dom::isTextControl(e)) {
       auto child = make(Box::Kind::Text, &e, box.style);
@@ -657,7 +661,12 @@ class Builder {
       case dom::InputType::Submit: addText(box, e, value ? *value : "Submit"); break;
       case dom::InputType::Reset: addText(box, e, value ? *value : "Reset"); break;
       case dom::InputType::Button: addText(box, e, value && !value->empty() ? *value : "\u200B"); break;
-      case dom::InputType::File: addDimText(box, e, "No file chosen"); break;
+      case dom::InputType::File: {
+        const auto& files = dom::filesOf(e);
+        addPseudo(box, e, PseudoElement::FileButton, box.style, depth);
+        addText(box, e, files.empty() ? "No file chosen" : files.size() == 1 ? files[0]->name : std::to_string(files.size()) + " files");
+        break;
+      }
       default: break;
     }
     return true;

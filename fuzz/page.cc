@@ -52,6 +52,7 @@ class Host final : public renderer::PageHost {
   void requestFont(ipc::RequestFont r) override { fonts.push_back(std::move(r)); }
   bool waitForFont() override { return false; }
   void followLink(ipc::FollowLink) override {}
+  void askForFiles(ipc::AskForFiles) override {}
   void saveBytes(const std::string&, const std::string&, std::string_view) override {}
   void wentToPart(ipc::WentToPart) override {}
   void goInHistory(int) override {}

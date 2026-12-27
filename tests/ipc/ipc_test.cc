@@ -6,6 +6,7 @@
 #include <thread>
 
 #include "ipc/channel.h"
+#include "ipc/request_body.h"
 #include "ipc/shared_blob.h"
 #include "test.h"
 
@@ -264,4 +265,32 @@ TEST(handlers_can_wait_too) {
   for (int i = 0; i < 4; ++i) p.turn();
   EXPECT_EQ(answer, "x");
   EXPECT(got == (std::vector<uint32_t>{1, 2, 3}));
+}
+
+TEST(bodies_of_requests) {
+  Content all(std::string("form"));
+  std::vector<std::string> paths;
+  for (int i = 0; i < 100; ++i) {
+    char path[] = "/tmp/twb-body-XXXXXX";
+    const UniqueFd fd(::mkstemp(path));
+    const std::string text = std::to_string(i) + std::string(static_cast<size_t>(i), '.');
+    EXPECT_EQ(::write(fd.get(), text.data(), text.size()), static_cast<ssize_t>(text.size()));
+    paths.push_back(path);
+    all.append(Content(Content::File::of(UniqueFd(::open(path, O_RDONLY | O_CLOEXEC)))));
+    all.append(std::string("|"));
+  }
+  auto body = RequestBody::of(all);
+  // The small ones have been copied, as a message takes only so many.
+  EXPECT(body && body->files.size() == 64 && body->files.size() <= kMaxMessageFds);
+  const auto back = body->take();
+  EXPECT(back && *back->all(1 << 20) == *all.all(1 << 20));
+  for (const std::string& p : paths) ::unlink(p.c_str());
+
+  EXPECT(RequestBody::of({})->take()->empty());
+  EXPECT(!RequestBody::of(std::string(kMaxRequestBody + 1, 'x')));
+  for (const RequestBody::Piece piece : {RequestBody::Piece{0, 0, 3}, {0, 3, 1}, {0, ~uint64_t{0}, 2}, {1, 0, 1}, {0, 1, ~uint64_t{0}}}) {
+    RequestBody lie = std::move(*RequestBody::of(std::string("ab")));
+    lie.pieces[0] = piece;
+    EXPECT(!lie.take());
+  }
 }

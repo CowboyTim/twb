@@ -116,7 +116,7 @@ TEST(entries_of_a_form) {
   EXPECT_EQ(s.contentType, "application/x-www-form-urlencoded");
   button.setAttribute(Atom("formenctype"), "multipart/form-data");
   s = submissionOf(form, &button, {{"a\"b", "1\n2", false, {}, {}}}, "X");
-  EXPECT_EQ(s.body, "--X\r\nContent-Disposition: form-data; name=\"a%22b\"\r\n\r\n1\r\n2\r\n--X--\r\n");
+  EXPECT_EQ(*s.body.all(1000), "--X\r\nContent-Disposition: form-data; name=\"a%22b\"\r\n\r\n1\r\n2\r\n--X--\r\n");
   button.setAttribute(Atom("formmethod"), "get");
   EXPECT_EQ(submissionOf(form, &button, entries, "X").query, urlEncoded(entries));
   EXPECT(defaultButton(form)->attributeOrEmpty("name") == "unused");
@@ -143,4 +143,26 @@ TEST(controls_say_what_is_wrong) {
   EXPECT(validityOf(t, kNoPattern).isValid());  // scripts may do that
   t.control().isChangedByUser = true;
   EXPECT(validityOf(t, kNoPattern).tooLong);
+}
+
+TEST(files_of_a_form) {
+  Fixture f;
+  Element& form = f.add(f.body, "form", {{"method", "post"}, {"enctype", "multipart/form-data"}});
+  Element& e = f.add(form, "input", {{"type", "file"}, {"name", "f"}, {"required", ""}});
+  const auto body = [&](const char* type) {
+    form.setAttribute(Atom("enctype"), type);
+    return *submissionOf(form, nullptr, entriesOf(form, nullptr), "X").body.all(1000);
+  };
+  const auto isMissing = [&] { return validityOf(e, [](const std::string&, const std::string&) { return true; }).valueMissing; };
+  EXPECT(isMissing());
+  EXPECT_EQ(body("multipart/form-data"), "--X\r\nContent-Disposition: form-data; name=\"f\"; filename=\"\"\r\nContent-Type: application/octet-stream\r\n\r\n\r\n--X--\r\n");
+  setFiles(e, {std::make_shared<const File>(File{std::string("one\n"), "a\"b.txt", "text/plain"}), std::make_shared<const File>(File{std::string("2"), "c", ""})});
+  EXPECT(!isMissing());
+  EXPECT_EQ(valueOf(e), "C:\\fakepath\\a\"b.txt");
+  EXPECT_EQ(body("multipart/form-data"),
+            "--X\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a%22b.txt\"\r\nContent-Type: text/plain\r\n\r\none\n\r\n"
+            "--X\r\nContent-Disposition: form-data; name=\"f\"; filename=\"c\"\r\nContent-Type: application/octet-stream\r\n\r\n2\r\n--X--\r\n");
+  EXPECT_EQ(body(""), "f=a%22b.txt&f=c");
+  resetControl(e);
+  EXPECT(filesOf(e).empty() && valueOf(e).empty());
 }

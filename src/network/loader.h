@@ -39,7 +39,8 @@ struct LoadRequest {
   ipc::CacheMode cacheMode = ipc::CacheMode::Normal;
   std::string method = "GET";
   std::vector<net::Header> headers = {};  // those that a script may not set are left out
-  std::string body = {};
+  Content body = {};
+  bool wantsProgress = false;  // Delegate::onSent
   ipc::RedirectMode redirect = ipc::RedirectMode::Follow;
   // Those of the page. The renderer has applied them to `url`; here they count
   // for where redirects lead. Null if there are none.
@@ -71,6 +72,8 @@ class Loader final : private net::TransportClient {
   class Delegate {
    public:
     virtual ~Delegate() = default;
+    // Before that, and not too often.
+    virtual void onSent(uint64_t /*bytes*/) {}
     virtual void onResponse(const Response& response) = 0;
     virtual void onBody(std::span<const uint8_t> data) = 0;
     // `error` is empty if the response is complete.
@@ -109,6 +112,7 @@ class Loader final : private net::TransportClient {
     Body,
   };
 
+  void onSent(uint64_t bytes) override;
   void onHead(const net::ResponseHead& head) override;
   void onData(std::span<const uint8_t> data) override;
   void onDone(net::NetError error, std::string_view detail) override;
@@ -149,7 +153,9 @@ class Loader final : private net::TransportClient {
   const ipc::CacheMode cacheMode_;
   std::string method_;
   std::vector<net::Header> extraHeaders_;
-  std::string body_;
+  Content body_;
+  const bool wantsProgress_;
+  EventLoop::Clock::time_point lastSent_{};
   const ipc::RequestMode mode_;
   const ipc::Credentials credentials_;
   url::ReferrerPolicy referrerPolicy_;

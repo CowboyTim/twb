@@ -264,7 +264,7 @@ void BroadcastChannel_close(Context&, BroadcastChannel& self) { self.close(); }
 void BroadcastChannel_postMessage(Context& c, BroadcastChannel& self, Value message) {
   if (self.isClosed) return domError(c, "InvalidStateError", "the channel is closed");
   Message m;
-  if (!pack(c, message, ValueList(c.vm()), m) || self.context.frame().isClosed()) return;
+  if (!pack(c, message, ValueList(c.vm()), m, true) || self.context.frame().isClosed()) return;
   self.context.world().broadcast(self.name, m.bytes, self.context.origin(), &self);
   self.context.client().broadcast(self.name, m.bytes);
 }

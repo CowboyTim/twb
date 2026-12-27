@@ -20,6 +20,7 @@
 #include "base/strings.h"
 #include "files/desktop.h"
 #include "files/folder.h"
+#include "files/names.h"
 #include "ipc/channel.h"
 #include "ipc/files_messages.h"
 #include "ipc/messages.h"
@@ -98,7 +99,8 @@ class Service {
         TWB_LOG(Info) << "a file that was chosen cannot be read";
         continue;
       }
-      channel_.send(FileChosen{m.choice, cleanText(path.substr(path.rfind('/') + 1), 255), std::move(fd), static_cast<uint64_t>(s.st_size),
+      const std::string name = path.substr(path.rfind('/') + 1);
+      channel_.send(FileChosen{m.choice, cleanText(name, 255), files::typeOfFile(name), std::move(fd),
                                int64_t{s.st_mtim.tv_sec} * 1000 + s.st_mtim.tv_nsec / 1'000'000});
     }
     channel_.send(ChoiceEnded{m.choice, ChoiceResult::Done});
@@ -107,7 +109,7 @@ class Service {
     const char* const home = std::getenv("HOME");
     std::filesystem::path path = m.path.empty() ? home ? home : "/" : m.path;
     path = ("/" / path).lexically_normal();
-    DirectoryListed out{.path = path.string(), .error = {}, .entries = {}};
+    DirectoryListed out{.choice = m.choice, .path = path.string(), .error = {}, .entries = {}};
     while (out.path.size() > 1 && out.path.ends_with('/')) out.path.pop_back();
     const std::unique_ptr<DIR, int (*)(DIR*)> dir(::opendir(out.path.c_str()), &::closedir);
     if (!dir) out.error = std::strerror(errno);

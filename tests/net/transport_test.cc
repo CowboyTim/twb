@@ -2,6 +2,9 @@
 
 #include "net/transport.h"
 
+#include <fcntl.h>
+#include <unistd.h>
+
 #include <cstdlib>
 #include <functional>
 #include <string>
@@ -24,6 +27,7 @@ std::string http(const std::string& path) { return env("TWB_TEST_HTTP") + path; 
 std::string https(const std::string& path) { return env("TWB_TEST_HTTPS") + path; }
 
 struct Client : TransportClient {
+  void onSent(uint64_t bytes) override { sent = bytes; }
   void onHead(const ResponseHead& h) override {
     ++heads;
     head = h;
@@ -40,6 +44,7 @@ struct Client : TransportClient {
     if (atDone) atDone();
   }
   int heads = 0, dones = 0;
+  uint64_t sent = 0;
   ResponseHead head;
   std::string body, detail;
   NetError error = NetError::Ok;
@@ -109,6 +114,36 @@ TEST(get_over_every_version) {
     for (const Header& h : c.head.headers) dups += h.name == "x-dup";
     EXPECT_EQ(dups, 2);
   }
+}
+
+TEST(sends_files_over_every_version) {
+  char path[] = "/tmp/twb-transport-XXXXXX";
+  UniqueFd fd(::mkstemp(path));
+  const std::string text = std::string(700'000, 'a') + "b";
+  EXPECT_EQ(::write(fd.get(), text.data(), text.size()), static_cast<ssize_t>(text.size()));
+  for (const Version& v : kVersions) {
+    Fixture f;
+    Request r;
+    r.method = "PUT";
+    r.url = https("/echo");
+    r.version = v.policy;
+    r.body = std::string("<");
+    r.body.append(Content(Content::File::of(UniqueFd(::open(path, O_RDONLY | O_CLOEXEC)))));
+    const Client& c = f.fetch(std::move(r));
+    EXPECT(c.head.version == v.expected);
+    EXPECT(contains(c.body, "\"body\": \"<aaa") && contains(c.body, "aaab\""));
+    EXPECT_EQ(c.sent, uint64_t{700'002});
+  }
+  Fixture f;
+  Request r;
+  r.method = "POST";
+  r.url = https("/echo");
+  r.body = Content(Content::File::of(UniqueFd(::open(path, O_RDONLY | O_CLOEXEC))));
+  EXPECT_EQ(::ftruncate(fd.get(), 100), 0);
+  const Client& c = f.fetch(std::move(r));
+  EXPECT(c.error != NetError::Ok);
+  EXPECT(contains(c.detail, "cannot be read"));
+  ::unlink(path);
 }
 
 TEST(post_echo_over_every_version) {

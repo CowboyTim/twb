@@ -7,6 +7,7 @@
 
 #include "base/unique_fd.h"
 #include "ipc/bytes.h"
+#include "ipc/request_body.h"
 #include "ipc/shared_blob.h"
 #include "url/url.h"
 
@@ -28,8 +29,6 @@ struct HttpHeader {
   template <typename V> void visit(V& v) { v(name, value); }
 };
 
-// What a request sends. A longer one would only fill the memory.
-inline constexpr size_t kMaxRequestBody = 64u << 20;
 // Of what a script sends through a WebSocket at once.
 inline constexpr size_t kMaxSocketMessage = 128u << 20;
 
@@ -56,8 +55,8 @@ struct Navigate {
   std::string url;
   std::string initiator;  // the page whose link this is; empty if the user chose the URL
   CacheMode cacheMode = CacheMode::Normal;
-  std::vector<SharedBlob> post = {};  // one if this is a POST with that body, else none
-  std::string contentType = {};       // of the body
+  std::vector<RequestBody> post = {};  // one if this is a POST with that body, else none
+  std::string contentType = {};        // of the body
   url::ReferrerPolicy referrerPolicy = url::ReferrerPolicy::Default;
   template <typename V> void visit(V& v) { v(navigation, url, initiator, cacheMode, post, contentType, referrerPolicy); }
 };
@@ -192,7 +191,7 @@ struct StartFetch {
   // The rest is for FetchKind::Fetch only, and some of it for documents.
   std::string method = "GET";
   std::vector<HttpHeader> headers = {};
-  std::vector<SharedBlob> body = {};  // at most one
+  std::vector<RequestBody> body = {};  // at most one
   RedirectMode redirect = RedirectMode::Follow;
   CacheMode cacheMode = CacheMode::Normal;
   bool isKeptAlive = false;  // goes on after the page is gone
@@ -205,9 +204,10 @@ struct StartFetch {
   DocumentId parent = 0, frame = 0;
   bool isOpaque = false;
   bool mayDownload = true;  // what comes instead of a document
+  bool wantsProgress = false;  // FetchProgress for the body, which other origins have to agree to
   template <typename V> void visit(V& v) {
     v(fetch, kind, url, document, mode, credentials, referrerPolicy, method, headers, body, redirect, cacheMode, isKeptAlive, nonce, integrity,
-      isParserInserted, parent, frame, isOpaque, mayDownload);
+      isParserInserted, parent, frame, isOpaque, mayDownload, wantsProgress);
   }
 };
 
@@ -329,6 +329,13 @@ struct ResponseEnd {
   template <typename V> void visit(V& v) { v(fetch, error, forbiddenBy); }
 };
 
+// So much of the body has been sent, before ResponseStart. May go back after a redirect.
+struct FetchProgress {
+  FetchId fetch = 0;
+  uint64_t sent = 0;
+  template <typename V> void visit(V& v) { v(fetch, sent); }
+};
+
 struct Cookies {
   std::string text;
   template <typename V> void visit(V& v) { v(text); }
@@ -361,6 +368,6 @@ struct SocketClosed {
   template <typename V> void visit(V& v) { v(socket, code, reason, isClean, problem); }
 };
 
-using NetworkToRenderer = std::variant<ResponseStart, ResponseData, ResponseEnd, Cookies, SocketOpened, SocketData, SocketSent, SocketClosed>;
+using NetworkToRenderer = std::variant<ResponseStart, ResponseData, ResponseEnd, Cookies, SocketOpened, SocketData, SocketSent, SocketClosed, FetchProgress>;
 
 }  // namespace twb::ipc

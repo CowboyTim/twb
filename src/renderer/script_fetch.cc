@@ -50,7 +50,7 @@ ipc::FetchKind kindOf(FetchRequest::Kind k) {
   return ipc::FetchKind::Fetch;
 }
 
-ipc::StartFetch messageFor(FetchRequest request, const url::Url& url) {
+std::optional<ipc::StartFetch> messageFor(FetchRequest request, const url::Url& url) {
   ipc::StartFetch m{.kind = kindOf(request.kind),
                     .url = url.href(false),
                     .mode = modeOf(request.mode),
@@ -62,9 +62,14 @@ ipc::StartFetch messageFor(FetchRequest request, const url::Url& url) {
                     .isKeptAlive = request.isKeptAlive,
                     .nonce = request.policy.nonce,
                     .integrity = request.policy.integrity,
-                    .isParserInserted = request.policy.isParserInserted};
+                    .isParserInserted = request.policy.isParserInserted,
+                    .wantsProgress = request.wantsProgress};
   for (bindings::HttpHeader& h : request.headers) m.headers.push_back({std::move(h.name), std::move(h.value)});
-  if (request.hasBody) m.body.push_back(ipc::SharedBlob::create({reinterpret_cast<const uint8_t*>(request.body.data()), request.body.size()}));
+  if (request.hasBody) {
+    auto body = ipc::RequestBody::of(request.body);
+    if (!body) return std::nullopt;
+    m.body.push_back(std::move(*body));
+  }
   return m;
 }
 

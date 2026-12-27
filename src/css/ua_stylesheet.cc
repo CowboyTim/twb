@@ -118,6 +118,10 @@ input[type=range i] { width: 129px; height: 16px; margin: 2px; }
 input[type=file i], input[type=image i], input[type=range i] { border: none; padding: 0;
   background-color: transparent; cursor: default; }
 input[type=image i] { cursor: pointer; }
+input[type=file i] { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+::file-selector-button { display: inline-block; box-sizing: border-box; padding: 1px 6px;
+  margin-inline-end: 6px; border: 1px solid buttonborder; border-radius: 3px; color: buttontext;
+  background-color: buttonface; cursor: default; }
 :is(input, select, button, textarea):disabled { color: graytext; cursor: default; }
 meter, progress { box-sizing: border-box; height: 1em; width: 10em; vertical-align: -0.2em;
   background-color: buttonface; border: 1px solid buttonborder; }

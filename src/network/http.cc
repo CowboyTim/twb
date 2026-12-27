@@ -88,6 +88,8 @@ class CachingTransport::Exchange final : public net::TransportClient,
 
   // ---- From the network ----
 
+  void onSent(uint64_t bytes) override { client_->onSent(bytes); }
+
   void onHead(const net::ResponseHead& head) override {
     const auto self = shared_from_this();  // the client may cancel this
     const Time now = currentTime();

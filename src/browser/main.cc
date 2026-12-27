@@ -26,6 +26,7 @@ int usage(int code) {
          "  --no-javascript          do not run the scripts of web pages, whatever the settings say\n"
          "  --headless               no window; read commands from standard input.\n"
          "                           Keeps nothing unless there is a --profile\n"
+         "  --desktop                use the file chooser of the desktop, also with --headless\n"
          "  --allow-partial-sandbox  run even if the system denies namespaces\n"
          "  --no-sandbox             no protection at all; for debugging only\n"
          "\n"
@@ -76,10 +77,14 @@ class CommandReader {
     } else if (command == "click" && in >> x >> y) {
       in >> path;
       const auto button = path == "middle" ? ipc::PointerButton::Middle : ipc::PointerButton::Left;
-      window->onInput(ipc::PointerEvent{ipc::PointerAction::Press, button, x, y});
-      // The first may have closed it.
-      if (!browser_.windows().empty()) {
-        current().onInput(ipc::PointerEvent{ipc::PointerAction::Release, button, x, y});
+      for (uint8_t i = 1; i <= (path == "double" ? 2 : 1); ++i) {
+        // Any of them may close the window.
+        for (const auto action : {ipc::PointerAction::Press, ipc::PointerAction::Release}) {
+          if (browser_.windows().empty()) break;
+          ipc::PointerEvent e{action, button, x, y};
+          e.clicks = i;
+          current().onInput(e);
+        }
       }
     } else if (command == "wheel" && in >> x >> y >> dx >> dy) {
       window->onInput(ipc::WheelEvent{x, y, dx, dy});
@@ -160,6 +165,8 @@ int main(int argc, char** argv) {
     const std::string_view arg = argv[i];
     if (arg == "--headless") {
       options.headless = true;
+    } else if (arg == "--desktop") {
+      options.usesDesktop = true;
     } else if (arg == "--incognito") {
       options.incognito = true;
     } else if (arg == "--no-javascript") {

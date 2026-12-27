@@ -222,7 +222,7 @@ class WorkerClient final : public bindings::NullClient {
   // Nullopt if no other process is to be asked.
   std::optional<ipc::StartFetch> messageOf(bindings::FetchRequest& request) {
     auto url = url::Url::parse(request.url);
-    if (!url || !url->isHttp() || request.body.size() > ipc::kMaxRequestBody) return std::nullopt;
+    if (!url || !url->isHttp()) return std::nullopt;
     if (url->scheme() == "http" && (request.isForOwner ? ofOwner_ : policies_).policies.upgradesRequests()) {
       request.url = url->href(false).insert(4, 1, 's');
       url = url::Url::parse(request.url);
@@ -265,7 +265,8 @@ class WorkerClient final : public bindings::NullClient {
           });
         });
       };
-      f.remote = send(std::move(*m), {.onStart = [in](const ipc::ResponseStart& r, const WorkerDocumentPtr& made) {
+      f.remote = send(std::move(*m), {.onSent = [in](uint64_t bytes) { in([bytes](const bindings::FetchHandler& h) { if (h.onSent) h.onSent(bytes); }); },
+                                      .onStart = [in](const ipc::ResponseStart& r, const WorkerDocumentPtr& made) {
                                         in([r, made](const bindings::FetchHandler& h) { h.onStart(headOf(r, made)); });
                                       },
                                       .onData = [in](const std::vector<uint8_t>& bytes) { in([bytes](const bindings::FetchHandler& h) { h.onData(bytes); }); },

@@ -594,6 +594,7 @@ void Page::afterClick(Element& e, bool isCancelled, bool isTrusted, float x, flo
     send("toggle", details, false);
     return;
   }
+  if (dom::isInput(e, dom::InputType::File)) return void(chooseFiles(e));
   Element* const form = dom::formOwner(e);
   if (!form || !form->isConnected()) return;
   if (dom::isSubmitButton(e)) {
@@ -1198,12 +1199,12 @@ bool Page::onControlKey(Element& e, const ipc::KeyPressed& m) {
   const bool isForwards = m.key == Key::Right || (isRange ? m.key == Key::Up : m.key == Key::Down);
   switch (m.key) {
     case Key::Space:
-      if (!dom::isButton(e) && !dom::isCheckable(e) && !isActiveSummary(e)) return false;
+      if (!dom::isButton(e) && !dom::isCheckable(e) && !isActiveSummary(e) && !dom::isInput(e, dom::InputType::File)) return false;
       if (!m.isRepeat) spacePressed_ = &e;  // clicked when it is released
       return true;
     case Key::Enter:
       if (!sendKey("keypress", m, "\r") || !e.isConnected()) return true;
-      if (isLink(e) || dom::isButton(e) || isActiveSummary(e)) {
+      if (isLink(e) || dom::isButton(e) || isActiveSummary(e) || dom::isInput(e, dom::InputType::File)) {
         click(e, {});
       } else if (e.isHtml("input")) {
         submitImplicitly(e);

@@ -124,7 +124,9 @@ void WebSocket_send(Context& c, WebSocket& self, Value data) {
   bool isText = false;
   std::span<uint8_t> bytes;
   if (const auto* b = objectOf<Blob>(c, data, Id::Blob)) {
-    message = *b->bytes;
+    const auto all = readAll(c, b->content);
+    if (!all) return;
+    message = *all;
   } else if (js::bytesOf(data, bytes)) {
     message.assign(reinterpret_cast<const char*>(bytes.data()), bytes.size());
   } else {

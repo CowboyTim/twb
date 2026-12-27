@@ -127,6 +127,12 @@ class RendererProcess final : public renderer::PageHost {
     const auto name = m.name.take(kMaxBroadcast), message = m.message.take(kMaxBroadcast);
     if (page_ && name && message) page_->onBroadcast(*name, *message);
   }
+  void on(GiveFile m) {
+    if (page_) page_->onFile(std::move(m));
+  }
+  void on(FilesGiven m) {
+    if (page_) page_->onFilesGiven(m);
+  }
   void on(StorageMissed) { localStorage_.reload(); }
   void on(StorageChanged m) {
     const auto change = (m.isSession ? sessionStorage_ : localStorage_).onChanged(m);
@@ -138,6 +144,7 @@ class RendererProcess final : public renderer::PageHost {
   // ---- From the network process ----
 
   void onResponse(ResponseStart m) { page_->onResponseStart(m); }
+  void onResponse(FetchProgress m) { page_->onFetchProgress(m); }
   void onResponse(ResponseData m) {
     page_->onResponseData(m);
     network_->send(DataUsed{m.fetch, static_cast<uint32_t>(m.bytes.size())});
@@ -223,6 +230,7 @@ class RendererProcess final : public renderer::PageHost {
   void followLink(FollowLink link) override {
     if (link.url.size() < kMaxMessageSize / 2) browser_.send(std::move(link));
   }
+  void askForFiles(AskForFiles m) override { browser_.send(std::move(m)); }
   void saveBytes(const std::string& name, const std::string& type, std::string_view bytes) override {
     if (bytes.size() > kMaxSavedBytes) return console("error", "This is too large to be saved.");
     SaveBytes m{.fileName = shortened(name, 1000), .type = shortened(type, 200), .bytes = {}};

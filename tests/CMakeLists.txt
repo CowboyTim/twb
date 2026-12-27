@@ -58,6 +58,9 @@ if(TWB_ALL_MODULES)
   # A part of the Web Platform Tests; a sample where everything is slower.
   if(EXISTS "${CMAKE_SOURCE_DIR}/.deps/wpt/dom")
     set(options --limit=15)
+    if(CMAKE_BUILD_TYPE STREQUAL "Debug")
+      set(options --limit=40)  # the slowest pages take 15 seconds without optimisation
+    endif()
     if(TWB_SANITIZE OR TWB_FUZZ)
       set(options --limit=60 --step=10)
     endif()

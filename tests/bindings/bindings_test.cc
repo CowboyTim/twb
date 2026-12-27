@@ -417,7 +417,7 @@ TEST(fetching) {
   page.eval("fetch('/data', {method: 'post', body: new URLSearchParams({a: 'b'}), headers: {'X-A': ' 1 ', Cookie: 'no'}})");
   EXPECT_EQ(page.requests.size(), 1u);
   EXPECT_EQ(page.requests[0].method, "POST");
-  EXPECT_EQ(page.requests[0].body, "a=b");
+  EXPECT_EQ(*page.requests[0].body.all(1000), "a=b");
   EXPECT_EQ(page.requests[0].headers.size(), 2u);
   EXPECT_EQ(page.requests[0].headers[0].value, "1");
   EXPECT_EQ(page.eval("const c = new AbortController; fetch('/data', {signal: c.signal}).catch(e => console.log(e.name)); c.abort()"), "AbortError");

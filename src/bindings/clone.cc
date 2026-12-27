@@ -18,7 +18,9 @@ bool isStream(Context& c, Value v) { return native(c, v, Id::ReadableStream) || 
 
 class Writer {
  public:
-  explicit Writer(Context& c, const ValueList* transfer = nullptr) : c_(c), vm(c.vm()), transfer_(transfer), seen_(c.vm()) {}
+  // Without a place for the contents of files, these go between the rest.
+  explicit Writer(Context& c, const ValueList* transfer = nullptr, std::vector<Content>* contents = nullptr)
+      : c_(c), vm(c.vm()), transfer_(transfer), contents_(contents), seen_(c.vm()) {}
 
   bool write(Value v) {
     if (v.isUndefined()) return add('u');
@@ -189,9 +191,15 @@ class Writer {
         }
         const auto* b = static_cast<Blob*>(native(c_, o, Id::Blob));
         if (!b) return fail(o);
-        add('F');
+        add(contents_ ? 'C' : 'F');
         raw(static_cast<uint8_t>(b->isA(Id::File)));
-        bytes(*b->bytes);
+        if (contents_) {
+          raw(static_cast<uint32_t>(contents_->size()));
+          contents_->push_back(b->content);
+        } else {
+          TRY(const auto all, readAll(c_, b->content));
+          bytes(*all);
+        }
         bytes(b->type);
         bytes(b->name);
         raw(b->lastModified);
@@ -242,6 +250,7 @@ class Writer {
   VM& vm;
   std::string out_;
   const ValueList* const transfer_;
+  std::vector<Content>* const contents_;
   std::unordered_map<const Object*, uint32_t> numbers_;
   ValueList seen_;  // so that no other object gets the same address
 };
@@ -250,7 +259,8 @@ class Writer {
 // that nothing about it is taken for granted.
 class Reader {
  public:
-  Reader(Context& c, std::string_view s, const ValueList* received = nullptr) : c_(c), vm(c.vm()), s_(s), received_(received), objects_(c.vm()) {}
+  Reader(Context& c, std::string_view s, const ValueList* received = nullptr, const std::vector<Content>* contents = nullptr)
+      : c_(c), vm(c.vm()), s_(s), received_(received), contents_(contents), objects_(c.vm()) {}
 
   Value read() {
     if (!vm.checkStack()) return {};
@@ -375,9 +385,17 @@ class Reader {
         e->setDirect(vm, vm.names.stack, text(), kHidden);
         return keep(e);
       }
+      case 'C':
       case 'F': {
         const bool isFile = raw<uint8_t>() != 0;
-        std::string content(bytes());
+        Content content;
+        if (what == 'C') {
+          const auto i = raw<uint32_t>();
+          if (!contents_ || i >= contents_->size()) return bad();
+          content = (*contents_)[i];
+        } else {
+          content = std::string(bytes());
+        }
         std::string type(bytes());
         auto* b = c_.make<Blob>(isFile ? Id::File : Id::Blob, std::move(content), std::move(type));
         b->name = bytes();
@@ -481,6 +499,7 @@ class Reader {
   VM& vm;
   const std::string_view s_;
   const ValueList* const received_;
+  const std::vector<Content>* const contents_;
   size_t at_ = 0;
   ValueList objects_;
 };
@@ -512,7 +531,7 @@ bool isUsable(Context& c, Value v) {
 
 }  // namespace
 
-bool pack(Context& c, Value v, const ValueList& transfer, Message& out) {
+bool pack(Context& c, Value v, const ValueList& transfer, Message& out, bool isForOthers) {
   for (size_t i = 0; i < transfer.size(); ++i) {
     const Value t = transfer[i];
     if (!as<ArrayBuffer>(t) && !native(c, t, Id::MessagePort) && !native(c, t, Id::ImageBitmap) && !native(c, t, Id::OffscreenCanvas) &&
@@ -523,7 +542,7 @@ bool pack(Context& c, Value v, const ValueList& transfer, Message& out) {
       if (transfer[k] == t) return refuse(c, "something is handed over twice");
     }
   }
-  Writer w(c, &transfer);
+  Writer w(c, &transfer, isForOthers ? nullptr : &out.contents);
   if (!w.write(v)) return false;
   // Getters may have done something with them meanwhile.
   for (size_t i = 0; i < transfer.size(); ++i) {
@@ -587,7 +606,7 @@ Value unpack(Context& c, Message m, ValueList* ports) {
     }
     received.push(v);
   }
-  return Reader(c, m.bytes, &received).read();
+  return Reader(c, m.bytes, &received, &m.contents).read();
 }
 
 ArrayBuffer* bufferFrom(Context& c, std::string_view bytes) {

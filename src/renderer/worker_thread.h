@@ -37,6 +37,7 @@ using WorkerDocumentPtr = std::shared_ptr<const WorkerDocument>;
 class WorkerServices {
  public:
   struct Fetch {
+    std::function<void(uint64_t bytes)> onSent = {};
     std::function<void(const ipc::ResponseStart&, const WorkerDocumentPtr& made)> onStart;  // `made` is for FetchKind::Worker
     std::function<void(const std::vector<uint8_t>&)> onData;
     std::function<void(const ipc::ResponseEnd&)> onEnd;

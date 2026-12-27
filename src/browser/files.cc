@@ -21,7 +21,7 @@ bool Files::start(const std::string& downloads) {
   auto [ours, theirs] = createSocketPair();
   std::vector<std::string> args;
   if (!downloads.empty()) args.insert(args.end(), {"--downloads", downloads});
-  if (browser_.options().headless) args.push_back("--no-desktop");
+  if (browser_.options().headless && !browser_.options().usesDesktop) args.push_back("--no-desktop");
   const auto onGone = [this](const std::string& how) {
     if (!channel_) return;
     TWB_LOG(Error) << "the files process ended with " << how;

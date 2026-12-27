@@ -61,7 +61,7 @@ struct Compound {
 };
 
 // Unknown: a pseudo-element that is valid but not generated.
-enum class PseudoTarget : uint8_t { None, Before, After, Unknown };
+enum class PseudoTarget : uint8_t { None, Before, After, FileButton, Unknown };
 
 // Which elements a selector in a shadow tree, or one that looks into it, is for.
 enum class SubjectKind : uint8_t { Normal, Host, Slotted, Part };

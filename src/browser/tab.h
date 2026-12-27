@@ -30,7 +30,7 @@ class Tab : public std::enable_shared_from_this<Tab> {
 
   // A form to send.
   struct Post {
-    ipc::SharedBlob body;
+    ipc::RequestBody body;
     std::string contentType;
   };
   struct Target {
@@ -88,6 +88,10 @@ class Tab : public std::enable_shared_from_this<Tab> {
   // Returns false if the page is not in this tab.
   bool onPageMisbehaved(uint32_t id, const std::string& reason);
   bool hasPage(uint32_t id) { return findPage(id) != nullptr; }
+  Window& window() { return window_; }
+  // The answers to AskForFiles, if the page is still there.
+  void giveFile(uint32_t page, ipc::GiveFile m);
+  void filesGiven(uint32_t page, uint32_t request, bool isCancelled);
   // Something that a frame of this page was to show, but is to be saved. Returns false if it may not be.
   bool onDownloadFound(uint32_t id, const ipc::NavigationReady& ready);
 
@@ -161,6 +165,7 @@ class Tab : public std::enable_shared_from_this<Tab> {
   void on(Page& page, ipc::GoInHistory m);
   void on(Page& page, ipc::ConsoleMessage m);
   void on(Page& page, ipc::SaveBytes m);
+  void on(Page& page, ipc::AskForFiles m);
   void on(Page& page, ipc::GetStorage m);
   void on(Page& page, ipc::ChangeStorage m);
   void on(Page& page, ipc::Broadcast m);

@@ -1,3 +1,4 @@
+#include <fcntl.h>
 #include <sys/epoll.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -5,6 +6,7 @@
 #include <string>
 #include <thread>
 
+#include "base/content.h"
 #include "base/event_loop.h"
 #include "base/form_header.h"
 #include "base/sha2.h"
@@ -188,4 +190,31 @@ TEST(sha2_of_all_lengths) {
   EXPECT_EQ(hex(sha2(Sha2::Sha512, std::string(1000, 'h'))).substr(0, 24), "3bfc27bc0ad1182b3184f41b");
   EXPECT_EQ(hex(sha2(Sha2::Sha384, "abc")),
             "cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed8086072ba1e7cc2358baeca134c825a7");
+}
+
+TEST(contents_of_memory_and_files) {
+  char path[] = "/tmp/twb-content-XXXXXX";
+  UniqueFd fd(::mkstemp(path));
+  EXPECT_EQ(::write(fd.get(), "0123456789", 10), ssize_t{10});
+  const auto file = Content::File::of(UniqueFd(::open(path, O_RDONLY | O_CLOEXEC)));
+  Content c(std::string("ab"));
+  c.append(Content(file).slice(2, 5));
+  c.append(std::string("yz"));
+  c.append(std::string());
+  EXPECT_EQ(c.size(), uint64_t{9});
+  EXPECT_EQ(c.sizeInMemory(), uint64_t{4});
+  EXPECT_EQ(c.parts().size(), size_t{3});
+  EXPECT_EQ(*c.all(9), "ab23456yz");
+  EXPECT(!c.all(8));
+  EXPECT_EQ(*c.slice(1, 3).all(9), "b23");
+  EXPECT_EQ(*c.slice(6, 100).all(9), "6yz");
+  EXPECT(c.slice(9, 1).empty() && c.slice(100, 1).empty() && c.slice(3, 0).empty());
+  char two[2];
+  EXPECT(c.read(8, two) == size_t{1} && two[0] == 'z' && c.read(9, two) == size_t{0});
+  c.append(c);
+  EXPECT_EQ(*c.all(18), "ab23456yzab23456yz");
+  EXPECT_EQ(::write(fd.get(), "more", 4), ssize_t{4});
+  EXPECT(!c.all(18) && c.slice(0, 2).all(2));
+  ::unlink(path);
+  EXPECT(!Content::File::of(UniqueFd(::open("/dev/null", O_RDONLY | O_CLOEXEC))) && !Content::File::of(UniqueFd()));
 }

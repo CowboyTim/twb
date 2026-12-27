@@ -88,6 +88,7 @@ class Client::Fetch final : public Loader::Delegate {
   }
 
  private:
+  void onSent(uint64_t bytes) override { client_.channel_.send(ipc::FetchProgress{id_, bytes}); }
   void onResponse(const Response& r) override {
     if (r.isDownload && frame_) {
       if (mayDownload_) {
@@ -321,13 +322,13 @@ void Client::startWaiting() {
       case ipc::FetchKind::Document:
         prepareFrame(m, request);
         if (!m.body.empty()) {
-          const auto body = m.body[0].map(ipc::kMaxRequestBody);
+          auto body = m.body[0].take();
           if (!body) {
-            channel_.send(ipc::ResponseEnd{m.fetch, "the request is too large"});
+            channel_.send(ipc::ResponseEnd{m.fetch, "what is to be sent cannot be read"});
             continue;
           }
           request.method = "POST";
-          request.body.assign(body->bytes().begin(), body->bytes().end());
+          request.body = std::move(*body);
           for (ipc::HttpHeader& h : m.headers) {
             if (equalsIgnoreAsciiCase(h.name, "Content-Type")) request.headers.push_back({std::move(h.name), std::move(h.value)});
           }
@@ -345,13 +346,14 @@ void Client::startWaiting() {
         request.method = m.method;
         for (ipc::HttpHeader& h : m.headers) request.headers.push_back({std::move(h.name), std::move(h.value)});
         if (!m.body.empty()) {
-          const auto body = m.body[0].map(ipc::kMaxRequestBody);
+          auto body = m.body[0].take();
           if (!body) {
-            channel_.send(ipc::ResponseEnd{m.fetch, "the request is too large"});
+            channel_.send(ipc::ResponseEnd{m.fetch, "what is to be sent cannot be read"});
             continue;
           }
-          request.body.assign(body->bytes().begin(), body->bytes().end());
+          request.body = std::move(*body);
         }
+        request.wantsProgress = m.wantsProgress;
         request.redirect = m.redirect;
         if (m.cacheMode != ipc::CacheMode::Normal) request.cacheMode = m.cacheMode;
         break;
