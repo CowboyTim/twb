@@ -27,28 +27,30 @@ constexpr FT_ULong kMaxUnpacked = 100u << 20;
 constexpr int kBoldPerEm = 24;    // stems get 1/24 em wider, as in FreeType
 constexpr float kSlant = 0.25f;  // tan(14 degrees), as CSS has it for oblique
 
-// A library is not for two threads at once, so each thread has one of its own (a page and
-// its workers). The fonts of a thread are gone before its library is.
-FT_Library library() {
-  struct Holder {
-    FT_Library lib = nullptr;
-    ~Holder() {
-      if (lib) {
-        FT_Done_FreeType(lib);
-      }
-    }
-  };
-  thread_local Holder holder;
-  if (!holder.lib) {
-    TWB_CHECK(FT_Init_FreeType(&holder.lib) == 0);
+// A FreeType library. Each font keeps the one it was made with, so that the library outlives the
+// faces of the font, whatever order the threads and statics are destroyed in.
+struct Library {
+  FT_Library lib = nullptr;
+  Library() { TWB_CHECK(FT_Init_FreeType(&lib) == 0); }
+  ~Library() {
+    if (lib) FT_Done_FreeType(lib);
   }
-  return holder.lib;
+  Library(const Library&) = delete;
+  Library& operator=(const Library&) = delete;
+};
+
+// A library is not for two threads at once, so each thread has one of its own (a page and
+// its workers). It is shared with the fonts made with it, which may outlive the thread.
+std::shared_ptr<Library> library() {
+  thread_local std::shared_ptr<Library> current;
+  if (!current) current = std::make_shared<Library>();
+  return current;
 }
 
 float clampSize(float size) { return std::min(std::max(size, 1.f), kMaxSize); }
 
 // Returns the weight now in use, or 0 if the font has no such axis.
-uint16_t setWeightAxis(FT_Face face, hb_font_t* hb, uint16_t weight) {
+uint16_t setWeightAxis(FT_Library lib, FT_Face face, hb_font_t* hb, uint16_t weight) {
   FT_MM_Var* axes = nullptr;
   if (!FT_HAS_MULTIPLE_MASTERS(face) || FT_Get_MM_Var(face, &axes) != 0) return 0;
   constexpr FT_ULong kWeightTag = FT_MAKE_TAG('w', 'g', 'h', 't');
@@ -61,7 +63,8 @@ uint16_t setWeightAxis(FT_Face face, hb_font_t* hb, uint16_t weight) {
     values[i] = std::clamp(FT_Fixed{weight} * 65536, axis.minimum, axis.maximum);
     used = static_cast<uint16_t>(std::clamp<FT_Fixed>(values[i] / 65536, 1, 1000));
   }
-  FT_Done_MM_Var(library(), axes);
+  // FreeType frees it with the library that the face was made with.
+  FT_Done_MM_Var(lib, axes);
   const auto count = static_cast<FT_UInt>(values.size());
   if (used == 0 || FT_Set_Var_Design_Coordinates(face, count, values.data()) != 0) {
     return 0;
@@ -80,6 +83,8 @@ struct Font::Impl {
   size_t size = 0;
   float sizeAdjust = 1;
   std::optional<float> ascent, descent, lineGap;
+  // Shared with the other fonts of the thread, and freed after the faces, which need it.
+  std::shared_ptr<Library> library;
   FT_Face face = nullptr;
   hb_font_t* hb = nullptr;
   uint16_t weight = 400;
@@ -144,8 +149,10 @@ FontData Font::unpack(std::vector<uint8_t> file) {
   if (file.size() < 12) return nullptr;
   const std::string_view signature(reinterpret_cast<const char*>(file.data()), 4);
   if (signature != "wOFF" && signature != "wOF2") return std::make_shared<const std::vector<uint8_t>>(std::move(file));
+  // Opened only to look at it, so with the library of this thread.
+  const auto lib = library();
   FT_Face face = nullptr;
-  if (FT_New_Memory_Face(library(), file.data(), static_cast<FT_Long>(file.size()), 0, &face) != 0) return nullptr;
+  if (FT_New_Memory_Face(lib->lib, file.data(), static_cast<FT_Long>(file.size()), 0, &face) != 0) return nullptr;
   std::vector<uint8_t> out;
   FT_ULong size = 0;
   // Table 0 is all of the font, which FreeType has unpacked by now.
@@ -161,7 +168,8 @@ FontData Font::unpack(std::vector<uint8_t> file) {
 std::unique_ptr<Font> Font::create(std::unique_ptr<Impl> impl, const FontOptions& options) {
   // FreeType gives higher and negative numbers other meanings.
   if (options.faceIndex < 0 || options.faceIndex > 0xFFFF) return nullptr;
-  if (FT_New_Memory_Face(library(), impl->data, static_cast<FT_Long>(impl->size), options.faceIndex, &impl->face) != 0 ||
+  impl->library = library();
+  if (FT_New_Memory_Face(impl->library->lib, impl->data, static_cast<FT_Long>(impl->size), options.faceIndex, &impl->face) != 0 ||
       !FT_IS_SCALABLE(impl->face) || !FT_IS_SFNT(impl->face) || impl->face->units_per_EM == 0) {
     return nullptr;
   }
@@ -183,7 +191,7 @@ std::unique_ptr<Font> Font::create(std::unique_ptr<Impl> impl, const FontOptions
   } else if (impl->face->style_flags & FT_STYLE_FLAG_BOLD) {
     impl->weight = 700;
   }
-  if (const uint16_t w = setWeightAxis(impl->face, impl->hb, options.weight)) impl->weight = w;
+  if (const uint16_t w = setWeightAxis(impl->library->lib, impl->face, impl->hb, options.weight)) impl->weight = w;
 
   impl->syntheticBold = options.syntheticBold;
   impl->syntheticItalic = options.syntheticItalic;

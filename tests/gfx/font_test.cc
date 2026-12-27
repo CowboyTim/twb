@@ -6,7 +6,11 @@
 #include <fcntl.h>
 
 #include <cmath>
+#include <array>
+#include <cstdint>
 #include <string>
+#include <thread>
+#include <vector>
 
 #include "test.h"
 
@@ -160,4 +164,24 @@ TEST(adjusted_metrics) {
   if (!f) return;
   EXPECT(near(f->shape("H", 100).width, 100));
   EXPECT_EQ(boxOf(*f, "H"), (Box{20, -140, 20, 140}));
+}
+
+// A font made on a thread that has ended, which had its own FreeType library. The font still has
+// to work, and to be freed, after that: its faces need the library.
+TEST(font_outlives_its_thread) {
+  const Box here = boxOf(*variable(), "H");
+  EXPECT(here.width > 0);
+  std::unique_ptr<Font> font;
+  std::thread([&font] { font = variable(); }).join();
+  EXPECT(font != nullptr);
+  if (!font) return;
+  // A new thread gets the memory of the ended one, so the memory of a library freed with it is
+  // overwritten here.
+  std::thread([] {
+    std::vector<std::unique_ptr<std::array<uint8_t, 64>>> junk;
+    for (int i = 0; i < 4096; ++i) junk.push_back(std::make_unique<std::array<uint8_t, 64>>(std::array<uint8_t, 64>{}));
+    for (auto& block : junk) block->fill(0xA5);
+  }).join();
+  EXPECT_EQ(boxOf(*font, "H"), here);
+  font.reset();
 }
