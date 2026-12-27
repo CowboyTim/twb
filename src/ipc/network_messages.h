@@ -78,6 +78,13 @@ struct SaveNavigation {
   template <typename V> void visit(V& v) { v(navigation, file); }
 };
 
+// This client is a worker host: instead of a navigation it gets an empty page with this address, and no fetch 0.
+struct HostPage {
+  ClientId client = 0;
+  std::string url;
+  template <typename V> void visit(V& v) { v(client, url); }
+};
+
 struct CancelNavigation {
   NavigationId navigation = 0;
   template <typename V> void visit(V& v) { v(navigation); }
@@ -97,7 +104,7 @@ struct ClearData {
 };
 
 using BrowserToNetwork =
-    std::variant<AddClient, Navigate, Deliver, SaveNavigation, CancelNavigation, SetCookiePolicy, ClearData>;
+    std::variant<AddClient, Navigate, Deliver, SaveNavigation, CancelNavigation, SetCookiePolicy, ClearData, HostPage>;
 
 // ---- Network to browser ----
 

@@ -6,6 +6,7 @@
 #include "gfx/frame_check.h"
 #include "base/log.h"
 #include "renderer/page.h"
+#include "renderer/remote_ports.h"
 
 #ifdef TWB_FUZZ_SCRIPTS
 #include "watchdog.h"
@@ -105,6 +106,9 @@ class Host final : public renderer::PageHost {
   std::deque<std::function<void()>> tasks;
   std::deque<uint32_t> fetches, decodes;
   std::vector<ipc::RequestFont> fonts;
+  renderer::RemotePorts& remotePorts() override { return ports; }
+  void toBrowser(ipc::RendererToBrowser) override {}
+  renderer::RemotePorts ports{poster(), [](ipc::RendererToBrowser) {}};
   renderer::Page page;
 };
 

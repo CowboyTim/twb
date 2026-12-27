@@ -14,6 +14,8 @@
 
 namespace twb::renderer {
 
+class RemotePorts;
+
 // What a page needs from other processes. Results come back through the page's
 // on...() methods, never from within these calls, unless they return something.
 class PageHost {
@@ -74,6 +76,10 @@ class PageHost {
   virtual void runAfter(std::chrono::milliseconds delay, std::function<void()> task) = 0;
   // What other threads can call to run something on this one. Empty: there cannot be any.
   virtual bindings::Poster poster() { return {}; }
+  // The ports to other processes, for the whole process: its numbers are its own.
+  virtual RemotePorts& remotePorts() = 0;
+  // Sends what has no other way: ConnectWorker, SendToPort, ClosePort, WorkerGone.
+  virtual void toBrowser(ipc::RendererToBrowser message) = 0;
 };
 
 }  // namespace twb::renderer

@@ -26,6 +26,7 @@ struct Download {
 
   ipc::NavigationId navigation = 0;    // while it is loading, unless there are bytes
   std::shared_ptr<Session> session;    // likewise
+  std::weak_ptr<Session> owner;        // the session it was started in, which an incognito window must match
   std::vector<ipc::SharedBlob> bytes;  // of the page
 };
 
@@ -38,7 +39,8 @@ class Downloads {
   void save(std::shared_ptr<Session> session, bool isIncognito, ipc::NavigationReady ready, const std::string& name = "");
   // Loads this first.
   void load(std::shared_ptr<Session> session, bool isIncognito, ipc::Navigate request, const std::string& name);
-  void saveBytes(bool isIncognito, const std::string& name, const std::string& type, std::vector<ipc::SharedBlob> bytes);
+  void saveBytes(std::shared_ptr<Session> session, bool isIncognito, const std::string& name, const std::string& type,
+                 std::vector<ipc::SharedBlob> bytes);
 
   const std::vector<Download>& items() const { return items_; }  // the newest last
   void cancel(ipc::DownloadId id);
@@ -53,7 +55,7 @@ class Downloads {
 
  private:
   Download* find(ipc::DownloadId id);
-  Download& add(bool isIncognito, const std::string& name, const std::string& url);
+  Download& add(const std::shared_ptr<Session>& session, bool isIncognito, const std::string& name, const std::string& url);
   void create(Download& d);
   void end(Download& d, Download::State state, const std::string& error = "");
   void changed();

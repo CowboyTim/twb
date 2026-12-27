@@ -126,6 +126,13 @@ void Service::on(ipc::CancelNavigation m) {
 }
 
 void Service::on(ipc::SetCookiePolicy m) { session_.cookies.setThirdPartyAllowed(m.allowThirdParty); }
+void Service::on(ipc::HostPage m) {
+  const auto client = clients_.find(m.client);
+  // The browser has checked the address already; a host is never given a page twice.
+  auto url = m.url.size() <= kMaxUrlLength ? url::Url::parse(m.url) : std::nullopt;
+  if (client == clients_.end() || !url || !url->isHttp()) return;
+  client->second->hostPage(*url);
+}
 
 void Service::on(ipc::ClearData m) {
   if (m.cookies) {

@@ -86,7 +86,7 @@ class Browser {
     uint64_t version = 0;
   };
   void onStorageChanged(const Session& session, const StorageChange& change);
-  void onBroadcast(const Session& session, uint32_t page, const std::string& origin, const std::string& name, const std::string& message);
+  void onBroadcast(Session& session, uint32_t page, const std::string& origin, const std::string& name, const std::string& message);
   void onPageMisbehaved(uint32_t page, const std::string& reason);
 
   // Progress for headless callers: "ready", "painted 800x600", "loaded URL", "title T",

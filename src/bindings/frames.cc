@@ -255,6 +255,8 @@ void postMessage(Context& from, Frame& to, Value message, Value target, const Va
                                                 receiver->origin());
   }
   receiver->post([receiver, copy = std::make_shared<Message>(std::move(copy)), origin = from.origin(), source = from.frame().shared_from_this()] {
+    // A document that has been replaced, or whose frame around it has, gets nothing.
+    if (!receiver->isFullyActive()) return;
     deliverMessage(*receiver, receiver->window(), std::move(*copy), origin, receiver->windowOf(*source));
   });
 }

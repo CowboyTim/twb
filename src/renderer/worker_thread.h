@@ -102,6 +102,8 @@ class WorkerSet {
   // `creator` is null for the page. Returns 0 if there cannot be any more.
   uint32_t start(bindings::WorkerSetup setup, bindings::WorkerHandler handler, const WorkerDocumentPtr& creator);
   void stop(uint32_t id);
+  // A page has connected to the shared worker `id`; the worker gets `end` on its own thread.
+  void accept(uint32_t id, std::shared_ptr<bindings::PortEnd> end);
 
  private:
   const bindings::Poster post_;

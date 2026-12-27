@@ -169,7 +169,7 @@ double wallTime() {
 
 Context::Context(Client& client, dom::Document& document, const url::Url& url, Settings settings)
     : client_(&client), document_(document), url_(url), origin_(std::move(settings.origin)), base_(std::move(settings.base)),
-      sandbox_(settings.sandbox), runsScripts_(!(sandbox_ & csp::kNoScripts)), isWorker_(settings.isWorker),
+      sandbox_(settings.sandbox), runsScripts_(!(sandbox_ & csp::kNoScripts)), isWorker_(settings.isWorker), isShared_(settings.isShared),
       frame_(settings.frame ? std::move(settings.frame) : std::make_shared<Frame>()),
       keptWorld_(settings.world ? std::move(settings.world) : std::make_shared<World>()), world_(*keptWorld_), vm_(world_.vm_) {
   timeOrigin = wallTime();
@@ -220,6 +220,8 @@ void Context::cancelFetches() {
     if (!f->isKeptAlive) client_->cancelFetch(f->id);
   }
   for (const auto& [id, w] : std::exchange(workers_, {})) client_->stopWorker(id);
+  // What they hold goes now, while the heap is still there.
+  sharedFailures_.clear();
   world_.blobs->removeOf(this);
 }
 
@@ -278,7 +280,9 @@ void Context::install() {
     const Id id = static_cast<Id>(n);
     Object* parent = i.parent ? prototypes_[i.parent] : vm_.intrinsic(Intrinsic::ObjectPrototype);
     if (id == Id::DOMException) parent = vm_.intrinsic(Intrinsic::ErrorPrototype);
-    if (isWorker_ ? !(i.flags & (kInWorker | kOnlyInWorker)) : (i.flags & kOnlyInWorker) != 0) {
+    // Each global scope puts its members on the global object, so only the one of this worker may be there.
+    const bool isOtherScope = (id == Id::DedicatedWorkerGlobalScope && isShared_) || (id == Id::SharedWorkerGlobalScope && !isShared_);
+    if (isOtherScope || (isWorker_ ? !(i.flags & (kInWorker | kOnlyInWorker)) : (i.flags & kOnlyInWorker) != 0)) {
       prototypes_[n] = vm_.objectWith(parent);  // for the platform itself
       continue;
     }
@@ -377,7 +381,7 @@ void Context::install() {
       }
     }
   }
-  const Id own = isWorker_ ? Id::DedicatedWorkerGlobalScope : Id::Window;
+  const Id own = !isWorker_ ? Id::Window : isShared_ ? Id::SharedWorkerGlobalScope : Id::DedicatedWorkerGlobalScope;
   global->setPrototype(vm_, prototype(own));
   installStreams(*this, prototype(Id::ReadableStream));
   // What the platform uses itself.
@@ -599,6 +603,20 @@ void Context::writeDocument(dom::Document& d, const std::string& html) {
 
 void Context::post(std::function<void()> task) { postAfter(std::chrono::milliseconds(0), std::move(task)); }
 
+bool Context::isFullyActive() const {
+  if (isWorker_) return true;
+  if (frame_->isClosed() || frame_->knownContext() != this) return false;
+  // Each frame must be in the document that the frame around it shows now: a document that has been replaced
+  // may still hold its frames for a while, but they are not active any more.
+  const Frame* child = frame_.get();
+  for (const Frame* parent = child->parent(); parent; child = parent, parent = parent->parent()) {
+    const Context* shown = parent->knownContext();
+    if (parent->isClosed() || !shown) return false;
+    if (child->element() && &child->element()->document() != &shown->document_) return false;
+  }
+  return true;
+}
+
 void Context::postAfter(std::chrono::milliseconds delay, std::function<void()> task) {
   const uint64_t id = ++lastTask_;
   tasks_[id] = std::move(task);
@@ -696,6 +714,14 @@ uint32_t Context::startWorker(WorkerSetup setup, WorkerHandler handler) {
                                                               .onEnd = [with, forget] { with([&](WorkerHandler& h) { forget(); h.onEnd(); }); }});
   if (id != 0) workers_.emplace_back(id, known);
   return id;
+}
+
+std::function<void()> Context::keepShared(std::function<void()> f) {
+  auto kept = std::make_shared<std::function<void()>>(std::move(f));
+  sharedFailures_.push_back(kept);
+  return [weak = std::weak_ptr(kept)] {
+    if (const auto k = weak.lock()) (*k)();
+  };
 }
 
 void Context::stopWorker(uint32_t id) {
@@ -1090,6 +1116,7 @@ bool Context::mayHaveShadow(const dom::Element& e) {
 
 void Context::storageChanged(const std::optional<std::u16string>& key, const std::optional<std::u16string>& oldValue,
                              const std::optional<std::u16string>& newValue, const std::string& url) {
+  if (!isFullyActive()) return;
   const Entry entry(*this);
   const auto value = [&](const std::optional<std::u16string>& s) { return s ? Value(vm_.string(Chars(std::u16string_view(*s)))) : Value::null(); };
   Value area = Value::null();

@@ -372,13 +372,13 @@ document, with the address and the policies that its script came with. A worker 
 is ended from outside, as the engine looks for that in every loop; a page that goes waits for its workers.
 Threads give no protection from each other, which does not matter here: a worker is always of the same site as its page.
 
-**Shared and service workers** (being built) belong to several tabs, and tabs never share a process. So each
+**Shared and service workers** (shared ones work, service workers come next) belong to several tabs, and tabs never share a process. So each
 gets a process of its own, a *worker host*: the renderer program with an empty page that is never shown, whose
 address is that of the script. The worker runs there on a thread as others do, and the empty page loads for
 it. Hosts belong to a session, so incognito has its own, and there is one for each origin, address and name.
 
-- The browser process starts and ends hosts, and derives the origin from the page that asks, never from what
-  it says. A shared worker ends when no page is connected any more; a service worker when it has
+- The browser process starts and ends hosts, and derives the site from the page that asks, never from what
+  it says: the script has to be of the same site, and the host gets the origin of the script. A shared worker ends when no page is connected any more; a service worker when it has
   had nothing to do for 30 seconds, or when an event takes longer than five minutes.
 - A `MessagePort` to another process has a number on each side. The browser process knows which two belong
   together, passes the messages on without reading them, and closes the other end when a process goes. A port
@@ -390,6 +390,10 @@ it. Hosts belong to a session, so incognito has its own, and there is one for ea
   before the network process, and with a time limit: a broken worker must not make a site unreachable.
 - Order: worker hosts with ports and `SharedWorker`; registration, life cycle and messages of service workers;
   the Cache API; then `fetch` events.
+- Missing in `SharedWorker`: scripts from `blob:` and `data:` addresses, which exist in one process only, so their
+  text has to go along; and `extendedLifetime`.
+- An incognito session ends with its last window. Pages that are still being left keep it for a moment, but a new
+  window never gets it.
 
 **Questions and leaving a page.** `alert()`, `confirm()` and `prompt()` stop the page until the user answers.
 The browser process draws the question inside the tab, under the host that asks, and the rest of the
@@ -401,7 +405,7 @@ whether it minds, not counting the time that the user takes, and half a second f
 after that it is left anyway, so no page can hold on to its tab.
 
 **What scripts cannot use yet** (each is simply not there, so that pages can
-tell): shared and service workers, IndexedDB, synchronous
+tell): service workers, IndexedDB, synchronous
 `XMLHttpRequest` in pages. Workers can draw text only with fonts that they have loaded. `Intl.DurationFormat`
 takes objects, but no texts such as "PT1H" yet. `window.open()` opens a tab after the user has clicked, but
 the page gets no handle to it. A stream that is uploaded is read to its end first, and
@@ -457,7 +461,7 @@ is tested in an emulator, but the measurements on a Raspberry Pi 5 are on hold. 
 - Done: shadow DOM, custom elements, import maps, `Range`, selection and editing, streams,
   `MessageChannel`, WebSocket, workers on threads of their own, downloads and uploads,
   `alert()`, `confirm()` and `prompt()`, the events for leaving a page, `navigator.clipboard`, and fonts in workers.
-- Next: shared and service workers.
+- Next: service workers.
 - On hold: IndexedDB, in a file format of its own and without SQLite.
 
 Each milestone ends with something that runs.

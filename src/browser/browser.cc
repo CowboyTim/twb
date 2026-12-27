@@ -209,7 +209,11 @@ void Browser::onWindowClosed(Window& window, int code) {
   if (it == windows_.end()) return;
   loop_.post([keep = *it] {});  // the caller may be one of its methods
   windows_.erase(it);
-  if (std::none_of(windows_.begin(), windows_.end(), [](const auto& w) { return w->isIncognito(); })) downloads_.onIncognitoEnded();
+  if (std::none_of(windows_.begin(), windows_.end(), [](const auto& w) { return w->isIncognito(); })) {
+    downloads_.onIncognitoEnded();
+    // The next incognito window starts a new session. Pages still being left keep the old one.
+    incognitoSession_.reset();
+  }
   if (windows_.empty()) quit(code);
 }
 
@@ -220,7 +224,12 @@ std::vector<std::shared_ptr<Session>> Browser::sessions() const {
 }
 
 void Browser::onSettingsChanged() {
-  for (const auto& s : sessions()) s->network.applySettings();
+  const bool runsScripts = profile_->settings().runsScripts();
+  for (const auto& s : sessions()) {
+    s->network.applySettings();
+    // Workers run only while scripts do.
+    if (!runsScripts) s->workers.endAll();
+  }
   onBookmarksChanged();
 }
 
@@ -257,11 +266,12 @@ void Browser::onStorageChanged(const Session& session, const StorageChange& chan
   }
 }
 
-void Browser::onBroadcast(const Session& session, uint32_t page, const std::string& origin, const std::string& name, const std::string& message) {
+void Browser::onBroadcast(Session& session, uint32_t page, const std::string& origin, const std::string& name, const std::string& message) {
   for (const auto& w : windows_) {
     if (&w->session() != &session) continue;
     for (const auto& t : w->tabs()) t->onBroadcast(page, origin, name, message);
   }
+  session.workers.onBroadcast(page, origin, name, message);
 }
 
 void Browser::onPageMisbehaved(uint32_t page, const std::string& reason) {

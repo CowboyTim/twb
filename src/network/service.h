@@ -32,6 +32,7 @@ class Service {
   void on(ipc::SaveNavigation m);
   void on(ipc::CancelNavigation m);
   void on(ipc::SetCookiePolicy m);
+  void on(ipc::HostPage m);
   void on(ipc::ClearData m);
 
   Session& session_;

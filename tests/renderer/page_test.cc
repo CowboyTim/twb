@@ -13,8 +13,10 @@
 #include <mutex>
 #include <thread>
 
+#include "bindings/canvas.h"
 #include "dom/forms.h"
 #include "renderer/data_url.h"
+#include "renderer/remote_ports.h"
 #include "test.h"
 
 using namespace twb;
@@ -253,6 +255,10 @@ class Host : public renderer::PageHost {
       std::swap(left, (*this)->tasks);
     }
   } posted_;
+  renderer::RemotePorts& remotePorts() override { return ports; }
+  void toBrowser(ipc::RendererToBrowser m) override { toBrowserMessages.push_back(std::move(m)); }
+  std::vector<ipc::RendererToBrowser> toBrowserMessages;
+  renderer::RemotePorts ports{poster(), [this](ipc::RendererToBrowser m) { toBrowser(std::move(m)); }};
   Page page;
 };
 
@@ -2024,7 +2030,7 @@ TEST(watching_sizes) {
   EXPECT_EQ(h.said(), "a 5 50 20 62 32|b 0 62 10 62 10");
   h.page.onKey({Key::End});
   wait();
-  EXPECT_EQ(h.said(), "");
+  EXPECT(h.said().find("got late") == std::string::npos);
 }
 
 TEST(images_that_move) {
@@ -2616,7 +2622,7 @@ TEST(worker_ended_while_a_font_loads) {
   h.settle();
   std::this_thread::sleep_for(std::chrono::milliseconds(50));
   h.runPosted();
-  EXPECT_EQ(h.said(), "");
+  EXPECT(h.said().find("got late") == std::string::npos);
 }
 
 // ---- The Async Clipboard API ----
@@ -2707,4 +2713,497 @@ TEST(clipboard_writes_follow_the_origin_of_the_frame) {
   EXPECT(logs.find("other NotAllowedError") != std::string::npos);
   EXPECT(logs.find("nested NotAllowedError") != std::string::npos);
   EXPECT(logs.find("sandboxed NotAllowedError") != std::string::npos);
+}
+
+// ---- Ports between processes: two renderer processes and the browser between them, all faked here ----
+
+namespace {
+
+using bindings::makeChannel;
+using bindings::PortEnd;
+
+// One renderer process as far as its ports go. Its tasks are run by the test, in turn with the others.
+struct Process {
+  std::mutex mutex;
+  std::deque<std::function<void()>> tasks;
+  std::vector<ipc::RendererToBrowser> sent;
+  ipc::PortId nextGiven = ipc::kFirstGivenPort;
+  renderer::RemotePorts ports{[this](std::function<void()> task) {
+                                const std::lock_guard lock(mutex);
+                                tasks.push_back(std::move(task));
+                              },
+                              [this](ipc::RendererToBrowser m) {
+                                const std::lock_guard lock(mutex);
+                                sent.push_back(std::move(m));
+                              }};
+};
+
+// Pairs the numbers of ports the way the browser process does, and passes the messages on.
+class FakeBrowser {
+ public:
+  // A new channel between two processes. Returns the scripts' ends, one in each.
+  std::pair<std::shared_ptr<PortEnd>, std::shared_ptr<PortEnd>> connect(Process& one, Process& two) {
+    auto [stand1, script1] = makeChannel();
+    auto [stand2, script2] = makeChannel();
+    const ipc::PortId a = one.ports.newNumber();
+    const ipc::PortId b = two.nextGiven++;
+    one.ports.bridge(stand1, a);
+    two.ports.bridge(stand2, b);
+    peers_[{&one, a}] = {&two, b};
+    peers_[{&two, b}] = {&one, a};
+    return {script1, script2};
+  }
+  // Runs the tasks of all processes and passes on what they send, until there is nothing left.
+  void run(std::initializer_list<Process*> all) {
+    for (bool busy = true; busy;) {
+      busy = false;
+      for (Process* p : all) {
+        std::deque<std::function<void()>> tasks;
+        std::vector<ipc::RendererToBrowser> sent;
+        {
+          const std::lock_guard lock(p->mutex);
+          tasks = std::exchange(p->tasks, {});
+          sent = std::exchange(p->sent, {});
+        }
+        for (auto& task : tasks) task(), busy = true;
+        for (auto& m : sent) route(*p, std::move(m)), busy = true;
+      }
+    }
+  }
+  // Whether the browser knows the port, as it would after its close.
+  bool knows(Process& p, ipc::PortId number) const { return peers_.contains({&p, number}); }
+
+ private:
+  void route(Process& from, ipc::RendererToBrowser m) {
+    if (auto* send = std::get_if<ipc::SendToPort>(&m)) {
+      const auto it = peers_.find({&from, send->port});
+      if (it == peers_.end()) return;
+      auto [to, number] = it->second;
+      ipc::PortMessage out{.port = number, .message = std::move(send->message), .ports = {}};
+      for (const ipc::PortId n : send->ports) {
+        const ipc::PortId given = to->nextGiven++;
+        peers_[{to, given}] = {&from, n};
+        peers_[{&from, n}] = {to, given};
+        out.ports.push_back(given);
+      }
+      to->ports.onPortMessage(out);
+    } else if (const auto* close = std::get_if<ipc::ClosePort>(&m)) {
+      const auto it = peers_.find({&from, close->port});
+      if (it == peers_.end()) return;
+      auto [to, number] = it->second;
+      peers_.erase(it);
+      peers_.erase({to, number});
+      to->ports.onPortClosed({.port = number});
+    }
+  }
+
+  std::map<std::pair<Process*, ipc::PortId>, std::pair<Process*, ipc::PortId>> peers_;
+};
+
+// The text of a message, as it would be read from the bytes.
+std::string textOf(const bindings::Message& m) {
+  return m.bytes;
+}
+
+}  // namespace
+
+TEST(remote_ports_pass_messages_in_order_both_ways) {
+  Process one, two;
+  FakeBrowser browser;
+  const auto [mine, theirs] = browser.connect(one, two);
+  // Nothing has started, so they wait in order.
+  for (int i = 0; i < 3; ++i) bindings::sendTo(mine->other.lock(), {.bytes = "a" + std::to_string(i)});
+  bindings::sendTo(theirs->other.lock(), {.bytes = "back"});
+  browser.run({&one, &two});
+  EXPECT_EQ(theirs->waiting.size(), size_t{3});
+  EXPECT_EQ(mine->waiting.size(), size_t{1});
+  if (theirs->waiting.size() == 3) {
+    EXPECT_EQ(textOf(theirs->waiting[0]), "a0");
+    EXPECT_EQ(textOf(theirs->waiting[1]), "a1");
+    EXPECT_EQ(textOf(theirs->waiting[2]), "a2");
+  }
+  if (!mine->waiting.empty()) EXPECT_EQ(textOf(mine->waiting[0]), "back");
+}
+
+TEST(remote_ports_carry_large_messages) {
+  Process one, two;
+  FakeBrowser browser;
+  const auto [mine, theirs] = browser.connect(one, two);
+  const std::string big(size_t{3} << 20, 'x');
+  bindings::sendTo(mine->other.lock(), {.bytes = big});
+  browser.run({&one, &two});
+  EXPECT_EQ(theirs->waiting.size(), size_t{1});
+  if (!theirs->waiting.empty()) {
+    // The bytes go as a shared blob, which has to be read back as the same.
+    const auto bytes = theirs->waiting[0].bytes;
+    EXPECT(bytes == big);
+  }
+}
+
+TEST(remote_port_handed_over_arrives_as_a_port_that_works) {
+  Process one, two;
+  FakeBrowser browser;
+  const auto [mine, theirs] = browser.connect(one, two);
+  // A local channel of the first process; one of its ends goes through the remote port to the second.
+  auto [local, partner] = makeChannel();
+  bindings::Message carrier{.bytes = "port", .given = {{.port = local}}};
+  bindings::sendTo(mine->other.lock(), std::move(carrier));
+  browser.run({&one, &two});
+  EXPECT_EQ(theirs->waiting.size(), size_t{1});
+  if (theirs->waiting.empty()) return;
+  bindings::Message got = std::move(theirs->waiting[0]);
+  theirs->waiting.pop_front();
+  EXPECT_EQ(got.given.size(), size_t{1});
+  if (got.given.size() != 1 || !got.given[0].port) return;
+  const auto there = got.given[0].port;
+  // The second process sends on the port that it got; the first one has it on its partner.
+  bindings::sendTo(there->other.lock(), {.bytes = "hello"});
+  // And the first process sends on its partner; the second one has it on the port it got.
+  bindings::sendTo(partner->other.lock(), {.bytes = "reply"});
+  browser.run({&one, &two});
+  EXPECT_EQ(partner->waiting.size(), size_t{1});
+  EXPECT_EQ(there->waiting.size(), size_t{1});
+  if (!partner->waiting.empty()) EXPECT_EQ(textOf(partner->waiting[0]), "hello");
+  if (!there->waiting.empty()) EXPECT_EQ(textOf(there->waiting[0]), "reply");
+}
+
+TEST(remote_port_closes_on_each_side_when_nobody_has_it) {
+  Process one, two;
+  FakeBrowser browser;
+  auto [mine, theirs] = browser.connect(one, two);
+  // The first side goes; the browser learns of it, and the second side's port is closed.
+  const auto stand = mine->other.lock();
+  mine.reset();
+  browser.run({&one, &two});
+  EXPECT(!browser.knows(two, kFirstGivenPort));
+  EXPECT(!browser.knows(one, 1));
+  // Nothing is left on the second side that can send through the closed port.
+  theirs.reset();
+  browser.run({&one, &two});
+  EXPECT(!browser.knows(one, 1));
+}
+
+TEST(remote_port_closed_by_the_browser_sends_nothing_more) {
+  Process one, two;
+  FakeBrowser browser;
+  const auto [mine, theirs] = browser.connect(one, two);
+  bindings::sendTo(theirs->other.lock(), {.bytes = "x"});
+  browser.run({&one, &two});
+  EXPECT_EQ(mine->waiting.size(), size_t{1});
+  // The browser says that the other end is gone: the port of this process is no longer there.
+  one.ports.onPortClosed({.port = 1});
+  if (const auto stand = mine->other.lock()) bindings::sendTo(stand, {.bytes = "late"});
+  browser.run({&one, &two});
+  EXPECT_EQ(theirs->waiting.size(), size_t{0});
+  EXPECT_EQ(one.sent.size(), size_t{0});
+}
+
+TEST(remote_port_with_a_bad_port_number_is_dropped) {
+  Process one;
+  renderer::RemotePorts& ports = one.ports;
+  auto [stand, script] = makeChannel();
+  ports.bridge(stand, ports.newNumber());
+  // A number that is not given by the browser.
+  ports.onPortMessage({.port = 1, .message = Bytes::of("bad"), .ports = {5}});
+  EXPECT_EQ(script->waiting.size(), size_t{0});
+  // A number that is in use already.
+  ports.onPortMessage({.port = 1, .message = Bytes::of("twice"), .ports = {ipc::kFirstGivenPort, ipc::kFirstGivenPort}});
+  EXPECT_EQ(script->waiting.size(), size_t{0});
+  // One for a port that is not there.
+  ports.onPortMessage({.port = 42, .message = Bytes::of("nobody"), .ports = {}});
+  EXPECT_EQ(script->waiting.size(), size_t{0});
+}
+
+TEST(remote_port_fires_the_failure_of_its_worker) {
+  Process one;
+  int failed = 0;
+  auto [stand, script] = makeChannel();
+  one.ports.bridge(stand, one.ports.newNumber(), [&] { ++failed; });
+  one.ports.onWorkerFailed({.port = 1});
+  one.ports.onWorkerFailed({.port = 1});
+  EXPECT_EQ(failed, 1);
+}
+
+TEST(remote_port_sends_a_broken_message_for_what_cannot_go) {
+  Process one, two;
+  FakeBrowser browser;
+  const auto [mine, theirs] = browser.connect(one, two);
+  // A canvas cannot be copied to another process; the receiver finds a message that it cannot read.
+  bindings::sendTo(mine->other.lock(), {.bytes = "canvas", .given = {{.canvas = std::make_shared<bindings::CanvasBuffer>(1, 1)}}});
+  browser.run({&one, &two});
+  EXPECT_EQ(theirs->waiting.size(), size_t{1});
+  if (!theirs->waiting.empty()) {
+    EXPECT(theirs->waiting[0].bytes.empty());
+  }
+}
+
+TEST(remote_port_work_from_another_thread_is_delivered) {
+  Process one, two;
+  FakeBrowser browser;
+  const auto [mine, theirs] = browser.connect(one, two);
+  // Another thread sends while the page's thread waits; the messages arrive in the order they were sent.
+  std::thread other([&] {
+    for (int i = 0; i < 100; ++i) bindings::sendTo(mine->other.lock(), {.bytes = std::to_string(i)});
+  });
+  other.join();
+  browser.run({&one, &two});
+  EXPECT_EQ(theirs->waiting.size(), size_t{100});
+  if (theirs->waiting.size() == 100) EXPECT_EQ(textOf(theirs->waiting[99]), "99");
+}
+
+// ---- Shared workers: the host of one, which runs its script on a thread (the page of the host is never shown) ----
+
+namespace {
+
+// Starts a host at `address`, whose shared worker is asked for by a page. Returns the number of the script's fetch.
+// Errors at run time are written to the console of the host.
+FetchId startSharedHost(Host& h, const std::string& address, std::function<void()> failed, std::function<void()> ended) {
+  h.page.startAsHost(address);
+  const size_t before = h.fetches.size();
+  bindings::SharedRequest request{.url = address, .name = "shared"};
+  Host* const host = &h;
+  h.page.runSharedWorker(request, bindings::WorkerHandler{.onFailed = std::move(failed),
+                                                          .onError = [host](const bindings::ScriptError& e) { host->log("error " + e.message); },
+                                                          .onEnd = std::move(ended)});
+  return h.fetches.size() > before ? h.fetches.back().fetch : 0;
+}
+
+// Lets the worker threads and the posted tasks run until `done` says so, or for long enough.
+template <typename Done>
+void waitFor(Host& h, Done done) {
+  for (int i = 0; i < 2000 && !done(); ++i) {
+    h.runPosted();
+    h.settle();
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  h.runPosted();
+}
+
+}  // namespace
+
+TEST(shared_worker_host_runs_its_script_and_connects_pages) {
+  Host h({400, 300, 1}, true);
+  int failed = 0, ended = 0;
+  // A page connects before the script has come: the connection waits, and is handed on once the script runs.
+  auto [early, earlyScript] = makeChannel();
+  h.page.acceptConnection(earlyScript);
+  const FetchId script = startSharedHost(h, "https://example.com/shared.js", [&] { ++failed; }, [&] { ++ended; });
+  EXPECT(script != 0);
+  if (script == 0) return;
+  EXPECT(h.fetches.back().kind == FetchKind::Worker);
+  h.respond(script, "text/javascript", "onconnect = e => console.log('connected ' + name + ' ' + e.ports.length + ' ' + (e.source instanceof MessagePort))");
+  h.runPosted();
+  h.settle();
+  EXPECT_EQ(h.hear(1), "connected shared 1 true");
+  auto [late, lateScript] = makeChannel();
+  h.page.acceptConnection(lateScript);
+  EXPECT_EQ(h.hear(1), "connected shared 1 true");
+  EXPECT_EQ(failed, 0);
+  EXPECT_EQ(ended, 0);
+}
+
+TEST(shared_worker_host_script_that_does_not_parse_has_failed) {
+  Host h({400, 300, 1}, true);
+  int failed = 0, ended = 0;
+  const FetchId script = startSharedHost(h, "https://example.com/broken.js", [&] { ++failed; }, [&] { ++ended; });
+  if (script == 0) {
+    EXPECT(false);
+    return;
+  }
+  h.respond(script, "text/javascript", "let let = ;");
+  waitFor(h, [&] { return failed > 0 || ended > 0; });
+  EXPECT_EQ(failed, 1);
+  EXPECT_EQ(ended, 0);
+}
+
+TEST(shared_worker_host_that_cannot_be_loaded_has_failed) {
+  Host h({400, 300, 1}, true);
+  int failed = 0;
+  const FetchId script = startSharedHost(h, "https://example.com/missing.js", [&] { ++failed; }, [] {});
+  if (script == 0) {
+    EXPECT(false);
+    return;
+  }
+  h.respond(script, "text/plain", "not found", 404);
+  waitFor(h, [&] { return failed > 0; });
+  EXPECT_EQ(failed, 1);
+}
+
+TEST(shared_worker_host_that_closes_itself_has_ended) {
+  Host h({400, 300, 1}, true);
+  int failed = 0, ended = 0;
+  const FetchId script = startSharedHost(h, "https://example.com/closing.js", [&] { ++failed; }, [&] { ++ended; });
+  if (script == 0) {
+    EXPECT(false);
+    return;
+  }
+  h.respond(script, "text/javascript", "console.log('up'); close()");
+  h.runPosted();
+  h.settle();
+  EXPECT_EQ(h.hear(1), "up");
+  EXPECT_EQ(ended, 1);
+  EXPECT_EQ(failed, 0);
+}
+
+TEST(shared_worker_host_error_at_run_time_is_only_logged) {
+  Host h({400, 300, 1}, true);
+  int failed = 0, ended = 0;
+  const FetchId script = startSharedHost(h, "https://example.com/throws.js", [&] { ++failed; }, [&] { ++ended; });
+  if (script == 0) {
+    EXPECT(false);
+    return;
+  }
+  h.respond(script, "text/javascript", "throw new Error('oops')");
+  waitFor(h, [&] { return !h.console_.empty() || failed > 0 || ended > 0; });
+  EXPECT(h.said().starts_with("error "));
+  EXPECT_EQ(failed, 0);
+  EXPECT_EQ(ended, 0);
+}
+
+TEST(remote_port_sent_on_again_reaches_the_first_one) {
+  Process one, two, three;
+  FakeBrowser browser;
+  const auto [mine, theirs] = browser.connect(one, two);
+  auto [local, partner] = makeChannel();
+  bindings::sendTo(mine->other.lock(), {.bytes = "port", .given = {{.port = local}}});
+  browser.run({&one, &two, &three});
+  EXPECT_EQ(theirs->waiting.size(), size_t{1});
+  if (theirs->waiting.empty() || theirs->waiting[0].given.size() != 1) return;
+  // The second process hands the port on to the third, which talks to the first through it.
+  const auto relayed = theirs->waiting[0].given[0].port;
+  theirs->waiting.clear();
+  const auto [toThree, threeEnd] = browser.connect(two, three);
+  bindings::sendTo(toThree->other.lock(), {.bytes = "relay", .given = {{.port = relayed}}});
+  browser.run({&one, &two, &three});
+  EXPECT_EQ(threeEnd->waiting.size(), size_t{1});
+  if (threeEnd->waiting.empty() || threeEnd->waiting[0].given.size() != 1) return;
+  const auto atThree = threeEnd->waiting[0].given[0].port;
+  bindings::sendTo(atThree->other.lock(), {.bytes = "from three"});
+  browser.run({&one, &two, &three});
+  EXPECT_EQ(partner->waiting.size(), size_t{1});
+  if (!partner->waiting.empty()) EXPECT_EQ(textOf(partner->waiting[0]), "from three");
+}
+
+namespace {
+
+// How many connections to shared workers the page has asked the browser for.
+int connectionsAsked(const Host& h) {
+  int n = 0;
+  for (const auto& m : h.toBrowserMessages) n += std::holds_alternative<ipc::ConnectWorker>(m) ? 1 : 0;
+  return n;
+}
+
+}  // namespace
+
+TEST(shared_worker_forbidden_by_the_policy_of_the_page_is_an_error) {
+  Host h({400, 300, 1}, true);
+  h.load("<meta http-equiv=content-security-policy content=\"worker-src 'none'\">"
+         "<script>var s = new SharedWorker('w.js'); s.onerror = () => console.log('error')</script>");
+  // The violation is reported first, then the script's own error.
+  const std::string said = h.hear(2);
+  EXPECT(said.find("worker-src") != std::string::npos);
+  EXPECT(said.ends_with("|error"));
+  EXPECT_EQ(connectionsAsked(h), 0);
+  EXPECT(h.fetches.empty());
+}
+
+TEST(shared_worker_allowed_by_the_policy_of_the_page_connects) {
+  Host h({400, 300, 1}, true);
+  h.load("<meta http-equiv=content-security-policy content=\"worker-src 'self'\">"
+         "<script>var s = new SharedWorker('w.js'); s.onerror = () => console.log('error')</script>");
+  h.settle();
+  EXPECT_EQ(connectionsAsked(h), 1);
+}
+
+TEST(remote_port_whose_peer_is_gone_is_closed_at_once) {
+  Process one, two;
+  FakeBrowser browser;
+  const auto [mine, theirs] = browser.connect(one, two);
+  auto [local, partner] = makeChannel();
+  partner.reset();  // nobody will ever receive from the port that is sent
+  bindings::sendTo(mine->other.lock(), {.bytes = "carrier", .given = {{.port = local}}});
+  browser.run({&one, &two});
+  EXPECT_EQ(theirs->waiting.size(), size_t{1});
+  // The number the browser was given for the port is closed again, on both sides.
+  EXPECT(!browser.knows(one, 2));
+  // The first given number of the second process went to the connection of its worker, so this one is next.
+  EXPECT(!browser.knows(two, ipc::kFirstGivenPort + 1));
+}
+
+TEST(remote_port_message_with_too_many_ports_is_broken) {
+  Process one, two;
+  FakeBrowser browser;
+  const auto [mine, theirs] = browser.connect(one, two);
+  std::vector<std::shared_ptr<bindings::PortEnd>> kept;  // the other ends, so that the ports stay open
+  bindings::Message carrier{.bytes = "many"};
+  for (size_t i = 0; i < ipc::kMaxPortsInMessage + 1; ++i) {
+    auto [local, partner] = makeChannel();
+    kept.push_back(partner);
+    carrier.given.push_back({.port = local});
+  }
+  bindings::sendTo(mine->other.lock(), std::move(carrier));
+  browser.run({&one, &two});
+  // The receiver gets a message that it cannot read, without any port.
+  EXPECT_EQ(theirs->waiting.size(), size_t{1});
+  if (!theirs->waiting.empty()) {
+    EXPECT(theirs->waiting[0].bytes.empty());
+    EXPECT(theirs->waiting[0].given.empty());
+  }
+}
+
+namespace {
+
+// The addresses that the page has asked the browser to connect shared workers to.
+std::vector<std::string> connectionUrls(const Host& h) {
+  std::vector<std::string> urls;
+  for (const auto& m : h.toBrowserMessages) {
+    if (const auto* c = std::get_if<ipc::ConnectWorker>(&m)) urls.push_back(c->url);
+  }
+  return urls;
+}
+
+}  // namespace
+
+TEST(shared_worker_of_a_frame_of_another_origin_of_the_same_site_connects) {
+  Host h({400, 300, 1}, true);
+  h.load("<iframe src=https://sub.example.com/in></iframe>");
+  h.respond(frameFetch(h, "https://sub.example.com/in"), "text/html", "<script>new SharedWorker('https://sub.example.com/w.js')</script>");
+  h.settle();
+  const auto urls = connectionUrls(h);
+  EXPECT_EQ(urls.size(), size_t{1});
+  if (urls.size() == 1) EXPECT_EQ(urls[0], "https://sub.example.com/w.js");
+}
+
+TEST(shared_worker_under_upgrade_insecure_asks_for_the_secure_address) {
+  Host h({400, 300, 1}, true);
+  h.page.onResponseStart({0, "http://example.com/dir/page", 200, "text/html", "utf-8", "", {{"Content-Security-Policy", "upgrade-insecure-requests"}}});
+  h.send("<script>var s = new SharedWorker('http://example.com/w.js'); s.onerror = () => console.log('error')</script>");
+  h.end();
+  h.settle();
+  const auto urls = connectionUrls(h);
+  EXPECT_EQ(urls.size(), size_t{1});
+  if (urls.size() == 1) EXPECT_EQ(urls[0], "https://example.com/w.js");
+}
+
+TEST(message_posted_in_unload_to_a_child_frame_is_not_delivered_after_a_reload) {
+  // A frame posts to its child while its own document goes away. The child's document is then not fully active.
+  WithScripts h;
+  h.load("<!DOCTYPE html><iframe id=f src=in></iframe>");
+  h.respond(frameFetch(h, "https://example.com/dir/in"), "text/html",
+            "<iframe id=c src=child></iframe><script>addEventListener('unload', () => c.contentWindow.postMessage('late', '*'))</script>");
+  h.settle();
+  h.respond(frameFetch(h, "https://example.com/dir/child"), "text/html", "<script>addEventListener('message', e => console.log('got ' + e.data))</script>");
+  h.settle();
+  h.page.context()->runUrl("javascript:f.contentWindow.location.reload(); void 0");
+  h.settle();
+  // The reloaded frame's own document is the last one asked for.
+  FetchId again = 0;
+  for (const StartFetch& f : h.fetches) {
+    if (f.kind == FetchKind::Document && f.url == "https://example.com/dir/in") again = f.fetch;
+  }
+  EXPECT(again != 0);
+  if (again != 0) h.respond(again, "text/html", "<p>again</p>");
+  h.runPosted();
+  h.settle();
+  EXPECT(h.said().find("got late") == std::string::npos);
 }

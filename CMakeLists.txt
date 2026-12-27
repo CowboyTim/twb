@@ -148,18 +148,17 @@ if(TWB_ALL_MODULES)
   add_library(twb_browser STATIC src/browser/address.cc src/browser/bookmarks.cc src/browser/display.cc
     src/browser/history.cc
     src/browser/icons.cc src/browser/internal_pages.cc src/browser/profile.cc src/browser/settings.cc
-    src/browser/site_storage.cc src/browser/text_field.cc
-    src/browser/ui_text.cc)
+    src/browser/site_storage.cc src/browser/text_field.cc src/browser/ui_text.cc src/browser/worker_ports.cc src/browser/worker_script.cc)
   target_link_libraries(twb_browser PUBLIC twb_sandbox twb_font_matcher twb_gfx twb_storage twb_url)
   add_library(twb_files STATIC src/files/desktop.cc src/files/folder.cc src/files/names.cc src/files/user_dirs.cc)
   target_link_libraries(twb_files PUBLIC twb_storage twb_url ${CMAKE_DL_LIBS})
   add_executable(twb-files src/files/main.cc)
   target_link_libraries(twb-files PRIVATE twb_files twb_ipc twb_sandbox)
   add_executable(twb src/browser/browser.cc src/browser/downloads.cc src/browser/uploads.cc src/browser/files.cc src/browser/main.cc src/browser/network.cc src/browser/tab.cc
-    src/browser/window.cc)
+    src/browser/window.cc src/browser/worker_hosts.cc)
   target_link_libraries(twb PRIVATE twb_browser twb_files twb_sandbox)
   add_library(twb_page STATIC src/renderer/child_frame.cc src/renderer/data_url.cc src/renderer/font_set.cc
-    src/renderer/image_store.cc src/renderer/svg_file.cc src/renderer/page.cc src/renderer/page_edit.cc src/renderer/page_input.cc src/renderer/page_policy.cc src/renderer/page_scroll.cc src/renderer/page_scripts.cc src/renderer/page_select.cc src/renderer/page_workers.cc src/renderer/script_fetch.cc src/renderer/violations.cc src/renderer/worker_thread.cc
+    src/renderer/image_store.cc src/renderer/svg_file.cc src/renderer/page.cc src/renderer/page_edit.cc src/renderer/page_input.cc src/renderer/page_policy.cc src/renderer/page_scroll.cc src/renderer/page_scripts.cc src/renderer/page_select.cc src/renderer/page_workers.cc src/renderer/remote_ports.cc src/renderer/script_fetch.cc src/renderer/violations.cc src/renderer/worker_thread.cc
     src/renderer/storage_copy.cc src/renderer/text_edit.cc src/renderer/web_fonts.cc)
   target_link_libraries(twb_page PUBLIC twb_bindings twb_css twb_html twb_layout twb_url PRIVATE icu)
   add_executable(twb-renderer src/renderer/main.cc)

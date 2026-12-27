@@ -33,7 +33,7 @@ Download* Downloads::find(DownloadId id) {
   return it == items_.end() ? nullptr : &*it;
 }
 
-Download& Downloads::add(bool isIncognito, const std::string& name, const std::string& url) {
+Download& Downloads::add(const std::shared_ptr<Session>& session, bool isIncognito, const std::string& name, const std::string& url) {
   if (items_.size() >= kMaxItems) {
     const auto old = std::find_if(items_.begin(), items_.end(), [](const Download& d) { return d.state != Download::State::Running; });
     if (old != items_.end()) items_.erase(old);
@@ -43,6 +43,7 @@ Download& Downloads::add(bool isIncognito, const std::string& name, const std::s
   d.name = name;
   if (const auto from = url::Url::parse(url); from && from->isHttp()) d.from = from->host();
   d.isIncognito = isIncognito;
+  d.owner = session;
   items_.push_back(std::move(d));
   return items_.back();
 }
@@ -53,7 +54,7 @@ void Downloads::create(Download& d) {
 }
 
 void Downloads::save(std::shared_ptr<Session> session, bool isIncognito, NavigationReady ready, const std::string& name) {
-  Download& d = add(isIncognito, files::downloadName(ready.fileName.empty() ? name : ready.fileName, ready.url, ready.mimeType), ready.url);
+  Download& d = add(session, isIncognito, files::downloadName(ready.fileName.empty() ? name : ready.fileName, ready.url, ready.mimeType), ready.url);
   d.length = ready.length;
   d.navigation = ready.navigation;
   d.session = std::move(session);
@@ -66,16 +67,17 @@ void Downloads::load(std::shared_ptr<Session> session, bool isIncognito, Navigat
   network.navigate(std::move(request), {[this, session, isIncognito, name](NavigationReady m) {
                                           if (m.status < 400) return save(session, isIncognito, std::move(m), name);
                                           session->network.cancel(m.navigation);
-                                          end(add(isIncognito, files::downloadName(name, m.url, ""), m.url), Download::State::Failed,
+                                          end(add(session, isIncognito, files::downloadName(name, m.url, ""), m.url), Download::State::Failed,
                                               "the server answers " + std::to_string(m.status));
                                         },
-                                        [this, isIncognito, name, url](const NavigationFailed& m) {
-                                          end(add(isIncognito, files::downloadName(name, url, ""), url), Download::State::Failed, m.error);
+                                        [this, session, isIncognito, name, url](const NavigationFailed& m) {
+                                          end(add(session, isIncognito, files::downloadName(name, url, ""), url), Download::State::Failed, m.error);
                                         }});
 }
 
-void Downloads::saveBytes(bool isIncognito, const std::string& name, const std::string& type, std::vector<SharedBlob> bytes) {
-  Download& d = add(isIncognito, files::downloadName(name, "", type), "");
+void Downloads::saveBytes(std::shared_ptr<Session> session, bool isIncognito, const std::string& name, const std::string& type,
+                          std::vector<SharedBlob> bytes) {
+  Download& d = add(session, isIncognito, files::downloadName(name, "", type), "");
   for (const SharedBlob& b : bytes) d.received += b.size;
   d.length = static_cast<int64_t>(d.received);
   d.bytes = std::move(bytes);

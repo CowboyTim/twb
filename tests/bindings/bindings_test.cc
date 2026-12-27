@@ -4,6 +4,8 @@
 #include <set>
 
 #include "bindings/form_util.h"
+#include "bindings/messages.h"
+#include "bindings/worker.h"
 #include "csp/sandbox.h"
 #include "bindings/objects.h"
 #include "bindings/scripts.h"
@@ -234,6 +236,14 @@ class Fake final : public Client {
   void setCookie(const std::string& c) override { cookie = c; }
   void broadcast(const std::string& name, const std::string& message) override { broadcasts.emplace_back(name, message); }
   std::vector<std::pair<std::string, std::string>> broadcasts;
+  // Each shared worker that the page has connected to: the request, and the end that goes to the other process.
+  bool connectShared(const SharedRequest& request, std::shared_ptr<PortEnd> end, std::function<void()> onFailed) override {
+    shared.emplace_back(request, std::move(end));
+    failures.push_back(std::move(onFailed));
+    return true;
+  }
+  std::vector<std::pair<SharedRequest, std::shared_ptr<PortEnd>>> shared;
+  std::vector<std::function<void()>> failures;
   StorageArea* storage(bool isSession) override { return isSession ? &session : &local; }
 
   Frame* frameOf(const dom::Element& e) override {
@@ -1107,3 +1117,89 @@ TEST(web_sockets) {
   EXPECT_EQ(p.eval("['ftp://a', 'ws://a#b', 'ws://['].map(u => { try { new WebSocket(u) } catch (e) { return e.name } }).join()"), "SyntaxError,SyntaxError,SyntaxError");
   EXPECT_EQ(p.eval("[['a', 'A'], 'a b', ''].map(q => { try { new WebSocket('ws://a', q) } catch (e) { return e.name } }).join()"), "SyntaxError,SyntaxError,SyntaxError");
 }
+
+TEST(shared_worker_connects_its_port_to_the_page_process) {
+  Fake p("");
+  p.eval("const w = new SharedWorker('https://example.com/w.js', { name: 'n', type: 'module', credentials: 'include' });"
+         "w.port.postMessage('ping')");
+  EXPECT_EQ(p.shared.size(), size_t{1});
+  if (p.shared.size() != 1) return;
+  EXPECT_EQ(p.shared[0].first.url, "https://example.com/w.js");
+  EXPECT_EQ(p.shared[0].first.name, "n");
+  EXPECT(p.shared[0].first.isModule);
+  EXPECT(p.shared[0].first.credentials == FetchRequest::Credentials::Include);
+  // What the page's port sends goes to the end that the other process has.
+  EXPECT_EQ(p.shared[0].second->waiting.size(), size_t{1});
+  EXPECT_EQ(p.eval("w.port instanceof MessagePort"), "true");
+  EXPECT_EQ(p.eval("typeof SharedWorker"), "function");
+}
+
+TEST(shared_worker_name_alone_and_no_options) {
+  Fake p("");
+  p.eval("new SharedWorker('https://example.com/a.js', 'only-name'); new SharedWorker('https://example.com/b.js')");
+  EXPECT_EQ(p.shared.size(), size_t{2});
+  if (p.shared.size() != 2) return;
+  EXPECT_EQ(p.shared[0].first.name, "only-name");
+  EXPECT_EQ(p.shared[1].first.name, "");
+  EXPECT(!p.shared[1].first.isModule);
+}
+
+TEST(shared_worker_of_another_origin_fires_an_error) {
+  Fake p("");
+  p.eval("globalThis.errors = 0; globalThis.w = new SharedWorker('https://other.example.org/w.js'); w.onerror = () => errors++");
+  p.run();
+  EXPECT_EQ(p.eval("errors"), "1");
+  EXPECT_EQ(p.shared.size(), size_t{0});
+}
+
+TEST(shared_worker_from_data_or_blob_fails_later) {
+  Fake p("");
+  p.eval("globalThis.errors = 0; const w = new SharedWorker('data:text/javascript,1'); w.onerror = () => errors++");
+  // The error comes as a task of its own, so it is there once the page has settled.
+  p.run();
+  EXPECT_EQ(p.eval("errors"), "1");
+  EXPECT_EQ(p.shared.size(), size_t{0});
+}
+
+TEST(shared_worker_failure_fires_error_at_it) {
+  Fake p("");
+  p.eval("globalThis.errors = 0; globalThis.w = new SharedWorker('https://example.com/w.js'); w.onerror = () => errors++");
+  EXPECT_EQ(p.failures.size(), size_t{1});
+  if (p.failures.size() != 1) return;
+  p.failures[0]();
+  p.run();
+  EXPECT_EQ(p.eval("errors"), "1");
+}
+
+TEST(shared_worker_failure_after_the_page_is_gone_does_nothing) {
+  // What the other process keeps: it may call back after the page has been removed.
+  std::function<void()> late;
+  {
+    Fake p("");
+    p.eval("globalThis.w = new SharedWorker('https://example.com/w.js')");
+    EXPECT_EQ(p.failures.size(), size_t{1});
+    if (p.failures.size() != 1) return;
+    late = std::move(p.failures[0]);
+  }
+  late();  // must not touch the freed page or its heap
+  EXPECT(true);
+}
+
+TEST(shared_worker_global_scope_gets_connections) {
+  Context::Settings settings;
+  settings.isWorker = true;
+  settings.isShared = true;
+  Fake p("", {}, std::move(settings));
+  EXPECT_EQ(p.eval("typeof SharedWorkerGlobalScope + ' ' + (self.name === '') + ' ' + typeof self.close"), "function true function");
+  p.eval("globalThis.got = []; self.onconnect = (e) => got.push(e.data + ':' + e.ports.length + ':' + (e.source instanceof MessagePort))");
+  // Before the script has run, the connection waits.
+  auto [mine, theirs] = makeChannel();
+  acceptConnection(*p.context, mine);
+  EXPECT_EQ(p.context->worker.connections.size(), size_t{1});
+  EXPECT_EQ(p.eval("got.length"), "0");
+  p.context->worker.isRunning = true;
+  p.context->worker.connections.clear();
+  acceptConnection(*p.context, theirs);
+  EXPECT_EQ(p.eval("got.join()"), ":1:true");
+}
+

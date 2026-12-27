@@ -115,6 +115,7 @@ void Tab::close() {
   auto dropped = std::exchange(leave_, std::nullopt);  // its callback is not called any more
   cancelPending();
   questions_.clear();
+  if (page_) window_.session().workers.onPageGone(page_->id);
   page_ = nullptr;
 }
 
@@ -124,7 +125,10 @@ void Tab::cancelPending() {
   ++generation_;
   if (pending_) window_.session().network.cancel(pending_->id);
   pending_.reset();
-  if (nextPage_) dropQuestions(nextPage_->id);
+  if (nextPage_) {
+    dropQuestions(nextPage_->id);
+    window_.session().workers.onPageGone(nextPage_->id);
+  }
   nextPage_ = nullptr;
 }
 
@@ -244,7 +248,7 @@ bool Tab::onDownloadFound(uint32_t id, const NavigationReady& ready) {
 void Tab::on(Page& page, SaveBytes m) {
   if (page.isUnloaded) return;
   if (page.isInternal() || m.bytes.size() != 1 || m.bytes[0].size > kMaxSavedBytes) return onPageGone(page.id, "forbidden download");
-  if (mayDownload(page)) browser_.downloads().saveBytes(window_.isIncognito(), m.fileName, m.type, std::move(m.bytes));
+  if (mayDownload(page)) browser_.downloads().saveBytes(window_.sharedSession(), window_.isIncognito(), m.fileName, m.type, std::move(m.bytes));
 }
 
 void Tab::on(Page& page, AskForFiles m) {
@@ -440,7 +444,10 @@ void Tab::createPage(Target target, int32_t status, std::optional<std::string> h
                          .referrer = url && from ? url::referrerFor(*from, *url, p->target.referrerPolicy) : ""});
   // A page in a tab that is not shown is not visible either.
   if (window_.activeTab() != this) p->channel->send(VisibilityChanged{false});
-  if (nextPage_) dropQuestions(nextPage_->id);
+  if (nextPage_) {
+    dropQuestions(nextPage_->id);
+    window_.session().workers.onPageGone(nextPage_->id);
+  }
   nextPage_ = std::move(p);
 }
 
@@ -460,6 +467,7 @@ void Tab::onPageGone(uint32_t id, const std::string& reason) {
   const Page* page = findPage(id);
   if (!page) return;  // both its channel and its exit report this
   dropQuestions(id);
+  window_.session().workers.onPageGone(id);
   TWB_LOG(Info) << "renderer " << page->process->pid() << " is gone: " << reason;
   const Notice notice{"This page has crashed", "Press F5 to load it again", "", ""};
   if (page == nextPage_.get()) {
@@ -479,7 +487,10 @@ void Tab::on(Page& page, Painted m) {
   page.scrollX = m.scrollX;
   page.scrollY = m.scrollY;
   if (&page == nextPage_.get()) {
-    if (page_) dropQuestions(page_->id);
+    if (page_) {
+      dropQuestions(page_->id);
+      window_.session().workers.onPageGone(page_->id);
+    }
     page_ = std::move(nextPage_);
     notice_.reset();
     commit(page_->target, page_->title, page_->id);
@@ -837,6 +848,36 @@ void Tab::clipboardGiven(uint32_t id, uint32_t request, std::string text) {
   // The page gets the text only if it is still shown, and it is not told anything about a page that is not.
   const bool isShown = page == page_.get() && window_.activeTab() == this;
   page->channel->send(ClipboardAnswer{request, isShown, isShown ? text.substr(0, kMaxClipboardText) : ""});
+}
+
+void Tab::on(Page& page, ConnectWorker m) {
+  if (!page.hasScripts) return onPageGone(page.id, "no scripts here");
+  if (!window_.session().workers.connect(page.id, page.origin, std::move(m))) onPageGone(page.id, "invalid worker");
+}
+
+void Tab::on(Page& page, SendToPort m) {
+  if (!page.hasScripts) return onPageGone(page.id, "no scripts here");
+  if (!window_.session().workers.sendToPort(page.id, std::move(m))) onPageGone(page.id, "invalid port message");
+}
+
+void Tab::on(Page& page, ClosePort m) {
+  if (!page.hasScripts) return onPageGone(page.id, "no scripts here");
+  if (!window_.session().workers.closePort(page.id, m)) onPageGone(page.id, "invalid port");
+}
+
+void Tab::on(Page& page, WorkerGone) { onPageGone(page.id, "a page that is a worker"); }
+
+bool Tab::sendTo(uint32_t id, BrowserToRenderer m) {
+  Page* page = findPage(id);
+  if (!page) return false;
+  page->channel->send(std::move(m));
+  return true;
+}
+
+std::optional<size_t> Tab::queuedFor(uint32_t id) {
+  const Page* page = findPage(id);
+  if (!page) return std::nullopt;
+  return page->channel->queued();
 }
 
 void Tab::answerQuestion(bool isAccepted, const std::string& text, bool blockMore) {

@@ -19,7 +19,8 @@ class Browser;
 class Network {
  public:
   // Without directories it keeps everything in memory.
-  Network(Browser& browser, std::string dataDirectory, std::string cacheDirectory);
+  // `onProcessGone` is called each time the process has ended, after its navigations have failed.
+  Network(Browser& browser, std::string dataDirectory, std::string cacheDirectory, std::function<void()> onProcessGone);
 
   struct Handler {
     std::function<void(ipc::NavigationReady)> onReady;
@@ -36,6 +37,8 @@ class Network {
   // Writes the response of a navigation into a file.
   void save(ipc::NavigationId id, UniqueFd file, SaveHandler handler);
   void addClient(ipc::ClientId client, UniqueFd channel);
+  // The client is a worker host: it gets an empty page at this address, instead of a navigation.
+  void hostPage(ipc::ClientId client, std::string url);
 
   void applySettings();
   void clear(bool cookies, bool cache);
@@ -54,6 +57,7 @@ class Network {
 
   Browser& browser_;
   const std::string dataDirectory_, cacheDirectory_;
+  const std::function<void()> onProcessGone_;
   std::unordered_map<ipc::NavigationId, Handler> navigations_;
   std::unordered_map<ipc::NavigationId, SaveHandler> saves_;
   std::unique_ptr<sandbox::Process> process_;

@@ -98,6 +98,12 @@ class Page final : private bindings::Client, private bindings::Frame::Owner, pri
 
   // Scrolls there once the page is large enough, unless the user scrolls first.
   void scrollLater(float x, float y);
+  // Of a worker host, which has no document from the network: the empty one at this address, with scripts.
+  void startAsHost(const std::string& address);
+  // Loads and starts the script of the shared worker that this host runs. `handler` tells how it goes on.
+  void runSharedWorker(const bindings::SharedRequest& request, bindings::WorkerHandler handler);
+  // A page has connected to the shared worker of this host.
+  void acceptConnection(std::shared_ptr<bindings::PortEnd> end);
   // Shows a part of the page that was shown before.
   void returnTo(const std::string& url, float x, float y, const std::string& state = "");
   void onHistoryChanged(uint32_t length) { tab_->historyLength = length; }
@@ -502,6 +508,7 @@ class Page final : private bindings::Client, private bindings::Frame::Owner, pri
   std::string cookies() override;
   void setCookie(const std::string& cookie) override;
   void broadcast(const std::string& name, const std::string& message) override;
+  bool connectShared(const bindings::SharedRequest& request, std::shared_ptr<bindings::PortEnd> end, std::function<void()> onFailed) override;
   bindings::StorageArea* storage(bool isSession) override;
 
   PageHost& host_;
@@ -548,6 +555,8 @@ class Page final : private bindings::Client, private bindings::Frame::Owner, pri
   bool chooseFiles(dom::Element& input);
   std::shared_ptr<PageLink> workerLink_;  // null: there were no workers yet
   std::unique_ptr<WorkerSet> workers_;
+  std::optional<uint32_t> sharedWorker_;  // of a host: empty until it is known whether it started; 0 if it did not
+  std::vector<std::shared_ptr<bindings::PortEnd>> pendingConnections_;  // until then
   std::map<ipc::DocumentId, ipc::DocumentId> workerDocuments_;      // with who has made them
   std::unordered_map<ipc::FetchId, ipc::DocumentId> madeByFetch_;  // until the response is there
   std::unordered_map<ipc::FetchId, std::shared_ptr<WorkerServices::Fetch>> workerFetches_;

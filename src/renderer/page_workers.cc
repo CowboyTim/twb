@@ -1,6 +1,8 @@
 // What a page does for the workers that it or they have started.
 
+#include "bindings/worker.h"
 #include "renderer/page.h"
+#include "renderer/remote_ports.h"
 
 namespace twb::renderer {
 
@@ -117,6 +119,62 @@ ipc::SocketId Page::openSocketForWorker(ipc::OpenSocket request, bindings::Socke
   const ipc::SocketId id = host_.openSocket(std::move(request));
   sockets_.emplace(id, std::make_shared<bindings::SocketHandler>(std::move(handler)));
   return id;
+}
+
+bool Page::connectShared(const bindings::SharedRequest& request, std::shared_ptr<bindings::PortEnd> end, std::function<void()> onFailed) {
+  if (!host_.poster()) return false;
+  // The browser ends the whole tab for a script of another site than its top page, and frames of other sites
+  // share this process. Such a frame gets an error. An opaque top page has no site, so it gets none either.
+  const auto script = url::Url::parse(request.url);
+  if (!script || tab_->origin == "null" || tab_->site.empty() || script->site() != tab_->site) return false;
+  // The page fetches nothing for it, so its policy is checked as that of any worker: as with load(), and
+  // with the same report. A forbidden one is an error at the constructor.
+  ipc::StartFetch check;
+  check.kind = ipc::FetchKind::Worker;
+  check.url = request.url;
+  if (!policies_.isEmpty()) {
+    if (check.url.starts_with("http:") && policies_.upgradesRequests()) check.url.insert(4, 1, 's');
+    if (!mayLoad(check)) return false;
+  }
+  RemotePorts& ports = host_.remotePorts();
+  const ipc::PortId number = ports.newNumber();
+  // The browser learns of the port before anything can be sent to it.
+  host_.toBrowser(ipc::ConnectWorker{.port = number,
+                                     .url = check.url,
+                                     .name = request.name,
+                                     .isModule = request.isModule,
+                                     .credentials = static_cast<uint8_t>(static_cast<ipc::Credentials>(request.credentials))});
+  ports.bridge(end, number, std::move(onFailed));
+  return true;
+}
+
+void Page::startAsHost(const std::string& address) {
+  const auto target = url::Url::parse(address);
+  if (!target || parser_) return;  // once only: a second start would replace the context in use
+  url_ = target;
+  kind_ = Kind::Html;
+  startScripts();
+  parser_ = std::make_unique<html::Parser>(document_, html::ParserOptions{.scripting = context_ && context_->runsScripts(), .hasShadows = true});
+  parser_->finish();
+  inputEnded_ = true;
+  pump();
+}
+
+void Page::runSharedWorker(const bindings::SharedRequest& request, bindings::WorkerHandler handler) {
+  if (!context_) {
+    handler.onFailed();
+    return;
+  }
+  bindings::startSharedWorker(*context_, request, std::move(handler), [this](uint32_t id) {
+    sharedWorker_ = id;
+    // Those that came earlier go on now. If the worker did not start, their ports are closed with them.
+    for (auto& end : std::exchange(pendingConnections_, {})) acceptConnection(std::move(end));
+  });
+}
+
+void Page::acceptConnection(std::shared_ptr<bindings::PortEnd> end) {
+  if (!sharedWorker_) return pendingConnections_.push_back(std::move(end));
+  if (*sharedWorker_ != 0 && workers_) workers_->accept(*sharedWorker_, std::move(end));
 }
 
 void Page::broadcastFromWorker(const std::string& name, const std::string& message) {

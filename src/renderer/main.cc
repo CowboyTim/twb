@@ -10,9 +10,12 @@
 
 #include "base/event_loop.h"
 #include "base/log.h"
+#include "bindings/messages.h"
+#include "bindings/worker.h"
 #include "ipc/messages.h"
 #include "js/heap.h"
 #include "renderer/page.h"
+#include "renderer/remote_ports.h"
 #include "renderer/storage_copy.h"
 #include "sandbox/process.h"
 #include "sandbox/sandbox.h"
@@ -42,8 +45,37 @@ class RendererProcess final : public renderer::PageHost {
   void on(Start m) {
     if (page_) return;
     connectGpu(std::move(m.gpu));
+    connectChannels(std::move(m.network), std::move(m.decoder));
+    viewport_ = m.viewport;
+    page_ = std::make_unique<renderer::Page>(*this, viewport_,
+                                             renderer::PageOptions{.javascript = m.javascript,
+                                                                   .historyLength = m.historyLength,
+                                                                   .historyState = m.state.take(kMaxHistoryState).value_or(""),
+                                                                   .referrer = std::move(m.referrer)});
+    page_->scrollLater(m.scrollX, m.scrollY);
+  }
+  // A worker host: an empty page that is never shown, at the address of the script, whose worker runs
+  // on a thread. It has no GPU, as nothing of it is painted.
+  void on(StartWorker m) {
+    if (page_) return;
+    connectChannels(std::move(m.network), std::move(m.decoder));
+    viewport_ = Viewport{400, 300, 1};
+    page_ = std::make_unique<renderer::Page>(*this, viewport_, renderer::PageOptions{.javascript = true});
+    page_->setVisible(false);
+    page_->startAsHost(m.url);
+    const bindings::SharedRequest request{.url = m.url,
+                                          .name = m.name,
+                                          .isModule = m.isModule,
+                                          .credentials = static_cast<bindings::FetchRequest::Credentials>(m.credentials)};
+    // Errors that the script does not take care of are only for the console.
+    page_->runSharedWorker(request, bindings::WorkerHandler{.onFailed = [this] { browser_.send(WorkerGone{.hasFailed = true}); },
+                                                            .onError = [this](const bindings::ScriptError& e) { console("error", e.message); },
+                                                            .onEnd = [this] { browser_.send(WorkerGone{.hasFailed = false}); }});
+  }
+  // The channels to the network and decoder processes, which are the same for pages and worker hosts.
+  void connectChannels(UniqueFd network, UniqueFd decoder) {
     network_ = std::make_unique<Channel<NetworkToRenderer, RendererToNetwork>>(
-        loop_, std::move(m.network),
+        loop_, std::move(network),
         [this](NetworkToRenderer message) {
           std::visit([this](auto&& r) { onResponse(std::move(r)); }, std::move(message));
         },
@@ -56,7 +88,7 @@ class RendererProcess final : public renderer::PageHost {
         });
     network_->waitWhenFull();
     decoder_ = std::make_unique<Channel<DecoderToRenderer, RendererToDecoder>>(
-        loop_, std::move(m.decoder),
+        loop_, std::move(decoder),
         [this](DecoderToRenderer message) {
           page_->onImageDecoded(std::get<ImageDecoded>(std::move(message)));
         },
@@ -65,13 +97,6 @@ class RendererProcess final : public renderer::PageHost {
           page_->onDecoderGone();
         });
     decoder_->waitWhenFull();
-    viewport_ = m.viewport;
-    page_ = std::make_unique<renderer::Page>(*this, viewport_,
-                                             renderer::PageOptions{.javascript = m.javascript,
-                                                                   .historyLength = m.historyLength,
-                                                                   .historyState = m.state.take(kMaxHistoryState).value_or(""),
-                                                                   .referrer = std::move(m.referrer)});
-    page_->scrollLater(m.scrollX, m.scrollY);
   }
   void on(ReplaceGpu m) {
     if (!page_) return;
@@ -132,6 +157,16 @@ class RendererProcess final : public renderer::PageHost {
     sendQueued();
     browser_.send(Unloaded{});
   }
+  // A page has connected to the shared worker of this host, with a port that is new to it.
+  void on(WorkerConnected m) {
+    if (!page_ || m.port < kFirstGivenPort) return;
+    auto [stand, end] = bindings::makeChannel();
+    remotePorts_.bridge(stand, m.port);
+    page_->acceptConnection(std::move(end));
+  }
+  void on(WorkerFailed m) { remotePorts_.onWorkerFailed(m); }
+  void on(PortMessage m) { remotePorts_.onPortMessage(m); }
+  void on(PortClosed m) { remotePorts_.onPortClosed(m); }
   void on(UserAnswered) {}  // only as answers, see askUser()
   void on(ClipboardAnswer m) {
     if (page_) page_->onClipboardAnswer(m);
@@ -297,10 +332,15 @@ class RendererProcess final : public renderer::PageHost {
   bindings::Poster poster() override {
     return [this](std::function<void()> task) { loop_.post(std::move(task)); };
   }
+  renderer::RemotePorts& remotePorts() override { return remotePorts_; }
+  void toBrowser(RendererToBrowser m) override {
+    std::visit([this](auto&& message) { browser_.send(std::move(message)); }, std::move(m));
+  }
 
   // Only one frame at a time is under way, so whatever happens meanwhile ends
   // up in a single next one.
   void scheduleFrame() override {
+    if (!gpu_) return;  // a worker host paints nothing, and has no GPU to paint with
     if (frameInFlight_) {
       wantsFrame_ = true;
     } else if (!frameScheduled_) {
@@ -313,6 +353,7 @@ class RendererProcess final : public renderer::PageHost {
   }
 
   void paint() {
+    if (!gpu_) return;
     // Painting may itself have asked for another frame.
     if (frameInFlight_) {
       wantsFrame_ = true;
@@ -371,6 +412,10 @@ class RendererProcess final : public renderer::PageHost {
 
   EventLoop loop_;
   Channel<BrowserToRenderer, RendererToBrowser> browser_;
+  // One for the whole process, as the numbers of its ports are its own. Destroyed after page_, whose ports
+  // post what they release, and before browser_ and loop_, which those posts need.
+  renderer::RemotePorts remotePorts_{[this](std::function<void()> task) { loop_.post(std::move(task)); },
+                                     [this](RendererToBrowser m) { toBrowser(std::move(m)); }};
   std::unique_ptr<Channel<GpuToRenderer, RendererToGpu>> gpu_;
   std::unique_ptr<Channel<NetworkToRenderer, RendererToNetwork>> network_;
   std::unique_ptr<Channel<DecoderToRenderer, RendererToDecoder>> decoder_;

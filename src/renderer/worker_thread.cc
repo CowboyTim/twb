@@ -31,6 +31,10 @@ struct Control {
   bool isStopped = false;
   EventLoop* loop = nullptr;
   js::VM* vm = nullptr;
+  // A page has connected to this shared worker. Only for the thread of the worker, which sets it.
+  std::function<void(std::shared_ptr<bindings::PortEnd>)> accept;
+  // Connections that come before the worker's loop is there; they go in when it is.
+  std::vector<std::shared_ptr<bindings::PortEnd>> waitingAccepts;
 
   // Runs it in the worker.
   void post(std::function<void()> task) {
@@ -76,14 +80,18 @@ class WorkerClient final : public bindings::NullClient {
     }
     const auto world = std::make_shared<bindings::World>();
     if (setup_.blobs) world->blobs = setup_.blobs;
-    Context::Settings settings{.world = world, .isWorker = true};
+    Context::Settings settings{.world = world, .isWorker = true, .isShared = setup_.isShared};
     if (setup_.origin != setup_.url.origin()) settings.origin = setup_.origin;
     context_ = std::make_unique<Context>(*this, document_, setup_.url, std::move(settings));
     // There is no document to wait for, so the fonts that are loading are the only thing to wait for.
     context_->readyState = "complete";
+    control_->accept = [this](std::shared_ptr<bindings::PortEnd> end) {
+      run([&] { bindings::acceptConnection(*context_, std::move(end)); });
+    };
   }
 
   ~WorkerClient() override {
+    control_->accept = nullptr;
     if (hub_) hub_->remove(this);
     for (const auto& [id, f] : fetches_) {
       if (f.remote && !f.isKeptAlive) link_->ask([r = f.remote](WorkerServices& page) { page.cancelForWorker(r->id); });
@@ -559,6 +567,15 @@ class WorkerThread {
 
   bool hasStarted() const { return hasStarted_; }
   void stop() { control_->stop(); }
+  // A page has connected: the worker gets the end, on its own thread. Unlike other tasks, this one waits for the thread.
+  void accept(std::shared_ptr<bindings::PortEnd> end) {
+    const std::lock_guard lock(control_->mutex);
+    if (control_->isStopped) return;
+    if (!control_->loop) return control_->waitingAccepts.push_back(std::move(end));
+    control_->loop->post([c = control_, end = std::move(end)]() mutable {
+      if (c->accept) c->accept(std::move(end));
+    });
+  }
 
  private:
   void run() {
@@ -570,6 +587,11 @@ class WorkerThread {
         const std::lock_guard lock(control_->mutex);
         control_->loop = &loop;
         control_->vm = &client.vm();
+        for (auto& end : std::exchange(control_->waitingAccepts, {})) {
+          loop.post([c = control_, end = std::move(end)]() mutable {
+            if (c->accept) c->accept(std::move(end));
+          });
+        }
         if (control_->isStopped) {
           loop.quit();
           client.vm().terminateForGood();
@@ -635,6 +657,10 @@ uint32_t WorkerSet::start(bindings::WorkerSetup setup, bindings::WorkerHandler h
 
 void WorkerSet::stop(uint32_t id) {
   if (const auto it = threads_.find(id); it != threads_.end()) it->second->stop();
+}
+
+void WorkerSet::accept(uint32_t id, std::shared_ptr<bindings::PortEnd> end) {
+  if (const auto it = threads_.find(id); it != threads_.end()) it->second->accept(std::move(end));
 }
 
 }  // namespace twb::renderer

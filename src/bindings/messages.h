@@ -40,6 +40,7 @@ struct Message {
 // One end of a channel. It belongs to the object that scripts have, or to the message
 // that brings it to another window. Once nobody has it, the channel is closed.
 struct PortEnd {
+  ~PortEnd();
   std::weak_ptr<PortEnd> other;  // stays the same
   // The rest only with the lock of messages.cc, as either thread may look at it.
   std::deque<Message> waiting;   // for this end
@@ -48,8 +49,19 @@ struct PortEnd {
   const World* world = nullptr;   // that of the object
   std::thread::id thread;
   std::function<void(std::function<void()>)> post;  // runs something there
+  // For a port whose other end is in another process (renderer/remote_ports.h): what is sent to this end goes
+  // to `forward` instead, on the thread of the sender.
+  std::function<void(Message)> forward;
+  // Runs once nobody has this end any more. Only to post something: it may run on any thread, inside a lock.
+  std::function<void()> onRelease;
 };
 std::pair<std::shared_ptr<PortEnd>, std::shared_ptr<PortEnd>> makeChannel();
+// Puts a message where the other end finds it. Whatever is on its way to a port that is forwarded goes there.
+void sendTo(const std::shared_ptr<PortEnd>& to, Message m);
+// Makes `end` forwarded, as above. What was waiting for it is returned, to be sent there first.
+std::deque<Message> forwardTo(const std::shared_ptr<PortEnd>& end, std::function<void(Message)> forward);
+// Sets what runs once nobody has `end` any more.
+void onRelease(const std::shared_ptr<PortEnd>& end, std::function<void()> task);
 
 // Gets what arrives at a port instead of scripts.
 class PortListener : public js::Cell {

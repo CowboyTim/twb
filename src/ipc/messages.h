@@ -345,11 +345,53 @@ struct ClipboardAnswer {
   template <typename V> void visit(V& v) { v(request, isAllowed, text); }
 };
 
+// ---- Workers of several pages, and ports to other processes ----
+//
+// A worker host is a renderer with an empty page that is never shown, whose address is that of the script.
+// Ports: each side numbers those that it opens upwards from 1. The browser gives numbers from kFirstGivenPort on
+// to those that come from elsewhere. Afterwards both kinds are used alike. A number is never used again.
+using PortId = uint32_t;
+inline constexpr PortId kFirstGivenPort = 0x80000000;
+// Of one message to a port. The sender keeps to it, as more is misbehaviour.
+inline constexpr size_t kMaxPortMessage = size_t{128} << 20;  // bytes
+inline constexpr size_t kMaxPortsInMessage = 1000;
+
+// The first message to a worker host, instead of Start.
+struct StartWorker {
+  UniqueFd network;
+  UniqueFd decoder;
+  std::string url, name;
+  bool isModule = false;
+  uint8_t credentials = 0;  // as in ConnectWorker
+  template <typename V> void visit(V& v) { v(network, decoder, url, name, isModule, credentials); }
+};
+// To a shared worker: another page has connected. May come while the script is still loading.
+struct WorkerConnected {
+  PortId port = 0;
+  template <typename V> void visit(V& v) { v(port); }
+};
+// To the page that has connected with this port: the script could not be loaded or run.
+struct WorkerFailed {
+  PortId port = 0;
+  template <typename V> void visit(V& v) { v(port); }
+};
+struct PortMessage {
+  PortId port = 0;
+  Bytes message;
+  std::vector<PortId> ports;  // given with it
+  template <typename V> void visit(V& v) { v(port, message, ports); }
+};
+// The other end is gone.
+struct PortClosed {
+  PortId port = 0;
+  template <typename V> void visit(V& v) { v(port); }
+};
+
 using BrowserToRenderer =
     std::variant<Start, Resize, ReplaceGpu, ReturnTo, FontFound, FontMissing, PointerEvent, WheelEvent, KeyPressed,
                  TextInput, PasteText, HistoryChanged, StorageContents, StorageChanged, StorageSynced,
                  StorageMissed, Broadcast, GiveFile, FilesGiven, AskToLeave, Unload, UserAnswered,
-                 VisibilityChanged, ClipboardAnswer>;
+                 VisibilityChanged, ClipboardAnswer, StartWorker, WorkerConnected, WorkerFailed, PortMessage, PortClosed>;
 
 // The surface shows a frame for this viewport.
 struct Painted {
@@ -461,9 +503,34 @@ struct AskClipboard {
   template <typename V> void visit(V& v) { v(request); }
 };
 
+// new SharedWorker(). The origin is the one that the browser knows for the page.
+struct ConnectWorker {
+  PortId port = 0;  // a new one
+  std::string url, name;
+  bool isModule = false;
+  uint8_t credentials = 0;  // ipc::Credentials
+  template <typename V> void visit(V& v) { v(port, url, name, isModule, credentials); }
+};
+struct SendToPort {
+  PortId port = 0;
+  Bytes message;
+  std::vector<PortId> ports;  // new ones, whose other ends go along
+  template <typename V> void visit(V& v) { v(port, message, ports); }
+};
+// Nobody has this end any more. What is still on its way to it is dropped.
+struct ClosePort {
+  PortId port = 0;
+  template <typename V> void visit(V& v) { v(port); }
+};
+// From a worker host only: the script could not be loaded or run, or the worker has closed itself.
+struct WorkerGone {
+  bool hasFailed = false;
+  template <typename V> void visit(V& v) { v(hasFailed); }
+};
+
 using RendererToBrowser =
     std::variant<Painted, Loaded, TitleChanged, FollowLink, WentToPart, SetCursor, RequestFont, SetTextInput,
                  SetClipboard, GoInHistory, ConsoleMessage, GetStorage, ChangeStorage,
-                 SyncStorage, Broadcast, SaveBytes, AskForFiles, AskUser, MayLeave, Unloaded, AskClipboard>;
+                 SyncStorage, Broadcast, SaveBytes, AskForFiles, AskUser, MayLeave, Unloaded, AskClipboard, ConnectWorker, SendToPort, ClosePort, WorkerGone>;
 
 }  // namespace twb::ipc

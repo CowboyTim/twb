@@ -36,6 +36,8 @@ set_tests_properties(painter PROPERTIES
 if(TWB_ALL_MODULES)
   twb_test(browser_model_test twb_browser browser/browser_model_test.cc)
   add_test(NAME browser_model COMMAND browser_model_test)
+  twb_test(worker_ports_test twb_browser browser/worker_ports_test.cc)
+  add_test(NAME worker_ports COMMAND worker_ports_test)
   twb_test(files_test twb_files files/files_test.cc)
   add_test(NAME files COMMAND files_test)
 

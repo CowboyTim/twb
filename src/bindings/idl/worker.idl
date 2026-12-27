@@ -7,6 +7,13 @@
   attribute EventHandler onerror;
 };
 
+// Shared between the pages of one origin that have connected with it. Only in pages, as a host is one.
+[Exposed=Window] interface SharedWorker : EventTarget {
+  constructor([Trusted=ScriptURL] USVString url, optional any options);
+  readonly attribute MessagePort port;
+  attribute EventHandler onerror;
+};
+
 // ---- What only workers have ----
 
 [Global, Cpp=EventTarget, Exposed=OnlyWorker] interface WorkerGlobalScope : EventTarget {
@@ -23,6 +30,11 @@
   attribute EventHandler onunhandledrejection;
 };
 WorkerGlobalScope includes WindowOrWorker;
+[Global, Cpp=EventTarget, Exposed=OnlyWorker] interface SharedWorkerGlobalScope : WorkerGlobalScope {
+  [Replaceable] readonly attribute DOMString name;
+  undefined close();
+  attribute EventHandler onconnect;
+};
 [Global, Cpp=EventTarget, Exposed=OnlyWorker] interface DedicatedWorkerGlobalScope : WorkerGlobalScope {
   [Replaceable] readonly attribute DOMString name;
   undefined postMessage(any message, optional any options);

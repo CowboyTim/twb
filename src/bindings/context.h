@@ -122,7 +122,8 @@ struct WorkerSetup {
   bool isModule = false;
   FetchRequest::Credentials credentials = FetchRequest::Credentials::SameOrigin;
   PolicySet policies, ofOwner;
-  std::shared_ptr<PortEnd> end;  // for what is posted to the worker itself
+  std::shared_ptr<PortEnd> end;  // for what is posted to the worker itself, if a page has started it
+  bool isShared = false;         // a shared worker: its global scope is SharedWorkerGlobalScope, and pages connect to it
   std::shared_ptr<BlobUrls> blobs;
   std::shared_ptr<const void> document = nullptr;  // what the client knows it by, if it was loaded
 };
@@ -230,10 +231,21 @@ struct DialogAnswer {
   std::string text;         // for a prompt, what was typed
 };
 
+// What new SharedWorker() was given.
+struct SharedRequest {
+  std::string url, name;
+  bool isModule = false;
+  FetchRequest::Credentials credentials = FetchRequest::Credentials::SameOrigin;
+};
+
 // What the page around the scripts has to provide.
 class Client {
  public:
   virtual ~Client() = default;
+
+  // new SharedWorker(): `end` is the one that the script holds. `onFailed` runs if the worker cannot be
+  // loaded or run. False if there is no way to connect.
+  virtual bool connectShared(const SharedRequest& /*request*/, std::shared_ptr<PortEnd> /*end*/, std::function<void()> /*onFailed*/) { return false; }
 
   // The handler is called later, until it has got onEnd or the fetch is cancelled.
   virtual uint32_t fetch(FetchRequest request, FetchHandler handler) = 0;
@@ -417,6 +429,7 @@ class Context final : private dom::Observer {
     std::optional<url::Url> base = {};       // for relative URLs, if not the URL
     uint32_t sandbox = 0;                    // see csp::Sandbox
     bool isWorker = false;                   // then the document is only there because something has to be
+    bool isShared = false;                   // a shared worker: its global scope is SharedWorkerGlobalScope
   };
   Context(Client& client, dom::Document& document, const url::Url& url) : Context(client, document, url, Settings()) {}
   Context(Client& client, dom::Document& document, const url::Url& url, Settings settings);
@@ -448,11 +461,18 @@ class Context final : private dom::Observer {
 
   const url::Url& url() const { return url_; }
   bool isWorker() const { return isWorker_; }
+  // Whether its document is fully active, so that tasks for it may run: its frame shows it, and so does every
+  // frame around that. A worker has no frame that shows it, and is active as long as it runs.
+  bool isFullyActive() const;
+  bool isShared() const { return isShared_; }
   // Only in a worker.
   struct WorkerSide {
     std::string name;
     bool isModule = false, isClosing = false;
     MessagePort* port = nullptr;  // to the one who has started it
+    // Of a shared worker: its script has run, and the pages that have connected before that wait.
+    bool isRunning = false;
+    std::vector<std::shared_ptr<PortEnd>> connections;
   };
   WorkerSide worker;
   bool isReporting = false;  // an error, to the listeners for that
@@ -562,6 +582,9 @@ class Context final : private dom::Observer {
   uint32_t openSocket(SocketRequest request, SocketHandler handler);
   uint32_t startWorker(WorkerSetup setup, WorkerHandler handler);
   void stopWorker(uint32_t id);
+  // What the client may call back about a shared worker of this page. The page keeps `f` until it ends;
+  // what is returned reaches `f` only while the page is there.
+  std::function<void()> keepShared(std::function<void()> f);
 
   // Called after every function of the platform that a script has used.
   void afterOperation() {
@@ -736,7 +759,7 @@ class Context final : private dom::Observer {
   const std::string origin_;
   const std::optional<url::Url> base_;
   const uint32_t sandbox_;
-  const bool runsScripts_, isWorker_;
+  const bool runsScripts_, isWorker_, isShared_;
   const std::shared_ptr<Frame> frame_;
   bool isRetired_ = false;
   bool isCollected_ = false;  // nothing can reach it any more
@@ -792,6 +815,7 @@ class Context final : private dom::Observer {
   uint32_t lastFetch_ = 0;
   std::vector<std::shared_ptr<SocketHandler>> sockets_;
   std::vector<std::pair<uint32_t, std::shared_ptr<WorkerHandler>>> workers_;
+  std::vector<std::shared_ptr<std::function<void()>>> sharedFailures_;  // see keepShared()
   std::vector<NodeWrapper*> linkedCanvases_;
   std::shared_ptr<int> alive_ = std::make_shared<int>(0);
 };

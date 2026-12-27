@@ -1680,3 +1680,29 @@ TEST(files_are_sent_as_they_are_read) {
   far.wantsProgress = true;
   EXPECT(contains(f.finish(*r, r->start(std::move(far))).body, "\"preflights\": 1"));
 }
+
+// ---- Worker hosts ----
+
+TEST(hosted_client_loads_its_worker_script) {
+  Fixture f;
+  auto r = f.addRenderer();
+  const ClientId host = f.lastClient;
+  f.channel->send(HostPage{host, https("/hello")});
+  // Its worker is a document of the host, and a fetch of the host is no page before.
+  StartFetch m = request(https("/hello"));
+  m.kind = FetchKind::Worker;
+  m.document = 0;
+  m.frame = 1;
+  const auto& got = f.finish(*r, r->start(std::move(m)));
+  EXPECT_EQ(*got.error, "");
+  EXPECT(got.start && got.start->status == 200);
+  EXPECT(contains(got.body, "hello"));
+  EXPECT(f.misbehaved.empty());
+  // The host has its page once; a second one does not change it.
+  f.channel->send(HostPage{host, https("/cors")});
+  StartFetch again = request(https("/hello"));
+  again.kind = FetchKind::Worker;
+  again.frame = 2;
+  EXPECT_EQ(*f.finish(*r, r->start(std::move(again))).error, "");
+  EXPECT(f.misbehaved.empty());
+}

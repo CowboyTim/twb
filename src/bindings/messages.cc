@@ -21,20 +21,31 @@ std::mutex& portMutex() {
   return mutex;
 }
 
-// Puts a message where the other end finds it, whatever thread that is on.
+}  // namespace
+
+PortEnd::~PortEnd() {
+  if (onRelease) onRelease();
+}
+
 void sendTo(const std::shared_ptr<PortEnd>& to, Message m) {
+  std::function<void(Message)> forward;
   std::function<void(std::function<void()>)> post;
   MessagePort* here = nullptr;
   {
     const std::lock_guard lock(portMutex());
-    to->waiting.push_back(std::move(m));
-    if (!to->object || !to->isStarted) return;
-    if (to->thread == std::this_thread::get_id()) {
-      here = to->object;
+    if (to->forward) {
+      forward = to->forward;
     } else {
-      post = to->post;
+      to->waiting.push_back(std::move(m));
+      if (!to->object || !to->isStarted) return;
+      if (to->thread == std::this_thread::get_id()) {
+        here = to->object;
+      } else {
+        post = to->post;
+      }
     }
   }
+  if (forward) return forward(std::move(m));
   if (here) return here->deliverSoon();
   if (!post) return;
   post([weak = std::weak_ptr(to)] {
@@ -52,7 +63,16 @@ void sendTo(const std::shared_ptr<PortEnd>& to, Message m) {
   });
 }
 
-}  // namespace
+std::deque<Message> forwardTo(const std::shared_ptr<PortEnd>& end, std::function<void(Message)> forward) {
+  const std::lock_guard lock(portMutex());
+  end->forward = std::move(forward);
+  return std::exchange(end->waiting, {});
+}
+
+void onRelease(const std::shared_ptr<PortEnd>& end, std::function<void()> task) {
+  const std::lock_guard lock(portMutex());
+  end->onRelease = std::move(task);
+}
 
 std::pair<std::shared_ptr<PortEnd>, std::shared_ptr<PortEnd>> makeChannel() {
   const auto one = std::make_shared<PortEnd>(), two = std::make_shared<PortEnd>();
@@ -134,7 +154,7 @@ void MessagePort::deliverSoon() {
   context.post([this, weak = std::weak_ptr(end)] {
     // By now it may have been handed over, and this object be gone.
     const auto here = weak.lock();
-    if (!here) return;
+    if (!here || !context.isFullyActive()) return;
     {
       const std::lock_guard lock(portMutex());
       if (here->object != this) return;
@@ -231,17 +251,24 @@ void MessagePort_postMessage(Context& c, MessagePort& self, Value message, Value
   if (!readTransfer(c, options, transfer)) return;
   const auto other = self.end ? self.end->other.lock() : nullptr;
   MessagePort* there = nullptr;
+  bool isRemote = false;
   if (other) {
     const std::lock_guard lock(portMutex());
     if (other->world == &c.world()) there = other->object;
+    isRemote = other->forward != nullptr;
   }
   bool isDoomed = false;
   for (size_t i = 0; i < transfer.size(); ++i) {
     if (transfer[i] == Value(&self)) return domError(c, "DataCloneError", "a port cannot be sent through itself");
     isDoomed |= there && transfer[i] == Value(there);
+    // Nothing of these can be seen from another process.
+    if (isRemote && (native(c, transfer[i], Id::ImageBitmap) || native(c, transfer[i], Id::OffscreenCanvas))) {
+      return domError(c, "DataCloneError", "this cannot be sent to another process");
+    }
   }
   Message m;
-  if (!pack(c, message, transfer, m)) return;
+  // Blobs and files stay in the bytes, as they cannot be seen from another process.
+  if (!pack(c, message, transfer, m, isRemote)) return;
   if (isDoomed) return c.client().console("warning", "A port was sent to itself, so the message and the channel are lost");
   if (!other || self.context.frame().isClosed()) return;
   sendTo(other, std::move(m));
@@ -275,7 +302,7 @@ void World::broadcast(const std::string& name, const std::string& bytes, const s
     // It stays until then only if somebody listens, as World::trace() sees to.
     b->context.post([b, all = std::weak_ptr(broadcasts), bytes, origin] {
       const auto list = all.lock();
-      if (!list || std::find(list->begin(), list->end(), b) == list->end()) return;
+      if (!list || std::find(list->begin(), list->end(), b) == list->end() || !b->context.isFullyActive()) return;
       deliverMessage(b->context, *b, {.bytes = bytes, .given = {}}, origin, Value::null());
     });
   }

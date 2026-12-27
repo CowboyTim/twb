@@ -557,7 +557,8 @@ std::vector<const Download*> Window::downloads() const {
   std::vector<const Download*> out;
   const auto& items = browser_.downloads().items();
   for (auto d = items.rbegin(); d != items.rend() && out.size() < kMaxDownloads; ++d) {
-    if (d->isIncognito == isIncognito_) out.push_back(&*d);
+    // Incognito windows of another session, which is still being left, have their own downloads.
+    if (d->isIncognito == isIncognito_ && (!isIncognito_ || d->owner.lock() == sharedSession())) out.push_back(&*d);
   }
   return out;
 }

@@ -265,6 +265,11 @@ void Client::deliver(std::unique_ptr<Loader> navigation) {
   fetch.adopt(std::move(navigation));
 }
 
+void Client::hostPage(const url::Url& url) {
+  if (!documents_.empty()) return;
+  documents_.emplace(0, Document{.url = url, .parent = 0, .isOpaque = false, .policies = nullptr});
+}
+
 void Client::on(ipc::StartFetch m) {
   if (documents_.empty()) return misbehave("a fetch before it has a page");
   if (!find(m.document) || !find(m.parent)) return misbehave("a fetch for a document that is not there");

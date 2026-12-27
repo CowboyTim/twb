@@ -1961,9 +1961,254 @@ class BrowserTest(unittest.TestCase):
             b.expect("console log name Bob")
 
 
+# ---- Shared workers ----
+
+FILES.update({
+    "/shared": ("text/html", b"""<title>Shared</title><script>
+const name = new URLSearchParams(location.search).get('name') ?? ''
+const w = new SharedWorker('/counter.js', name)
+w.onerror = () => console.log('error')
+w.port.onmessage = e => console.log('count', e.data)
+w.port.postMessage('count')</script>"""),
+    "/counter.js": ("text/javascript", b"let count = 0\nonconnect = e => { const port = e.ports[0]; port.onmessage = () => port.postMessage(++count) }"),
+    "/missing-worker": ("text/html", b"""<title>Missing</title><script>
+const w = new SharedWorker('/no-such-script.js')
+w.onerror = () => console.log('error')</script>"""),
+    "/plain": ("text/html", b"<title>Plain</title>"),
+    "/pipe-a": ("text/html", b"""<title>A</title><script>
+const w = new SharedWorker('/pipe.js', 'pipe')
+const channel = new MessageChannel()
+channel.port1.onmessage = e => console.log('a heard', e.data)
+w.port.postMessage('give', [channel.port2])
+channel.port1.postMessage('hello from a')</script>"""),
+    "/pipe-b": ("text/html", b"""<title>B</title><script>
+const w = new SharedWorker('/pipe.js', 'pipe')
+w.port.onmessage = e => {
+  const p = e.ports[0]
+  p.onmessage = m => { console.log('b heard', m.data); p.postMessage('from b') }
+}</script>"""),
+    # Hands a port that one page sends to the next page that connects, and forwards any later ones.
+    "/pipe.js": ("text/javascript", b"""const ports = [], held = []
+onconnect = e => {
+  const port = e.ports[0]
+  ports.push(port)
+  port.onmessage = m => {
+    const others = ports.filter(p => p !== port)
+    if (others.length) for (const p of others) p.postMessage(m.data, m.ports)
+    else held.push(...m.ports)
+  }
+  for (const p of held.splice(0)) port.postMessage('port', [p])
+}"""),
+})
+
+
+def renderers(pid, name="twb-renderer"):
+    """The pids of the children of this process that have this name, which may still be ending."""
+    out = []
+    for entry in filter(str.isdigit, os.listdir("/proc")):
+        try:
+            with open(f"/proc/{entry}/status") as f:
+                status = dict(line.split(":\t", 1) for line in f if ":\t" in line)
+        except OSError:
+            continue
+        if int(status["PPid"]) == pid and status["Name"].strip() == name and not status["State"].startswith("Z"):
+            out.append(int(entry))
+    return out
+
+
+def alive(pid):
+    try:
+        with open(f"/proc/{pid}/stat") as f:
+            return f.read().split()[2] != "Z"
+    except OSError:
+        return False
+
+
+FILES.update({
+    # Its first connection is closed at once, so that the second one can ask for the count.
+    "/closer.js": ("text/javascript", b"""let count = 0
+onconnect = e => { const port = e.ports[0]; if (++count === 1) return port.close(); port.onmessage = () => port.postMessage(count) }"""),
+    "/private-start": ("text/html", b"""<title>Private</title><script>
+document.cookie = 'first=crumb; max-age=3600'
+localStorage.first = 'stored'
+const w = new SharedWorker('/counter.js', 'private')
+w.port.onmessage = e => console.log('count', e.data)
+w.port.postMessage('count')
+// Keeps the page, and its window's session, alive for a while after the window has closed.
+addEventListener('unload', () => { const end = Date.now() + 300; while (Date.now() < end); })</script>"""),
+    "/private-set": ("text/html", b"<title>Set</title><script>document.cookie = 'kept=yes; max-age=3600'; console.log('set')</script>"),
+    "/private-check": ("text/html", b"""<title>Check</title><script>
+console.log('cookies', `[${document.cookie}]`)
+console.log('storage', localStorage.length)
+const w = new SharedWorker('/counter.js', 'private')
+w.port.onmessage = e => console.log('count', e.data)
+w.port.postMessage('count')</script>"""),
+    "/closer-page": ("text/html", b"""<title>Closer</title><script>
+const w = new SharedWorker('/closer.js', 'closer')
+if (location.search) { w.port.onmessage = e => console.log('count', e.data); w.port.postMessage('count') }</script>"""),
+})
+
+
+FILES.update({
+    "/long-name": ("text/html", b"""<title>Long</title><script>
+const w = new SharedWorker('/counter.js', 'x'.repeat(5000))
+w.onerror = () => { console.log('error'); setTimeout(() => console.log('after'), 50) }</script>"""),
+})
+
+
+class WorkerTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=cls.server.serve_forever, daemon=True).start()
+        cls.url = f"http://127.0.0.1:{cls.server.server_port}"
+        # The same server, under a name of another origin.
+        cls.other = f"http://localhost:{cls.server.server_port}"
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        cls.server.server_close()
+
+    def test_tabs_of_one_origin_share_a_worker(self):
+        with Browser("--headless", self.url + "/shared?name=share") as b:
+            b.expect_all("loaded .*", "console log count 1")
+            b.send("key ctrl+t")
+            b.expect("loaded twb:newtab")
+            b.send(f"go {self.url}/shared?name=share")
+            b.expect_all("loaded .*", "console log count 2")
+
+    def test_another_name_or_origin_gets_another_worker(self):
+        with Browser("--headless", self.url + "/shared?name=one") as b:
+            b.expect_all("loaded .*", "console log count 1")
+            for address in (self.url + "/shared?name=two", self.other + "/shared?name=one"):
+                b.send("key ctrl+t")
+                b.expect("loaded twb:newtab")
+                b.send(f"go {address}")
+                b.expect_all("loaded .*", "console log count 1")
+
+    def test_a_worker_survives_a_reload_of_one_of_two_pages(self):
+        with Browser("--headless", self.url + "/shared?name=reload") as b:
+            b.expect_all("loaded .*", "console log count 1")
+            b.send("key ctrl+t")
+            b.expect("loaded twb:newtab")
+            b.send(f"go {self.url}/shared?name=reload")
+            b.expect_all("loaded .*", "console log count 2")
+            b.send("reload")
+            b.expect_all("loaded .*", "console log count 3")
+
+    def test_a_worker_ends_when_its_last_page_has_gone(self):
+        with Browser("--headless", self.url + "/shared?name=ends") as b:
+            b.expect_all("loaded .*", "console log count 1")
+            # The page and the worker's host.
+            wait_until(lambda: len(renderers(b.process.pid)) == 2, "the worker's host to start")
+            b.go(self.url + "/plain")
+            wait_until(lambda: len(renderers(b.process.pid)) == 1, "the worker's host to end")
+
+    def test_a_missing_worker_script_fires_an_error(self):
+        with Browser("--headless", self.url + "/missing-worker") as b:
+            b.expect_all("loaded .*", "console log error")
+
+    def test_a_port_sent_through_a_worker_reaches_the_other_page_both_ways(self):
+        with Browser("--headless", self.url + "/pipe-a") as b:
+            b.expect("loaded .*")
+            b.send("key ctrl+t")
+            b.expect("loaded twb:newtab")
+            b.send(f"go {self.url}/pipe-b")
+            b.expect_all("loaded .*", "console log b heard hello from a", "console log a heard from b")
+
+    def test_incognito_windows_have_workers_of_their_own(self):
+        with Browser("--headless", self.url + "/shared?name=private") as b:
+            b.expect_all("loaded .*", "console log count 1")
+            b.send("key ctrl+shift+n")
+            b.expect("loaded twb:newtab")
+            b.send(f"go {self.url}/shared?name=private")
+            b.expect_all("loaded .*", "console log count 1")
+            b.send("window 0")
+            b.send("key ctrl+t")
+            b.expect("loaded twb:newtab")
+            b.send(f"go {self.url}/shared?name=private")
+            b.expect_all("loaded .*", "console log count 2")
+
+    def test_a_new_incognito_window_right_after_a_slow_close_gets_a_new_session(self):
+        with Browser("--headless", self.url + "/plain") as b:
+            b.expect("loaded .*")
+            b.send("key ctrl+shift+n")
+            b.expect("loaded twb:newtab")
+            b.send(f"go {self.url}/private-start")
+            b.expect_all("loaded .*", "console log count 1")
+            # The old page is still unloading, so its session is still alive.
+            b.send("key ctrl+w")
+            b.send("key ctrl+shift+n")
+            b.expect("loaded twb:newtab")
+            b.send(f"go {self.url}/private-check")
+            b.expect_all("loaded .*", r"console log cookies \[\]", "console log storage 0", "console log count 1")
+            self.assertTrue(b.state()["incognito"])
+
+    def test_closing_one_of_two_incognito_windows_keeps_the_session_of_the_other(self):
+        with Browser("--headless", self.url + "/plain") as b:
+            b.expect("loaded .*")
+            b.send("key ctrl+shift+n")
+            b.expect("loaded twb:newtab")
+            b.send(f"go {self.url}/private-set")
+            b.expect_all("loaded .*", "console log set")
+            b.send("key ctrl+shift+n")
+            b.expect("loaded twb:newtab")
+            b.send("window 1")
+            b.send("key ctrl+w")
+            b.send(f"go {self.url}/private-check")
+            b.expect_all("loaded .*", r"console log cookies \[kept=yes\]")
+            self.assertTrue(b.state()["incognito"])
+
+    def test_a_killed_worker_host_fails_its_pages_and_leaves_the_browser_running(self):
+        with Browser("--headless", self.url + "/shared?name=killed") as b:
+            b.expect_all("loaded .*", "console log count 1")
+            page = b.renderer()
+            host = wait_until(lambda: [p for p in renderers(b.process.pid) if p != page] or None, "the worker's host")
+            os.kill(host[0], signal.SIGKILL)
+            b.expect("console log error")
+            self.assertIsNone(b.process.poll())
+            b.send("state")
+            b.expect("state .*")
+
+    def test_a_worker_that_closes_its_port_lives_while_its_page_does(self):
+        with Browser("--headless", self.url + "/closer-page") as b:
+            b.expect("loaded .*")
+            b.send("key ctrl+t")
+            b.expect("loaded twb:newtab")
+            # The first page's port is closed, but the page stays and so does the worker.
+            time.sleep(1.5)
+            b.send(f"go {self.url}/closer-page?second")
+            b.expect_all("loaded .*", "console log count 2")
+
+    def test_a_worker_with_a_long_name_fails_and_the_page_stays(self):
+        with Browser("--headless", self.url + "/long-name") as b:
+            b.expect_all("loaded .*", "console log error", "console log after")
+            self.assertIsNone(b.process.poll())
+
+    def test_a_killed_network_process_fails_the_workers_and_a_reload_gets_a_working_one(self):
+        with Browser("--headless", self.url + "/shared?name=netkill") as b:
+            b.expect_all("loaded .*", "console log count 1")
+            os.kill(children(b.process.pid)["twb-network"], signal.SIGKILL)
+            b.expect("console log error")
+            self.assertIsNone(b.process.poll())
+            b.send("reload")
+            b.expect_all("loaded .*", "console log count 1")
+
+    def test_closing_the_browser_leaves_no_worker_process(self):
+        with Browser("--headless", self.url + "/shared?name=quit") as b:
+            b.expect_all("loaded .*", "console log count 1")
+            pids = wait_until(lambda: renderers(b.process.pid) if len(renderers(b.process.pid)) == 2 else None,
+                              "the worker's host")
+            b.quit()
+            wait_until(lambda: not any(alive(p) for p in pids), "the worker's host to end with the browser")
+
+
 if __name__ == "__main__":
     TWB = sys.argv[1]
-    names = [f"BrowserTest.test_{n}" for n in sys.argv[2:]] or None
+    # The test may be in any of the classes below.
+    classes = [BrowserTest, WorkerTest]
+    names = [next(f"{c.__name__}.test_{n}" for c in classes if hasattr(c, f"test_{n}")) for n in sys.argv[2:]] or None
     program = unittest.main(argv=sys.argv[:1], defaultTest=names, exit=False)
     result = program.result
     sys.exit(1 if not result.wasSuccessful() else 77 if result.skipped else 0)

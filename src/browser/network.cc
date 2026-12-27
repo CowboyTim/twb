@@ -9,8 +9,11 @@ namespace twb::browser {
 
 using namespace ipc;
 
-Network::Network(Browser& browser, std::string dataDirectory, std::string cacheDirectory)
-    : browser_(browser), dataDirectory_(std::move(dataDirectory)), cacheDirectory_(std::move(cacheDirectory)) {}
+Network::Network(Browser& browser, std::string dataDirectory, std::string cacheDirectory, std::function<void()> onProcessGone)
+    : browser_(browser),
+      dataDirectory_(std::move(dataDirectory)),
+      cacheDirectory_(std::move(cacheDirectory)),
+      onProcessGone_(std::move(onProcessGone)) {}
 
 void Network::start() {
   auto [ours, theirs] = createSocketPair();
@@ -26,6 +29,8 @@ void Network::start() {
                                  handler.onFailed({id, "", "the network process has crashed", how});
                                }
                                for (auto& [id, handler] : std::exchange(saves_, {})) handler.onEnd(0, "the network process has crashed");
+                               // Its cookies and clients are gone, so the workers that depend on it are too.
+                               onProcessGone_();
                              });
   if (!process_) return browser_.quit(1);
   channel_ = std::make_unique<Channel<NetworkToBrowser, BrowserToNetwork>>(
@@ -63,6 +68,7 @@ void Network::save(NavigationId id, UniqueFd file, SaveHandler handler) {
 
 void Network::deliver(NavigationId id, ClientId client) { send(Deliver{id, client}); }
 void Network::addClient(ClientId client, UniqueFd channel) { send(AddClient{client, std::move(channel)}); }
+void Network::hostPage(ClientId client, std::string url) { send(HostPage{client, std::move(url)}); }
 
 void Network::applySettings() {
   if (channel_) channel_->send(SetCookiePolicy{browser_.profile().settings().allowsThirdPartyCookies()});

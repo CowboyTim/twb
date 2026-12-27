@@ -89,6 +89,10 @@ class Tab : public std::enable_shared_from_this<Tab> {
   // Returns false if the page is not in this tab.
   bool onPageMisbehaved(uint32_t id, const std::string& reason);
   bool hasPage(uint32_t id) { return findPage(id) != nullptr; }
+  // Sends to a page of this tab. False if the page is not here.
+  bool sendTo(uint32_t id, ipc::BrowserToRenderer m);
+  // How many messages wait for the page, or nothing if it is not here.
+  std::optional<size_t> queuedFor(uint32_t id);
   Window& window() { return window_; }
   // The answers to AskForFiles, if the page is still there.
   void giveFile(uint32_t page, ipc::GiveFile m);
@@ -224,6 +228,10 @@ class Tab : public std::enable_shared_from_this<Tab> {
   void on(Page& page, ipc::AskClipboard m);
   // The text that the user has let the page read, if the page is still there; false otherwise.
   void clipboardGiven(uint32_t id, uint32_t request, std::string text);
+  void on(Page& page, ipc::ConnectWorker m);
+  void on(Page& page, ipc::SendToPort m);
+  void on(Page& page, ipc::ClosePort m);
+  void on(Page& page, ipc::WorkerGone m);
   void on(Page& page, ipc::MayLeave m);
   void on(Page& page, ipc::Unloaded);
   void on(Page& page, ipc::Painted m);

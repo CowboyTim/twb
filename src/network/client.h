@@ -31,6 +31,8 @@ class Client {
   bool hasPage() const { return !documents_.empty(); }
   // Takes over a navigation that has a response, as fetch 0.
   void deliver(std::unique_ptr<Loader> navigation);
+  // A worker host: gives it an empty document 0 with this address, and no policies. Only if it has none yet.
+  void hostPage(const url::Url& url);
 
  private:
   class Fetch;

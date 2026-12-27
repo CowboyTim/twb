@@ -2,6 +2,7 @@
 # stands for the page as a whole. Pages that never end are not run.
 /FileAPI/Blob-methods-from-detached-frame.html
   "slice()"
+timeout /FileAPI/BlobURL/opaque-origin.html
 /FileAPI/blob/Blob-slice.any.html
   "Slicing test: slice (1,1)."
   "Slicing test: slice (1,3)."
@@ -487,6 +488,10 @@ timeout /content-security-policy/inside-worker/dedicatedworker-report-only.html
 /content-security-policy/inside-worker/dedicatedworker-script-src.html
   "Cross-origin `importScripts()` not blocked in http: withour CSP"
   "Reports are sent for blob: with script-src 'self'"
+timeout /content-security-policy/inside-worker/sharedworker-connect-src.sub.html
+timeout /content-security-policy/inside-worker/sharedworker-report-only.sub.html
+/content-security-policy/inside-worker/sharedworker-script-src.sub.html
+  "Cross-origin `importScripts()` not blocked in http: withour CSP"
 timeout /content-security-policy/media-src/media-src-7_1.html
 timeout /content-security-policy/media-src/media-src-7_1_2.sub.html
 timeout /content-security-policy/media-src/media-src-7_2.html
@@ -44650,6 +44655,9 @@ timeout /trusted-types/trusted-types-navigation.html?36-last
   "delete next param during iteration"
 timeout /webmessaging/Channel_postMessage_transfer_xsite_incoming_messages.window.html
 timeout /webmessaging/broadcastchannel/cross-origin.html
+timeout /webmessaging/broadcastchannel/messageerror-listener-gc.html
+timeout /webmessaging/broadcastchannel/opaque-origin.html
+timeout /webmessaging/broadcastchannel/workers.html
 timeout /webmessaging/event.origin.sub.htm
 /webmessaging/message-channels/detached-iframe.window.html
   "MessageChannel created from a detached iframe should not send messages (remove after create)"
@@ -44785,9 +44793,17 @@ timeout /webstorage/storage_session_window_noopener.window.html
 timeout /webstorage/storage_session_window_open.window.html
 /webstorage/storage_session_window_reopen.window.html
   "ensure that re-opening a named window doesn't copy sessionStorage"
+timeout /workers/SharedWorker-extendedLifetime-blob.html
+timeout /workers/SharedWorker-extendedLifetime-data.html
+timeout /workers/SharedWorker-extendedLifetime-named-module.html
+timeout /workers/SharedWorker-extendedLifetime.html
+timeout /workers/SharedWorker_blobUrl.html
+timeout /workers/SharedWorker_dataUrl.html
 timeout /workers/WorkerLocation-origin.sub.window.html
+timeout /workers/constructors/SharedWorker/same-origin.html
 /workers/constructors/Worker/expected-self-properties.worker.html
   "existence of EventSource"
+timeout /workers/data-url-shared.html
 /workers/data-url.html
   "indexedDB is present"
 /workers/modules/dedicated-worker-import-blob-url.any.html
@@ -44807,7 +44823,38 @@ timeout /workers/modules/dedicated-worker-import-referrer.html
 /workers/modules/dedicated-worker-options-credentials.html
   "new Worker() with type=module and credentials=include should send the credentials for cross-origin dynamic imports"
   "new Worker() with type=module and credentials=include should send the credentials for cross-origin static imports"
+/workers/modules/shared-worker-import-blob-url.window.html
+  "Dynamic import and then static import."
+  "Dynamic import."
+  "Nested dynamic import."
+  "Nested static import."
+  "Static import (cross-origin)."
+  "Static import (redirect)."
+  "Static import and then dynamic import."
+  "Static import."
+  "eval(import())."
 timeout /workers/modules/shared-worker-import-csp.html
+/workers/modules/shared-worker-import-data-url-cross-origin.html
+  "dynamic import data url from data: URL should be allowed."
+  "dynamic import script from data: URL should be blocked."
+  "static import data url from data: URL should be allowed."
+  "static import script from data: URL should be allowed."
+/workers/modules/shared-worker-import-data-url.window.html
+  "Dynamic import and then static import."
+  "Dynamic import."
+  "Nested dynamic import."
+  "Nested static import."
+  "Static import (cross-origin)."
+  "Static import (redirect)."
+  "Static import and then dynamic import."
+  "Static import."
+  "eval(import())."
+timeout /workers/modules/shared-worker-import-referrer.html
+/workers/modules/shared-worker-import.window.html
+  "Static import (cross-origin)."
+/workers/modules/shared-worker-options-credentials.html
+  "new SharedWorker() with type=module and credentials=include should send the credentials for cross-origin dynamic imports"
+  "new SharedWorker() with type=module and credentials=include should send the credentials for cross-origin static imports"
 /workers/semantics/interface-objects/001.worker.html
   "The EventSource interface object should be exposed."
   "The IDBCursor interface object should be exposed."
@@ -44829,6 +44876,19 @@ timeout /workers/semantics/navigation/001.html
   "FileList empty"
   "Growable SharedArrayBuffer"
   "Object FileList object, FileList empty"
+timeout /workers/semantics/structured-clone/shared.html
+timeout /workers/shared-worker-from-blob-url.window.html
+/workers/shared-worker-in-data-url-context.window.html
+  "Create a data url shared worker in a data url frame"
+/workers/shared-worker-options-mismatch.html
+  "Connecting to shared worker with different options should be blocked: default to extended in classic"
+  "Connecting to shared worker with different options should be blocked: default to extended in module"
+  "Connecting to shared worker with different options should be blocked: extended to default in classic"
+  "Connecting to shared worker with different options should be blocked: extended to default in module"
+  "Connecting to shared worker with different options should be blocked: false to true in classic"
+  "Connecting to shared worker with different options should be blocked: false to true in module"
+  "Connecting to shared worker with different options should be blocked: true to false in classic"
+  "Connecting to shared worker with different options should be blocked: true to false in module"
 /workers/worker-performance.worker.html
   "Resource timing seems to work in workers"
   "performance.clearResourceTimings in workers"

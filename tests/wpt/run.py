@@ -33,16 +33,16 @@ DIRECTORIES = ["dom", "domparsing", "webstorage", "html/webappapis", "html/seman
                "shadow-dom", "custom-elements", "css/css-shadow", "import-maps", "webmessaging",
                "html/infrastructure/safe-passing-of-structured-data", "streams", "compression", "encoding", "selection", "editing", "websockets", "workers"]
 # The tests of old encodings in forms and links are by the ten thousand, and TWB sends UTF-8 always.
-# Tests that need shared or service workers, certificates, a remote control, or a person; and
+# Tests that need service workers, certificates, a remote control, or a person; and
 # suggestions that are not in a standard. Registries for one shadow tree are not there yet.
 LEFT_OUT = re.compile(r"/intersection-observer/v2/|/encoding/legacy-mb-|/resize-observer/fragments|/custom-elements/registries/|/editing/edit-context/|\.(https|tentative|serviceworker|sharedworker)\.|-manual\.|/(resources|support|tools|crashtests)/|"
                       r"/tentative/|/(grid-lanes|stream-html|all-stream-methods|idlharness|customizable-select|customizable-combobox|parts|moveBefore)|\.tentative/|"
-                      r"(Shared|Service)Worker|/gen/.*(shared|service)-?worker|worklet|/README\.html")
+                      r"ServiceWorker|/gen/.*(shared|service)-?worker|worklet|/README\.html")
 # Made by a program, by the thousand and all alike: one in so many is enough.
 GENERATED, ONE_IN = re.compile(r"/gen/|/html/canvas/offscreen/"), 4
 # Lines of text that run from top to bottom are not supported, which would fail all of these.
 VERTICAL = re.compile(r"writing-mode|vertical-(lr|rl)|sideways-|vertWM|-vert\b|wmvert|orthogonal")
-NEEDS = re.compile(r"testdriver\.js|new SharedWorker|serviceWorker\.")
+NEEDS = re.compile(r"testdriver\.js|serviceWorker\.")
 GLOBAL = re.compile(r"^//\s*META:\s*global=(.*)$", re.M)
 REPORT = """
 const here = location.pathname + location.search  // tests may change it
