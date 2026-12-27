@@ -337,11 +337,19 @@ struct VisibilityChanged {
   template <typename V> void visit(V& v) { v(isVisible); }
 };
 
+// The answer to AskClipboard. The text is only there if the user has allowed it.
+struct ClipboardAnswer {
+  uint32_t request = 0;
+  bool isAllowed = false;
+  std::string text;
+  template <typename V> void visit(V& v) { v(request, isAllowed, text); }
+};
+
 using BrowserToRenderer =
     std::variant<Start, Resize, ReplaceGpu, ReturnTo, FontFound, FontMissing, PointerEvent, WheelEvent, KeyPressed,
                  TextInput, PasteText, HistoryChanged, StorageContents, StorageChanged, StorageSynced,
                  StorageMissed, Broadcast, GiveFile, FilesGiven, AskToLeave, Unload, UserAnswered,
-                 VisibilityChanged>;
+                 VisibilityChanged, ClipboardAnswer>;
 
 // The surface shows a frame for this viewport.
 struct Painted {
@@ -426,7 +434,8 @@ struct RequestFont {
 };
 
 // A dialog, for which the page waits. Leads to a UserAnswered, unless the page goes away.
-enum class QuestionKind : uint8_t { Alert, Confirm, Prompt, Leave, kLast = Leave };
+// Clipboard is asked by the browser alone, for a page that reads the clipboard: a page that sends it is cut off.
+enum class QuestionKind : uint8_t { Alert, Confirm, Prompt, Leave, Clipboard, kLast = Clipboard };
 inline constexpr size_t kMaxQuestion = 10'000;  // bytes of each text; the page shortens it
 struct AskUser {
   uint32_t request = 0;
@@ -446,9 +455,15 @@ struct Unloaded {
   template <typename V> void visit(V&) {}
 };
 
+// A script of the page reads the clipboard. Leads to a ClipboardAnswer, unless the page goes away.
+struct AskClipboard {
+  uint32_t request = 0;
+  template <typename V> void visit(V& v) { v(request); }
+};
+
 using RendererToBrowser =
     std::variant<Painted, Loaded, TitleChanged, FollowLink, WentToPart, SetCursor, RequestFont, SetTextInput,
                  SetClipboard, GoInHistory, ConsoleMessage, GetStorage, ChangeStorage,
-                 SyncStorage, Broadcast, SaveBytes, AskForFiles, AskUser, MayLeave, Unloaded>;
+                 SyncStorage, Broadcast, SaveBytes, AskForFiles, AskUser, MayLeave, Unloaded, AskClipboard>;
 
 }  // namespace twb::ipc

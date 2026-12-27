@@ -78,6 +78,7 @@ class Page final : private bindings::Client, private bindings::Frame::Owner, pri
   bool onResponseData(const ipc::ResponseData& m);
   bool onFile(ipc::GiveFile m);
   bool onFilesGiven(const ipc::FilesGiven& m);
+  bool onClipboardAnswer(const ipc::ClipboardAnswer& m);
   bool onResponseEnd(const ipc::ResponseEnd& m);
   // The same for WebSockets.
   bool onSocket(const ipc::SocketOpened& m);
@@ -371,6 +372,10 @@ class Page final : private bindings::Client, private bindings::Frame::Owner, pri
   bool copyFrom(dom::Element& control, bool isCut);
   bool mayUseClipboard() override;
   void setClipboard(const std::string& text) override { host_.setClipboard(text); }
+  // ---- The Async Clipboard API; see page_scripts.cc ----
+  bool isOfOtherOrigin() const;
+  bool mayScriptClipboard() override;
+  uint32_t askClipboard(std::function<void(bool, const std::string&)> then) override;
 
   // ---- Focus ----
   bool isFocusable(const dom::Element& e) const;
@@ -529,6 +534,7 @@ class Page final : private bindings::Client, private bindings::Frame::Owner, pri
   bool wasLaidOutWhole_ = false;  // so all images of the document are known
   size_t sweepAt_ = 2000;         // nodes
   std::unordered_map<ipc::FetchId, std::shared_ptr<bindings::FetchHandler>> scriptFetches_;
+  std::unordered_map<uint32_t, std::function<void(bool, const std::string&)>> clipboardReads_;  // until answered
   std::unordered_map<ipc::SocketId, std::shared_ptr<bindings::SocketHandler>> sockets_;
   // The user is choosing files.
   struct Choice {

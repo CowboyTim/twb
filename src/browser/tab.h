@@ -115,12 +115,17 @@ class Tab : public std::enable_shared_from_this<Tab> {
     uint32_t page = 0, request = 0;
     ipc::QuestionKind kind = ipc::QuestionKind::Alert;
     std::string text, initial;  // as the page said them, without control characters
+    std::string typed;          // what the user has typed into a prompt, so that it is there when the tab is shown again
     std::string host;           // of its address, with the port unless it is the default
     bool canBlock = false;      // whether "Block more" is offered
   };
   const Question* question() const { return questions_.empty() ? nullptr : &questions_.front(); }
   // Answers the first question. `text` is for a prompt.
   void answerQuestion(bool isAccepted, const std::string& text, bool blockMore);
+  // Keeps what the user has typed into the first question.
+  void setQuestionText(const std::string& text) {
+    if (!questions_.empty()) questions_.front().typed = text;
+  }
 
  private:
   using Clock = std::chrono::steady_clock;
@@ -209,11 +214,16 @@ class Tab : public std::enable_shared_from_this<Tab> {
   void finishUnload(uint32_t page);
   // Drops the questions of a page that is gone, and finishes a leave that waits for it.
   void dropQuestions(uint32_t page);
-  bool hasQuestion(uint32_t page) const;
+  bool hasQuestion(uint32_t page) const;  // not counting those about the clipboard
+  // Answers the clipboard questions of the page no, so that the page can be asked something else.
+  void dropClipboardQuestions(uint32_t page);
   // Whether a question to leave of the user is waiting for this page: its own navigations wait too.
   bool isLeftToUser(const Page& page) const;
 
   void on(Page& page, ipc::AskUser m);
+  void on(Page& page, ipc::AskClipboard m);
+  // The text that the user has let the page read, if the page is still there; false otherwise.
+  void clipboardGiven(uint32_t id, uint32_t request, std::string text);
   void on(Page& page, ipc::MayLeave m);
   void on(Page& page, ipc::Unloaded);
   void on(Page& page, ipc::Painted m);

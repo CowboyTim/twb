@@ -123,7 +123,7 @@ const std::vector<WebFonts::Step>& WebFonts::stepsFor(const css::ComputedStyle& 
 const gfx::Font* WebFonts::fontFor(const css::ComputedStyle& style, char32_t character) {
   const bool isAny = character == kAnyCharacter;
   if (isAny) character = U' ';
-  if (faces_.empty()) return system_.fontFor(style, character);
+  if (faces_.empty()) return system_ ? system_->fontFor(style, character) : nullptr;
   const std::vector<Step>& steps = stepsFor(style);
   for (size_t i = 0; i < steps.size(); ++i) {
     const Step& s = steps[i];
@@ -135,13 +135,14 @@ const gfx::Font* WebFonts::fontFor(const css::ComputedStyle& style, char32_t cha
       const gfx::Font* font = fontOf(f, style);
       if (font && (isAny || font->hasGlyph(character))) return font;
     }
-    if (s.families.empty()) continue;
-    if (i + 1 == steps.size()) return system_.fontFor(s.families, style.fontWeight, style.italic, character);
-    const gfx::Font* font = system_.installed(s.families, style.fontWeight, style.italic);
+    if (s.families.empty() || !system_) continue;
+    if (i + 1 == steps.size()) return system_->fontFor(s.families, style.fontWeight, style.italic, character);
+    const gfx::Font* font = system_->installed(s.families, style.fontWeight, style.italic);
     if (font && font->hasGlyph(character)) return font;
   }
+  if (!system_) return nullptr;
   static const std::vector<std::string> kAny{"serif"};
-  return system_.fontFor(kAny, style.fontWeight, style.italic, character);
+  return system_->fontFor(kAny, style.fontWeight, style.italic, character);
 }
 
 const gfx::Font* WebFonts::fontOf(Face& f, const css::ComputedStyle& style) {
@@ -154,7 +155,7 @@ const gfx::Font* WebFonts::fontOf(Face& f, const css::ComputedStyle& style) {
     changes.ascent = r.ascent;
     changes.descent = r.descent;
     changes.lineGap = r.lineGap;
-    return system_.installed({f.local}, style.fontWeight, style.italic, changes);
+    return system_ ? system_->installed({f.local}, style.fontWeight, style.italic, changes) : nullptr;
   }
   for (const Instance& one : f.instances) {
     if (one.weight == weight && one.bold == bold && one.italic == italic) return one.font.get();
@@ -198,8 +199,9 @@ void WebFonts::tryNext(Face& f) {
   while (f.next < f.rule->sources.size()) {
     const css::FontFaceRule::Source& source = f.rule->sources[f.next++];
     if (source.isLocal) {
-      const gfx::Font* font = system_.installed({source.name}, f.rule->minWeight, f.rule->italic);
-      if (!font && system_.isWaiting()) {
+      if (!system_) continue;
+      const gfx::Font* font = system_->installed({source.name}, f.rule->minWeight, f.rule->italic);
+      if (!font && system_->isWaiting()) {
         --f.next;  // systemChanged() comes back to it
         return;
       }

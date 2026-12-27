@@ -117,6 +117,8 @@ Page::Page(PageHost& host, const ipc::Viewport& viewport, PageOptions options)
 }
 
 Page::~Page() {
+  // The reads that the page asked for go with it, while its script context is still there.
+  clipboardReads_.clear();
   std::erase_if(tab_->plannedSubmits, [this](const Tab::Submit& one) { return one.page == this; });
   frames_.clear();
   endWorkers();

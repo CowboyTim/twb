@@ -8,8 +8,10 @@
 #include "base/log.h"
 #include "bindings/null_client.h"
 #include "bindings/worker.h"
+#include "layout/layout.h"
 #include "renderer/script_fetch.h"
 #include "renderer/violations.h"
+#include "renderer/web_fonts.h"
 
 namespace twb::renderer {
 
@@ -58,7 +60,13 @@ class WorkerClient final : public bindings::NullClient {
                std::shared_ptr<PageLink> link, std::shared_ptr<BroadcastHub> hub, WorkerDocumentPtr own, WorkerDocumentPtr creator, WorkerSet::Report reportToOwner)
       : loop_(loop), control_(std::move(control)), setup_(std::move(setup)), toOwner_(std::move(toOwner)), owner_(std::move(owner)),
         link_(std::move(link)), hub_(std::move(hub)), own_(std::move(own)), creator_(std::move(creator)), reportToOwner_(std::move(reportToOwner)),
-        policies_(setup_.policies), ofOwner_(setup_.ofOwner) {
+        policies_(setup_.policies), ofOwner_(setup_.ofOwner),
+        webFonts_(nullptr, [this](ipc::StartFetch m) { return fetchFont(std::move(m)); }, [this](const ipc::StartFetch& m) { return mayLoad(csp::Load::Font, m.url, {}); },
+                  [this](const std::string& url) {
+                    const auto blob = context_ ? context_->blobAt(url) : std::nullopt;
+                    return blob ? blob->second : nullptr;
+                  },
+                  [] {}, [this] { tellFonts(); }) {
     if (hub_) {
       hub_->add(this, [this, c = control_](const std::string& name, const std::string& message) {
         c->post([this, name, message] {
@@ -71,6 +79,8 @@ class WorkerClient final : public bindings::NullClient {
     Context::Settings settings{.world = world, .isWorker = true};
     if (setup_.origin != setup_.url.origin()) settings.origin = setup_.origin;
     context_ = std::make_unique<Context>(*this, document_, setup_.url, std::move(settings));
+    // There is no document to wait for, so the fonts that are loading are the only thing to wait for.
+    context_->readyState = "complete";
   }
 
   ~WorkerClient() override {
@@ -79,6 +89,7 @@ class WorkerClient final : public bindings::NullClient {
       if (f.remote && !f.isKeptAlive) link_->ask([r = f.remote](WorkerServices& page) { page.cancelForWorker(r->id); });
     }
     for (const auto& [id, s] : sockets_) link_->ask([r = s.remote](WorkerServices& page) { page.closeSocketForWorker(r->id, 1001, ""); });
+    for (const auto& [id, r] : fontFetches_) link_->ask([r](WorkerServices& page) { page.cancelForWorker(r->id); });
     context_ = nullptr;
     workers_ = nullptr;
   }
@@ -354,6 +365,52 @@ class WorkerClient final : public bindings::NullClient {
     return result;
   }
 
+  // ---- Fonts ----
+
+  // Fonts are fetched by the worker, under its policies, and the answers are for WebFonts.
+  ipc::FetchId fetchFont(ipc::StartFetch request) {
+    const uint32_t id = ++lastId_;
+    if (!mayLoad(csp::Load::Font, request.url, {})) {
+      runAfter(milliseconds(0), [this, id] {
+        webFonts_.onResponseEnd({.fetch = id, .error = "the policy of the worker forbids it"});
+        tellFonts();
+      });
+      return id;
+    }
+    const auto in = [this, c = control_](auto use) {
+      c->post([this, use] { run(use); });
+    };
+    fontFetches_[id] = send(std::move(request), {.onStart = [this, id, in](const ipc::ResponseStart& r, const WorkerDocumentPtr&) {
+                                                    in([this, id, status = r.status] { webFonts_.onResponseStart({.fetch = id, .status = status}); });
+                                                  },
+                                                  .onData = [this, id, in](const std::vector<uint8_t>& bytes) {
+                                                    in([this, id, bytes] { webFonts_.onResponseData(id, bytes); });
+                                                  },
+                                                  .onEnd = [this, id, in](const ipc::ResponseEnd& r) {
+                                                    in([this, id, error = r.error] {
+                                                      fontFetches_.erase(id);
+                                                      webFonts_.onResponseEnd({.fetch = id, .error = error});
+                                                      tellFonts();
+                                                    });
+                                                  }});
+    return id;
+  }
+  // The scripts hear of what the fonts have come to, later.
+  void tellFonts() {
+    if (context_) context_->post([this] { context_->fontsChanged(); });
+  }
+  bindings::FontBook* fonts() override { return &webFonts_; }
+  gfx::TextLine shapeText(const css::ComputedStyle& style, const std::string& text) override {
+    gfx::TextLine line = layout::shapeLine(webFonts_, style, text);
+    if (webFonts_.isWaiting()) tellFonts();  // what started the loading of a font has to be heard of
+    return line;
+  }
+  const gfx::Font* fontOf(const css::ComputedStyle& style) override {
+    const gfx::Font* font = webFonts_.fontFor(style, layout::FontProvider::kAnyCharacter);
+    if (webFonts_.isWaiting()) tellFonts();
+    return font;
+  }
+
   // ---- WebSockets ----
 
   struct Socket {
@@ -439,8 +496,10 @@ class WorkerClient final : public bindings::NullClient {
   dom::Document document_;  // empty
   std::unique_ptr<Context> context_;
   std::unique_ptr<WorkerSet> workers_;
+  WebFonts webFonts_;
   std::map<uint32_t, Fetch> fetches_;
   std::map<uint32_t, Socket> sockets_;
+  std::map<uint32_t, std::shared_ptr<Remote>> fontFetches_;  // those of fonts that are not over
   std::map<uint32_t, std::function<void(std::shared_ptr<const gfx::Bitmap>)>> decoding_;
   uint32_t lastId_ = 0;
   int reports_ = 0;

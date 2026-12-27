@@ -53,6 +53,7 @@ class Host final : public renderer::PageHost {
   bool waitForFont() override { return false; }
   void followLink(ipc::FollowLink) override {}
   void askForFiles(ipc::AskForFiles) override {}
+  void askClipboard(ipc::AskClipboard) override {}
   // Answers every question the same way, as the input says.
   ipc::UserAnswered askUser(ipc::AskUser m) override {
     questions++;

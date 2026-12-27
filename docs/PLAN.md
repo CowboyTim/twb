@@ -402,12 +402,13 @@ after that it is left anyway, so no page can hold on to its tab.
 
 **What scripts cannot use yet** (each is simply not there, so that pages can
 tell): shared and service workers, IndexedDB, synchronous
-`XMLHttpRequest` in pages, `FontFace` in workers and `navigator.clipboard`. `Intl.DurationFormat`
+`XMLHttpRequest` in pages. Workers can draw text only with fonts that they have loaded. `Intl.DurationFormat`
 takes objects, but no texts such as "PT1H" yet. `window.open()` opens a tab after the user has clicked, but
 the page gets no handle to it. A stream that is uploaded is read to its end first, and
 `CompressionStream` does not know Brotli. A `Range` cannot be in an attribute, and moving
 a selection to the left or right goes by the order of the text, also in Arabic and Hebrew.
-Commands for the clipboard work only within five seconds of a click or a key. Pasting into an
+Writing to the clipboard works only within five seconds of a click or a key, and `navigator.clipboard` carries
+text only. Reading it needs a click on "Paste" in a question of the browser, each time. Pasting into an
 editor brings plain text, as the browser does not ask for other kinds yet.
 
 **The sites of M7**, in a window of 1100 × 900. What is still wrong with them needs M7b:
@@ -455,8 +456,8 @@ is tested in an emulator, but the measurements on a Raspberry Pi 5 are on hold. 
 
 - Done: shadow DOM, custom elements, import maps, `Range`, selection and editing, streams,
   `MessageChannel`, WebSocket, workers on threads of their own, downloads and uploads,
-  `alert()`, `confirm()` and `prompt()`, and the events for leaving a page.
-- Next: shared and service workers, and `FontFace` in workers.
+  `alert()`, `confirm()` and `prompt()`, the events for leaving a page, `navigator.clipboard`, and fonts in workers.
+- Next: shared and service workers.
 - On hold: IndexedDB, in a file format of its own and without SQLite.
 
 Each milestone ends with something that runs.

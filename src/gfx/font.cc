@@ -8,6 +8,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdlib>
 
@@ -26,13 +27,22 @@ constexpr FT_ULong kMaxUnpacked = 100u << 20;
 constexpr int kBoldPerEm = 24;    // stems get 1/24 em wider, as in FreeType
 constexpr float kSlant = 0.25f;  // tan(14 degrees), as CSS has it for oblique
 
+// A library is not for two threads at once, so each thread has one of its own (a page and
+// its workers). The fonts of a thread are gone before its library is.
 FT_Library library() {
-  static FT_Library lib = [] {
-    FT_Library l = nullptr;
-    TWB_CHECK(FT_Init_FreeType(&l) == 0);
-    return l;
-  }();
-  return lib;
+  struct Holder {
+    FT_Library lib = nullptr;
+    ~Holder() {
+      if (lib) {
+        FT_Done_FreeType(lib);
+      }
+    }
+  };
+  thread_local Holder holder;
+  if (!holder.lib) {
+    TWB_CHECK(FT_Init_FreeType(&holder.lib) == 0);
+  }
+  return holder.lib;
 }
 
 float clampSize(float size) { return std::min(std::max(size, 1.f), kMaxSize); }
@@ -97,7 +107,8 @@ struct Font::Impl {
 };
 
 Font::Font(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {
-  static uint32_t next = 1;
+  // Fonts are made by the page and by its workers, at the same time.
+  static std::atomic<uint32_t> next{1};
   id_ = next++;
 }
 

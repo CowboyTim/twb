@@ -92,6 +92,18 @@ class Fake final : public Client {
     return out;
   }
 
+  // The clipboard: writes go to `written`; each read waits in `reads` until the test answers it.
+  bool clipboardMayWrite = true, clipboardMayRead = true;
+  std::string written;
+  std::vector<std::function<void(bool, const std::string&)>> reads;
+  bool mayScriptClipboard() override { return clipboardMayWrite; }
+  void setClipboard(const std::string& text) override { written = text; }
+  uint32_t askClipboard(std::function<void(bool, const std::string&)> then) override {
+    if (!clipboardMayRead) return 0;
+    reads.push_back(std::move(then));
+    return static_cast<uint32_t>(reads.size());
+  }
+
   uint32_t fetch(FetchRequest request, FetchHandler handler) override {
     const uint32_t id = ++lastFetch;
     active.insert(id);
@@ -315,6 +327,47 @@ TEST(dialogs) {
   EXPECT_EQ(page.asked[0], "0:a\nb\nc:");
   EXPECT_EQ(page.asked[2], "2:d:e");
   EXPECT_EQ(page.asked[4], "0::");
+}
+
+TEST(clipboard) {
+  Fake page("<!DOCTYPE html><body>");
+  EXPECT_EQ(page.eval("void navigator.clipboard.writeText('hi').then(() => console.log('wrote'))"), "wrote");
+  EXPECT_EQ(page.written, "hi");
+  page.clipboardMayWrite = false;
+  EXPECT_EQ(page.eval("void navigator.clipboard.writeText('no').catch(e => console.log(e.name))"), "NotAllowedError");
+  EXPECT_EQ(page.written, "hi");
+  // Only the text is written: the other types are ignored, and without text there is nothing to write.
+  page.clipboardMayWrite = true;
+  EXPECT_EQ(page.eval("void navigator.clipboard.write([new ClipboardItem({'image/png': new Blob(['x'])})]).catch(e => console.log(e.name))"),
+            "NotAllowedError");
+  EXPECT_EQ(page.eval("void navigator.clipboard.write([new ClipboardItem({'image/png': new Blob(['x']), 'text/plain': new Blob(['blob text'])})])"
+                      ".then(() => console.log('ok'))"),
+            "ok");
+  EXPECT_EQ(page.written, "blob text");
+  EXPECT_EQ(page.eval("void navigator.clipboard.write([new ClipboardItem({'text/plain': Promise.resolve('later')})]).then(() => console.log('kept'))"),
+            "kept");
+  EXPECT_EQ(page.written, "later");
+  EXPECT_EQ(page.eval("const i = new ClipboardItem({'text/plain': 'a', 'image/png': new Blob(['x'])});"
+                      "[i.types.join(), ClipboardItem.supports('text/plain'), ClipboardItem.supports('image/png')].join()"),
+            "text/plain,image/png,true,false");
+  EXPECT_EQ(page.eval("void new ClipboardItem({'text/plain': Promise.resolve(new Blob(['kept']))}).getType('text/plain').then(b => b.text()).then(t => console.log(t))"),
+            "kept");
+  EXPECT_EQ(page.eval("void new ClipboardItem({'text/plain': 'a'}).getType('image/png').catch(e => console.log(e.name))"), "NotFoundError");
+  // Reading waits for the answer, and a refusal is NotAllowedError.
+  page.eval("navigator.clipboard.readText().then(t => console.log('got', t), e => console.log('refused', e.name))");
+  EXPECT_EQ(page.reads.size(), size_t{1});
+  page.reads[0](true, "pasted");
+  EXPECT_EQ(page.eval("void 0"), "got pasted");
+  page.clipboardMayRead = false;
+  EXPECT_EQ(page.eval("void navigator.clipboard.read().catch(e => console.log(e.name))"), "NotAllowedError");
+  EXPECT_EQ(page.reads.size(), size_t{1});
+}
+
+TEST(clipboard_is_undefined_where_insecure) {
+  Fake page("<!DOCTYPE html><body>", {}, {}, "http://example.com/");
+  EXPECT_EQ(page.eval("typeof navigator.clipboard"), "undefined");
+  Fake local("<!DOCTYPE html><body>", {}, {}, "http://127.0.0.1/");
+  EXPECT_EQ(local.eval("typeof navigator.clipboard"), "object");
 }
 
 TEST(tasks) {

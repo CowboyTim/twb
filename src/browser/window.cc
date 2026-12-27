@@ -51,7 +51,7 @@ constexpr size_t kQuestionLines = 12;  // at most; the last one ends with an ell
 constexpr float kQuestionLineHeight = 18;
 // A click on one of its buttons that began sooner than this after it appeared does not answer it.
 constexpr auto kQuestionTooSoon = std::chrono::milliseconds(300);
-constexpr const char* kKindNames[] = {"alert", "confirm", "prompt", "leave"};
+constexpr const char* kKindNames[] = {"alert", "confirm", "prompt", "leave", "clipboard"};
 
 struct Theme {
   Color strip, toolbar, field, border, text, dim, accent, hover;
@@ -101,7 +101,8 @@ std::string bodyOf(const Tab::Question& q) {
 // The host of the page, as the browser knows it: not something the page says.
 std::string titleOf(const Tab::Question& q) {
   if (q.kind == QuestionKind::Leave) return "Leave this page?";
-  return (q.host.empty() ? std::string("This page") : q.host) + " says";
+  const std::string host = q.host.empty() ? std::string("This page") : q.host;
+  return q.kind == QuestionKind::Clipboard ? host + " wants to read what you have copied" : host + " says";
 }
 
 }  // namespace
@@ -539,7 +540,10 @@ void Window::layOut() {
     add(Part::QuestionPanel, all);
     if (isPrompt) add(Part::QuestionField, {all.x + 14, fieldTop, all.w - 28, 30});
     add(Part::QuestionAccept, {all.right() - 94, buttonsTop, 80, 30});
-    if (question->kind != QuestionKind::Alert) add(Part::QuestionCancel, {all.right() - 182, buttonsTop, 80, 30});
+    if (question->kind != QuestionKind::Alert) {
+      const float cancelWidth = question->kind == QuestionKind::Clipboard ? 110 : 80;
+      add(Part::QuestionCancel, {all.right() - 94 - 8 - cancelWidth, buttonsTop, cancelWidth, 30});
+    }
     if (question->canBlock) add(Part::QuestionBlock, {all.x + 14, buttonsTop, 110, 30});
   }
 }
@@ -932,15 +936,15 @@ void Window::paint(gfx::Canvas& c) {
         drawField(c, questionField_, true, inset(r, 8), questionView_);
         break;
       case Part::QuestionAccept: {
-        const bool isLeave = tab.question() && tab.question()->kind == QuestionKind::Leave;
+        const QuestionKind kind = tab.question() ? tab.question()->kind : QuestionKind::Alert;
         c.fillRoundedRect(scaled(r), 5 * s, theme.accent);
-        drawLine(c, isLeave ? "Leave" : "OK", kTextSize, r, theme.field, true);
+        drawLine(c, kind == QuestionKind::Leave ? "Leave" : kind == QuestionKind::Clipboard ? "Paste" : "OK", kTextSize, r, theme.field, true);
         break;
       }
       case Part::QuestionCancel: {
-        const bool isLeave = tab.question() && tab.question()->kind == QuestionKind::Leave;
+        const QuestionKind kind = tab.question() ? tab.question()->kind : QuestionKind::Alert;
         c.fillRoundedRect(scaled(r), 5 * s, theme.hover);
-        drawLine(c, isLeave ? "Stay" : "Cancel", kTextSize, r, theme.text, true);
+        drawLine(c, kind == QuestionKind::Leave ? "Stay" : kind == QuestionKind::Clipboard ? "Don't allow" : "Cancel", kTextSize, r, theme.text, true);
         break;
       }
       case Part::QuestionBlock:
@@ -1097,7 +1101,7 @@ void Window::syncQuestion() {
   shownQuestion_ = id;
   pressed_ = {};  // what began before it was there does not answer it
   questionShownAt_ = EventLoop::Clock::now();
-  questionField_.setText(question ? question->initial : "");
+  questionField_.setText(question ? question->typed : "");
   questionField_.selectAll();
   if (question) {
     browser_.onEvent("question " + std::string(kKindNames[static_cast<size_t>(question->kind)]) + " " + oneLine(bodyOf(*question)));
@@ -1124,8 +1128,14 @@ void Window::onQuestionKey(const KeyPressed& m) {
   if (m.key == Key::Escape) return answerQuestion(false, false);
   const Tab::Question* question = activeTab()->question();
   if (!question || question->kind != QuestionKind::Prompt) return;
-  if (onClipboardKey(m, questionField_, false, question->id)) return update();
+  if (onClipboardKey(m, questionField_, false, question->id)) return keepQuestionText();
   questionField_.onKey(m);
+  keepQuestionText();
+}
+
+// What is typed into a prompt stays with it when its tab is left and shown again.
+void Window::keepQuestionText() {
+  if (Tab* tab = activeTab(); tab && tab->question()) tab->setQuestionText(questionField_.text());
   update();
 }
 
@@ -1603,7 +1613,7 @@ void Window::onInput(const TextInput& m) {
     // Only a prompt takes text; nothing of it goes to the page.
     if (activeTab()->question()->kind == QuestionKind::Prompt) {
       questionField_.insert(m.text);
-      update();
+      keepQuestionText();
     }
     return;
   }
@@ -1619,20 +1629,28 @@ void Window::onInput(const TextInput& m) {
 
 void Window::readClipboard(std::shared_ptr<Tab> tab, uint32_t question) {
   if (!gpuChannel_) return;
-  pastes_.push_back(Paste{std::move(tab), question});
+  pastes_.push_back(Paste{std::move(tab), question, {}});
   gpuChannel_->send(ReadClipboard{});
+}
+
+bool Window::readClipboardThen(std::function<void(std::string)> then) {
+  if (!gpuChannel_) return false;
+  pastes_.push_back(Paste{nullptr, 0, std::move(then)});
+  gpuChannel_->send(ReadClipboard{});
+  return true;
 }
 
 void Window::on(ClipboardText m) {
   if (pastes_.empty()) return;
   const Paste paste = std::move(pastes_.front());
   pastes_.pop_front();
+  if (paste.then) return paste.then(std::move(m.text));
   if (paste.question) {
     // Only into the prompt that asked for it, if it is still shown: never into a page.
     const Tab::Question* question = isQuestionShown() ? activeTab()->question() : nullptr;
     if (question && question->id == paste.question && question->kind == QuestionKind::Prompt) {
       questionField_.insert(m.text);
-      update();
+      keepQuestionText();
     }
   } else if (paste.tab) {
     if (paste.tab.get() == activeTab()) paste.tab->paste(std::move(m.text));

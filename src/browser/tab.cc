@@ -21,6 +21,7 @@ constexpr size_t kMaxEntries = 100;
 // Two of them have to fit into a message.
 constexpr size_t kMaxUrl = 16 * 1024;
 constexpr size_t kMaxData = 32 * 1024;
+constexpr size_t kMaxClipboardText = kMaxMessageSize / 2;  // as the GPU process reads it
 // A page needs a few dozen. More would only tie up this process.
 constexpr size_t kMaxFontRequests = 2000;
 
@@ -663,6 +664,7 @@ bool Tab::mustAskToLeave() const {
 void Tab::askToLeave(std::function<void(bool)> then) {
   cancelLeave();  // a second question replaces the first, whose answer is no
   if (!mustAskToLeave()) return then(true);
+  dropClipboardQuestions(page_->id);
   const uint32_t request = browser_.newId();
   page_->channel->send(AskToLeave{request});
   // A page that the user has never used cannot ask the user, so its answer is yes whatever it says. Its
@@ -717,7 +719,7 @@ void Tab::unload(std::function<void()> then) {
   page.isUnloaded = true;
   // A page with a question open is blocked, and could not handle the unload: the question is answered no.
   for (const Question& q : questions_) {
-    if (q.page == page.id) page.channel->send(UserAnswered{q.request, false, ""});
+    if (q.page == page.id && q.kind != QuestionKind::Clipboard) page.channel->send(UserAnswered{q.request, false, ""});
   }
   // Nothing is asked of a page that is over, and its questions go with it.
   auto dropped = std::exchange(leave_, std::nullopt);
@@ -752,8 +754,25 @@ void Tab::setVisible(bool isVisible) {
 
 // ---- Questions of pages ----
 
+// Whether the page has a question that is the page's own, which a clipboard question does not count as.
 bool Tab::hasQuestion(uint32_t page) const {
-  return std::any_of(questions_.begin(), questions_.end(), [&](const Question& q) { return q.page == page; });
+  return std::any_of(questions_.begin(), questions_.end(),
+                     [&](const Question& q) { return q.page == page && q.kind != QuestionKind::Clipboard; });
+}
+
+// A question about the clipboard gives way to whatever the page asks of the user: it is answered no.
+void Tab::dropClipboardQuestions(uint32_t page) {
+  bool isDropped = false;
+  for (auto it = questions_.begin(); it != questions_.end();) {
+    if (it->page != page || it->kind != QuestionKind::Clipboard) {
+      ++it;
+      continue;
+    }
+    if (Page* const p = findPage(page)) p->channel->send(ClipboardAnswer{it->request, false, ""});
+    it = questions_.erase(it);
+    isDropped = true;
+  }
+  if (isDropped) window_.onTabChanged(*this);
 }
 
 bool Tab::isLeftToUser(const Page& page) const { return leave_ && leave_->page == page.id && !leave_->isByPage; }
@@ -771,6 +790,10 @@ void Tab::dropQuestions(uint32_t page) {
 
 void Tab::on(Page& page, AskUser m) {
   if (page.isUnloaded) return;
+  // Only the browser asks for the clipboard, see AskClipboard.
+  if (m.kind == QuestionKind::Clipboard) return onPageGone(page.id, "forbidden question");
+  // The page's own question comes first: a question about the clipboard gives way to it.
+  dropClipboardQuestions(page.id);
   // At most one per page, and none for internal pages or once the user has blocked them.
   if (page.isInternal() || page.blocksQuestions || hasQuestion(page.id)) {
     return page.channel->send(UserAnswered{m.request, false, ""});
@@ -785,16 +808,51 @@ void Tab::on(Page& page, AskUser m) {
                                 .kind = m.kind,
                                 .text = visibleText(m.text, kMaxQuestion),
                                 .initial = visibleText(m.initial, kMaxQuestion),
+                                .typed = visibleText(m.initial, kMaxQuestion),
                                 .host = hostAndPort(page.target.url),
                                 // Only what the user does in the page makes "Block more" unnecessary.
                                 .canBlock = m.kind != QuestionKind::Leave && page.questionsSinceUse > 1});
   window_.onTabChanged(*this);
 }
 
+void Tab::on(Page& page, AskClipboard m) {
+  if (page.isUnloaded) return;
+  // Only for the page that the user is in, in the tab that is shown, while the user is using it. A question
+  // about the clipboard is not blocked by the others, but it waits for them, and it is asked one at a time.
+  const bool isAllowed = !page.isInternal() && &page == page_.get() && window_.activeTab() == this && page.isUsed() &&
+                         !page.blocksQuestions && !hasQuestion(page.id) &&
+                         std::none_of(questions_.begin(), questions_.end(), [](const Question& q) { return q.kind == QuestionKind::Clipboard; });
+  if (!isAllowed) return page.channel->send(ClipboardAnswer{m.request, false, ""});
+  questions_.push_back(Question{.id = browser_.newId(),
+                                .page = page.id,
+                                .request = m.request,
+                                .kind = QuestionKind::Clipboard,
+                                .host = hostAndPort(page.target.url)});
+  window_.onTabChanged(*this);
+}
+
+void Tab::clipboardGiven(uint32_t id, uint32_t request, std::string text) {
+  Page* const page = findPage(id);
+  if (!page) return;  // it is gone, and so is the question
+  // The page gets the text only if it is still shown, and it is not told anything about a page that is not.
+  const bool isShown = page == page_.get() && window_.activeTab() == this;
+  page->channel->send(ClipboardAnswer{request, isShown, isShown ? text.substr(0, kMaxClipboardText) : ""});
+}
+
 void Tab::answerQuestion(bool isAccepted, const std::string& text, bool blockMore) {
   if (questions_.empty()) return;
   const Question q = questions_.front();
   questions_.erase(questions_.begin());
+  if (q.kind == QuestionKind::Clipboard) {
+    // The text comes from the GPU process later, and goes to the page only if it is still shown then.
+    const bool isReading = isAccepted && window_.readClipboardThen([weak = weak_from_this(), id = q.page, request = q.request](std::string read) {
+                             if (const auto tab = weak.lock()) tab->clipboardGiven(id, request, std::move(read));
+                           });
+    if (!isReading) {
+      if (Page* page = findPage(q.page)) page->channel->send(ClipboardAnswer{q.request, false, ""});
+    }
+    return window_.onTabChanged(*this);
+  }
   if (Page* page = findPage(q.page)) {
     if (blockMore) page->blocksQuestions = true;
     uint32_t leaveRequest = 0;  // of the leave that this question is about, if it is one

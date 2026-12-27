@@ -69,6 +69,7 @@ struct Tab : std::enable_shared_from_this<Tab> {
 
   uint32_t lastChoice = 0;  // of files, by the user
   uint32_t lastLocalFetch = 0x80000000;  // of what no other process sees
+  uint32_t lastClipboardRead = 0;        // of the pages of the tab, which the browser answers
   ipc::ImageRequestId lastImage = 0;
   ipc::DocumentId lastDocument = 0;
   size_t frames = 0, images = 0;

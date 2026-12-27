@@ -217,6 +217,7 @@ Value FontFace_load(Context& c, FontFace& self) {
 // ---- FontFaceSet ----
 
 FontFaceSet* Document_fonts(Context& c, dom::Document&) { return setOf(c); }
+FontFaceSet* WorkerGlobalScope_fonts(Context& c, EventTarget&) { return setOf(c); }
 
 uint32_t FontFaceSet_size(Context& c, FontFaceSet&) {
   FontBook* const book = c.client().fonts();

@@ -13,6 +13,7 @@
   readonly attribute any self;
   readonly attribute WorkerLocation location;
   readonly attribute WorkerNavigator navigator;
+  [SameObject] readonly attribute FontFaceSet fonts;
   undefined importScripts(any... urls);
   attribute EventHandler onerror;
   attribute EventHandler onlanguagechange;

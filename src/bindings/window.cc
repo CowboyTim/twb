@@ -214,7 +214,7 @@ Plain* WindowOrWorker_crypto(Context& c, EventTarget&) {
   return c.single("crypto", [&] { return c.make<Plain>(Id::Crypto); });
 }
 std::string WindowOrWorker_origin(Context& c, EventTarget&) { return c.origin(); }
-bool WindowOrWorker_isSecureContext(Context& c, EventTarget&) {
+bool isSecureContext(Context& c) {
   // A worker may come from a blob: or data: URL, which says nothing by itself.
   const auto own = c.isWorker() ? url::Url::parse(c.origin()) : std::optional(c.url());
   if (!own) return false;
@@ -222,6 +222,7 @@ bool WindowOrWorker_isSecureContext(Context& c, EventTarget&) {
   return own->scheme() == "https" || host == "localhost" || host.ends_with(".localhost") || host == "[::1]" ||
          (host.starts_with("127.") && host.find_first_not_of("0123456789.") == std::string::npos);
 }
+bool WindowOrWorker_isSecureContext(Context& c, EventTarget&) { return isSecureContext(c); }
 bool WindowOrWorker_crossOriginIsolated(Context&, EventTarget&) { return false; }
 Plain* Window_screen(Context& c, EventTarget&) {
   return c.single("screen", [&] { return c.make<Plain>(Id::Screen); });

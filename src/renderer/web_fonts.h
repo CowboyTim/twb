@@ -23,10 +23,13 @@ class WebFonts final : public layout::FontProvider, public bindings::FontBook {
   using Filter = std::function<bool(const ipc::StartFetch&)>;
   using Blobs = std::function<std::shared_ptr<const std::string>(const std::string&)>;
   // `bringUpToDate` does the layout, which loads what it needs. `onChange` is told
-  // when text looks different.
-  WebFonts(FontSet& system, Fetcher fetch, Filter mayLoad, Blobs blobs, std::function<void()> bringUpToDate, std::function<void()> onChange)
+  // when text looks different. Without `system` (in a worker), only the fonts of the
+  // document are used; local() sources never load.
+  WebFonts(FontSet* system, Fetcher fetch, Filter mayLoad, Blobs blobs, std::function<void()> bringUpToDate, std::function<void()> onChange)
       : system_(system), fetch_(std::move(fetch)), mayLoad_(std::move(mayLoad)), blobs_(std::move(blobs)),
         bringUpToDate_(std::move(bringUpToDate)), onChange_(std::move(onChange)) {}
+  WebFonts(FontSet& system, Fetcher fetch, Filter mayLoad, Blobs blobs, std::function<void()> bringUpToDate, std::function<void()> onChange)
+      : WebFonts(&system, std::move(fetch), std::move(mayLoad), std::move(blobs), std::move(bringUpToDate), std::move(onChange)) {}
 
   // Those of the stylesheets. What is the same as before stays loaded.
   void setRules(const std::vector<std::shared_ptr<const css::FontFaceRule>>& rules);
@@ -89,7 +92,7 @@ class WebFonts final : public layout::FontProvider, public bindings::FontBook {
   bool useFile(Face& face, std::vector<uint8_t> file);
   void facesChanged();
 
-  FontSet& system_;
+  FontSet* const system_;  // null in a worker
   const Fetcher fetch_;
   const Filter mayLoad_;
   const Blobs blobs_;

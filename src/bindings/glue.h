@@ -95,6 +95,8 @@ int32_t reflectNumber(const dom::Element& e, std::string_view name, int32_t othe
 
 // For functions that return nothing.
 inline void typeError(Context& c, const std::string& message) { c.vm().throwTypeError(message); }
+// Whether the page may use what only secure contexts may: https, and local addresses.
+bool isSecureContext(Context& c);
 inline void domError(Context& c, const char* name, const std::string& message) { c.throwDom(name, message); }
 
 // A property of a dictionary; undefined if it is not there or `v` is no object.

@@ -168,6 +168,21 @@ console.log('asked')</script>"""),
 <script>async function chosen(i) {
   console.log('chosen', i.value, ...await Promise.all(Array.from(i.files, async f => f.name + '=' + (await f.slice(0, 9).text()))))
 }</script>"""),
+    "/clip-write": ("text/html", b"<title>Write</title><style>body{margin:0}button{display:block;height:50px;width:300px}</style>"
+                    b"<button id=w>write</button><script>w.onclick = async () => { try { await navigator.clipboard.writeText('from the page');"
+                    b" console.log('wrote') } catch (e) { console.log('write', e.name) } }</script>"),
+    "/clip-read": ("text/html", b"<title>Read</title><style>body{margin:0}button{display:block;height:50px;width:300px}</style>"
+                   b"<button id=r>read</button><script>r.onclick = () => navigator.clipboard.readText().then(t => console.log('read', t),"
+                   b" e => console.log('read', e.name))</script>"),
+    "/clip-read-now": ("text/html", b"<script>navigator.clipboard.readText().then(t => console.log('early', t),"
+                       b" e => console.log('early', e.name))</script>"),
+    "/clip-leave": ("text/html", b"<title>Leave</title><style>body{margin:0}button,a{display:block;height:40px;width:300px}</style>"
+                    b"<button id=r>read</button><a href=/second>next</a><script>onbeforeunload = e => { e.preventDefault(); e.returnValue = '' }"
+                    b"; r.onclick = () => navigator.clipboard.readText().then(t => console.log('read', t), e => console.log('read', e.name))"
+                    b"</script>"),
+    "/clip-alert": ("text/html", b"<title>Alert</title><style>body{margin:0}button{display:block;height:40px;width:300px}</style>"
+                    b"<button id=r>read</button><script>r.onclick = () => { navigator.clipboard.readText().then(t => console.log('read', t),"
+                    b" e => console.log('read', e.name)); setTimeout(() => alert('there'), 300) }</script>"),
     "/": ("text/html", ARTICLE.encode()),
     "/style.css": ("text/css", STYLE.encode()),
     "/picture.png": ("image/png", png(200, 100, PICTURE)),
@@ -1565,6 +1580,121 @@ class BrowserTest(unittest.TestCase):
             b.send("text Alice")
             b.send("key enter")
             b.expect("console log name Alice")
+
+    def test_a_prompt_keeps_what_was_typed_when_its_tab_comes_back(self):
+        with Browser("--headless", self.url + "/prompt-later?one") as b:
+            b.expect("loaded .*")
+            b.send("key ctrl+t")
+            b.expect("loaded twb:newtab")
+            time.sleep(2)  # the first tab asks, but it is not shown
+            self.assertIsNone(b.state()["question"])
+            b.send("click 50 20")
+            b.expect(r"question prompt Name\?")
+            b.send("text Carol")
+            b.send("click 300 20")  # the second tab
+            b.send("click 50 20")
+            b.expect(r"question prompt Name\?")
+            b.send("key enter")
+            b.expect(r"console log \?one Carol")
+
+    def test_what_a_page_writes_can_be_pasted(self):
+        with self.open("/clip-write") as b:
+            self.wait_shown(b)
+            b.click(50, 25)
+            b.expect("console log wrote")
+            b.send("key ctrl+t")
+            b.expect("loaded twb:newtab")
+            b.send(f"go {self.url}/prompt")
+            b.expect(r"question prompt Name\?")
+            b.send("key ctrl+v")
+            time.sleep(0.5)  # the text comes from the GPU process
+            b.send("key enter")
+            b.expect("console log name from the page")
+            b.send("key ctrl+t")
+            b.expect("loaded twb:newtab")
+            b.send(f"go {self.url}/keys")
+            b.expect("loaded .*")
+            b.click(50, 60)
+            b.send("key ctrl+v")
+            b.expect(r'console log b "from the page"')
+
+    def test_reading_is_allowed_when_the_user_says_so(self):
+        with self.open("/clip-write") as b:
+            self.wait_shown(b)
+            b.click(50, 25)
+            b.expect("console log wrote")
+            b.send("key ctrl+t")
+            b.expect("loaded twb:newtab")
+            b.send(f"go {self.url}/clip-read")
+            b.expect("loaded .*")
+            b.click(50, 25)
+            b.expect("question clipboard .*")
+            self.assertEqual(b.state()["question"]["kind"], "clipboard")
+            self.assertEqual(set(b.state()["question"]["buttons"]), {"accept", "cancel"})
+            self.click_button(b, "accept")  # Paste
+            b.expect("console log read from the page")
+
+    def test_reading_is_refused_when_the_user_says_no(self):
+        with self.open("/clip-write") as b:
+            self.wait_shown(b)
+            b.click(50, 25)
+            b.expect("console log wrote")
+            b.send("key ctrl+t")
+            b.expect("loaded twb:newtab")
+            b.send(f"go {self.url}/clip-read")
+            b.expect("loaded .*")
+            b.click(50, 25)
+            b.expect("question clipboard .*")
+            self.click_button(b, "cancel")  # Don't allow
+            b.expect("console log read NotAllowedError")
+            self.assertIsNone(b.state()["question"])
+
+    def test_reading_without_a_click_asks_nothing(self):
+        with Browser("--headless", self.url + "/clip-read-now") as b:  # open() would skip what the page logs first
+            b.expect("console log early NotAllowedError")
+            time.sleep(0.5)
+            self.assertIsNone(b.state()["question"])
+
+    def test_closing_a_tab_with_a_clipboard_question_asks_nothing_more(self):
+        with Browser("--headless", self.url + "/second") as b:
+            b.expect("loaded .*")
+            b.send("key ctrl+t")
+            b.expect("loaded twb:newtab")
+            b.send(f"go {self.url}/clip-read")
+            b.expect("loaded .*")
+            b.click(50, 25)
+            b.expect("question clipboard .*")
+            b.send("click 300 20 middle")  # closes the second tab, which has the question open
+            wait_until(lambda: len(b.state()["tabs"]) == 1, "the tab to close")
+            time.sleep(0.5)
+            self.assertIsNone(b.state()["question"])
+            self.assertIsNone(b.process.poll())
+
+    def test_an_alert_of_the_page_takes_the_place_of_a_clipboard_question(self):
+        with self.open("/clip-alert") as b:
+            self.wait_shown(b)
+            b.click(50, 20)
+            b.expect("question clipboard .*")
+            # The page's own question comes: the clipboard one is answered no, and the alert is shown.
+            b.expect("question alert there")
+            self.assertEqual(b.state()["question"]["kind"], "alert")
+            b.send("key enter")
+            b.expect("console log read NotAllowedError")
+
+    def test_leaving_the_page_takes_the_place_of_a_clipboard_question(self):
+        with Browser("--headless", self.url + "/clip-leave") as b:
+            b.expect("loaded .*")
+            b.send("key ctrl+t")
+            b.expect("loaded twb:newtab")
+            b.send("click 50 20")  # the first tab, which is used
+            self.wait_shown(b)
+            b.click(50, 20)
+            b.expect("question clipboard .*")
+            # Closing the tab asks the page whether it may be left: the question of the clipboard gives way.
+            b.send("click 50 20 middle")
+            wait_until(lambda: (b.state()["question"] or {}).get("kind") == "leave", "the question to leave")
+            self.click_button(b, "accept")  # Leave
+            wait_until(lambda: len(b.state()["tabs"]) == 1, "the tab to close")
 
     def test_block_more_refuses_the_rest(self):
         with Browser("--headless", self.url + "/alerts") as b:

@@ -48,6 +48,8 @@ class PageHost {
   virtual void askForFiles(ipc::AskForFiles m) = 0;
   // Shows the question and blocks until the answer comes. Without one, nothing is accepted.
   virtual ipc::UserAnswered askUser(ipc::AskUser m) = 0;
+  // Leads to Page::onClipboardAnswer().
+  virtual void askClipboard(ipc::AskClipboard m) = 0;
   // The document has another address now; see ipc::WentToPart.
   virtual void wentToPart(ipc::WentToPart m) = 0;
   virtual void goInHistory(int offset) = 0;  // 0: load again

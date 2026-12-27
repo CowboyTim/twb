@@ -509,6 +509,27 @@ class Performance final : public EventTarget {
   using EventTarget::EventTarget;
 };
 
+// ---- The Async Clipboard API, for text only ----
+
+class Clipboard final : public EventTarget {
+ public:
+  using EventTarget::EventTarget;
+};
+// What a ClipboardItem holds for one type: a string, a Blob, or a promise of one of those.
+class ClipboardItem final : public Wrapper {
+ public:
+  using Wrapper::Wrapper;
+  struct Entry {
+    std::string type;
+    js::Value data;
+  };
+  void trace(js::Tracer& t) override {
+    Wrapper::trace(t);
+    for (const Entry& e : entries) t.visit(e.data);
+  }
+  std::vector<Entry> entries;
+};
+
 // ---- URLs and loading ----
 
 using Pairs = std::vector<std::pair<std::string, std::string>>;

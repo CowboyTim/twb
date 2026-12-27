@@ -22,7 +22,7 @@ interface MediaQueryList : EventTarget {
   static DOMString escape(DOMString text);
   static undefined registerProperty(any definition);
 };
-interface FontFace {
+[Exposed=Worker] interface FontFace {
   constructor(DOMString family, any source, optional any descriptors);
   attribute DOMString family;
   attribute DOMString style;
@@ -40,7 +40,7 @@ interface FontFace {
   readonly attribute Promise<FontFace> loaded;
   Promise<FontFace> load();
 };
-[NoObject] interface FontFaceSet : EventTarget {
+[NoObject, Exposed=Worker] interface FontFaceSet : EventTarget {
   readonly attribute unsigned long size;
   FontFaceSet add(FontFace font);
   boolean delete(FontFace font);
@@ -55,7 +55,7 @@ interface FontFace {
   readonly attribute Promise<FontFaceSet> ready;
   readonly attribute DOMString status;
 };
-[Cpp=Event, Fields] interface FontFaceSetLoadEvent : Event {
+[Cpp=Event, Fields, Exposed=Worker] interface FontFaceSetLoadEvent : Event {
   constructor(DOMString type, optional any init);
   readonly attribute any fontfaces;
 };

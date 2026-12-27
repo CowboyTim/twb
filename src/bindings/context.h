@@ -361,6 +361,11 @@ class Client {
   virtual void showCaret() {}  // scrolls to it
   // Whether the user has just done something that this could be the answer to.
   virtual bool mayUseClipboard() { return false; }
+  // Whether scripts may use the Async Clipboard API now: the same, and the page is of the origin of its page.
+  virtual bool mayScriptClipboard() { return false; }
+  // Asks the user whether the page may read the clipboard. Returns 0 if it may not, and nothing is asked. Otherwise
+  // `then` is called with the answer, unless the page goes away first.
+  virtual uint32_t askClipboard(std::function<void(bool isAllowed, const std::string& text)> /*then*/) { return 0; }
   // Lets the user choose files. Returns false if they have not done anything that this could be for.
   virtual bool showPicker(dom::Element& /*input*/) { return false; }
   virtual void setClipboard(const std::string& /*text*/) {}

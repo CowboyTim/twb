@@ -54,6 +54,8 @@ class Window : public std::enable_shared_from_this<Window> {
   void onCursorChanged(Tab& tab);
   void onTextFieldChanged(Tab& tab);
   void setClipboard(const Tab& tab, std::string text);  // if it is the active one
+  // Reads the clipboard for `then`. Returns false if that is not possible; then nothing is read.
+  bool readClipboardThen(std::function<void(std::string)> then);
   // Asks the user for a line of text. Nothing is called if they cancel, or if the
   // answer is empty.
   void prompt(std::string label, std::string initial, std::function<void(const std::string&)> onAnswer);
@@ -179,6 +181,7 @@ class Window : public std::enable_shared_from_this<Window> {
   struct Paste {
     std::shared_ptr<Tab> tab;
     uint32_t question = 0;
+    std::function<void(std::string)> then;  // what a page has asked to read the clipboard for, instead
   };
   void readClipboard(std::shared_ptr<Tab> tab, uint32_t question = 0);
   // Ctrl+A, C, X and V in a text field. Returns false if the key is not one of those.
@@ -208,6 +211,7 @@ class Window : public std::enable_shared_from_this<Window> {
   size_t offsetIn(const FieldView& view, const TextField& field) const;
   void syncQuestion();  // shows the question that the active tab has now, if it is a new one
   void answerQuestion(bool accept, bool blockMore);
+  void keepQuestionText();  // what was typed into the shown prompt is kept by its tab
   void onQuestionKey(const ipc::KeyPressed& m);
   std::vector<std::string> wrapText(const std::string& text, float width);
   void answerPrompt(bool accept);

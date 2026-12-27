@@ -149,8 +149,22 @@ interface Location {
   readonly attribute boolean pdfViewerEnabled;
   boolean javaEnabled();
   boolean sendBeacon(USVString url, optional any data);
+  // Undefined where the page is not a secure context.
+  readonly attribute any clipboard;
 };
 Navigator includes NavigatorBase;
+interface Clipboard : EventTarget {
+  Promise<undefined> writeText(DOMString data);
+  Promise<USVString> readText();
+  Promise<undefined> write(any data);
+  Promise<any> read();
+};
+interface ClipboardItem {
+  constructor(any items, optional any options);
+  readonly attribute any types;
+  Promise<any> getType(DOMString type);
+  static boolean supports(DOMString type);
+};
 [Cpp=Plain] interface Screen {
   readonly attribute long availWidth;
   readonly attribute long availHeight;

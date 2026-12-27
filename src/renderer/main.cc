@@ -133,6 +133,9 @@ class RendererProcess final : public renderer::PageHost {
     browser_.send(Unloaded{});
   }
   void on(UserAnswered) {}  // only as answers, see askUser()
+  void on(ClipboardAnswer m) {
+    if (page_) page_->onClipboardAnswer(m);
+  }
   void on(VisibilityChanged m) {
     if (page_) page_->setVisible(m.isVisible);
   }
@@ -256,6 +259,7 @@ class RendererProcess final : public renderer::PageHost {
     if (link.url.size() < kMaxMessageSize / 2) browser_.send(std::move(link));
   }
   void askForFiles(AskForFiles m) override { browser_.send(std::move(m)); }
+  void askClipboard(AskClipboard m) override { browser_.send(m); }
   void saveBytes(const std::string& name, const std::string& type, std::string_view bytes) override {
     if (bytes.size() > kMaxSavedBytes) return console("error", "This is too large to be saved.");
     SaveBytes m{.fileName = shortened(name, 1000), .type = shortened(type, 200), .bytes = {}};

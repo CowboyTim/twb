@@ -284,6 +284,48 @@ bool Page::onSocket(const ipc::SocketClosed& m) {
   });
 }
 
+// ---- Clipboard ----
+
+// A frame of another origin than its page may not use the clipboard at all.
+// Every frame up to the outermost page counts, since a frame inside another of another origin is no better off.
+bool Page::isOfOtherOrigin() const {
+  if (isOutermost()) return false;
+  // An opaque origin is like no other, so it is never the origin of the page.
+  if (isOpaque()) return true;
+  const Page& parent = options_.holder->parent();
+  return parent.origin() != origin() || parent.isOfOtherOrigin();
+}
+
+bool Page::mayScriptClipboard() { return !isOfOtherOrigin() && mayUseClipboard(); }
+
+uint32_t Page::askClipboard(std::function<void(bool, const std::string&)> then) {
+  // Each one holds a promise of the page, so the number is limited; the browser answers each one soon.
+  constexpr size_t kMaxClipboardReads = 16;
+  if (!mayScriptClipboard() || clipboardReads_.size() >= kMaxClipboardReads) return 0;
+  // Unique in the tab, since the answer is for the page that asked, whichever of its frames that is.
+  const uint32_t request = ++tab_->lastClipboardRead;
+  clipboardReads_.emplace(request, std::move(then));
+  host_.askClipboard({request});
+  return request;
+}
+
+bool Page::onClipboardAnswer(const ipc::ClipboardAnswer& m) {
+  if (const auto it = clipboardReads_.find(m.request); it != clipboardReads_.end()) {
+    auto then = std::move(it->second);
+    clipboardReads_.erase(it);
+    // The promise that it settles may have reactions: they run when the entry ends.
+    if (context_) {
+      const bindings::Context::Entry entry(*context_);
+      then(m.isAllowed, m.text);
+    } else {
+      then(m.isAllowed, m.text);
+    }
+    return true;
+  }
+  const auto frames = children();
+  return std::any_of(frames.begin(), frames.end(), [&](ChildFrame* c) { return c->page() && c->page()->onClipboardAnswer(m); });
+}
+
 // ---- Files ----
 
 bool Page::chooseFiles(dom::Element& input) {

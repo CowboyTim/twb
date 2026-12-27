@@ -6,6 +6,7 @@
 #include <thread>
 
 #include "ipc/channel.h"
+#include "ipc/messages.h"
 #include "ipc/request_body.h"
 #include "ipc/shared_blob.h"
 #include "test.h"
@@ -293,4 +294,22 @@ TEST(bodies_of_requests) {
     lie.pieces[0] = piece;
     EXPECT(!lie.take());
   }
+}
+
+TEST(clipboard_messages_round_trip) {
+  const auto asked = decode<RendererToBrowser>(encode<RendererToBrowser>(AskClipboard{42}));
+  EXPECT(asked && std::holds_alternative<AskClipboard>(*asked));
+  if (asked) EXPECT_EQ(std::get<AskClipboard>(*asked).request, 42u);
+  const auto answer = decode<BrowserToRenderer>(encode<BrowserToRenderer>(ClipboardAnswer{7, true, "some text"}));
+  EXPECT(answer && std::holds_alternative<ClipboardAnswer>(*answer));
+  if (answer) {
+    const ClipboardAnswer& a = std::get<ClipboardAnswer>(*answer);
+    EXPECT(a.request == 7 && a.isAllowed && a.text == "some text");
+  }
+  const auto none = decode<BrowserToRenderer>(encode<BrowserToRenderer>(ClipboardAnswer{8, false, ""}));
+  EXPECT(none && !std::get<ClipboardAnswer>(*none).isAllowed);
+  // A question has a kind that the browser knows; any other is refused.
+  const auto kinds = encode<RendererToBrowser>(AskUser{1, static_cast<QuestionKind>(QuestionKind::Clipboard)});
+  EXPECT(decode<RendererToBrowser>(kinds));
+  EXPECT(!decode<RendererToBrowser>(encode<RendererToBrowser>(AskUser{1, static_cast<QuestionKind>(5)})));
 }

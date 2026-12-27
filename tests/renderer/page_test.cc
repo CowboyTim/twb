@@ -70,6 +70,8 @@ class Host : public renderer::PageHost {
   }
   std::string posted;
   void askForFiles(ipc::AskForFiles m) override { asked.push_back(std::move(m)); }
+  void askClipboard(ipc::AskClipboard m) override { clipboardAsks.push_back(m); }
+  std::vector<ipc::AskClipboard> clipboardAsks;
   std::vector<ipc::AskForFiles> asked;
   // Answers the questions in order, if the test has prepared any. Otherwise the user does not accept.
   ipc::UserAnswered askUser(ipc::AskUser m) override {
@@ -2544,4 +2546,165 @@ TEST(visibility_follows_the_tab_in_all_frames) {
   EXPECT_EQ(h.said(), "");
   h.page.setVisible(true);
   EXPECT_EQ(h.said(), "visible false visible|frame false");
+}
+
+// ---- Fonts of workers ----
+
+namespace {
+// The bytes of a font file, as they are written in a script.
+std::string workerFontBytes(const char* name) {
+  std::string bytes;
+  for (const char c : fontFile(name)) bytes += std::to_string(static_cast<unsigned char>(c)) + ",";
+  return bytes;
+}
+}  // namespace
+
+TEST(worker_fonts_from_a_buffer) {
+  Host h({400, 300, 1}, true);
+  h.load("<script>" + blobWorker("const f = new FontFace('Made', new Uint8Array([" + workerFontBytes("variable.ttf") + "]), {sizeAdjust: '200%'});"
+                                 "const c = new OffscreenCanvas(10, 10).getContext('2d'); const before = c.measureText('HH').width;"
+                                 "self.fonts.add(f); f.loaded.then(x => { c.font = '100px Made'; postMessage([x === f, f.status, self.fonts.size,"
+                                 " self.fonts.check('10px Made', 'H'), before, c.measureText('HH').width].join(' ')) });") +
+         "</script>");
+  EXPECT_EQ(h.hear(1), "true loaded 1 true 0 200");
+}
+
+TEST(worker_fonts_from_an_address) {
+  Host h({400, 300, 1}, true);
+  startWorker(h, "var w = new Worker('w.js'); w.onmessage = e => console.log(e.data);",
+              "const f = new FontFace('Net', 'url(font.ttf)'); self.fonts.onloading = e => postMessage('loading ' + e.fontfaces.length);"
+              "self.fonts.onloadingdone = e => postMessage('done ' + e.fontfaces.length + ' ' + self.fonts.status);"
+              "const c = new OffscreenCanvas(10, 10).getContext('2d'); self.fonts.add(f);"
+              "f.load().then(x => { c.font = '100px Net'; postMessage([x === f, f.status, c.measureText('HH').width].join(' ')) });");
+  EXPECT(h.waitForFetches(2));
+  EXPECT_EQ(h.fetches.at(1).url, "https://example.com/dir/font.ttf");
+  EXPECT(h.fetches.at(1).kind == FetchKind::Font);
+  h.respond(2, "font/ttf", fontFile("variable.ttf"));
+  EXPECT_EQ(h.hear(3), "loading 1|done 1 loaded|true loaded 100");
+}
+
+TEST(worker_fonts_that_are_broken) {
+  Host h({400, 300, 1}, true);
+  startWorker(h, "var w = new Worker('w.js'); w.onmessage = e => console.log(e.data);",
+              "new FontFace('Bad', new ArrayBuffer(9)).loaded.catch(e => postMessage(e.name));"
+              "const f = new FontFace('Junk', 'url(junk.ttf)'); self.fonts.onloadingerror = e => postMessage('error ' + e.fontfaces.length); self.fonts.add(f);"
+              "f.loaded.catch(e => postMessage(e.name + ' ' + f.status)); f.load();");
+  EXPECT(h.waitForFetches(2));
+  h.respond(2, "font/ttf", "this is no font at all");
+  EXPECT_EQ(h.hear(3), "SyntaxError|error 1|NetworkError error");
+}
+
+TEST(worker_fonts_follow_the_policies) {
+  // A worker from a blob has the policies of the page.
+  Host h({400, 300, 1}, true);
+  h.load("<meta http-equiv=content-security-policy content=\"font-src 'self'\"><script>" +
+         blobWorker("const f = new FontFace('Far', 'url(https://other.org/far.ttf)'); f.loaded.catch(e => postMessage(e.name)); f.load();") + "</script>");
+  EXPECT(h.hear(2).ends_with("NetworkError"));
+  EXPECT(h.fetches.empty());
+}
+
+TEST(worker_ended_while_a_font_loads) {
+  Host h({400, 300, 1}, true);
+  startWorker(h, "var w = new Worker('w.js'); w.onmessage = e => console.log(e.data);",
+              "new FontFace('Slow', 'url(slow.ttf)').load(); postMessage('started');");
+  EXPECT_EQ(h.hear(1), "started");
+  EXPECT(h.waitForFetches(2));
+  EXPECT(h.fetches.at(1).kind == FetchKind::Font);
+  h.page.context()->runUrl("javascript:w.terminate(); void 0");
+  h.settle();
+  h.respond(2, "font/ttf", fontFile("variable.ttf"));
+  h.settle();
+  std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  h.runPosted();
+  EXPECT_EQ(h.said(), "");
+}
+
+// ---- The Async Clipboard API ----
+
+TEST(clipboard_reads_are_asked_after_a_click_only) {
+  Host h({400, 300, 1}, true);
+  h.load("<button id=b style='display:block;height:40px'>b</button><script>"
+         "navigator.clipboard.readText().then(t => console.log('early', t), e => console.log('early', e.name));"
+         "b.onclick = () => navigator.clipboard.readText().then(t => console.log('read', t), e => console.log('read', e.name));"
+         "</script>");
+  EXPECT_EQ(h.said(), "early NotAllowedError");
+  EXPECT(h.clipboardAsks.empty());
+  h.click(10, 10);
+  EXPECT_EQ(h.clipboardAsks.size(), size_t{1});
+  // The page is not blocked meanwhile: it is answered later.
+  h.page.onClipboardAnswer({h.clipboardAsks[0].request, true, "copied"});
+  h.settle();
+  EXPECT_EQ(h.said(), "read copied");
+  h.click(10, 10);
+  EXPECT_EQ(h.clipboardAsks.size(), size_t{2});
+  h.page.onClipboardAnswer({h.clipboardAsks[1].request, false, ""});
+  h.settle();
+  EXPECT_EQ(h.said(), "read NotAllowedError");
+}
+
+TEST(clipboard_writes_need_a_click) {
+  Host h({400, 300, 1}, true);
+  h.load("<button id=b style='display:block;height:40px'>b</button><script>"
+         "navigator.clipboard.writeText('early').catch(e => console.log('early', e.name));"
+         "b.onclick = () => navigator.clipboard.writeText('from the page').then(() => console.log('wrote'));"
+         "</script>");
+  EXPECT_EQ(h.said(), "early NotAllowedError");
+  EXPECT_EQ(h.clipboard, "");
+  h.click(10, 10);
+  EXPECT_EQ(h.clipboard, "from the page");
+  EXPECT_EQ(h.said(), "wrote");
+}
+
+TEST(clipboard_is_undefined_in_insecure_pages) {
+  Host h({400, 300, 1}, true);
+  h.start("http://example.com/dir/page");
+  h.send("<script>console.log(typeof navigator.clipboard)</script>");
+  h.end();
+  h.settle();
+  EXPECT_EQ(h.said(), "undefined");
+}
+
+TEST(clipboard_reads_are_limited_in_number) {
+  Host h({400, 300, 1}, true);
+  h.load("<button id=b style='display:block;height:40px'>b</button><script>"
+         "b.onclick = () => navigator.clipboard.readText().catch(e => console.log(e.name));"
+         "</script>");
+  for (int i = 0; i < 17; ++i) h.click(10, 10);
+  EXPECT_EQ(h.clipboardAsks.size(), size_t{16});
+  EXPECT_EQ(h.said(), "NotAllowedError");
+}
+
+TEST(clipboard_writes_follow_the_origin_of_the_frame) {
+  Host h({400, 300, 1}, true);
+  const auto writer = [](const std::string& name) {
+    return "<button id=b>b</button><script>b.onclick = () => navigator.clipboard.writeText('" + name +
+           "').then(() => console.log('wrote', '" + name + "'), e => console.log('" + name + "', e.name));</script>";
+  };
+  const std::string style = "<style>body{margin:0}button,iframe{display:block;border:0;width:300px;height:40px}</style>";
+  h.load("<!DOCTYPE html><style>body{margin:0}iframe{border:0;display:block;width:300px;height:80px}</style>"
+         "<iframe src=in></iframe><iframe src='https://other.example.com/o'></iframe><iframe sandbox=allow-scripts src=s></iframe>");
+  h.respond(frameFetch(h, "https://example.com/dir/in"), "text/html", style + writer("same"));
+  h.respond(frameFetch(h, "https://other.example.com/o"), "text/html",
+            style + writer("other") + "<iframe src='https://other.example.com/n'></iframe>");
+  h.respond(frameFetch(h, "https://example.com/dir/s"), "text/html", style + writer("sandboxed"));
+  h.settle();
+  const FetchId nested = frameFetch(h, "https://other.example.com/n");
+  EXPECT(nested != 0);
+  if (nested == 0) return;
+  h.respond(nested, "text/html", style + writer("nested"));
+  h.settle();
+  // The page's own clicks in each frame; the frames sit one above the other, 80 pixels each.
+  h.click(10, 10);
+  EXPECT_EQ(h.clipboard, "same");
+  h.click(10, 90);
+  EXPECT_EQ(h.clipboard, "same");
+  h.click(10, 130);
+  EXPECT_EQ(h.clipboard, "same");
+  h.click(10, 170);
+  EXPECT_EQ(h.clipboard, "same");
+  const std::string logs = h.said();
+  EXPECT(logs.find("wrote same") != std::string::npos);
+  EXPECT(logs.find("other NotAllowedError") != std::string::npos);
+  EXPECT(logs.find("nested NotAllowedError") != std::string::npos);
+  EXPECT(logs.find("sandboxed NotAllowedError") != std::string::npos);
 }
