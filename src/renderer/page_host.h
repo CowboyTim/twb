@@ -5,6 +5,7 @@
 #include <functional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "bindings/context.h"
@@ -41,6 +42,8 @@ class PageHost {
   virtual bool waitForFont() = 0;
 
   virtual void followLink(ipc::FollowLink link) = 0;
+  // Puts something that the page has made among the user's files. The name may be empty.
+  virtual void saveBytes(const std::string& name, const std::string& type, std::string_view bytes) = 0;
   // The document has another address now; see ipc::WentToPart.
   virtual void wentToPart(ipc::WentToPart m) = 0;
   virtual void goInHistory(int offset) = 0;  // 0: load again

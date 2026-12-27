@@ -223,6 +223,12 @@ class RendererProcess final : public renderer::PageHost {
   void followLink(FollowLink link) override {
     if (link.url.size() < kMaxMessageSize / 2) browser_.send(std::move(link));
   }
+  void saveBytes(const std::string& name, const std::string& type, std::string_view bytes) override {
+    if (bytes.size() > kMaxSavedBytes) return console("error", "This is too large to be saved.");
+    SaveBytes m{.fileName = shortened(name, 1000), .type = shortened(type, 200), .bytes = {}};
+    m.bytes.push_back(SharedBlob::create({reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size()}));
+    browser_.send(std::move(m));
+  }
   void wentToPart(WentToPart m) override {
     if (m.url.size() < kMaxMessageSize / 2) browser_.send(std::move(m));
   }

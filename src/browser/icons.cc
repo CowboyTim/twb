@@ -35,6 +35,7 @@ std::vector<Path> pathsOf(Icon icon) {
     case Icon::Plus: return {{{8, 3}, {8, 13}}, {{3, 8}, {13, 8}}};
     case Icon::Menu: return {{{3, 4}, {13, 4}}, {{3, 8}, {13, 8}}, {{3, 12}, {13, 12}}};
     case Icon::Folder: return {{{2.5f, 13}, {2.5f, 3.5f}, {6.5f, 3.5f}, {8, 5.5f}, {13.5f, 5.5f}, {13.5f, 13}, {2.5f, 13}}};
+    case Icon::Download: return {{{8, 2.5f}, {8, 10.5f}}, {{4.5f, 7}, {8, 10.5f}, {11.5f, 7}}, {{3, 13.5f}, {13, 13.5f}}};
     case Icon::Star:
     case Icon::StarFilled: {
       Path star;

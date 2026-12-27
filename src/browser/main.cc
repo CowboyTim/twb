@@ -22,6 +22,7 @@ int usage(int code) {
       << "usage: twb [OPTIONS] [ADDRESS]\n"
          "  --incognito              start with an incognito window\n"
          "  --profile DIR            keep everything in this directory, also the cache\n"
+         "  --downloads DIR          save files there. With --headless, nothing is saved without this\n"
          "  --no-javascript          do not run the scripts of web pages, whatever the settings say\n"
          "  --headless               no window; read commands from standard input.\n"
          "                           Keeps nothing unless there is a --profile\n"
@@ -165,6 +166,8 @@ int main(int argc, char** argv) {
       options.javascript = false;
     } else if (arg == "--profile" && i + 1 < argc && argv[i + 1][0] != '\0') {
       profile = std::filesystem::absolute(argv[++i]).lexically_normal().string();
+    } else if (arg == "--downloads" && i + 1 < argc && argv[i + 1][0] != '\0') {
+      options.downloadDirectory = std::filesystem::absolute(argv[++i]).lexically_normal().string();
     } else if (arg == "--allow-partial-sandbox") {
       options.sandbox = sandbox::Strictness::Partial;
     } else if (arg == "--no-sandbox") {
@@ -186,6 +189,11 @@ int main(int argc, char** argv) {
       std::cerr << "twb: there is no home directory for the profile; use --profile DIR\n";
       return 1;
     }
+  }
+  if (options.downloadDirectory.empty() && !options.headless) options.downloadDirectory = browser::defaultDownloadDirectory();
+  if (!options.downloadDirectory.empty()) {
+    std::error_code error;
+    std::filesystem::create_directory(options.downloadDirectory, error);
   }
   EventLoop loop;
   browser::Browser browser(loop, options);

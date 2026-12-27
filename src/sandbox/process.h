@@ -47,6 +47,8 @@ class Process {
   Process& operator=(const Process&) = delete;
 
   pid_t pid() const { return pid_; }
+  // It goes on without us, and nobody hears of its end.
+  void letGo();
 
  private:
   Process(EventLoop& loop, pid_t pid, UniqueFd pidfd, ExitHandler onExit);

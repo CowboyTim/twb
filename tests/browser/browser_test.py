@@ -134,6 +134,15 @@ try { eval('1') } catch (e) { console.log(e.name) }</script>""",
         {"Content-Security-Policy": "default-src 'self'; script-src 'nonce-abc' http://127.0.0.1:*/moved.js; connect-src 'none'; report-uri /report"}),
     "/full": ("text/html", b"""<script>const big = 'x'.repeat(3 << 20)
 for (const k of ['a', 'b']) try { localStorage[k] = big; console.log(k) } catch (e) { console.log(k, e.name) }</script>"""),
+    "/downloads": ("text/html", b"""<title>Downloads</title><style>body{margin:0}a{display:block;height:50px}</style>
+<a href=/report.zip>zip</a><a href=/attached target=_blank>attached</a><a download=mine.html href=/second>named</a>
+<a id=b download=made.txt>blob</a><a href=/slow.bin>slow</a><a href=/gone download>gone</a><a href=/short.bin>short</a>
+<script>b.href = URL.createObjectURL(new Blob(['made here']))</script>"""),
+    "/report.zip": ("application/zip", b"PK" + bytes(range(256)) * 1000),
+    "/attached": ("text/html", b"<script>alert(1)</script>", {"Content-Disposition": "attachment; filename=\"../../evil.html\""}),
+    "/pushy": ("text/html", b"""<title>Pushy</title><body><script>
+for (let i = 0; i < 5; ++i) document.body.append(Object.assign(document.createElement('iframe'), { src: '/attached?' + i }))
+console.log('asked')</script>"""),
     "/": ("text/html", ARTICLE.encode()),
     "/style.css": ("text/css", STYLE.encode()),
     "/picture.png": ("image/png", png(200, 100, PICTURE)),
@@ -230,6 +239,15 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Location", "/second")
             self.send_header("Content-Length", "0")
             return self.end_headers()
+        if self.path in ("/slow.bin", "/short.bin"):  # begins, and then waits or breaks off
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Length", "1000000")
+            self.end_headers()
+            self.wfile.write(b"x" * 1000)
+            self.wfile.flush()
+            self.close_connection = True
+            return time.sleep(0 if self.path == "/short.bin" else 30)
         path = self.path.split("?")[0]
         found = path in FILES
         kind, body, *more = FILES.get(path, ("text/html", b"<title>Not found</title>"))
@@ -416,6 +434,82 @@ class BrowserTest(unittest.TestCase):
             b.send("quit")
             self.assertEqual(b.process.wait(TIMEOUT), 0)
 
+    def test_downloads(self):
+        with tempfile.TemporaryDirectory() as directory:
+            def content(name):
+                with open(os.path.join(directory, name), "rb") as f:
+                    return f.read()
+
+            with self.open("/downloads", "--downloads", directory) as b:
+                b.click(10, 10)
+                b.expect("downloaded report.zip")
+                self.assertEqual(content("report.zip"), FILES["/report.zip"][1])
+                b.click(10, 10)
+                b.expect(r"downloaded report \(1\).zip")
+                # The tab that this would open has nothing to show.
+                b.click(10, 60)
+                b.expect("downloaded evil.html")
+                self.assertEqual(content("evil.html"), FILES["/attached"][1])
+                b.click(10, 110)
+                b.expect("downloaded mine.html")
+                self.assertEqual(content("mine.html"), SECOND.encode())
+                b.click(10, 160)
+                b.expect("downloaded made.txt")
+                self.assertEqual(content("made.txt"), b"made here")
+                b.click(10, 260)
+                b.expect("download-failed gone: the server answers 404")
+                b.click(10, 310)
+                b.expect("download-failed short.bin: response truncated")
+
+                b.click(10, 210)
+                b.expect("download slow.bin")
+                self.assertIn("slow.bin.part", os.listdir(directory))
+                wait_until(lambda: b.state()["downloads"][0]["received"] == 1000, "progress")
+                state = b.state()
+                self.assertEqual(state["downloads"][0]["state"], "running")
+                self.assertEqual(state["downloads"][0]["length"], 1000000)
+                self.assertEqual(len(state["tabs"]), 1)
+                self.assertEqual(state["tabs"][0]["title"], "Downloads")
+                # Through the list, with the keyboard shortcut and the pointer.
+                b.send("key ctrl+j")
+                b.screenshot()
+                shown = b.state()["downloads"][0]
+                b.send(f"click {shown['stopX']} {shown['stopY']}")
+                b.expect("download-cancelled slow.bin")
+                b.send(f"click {shown['stopX']} {shown['stopY']}")
+                self.assertEqual(b.state()["downloads"][0]["name"], "short.bin")
+
+                b.click(10, 700)  # closes the list
+                b.click(10, 210)
+                b.expect("download slow.bin")
+                b.quit()
+            wait_until(lambda: not any(n.endswith(".part") for n in os.listdir(directory)), "the end of what is not complete")
+            self.assertEqual(sorted(os.listdir(directory)), ["evil.html", "made.txt", "mine.html", "report (1).zip", "report.zip"])
+
+    def test_downloads_nobody_asked_for(self):
+        with tempfile.TemporaryDirectory() as directory, Browser("--headless", "--downloads", directory, self.url + "/pushy") as b:
+            b.expect_all("downloaded evil.html", "loaded .*", "console log asked")
+            b.go(self.url + "/second")
+            self.assertEqual(os.listdir(directory), ["evil.html"])
+
+    def test_downloads_that_are_typed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with Browser("--headless", "--downloads", directory, self.url + "/report.zip") as b:
+                b.expect("downloaded report.zip")
+                b.expect("loaded twb:newtab")
+        # Without a place for it, there is an error.
+        with Browser("--headless", self.url + "/report.zip") as b:
+            b.expect("download-failed report.zip: there is no folder for downloads")
+
+    def test_incognito_downloads(self):
+        with tempfile.TemporaryDirectory() as directory, self.open("/", "--downloads", directory) as b:
+            b.send("key ctrl+shift+n")
+            b.expect("loaded twb:newtab")
+            b.send(f"go {self.url}/report.zip")
+            b.expect("downloaded report.zip")
+            self.assertEqual(len(b.state()["downloads"]), 1)
+            self.assertEqual(b.state(0)["downloads"], [])
+
     def test_starts_without_an_address(self):
         with Browser("--headless") as b:
             b.expect("ready")
@@ -434,7 +528,7 @@ class BrowserTest(unittest.TestCase):
             self.assertNotEqual(b.renderer(), old)
             wait_until(lambda: not os.path.exists(f"/proc/{old}"), "the old process to end")
             self.assertEqual(set(children(b.process.pid)),
-                             {"twb-gpu", "twb-network", "twb-renderer", "twb-decoder"})
+                             {"twb-files", "twb-gpu", "twb-network", "twb-renderer", "twb-decoder"})
 
     def log_in(self, b):
         """Fills in the form with the keyboard."""
@@ -727,7 +821,7 @@ class BrowserTest(unittest.TestCase):
     def test_processes_are_sandboxed(self):
         with self.open() as b:
             found = children(b.process.pid)
-            self.assertEqual(set(found), {"twb-gpu", "twb-network", "twb-renderer", "twb-decoder"})
+            self.assertEqual(set(found), {"twb-files", "twb-gpu", "twb-network", "twb-renderer", "twb-decoder"})
             for pid in found.values():
                 with open(f"/proc/{pid}/status") as f:
                     status = f.read()
@@ -737,7 +831,7 @@ class BrowserTest(unittest.TestCase):
     def test_children_end_with_the_browser(self):
         with self.open() as b:
             pids = children(b.process.pid).values()
-            self.assertEqual(len(pids), 4)
+            self.assertEqual(len(pids), 5)
             b.process.kill()
             wait_until(lambda: not any(os.path.exists(f"/proc/{p}") and "Z" not in
                        open(f"/proc/{p}/stat").read().split()[2] for p in pids),

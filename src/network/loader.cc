@@ -1,11 +1,13 @@
 #include "network/loader.h"
 
 #include <algorithm>
+#include <charconv>
 #include <set>
 #include <utility>
 
 #include "base/log.h"
 #include "base/strings.h"
+#include "network/disposition.h"
 #include "network/mime.h"
 
 namespace twb::network {
@@ -382,14 +384,25 @@ void Loader::onHead(const net::ResponseHead& head) {
     }
   }
   if ((isDocument() || kind_ == LoadKind::Worker) && !takePolicies(head)) return fail("bad response", "the headers are too long");
-  if (frame_ && !mayBeFramed(head)) return fail("refused", "the page does not allow to be shown in this frame");
+  if (isDocument()) {
+    if (const auto value = joinedHeader(head, "Content-Disposition")) {
+      Disposition d = parseDisposition(*value);
+      response_.isDownload = d.isAttachment;
+      response_.fileName = std::move(d.fileName);
+    }
+    if (const std::string* length = head.find("Content-Length"); length && !head.find("Content-Encoding")) {
+      const std::string_view n = trimHttpSpace(*length);
+      if (std::from_chars(n.data(), n.data() + n.size(), response_.length).ec != std::errc() || response_.length < 0) response_.length = -1;
+    }
+  }
+  if (frame_ && !response_.isDownload && !mayBeFramed(head)) return fail("refused", "the page does not allow to be shown in this frame");
   const std::string* options = head.find("X-Content-Type-Options");
   noSniff_ = options && equalsIgnoreAsciiCase(trimHttpSpace(*options), "nosniff");
 
   switch (kind_) {
     case LoadKind::Navigation:
     case LoadKind::Frame:
-      if (!response_.mimeType.empty()) return respond();
+      if (!response_.mimeType.empty() || response_.isDownload) return respond();
       phase_ = Phase::Sniffing;
       sniffTimer_ = session_.loop.addTimer(kSniffTime, [this] { sniff(); });
       return;
@@ -500,7 +513,13 @@ bool Loader::decideType() {
 
 void Loader::respond() {
   session_.loop.cancelTimer(sniffTimer_);
-  if (kind_ == LoadKind::Navigation) {
+  if (isDocument() && response_.status >= 200 && response_.status < 300 && response_.status != 204 && response_.status != 205) {
+    // A frame rather says that it cannot show something, as saving that would be a surprise.
+    response_.isDownload |= frame_ ? response_.mimeType == "application/octet-stream" : !isShownAsPage(response_.mimeType);
+  } else {
+    response_.isDownload = false;
+  }
+  if (kind_ == LoadKind::Navigation || response_.isDownload) {
     phase_ = Phase::Held;
     pause();
     return delegate_->onResponse(response_);

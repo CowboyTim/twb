@@ -46,6 +46,7 @@ class Tab : public std::enable_shared_from_this<Tab> {
     bool replaces = false;
     std::string state = {};  // what the page has said about the entry
     std::shared_ptr<Post> post = {};  // sent once; loading the page again does not
+    bool mayDownload = true;
   };
   void open(Target target);
   // Takes what a user would type.
@@ -86,6 +87,9 @@ class Tab : public std::enable_shared_from_this<Tab> {
   void onGpuReplaced();
   // Returns false if the page is not in this tab.
   bool onPageMisbehaved(uint32_t id, const std::string& reason);
+  bool hasPage(uint32_t id) { return findPage(id) != nullptr; }
+  // Something that a frame of this page was to show, but is to be saved. Returns false if it may not be.
+  bool onDownloadFound(uint32_t id, const ipc::NavigationReady& ready);
 
  private:
   using Clock = std::chrono::steady_clock;
@@ -108,6 +112,7 @@ class Tab : public std::enable_shared_from_this<Tab> {
     // opened for that, or an address been remembered.
     std::optional<Clock::time_point> lastInput;
     bool mayOpenTab = false, mayAddVisit = false;
+    int downloadsLeft = 1;  // until the user does something again
     bool isUsed() const { return lastInput && Clock::now() - *lastInput < std::chrono::seconds(5); }
     bool hasScripts = false;
     std::string origin;
@@ -134,6 +139,7 @@ class Tab : public std::enable_shared_from_this<Tab> {
   void openInternal(Target target);
   void onReady(ipc::NavigationReady m);
   void onFailed(ipc::NavigationFailed m);
+  void onDownload(ipc::NavigationReady m);
   void createPage(Target target, int32_t status, std::optional<std::string> html);
   // Makes the target the current entry.
   void commit(const Target& target, const std::string& title, uint32_t page);
@@ -154,12 +160,14 @@ class Tab : public std::enable_shared_from_this<Tab> {
   void on(Page& page, ipc::SetClipboard m);
   void on(Page& page, ipc::GoInHistory m);
   void on(Page& page, ipc::ConsoleMessage m);
+  void on(Page& page, ipc::SaveBytes m);
   void on(Page& page, ipc::GetStorage m);
   void on(Page& page, ipc::ChangeStorage m);
   void on(Page& page, ipc::Broadcast m);
   void on(Page& page, ipc::SyncStorage) { page.channel->send(ipc::StorageSynced{}); }
 
   void onUsed();  // by the user
+  bool mayDownload(Page& page);  // counts it
   // A page that nobody is using must not keep the user from leaving it.
   bool mayNavigate(const Page& page) const;
   StorageArea& areaFor(Page& page, bool isSession);

@@ -6,6 +6,7 @@
 
 #include "ipc/channel.h"
 #include "ipc/network_messages.h"
+#include "network/download.h"
 #include "network/loader.h"
 
 namespace twb::network {
@@ -28,6 +29,7 @@ class Service {
   void on(ipc::AddClient m);
   void on(ipc::Navigate m);
   void on(ipc::Deliver m);
+  void on(ipc::SaveNavigation m);
   void on(ipc::CancelNavigation m);
   void on(ipc::SetCookiePolicy m);
   void on(ipc::ClearData m);
@@ -35,6 +37,8 @@ class Service {
   Session& session_;
   std::unordered_map<ipc::ClientId, std::unique_ptr<Client>> clients_;
   std::unordered_map<ipc::NavigationId, std::unique_ptr<Navigation>> navigations_;
+  std::unordered_map<ipc::NavigationId, std::unique_ptr<Download>> downloads_;
+  ipc::NavigationId lastFound_ = ipc::kFirstFound;
   ipc::Channel<ipc::BrowserToNetwork, ipc::NetworkToBrowser> browser_;
 };
 

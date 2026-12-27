@@ -32,6 +32,8 @@ constexpr std::chrono::seconds kGpuCrashPeriod{60};
 constexpr float kStripHeight = 36, kToolbarHeight = 40, kBookmarksBarHeight = 30;
 constexpr float kRowHeight = 30;  // in the menu and in folders
 constexpr float kMaxBarItemWidth = 180;
+constexpr float kDownloadHeight = 46;
+constexpr size_t kMaxDownloads = 10;  // of those that are shown
 constexpr float kMaxTabWidth = 220;
 constexpr float kTextSize = 13.5f;
 constexpr float kPadding = 10;
@@ -52,10 +54,11 @@ struct MenuItem {
   const char* text;
   const char* shortcut;
 };
-enum MenuAction : size_t { kMenuNewTab, kMenuNewWindow, kMenuNewIncognito, kMenuHistory, kMenuBookmarks, kMenuSettings, kMenuQuit };
+enum MenuAction : size_t { kMenuNewTab, kMenuNewWindow, kMenuNewIncognito, kMenuHistory, kMenuBookmarks, kMenuDownloads, kMenuSettings, kMenuQuit };
 constexpr MenuItem kMenu[] = {
     {"New tab", "Ctrl+T"},    {"New window", "Ctrl+N"},         {"New incognito window", "Ctrl+Shift+N"},
-    {"History", "Ctrl+H"},    {"Bookmarks", "Ctrl+Shift+O"},    {"Settings", ""},
+    {"History", "Ctrl+H"},    {"Bookmarks", "Ctrl+Shift+O"},    {"Downloads", "Ctrl+J"},
+    {"Settings", ""},
     {"Quit", "Ctrl+Q"},
 };
 
@@ -187,6 +190,10 @@ bool Window::onPageMisbehaved(uint32_t page, const std::string& reason) {
   return std::any_of(tabs_.begin(), tabs_.end(), [&](const auto& t) { return t->onPageMisbehaved(page, reason); });
 }
 
+bool Window::onDownloadFound(uint32_t page, const NavigationReady& ready) {
+  return std::any_of(tabs_.begin(), tabs_.end(), [&](const auto& t) { return t->onDownloadFound(page, ready); });
+}
+
 void Window::takeScreenshot(std::string path) {
   if (!gpuChannel_) return;
   if (drawScheduled_) draw();
@@ -216,7 +223,7 @@ void Window::on(Screenshot m) {
 
 std::string Window::describe() const {
   using storage::Json;
-  Json::Array tabs, bookmarks, suggestions;
+  Json::Array tabs, bookmarks, suggestions, saved;
   for (const auto& t : tabs_) {
     const Tab::Notice* n = t->notice();
     tabs.push_back(Json::Object{{"title", t->title()},
@@ -227,6 +234,17 @@ std::string Window::describe() const {
                                 {"notice", n ? n->title : ""},
                                 {"button", n ? n->button : ""},
                                 {"renderer", static_cast<int64_t>(t->rendererPid())}});
+  }
+  for (const Download* d : downloads()) {
+    constexpr const char* kStates[] = {"running", "done", "failed", "cancelled"};
+    const Spot* const stop = find(Part::DownloadStop, d->id);
+    saved.push_back(Json::Object{{"name", d->name},
+                                 {"state", kStates[static_cast<size_t>(d->state)]},
+                                 {"received", static_cast<int64_t>(d->received)},
+                                 {"length", d->length},
+                                 {"error", d->error},
+                                 {"stopX", stop ? static_cast<int64_t>(stop->rect.x + stop->rect.w / 2) : -1},
+                                 {"stopY", stop ? static_cast<int64_t>(stop->rect.y + stop->rect.h / 2) : -1}});
   }
   for (const Suggestion& s : suggestions_) suggestions.push_back(s.url);
   // Those in the bar and in the open folder, and where to click on them.
@@ -245,6 +263,7 @@ std::string Window::describe() const {
                            {"typing", addressHasFocus_},
                            {"suggestions", std::move(suggestions)},
                            {"bookmarks", std::move(bookmarks)},
+                           {"downloads", std::move(saved)},
                            {"menu", menuIsOpen_},
                            {"prompt", prompt_ ? prompt_->label : ""}})
       .toString();
@@ -336,6 +355,13 @@ void Window::onTabChanged(Tab& tab) {
   update();
 }
 
+void Window::onNothingToShow(Tab& tab) {
+  const auto it = std::find_if(tabs_.begin(), tabs_.end(), [&](const auto& t) { return t.get() == &tab; });
+  if (it == tabs_.end()) return;
+  if (tabs_.size() > 1) return closeTab(static_cast<size_t>(it - tabs_.begin()));
+  tab.open({.url = kNewTab});
+}
+
 void Window::onCursorChanged(Tab& tab) {
   if (&tab == activeTab()) updateCursor();
 }
@@ -371,8 +397,9 @@ void Window::layOut() {
   add(Part::Back, {6, y, 32, 32});
   add(Part::Forward, {40, y, 32, 32});
   add(Part::Reload, {74, y, 32, 32});
-  const Rect address{112, y + 1, std::max(0.f, w - 76 - 112), 30};
+  const Rect address = addressRect();
   add(Part::Address, address);
+  if (!downloads().empty()) add(Part::Downloads, {w - 106, y, 32, 32});
   add(Part::Star, {w - 72, y, 32, 32});
   add(Part::Menu, {w - 38, y, 32, 32});
 
@@ -394,6 +421,7 @@ void Window::layOut() {
       add(Part::MenuItem, {all.x + 4, all.y + 4 + kRowHeight * static_cast<float>(i), all.w - 8, kRowHeight}, i);
     }
   }
+  if (downloadsAreOpen_) layOutDownloads();
   if (prompt_) {
     const float width = std::min(420.f, w - 16);
     const Rect all{(w - width) / 2, kStripHeight + kToolbarHeight + 8, width, 120};
@@ -401,6 +429,33 @@ void Window::layOut() {
     add(Part::PromptField, {all.x + 14, all.y + 38, all.w - 28, 30});
     add(Part::PromptAccept, {all.right() - 94, all.y + 78, 80, 30});
     add(Part::PromptCancel, {all.right() - 182, all.y + 78, 80, 30});
+  }
+}
+
+Rect Window::addressRect() const {
+  const float right = downloads().empty() ? 76 : 110;
+  return {112, kStripHeight + 5, std::max(0.f, cssWidth() - right - 112), 30};
+}
+
+std::vector<const Download*> Window::downloads() const {
+  std::vector<const Download*> out;
+  const auto& items = browser_.downloads().items();
+  for (auto d = items.rbegin(); d != items.rend() && out.size() < kMaxDownloads; ++d) {
+    if (d->isIncognito == isIncognito_) out.push_back(&*d);
+  }
+  return out;
+}
+
+void Window::layOutDownloads() {
+  const auto all = downloads();
+  const float width = std::min(380.f, cssWidth() - 12);
+  const Rect panel{cssWidth() - width - 6, kStripHeight + kToolbarHeight - 2, width, 8 + kDownloadHeight * static_cast<float>(std::max<size_t>(1, all.size()))};
+  spots_.push_back({Part::Overlay, 0, panel});
+  for (size_t i = 0; i < all.size(); ++i) {
+    const Rect row{panel.x + 4, panel.y + 4 + kDownloadHeight * static_cast<float>(i), panel.w - 8, kDownloadHeight};
+    spots_.push_back({Part::DownloadItem, all[i]->id, row});
+    spots_.push_back({Part::DownloadStop, all[i]->id, {row.right() - 30, row.y + 9, 26, 26}});
+    if (all[i]->state == Download::State::Done) spots_.push_back({Part::DownloadFolder, all[i]->id, {row.right() - 58, row.y + 9, 26, 26}});
   }
 }
 
@@ -512,6 +567,24 @@ void Window::drawLine(gfx::Canvas& canvas, const std::string& text, float size, 
   canvas.pop();
 }
 
+void Window::drawDownload(gfx::Canvas& canvas, const Download& d, const Rect& in) {
+  const Theme& theme = themeFor(isIncognito_);
+  const bool isDone = d.state == Download::State::Done, isRunning = d.state == Download::State::Running;
+  const float width = std::max(0.f, in.w - 20 - (isDone ? 60 : 32));
+  drawLine(canvas, d.name, kTextSize, {in.x + 10, in.y + 4, width, 20}, theme.text);
+  std::string text = sizeText(d.received);
+  if (isRunning && d.length > 0) text += " of " + sizeText(static_cast<uint64_t>(d.length));
+  if (d.state == Download::State::Cancelled) text = "Cancelled";
+  if (d.state == Download::State::Failed) text = "Failed: " + d.error;
+  if (!d.from.empty()) text += " \u2013 " + d.from;
+  drawLine(canvas, text, kTextSize - 1.5f, {in.x + 10, in.y + 22, width, 18}, theme.dim);
+  if (!isRunning) return;
+  const float s = viewport_.scale;
+  const double part = d.length > 0 ? std::min(1.0, static_cast<double>(d.received) / static_cast<double>(d.length)) : 0;
+  canvas.fillRect({(in.x + 10) * s, (in.bottom() - 5) * s, width * s, 2 * s}, theme.border);
+  canvas.fillRect({(in.x + 10) * s, (in.bottom() - 5) * s, width * static_cast<float>(part) * s, 2 * s}, theme.accent);
+}
+
 void Window::drawField(gfx::Canvas& canvas, const TextField& field, bool hasFocus, const Rect& in, FieldView& view) {
   const Theme& theme = themeFor(isIncognito_);
   const float s = viewport_.scale;
@@ -617,6 +690,32 @@ void Window::paint(gfx::Canvas& c) {
         drawButton(browser_.profile().bookmarks().findUrl(tab.url()) ? Icon::StarFilled : Icon::Star,
                    tab.url().starts_with("http"));
         break;
+      case Part::Downloads: {
+        drawButton(Icon::Download, true);
+        uint64_t received = 0, length = 0;
+        bool isRunning = false;
+        for (const Download* d : downloads()) {
+          if (d->state != Download::State::Running) continue;
+          isRunning = true;
+          received += d->received;
+          length += static_cast<uint64_t>(std::max<int64_t>(d->length, 0));
+        }
+        if (!isRunning) break;
+        const float part = length > 0 ? std::min(1.f, static_cast<float>(static_cast<double>(received) / static_cast<double>(length))) : 0;
+        c.fillRect(scaled({r.x + 5, r.bottom() - 4, r.w - 10, 3}), theme.border);
+        c.fillRect(scaled({r.x + 5, r.bottom() - 4, (r.w - 10) * part, 3}), theme.accent);
+        break;
+      }
+      case Part::DownloadItem:
+        if (const auto& all = browser_.downloads().items(); true) {
+          const auto d = std::find_if(all.begin(), all.end(), [&](const Download& one) { return one.id == spot.index; });
+          if (d == all.end()) break;
+          if (isHovered && d->state == Download::State::Done) c.fillRoundedRect(scaled(r), 4 * s, theme.hover);
+          drawDownload(c, *d, r);
+        }
+        break;
+      case Part::DownloadStop: drawButton(Icon::Close, true); break;
+      case Part::DownloadFolder: drawButton(Icon::Folder, true); break;
       case Part::Menu: drawButton(Icon::Menu, true); break;
       case Part::Address: {
         c.fillRoundedRect(scaled(r), 6 * s, theme.field);
@@ -643,6 +742,7 @@ void Window::paint(gfx::Canvas& c) {
         break;
       case Part::Overlay:
         drawPanel(r);
+        if (downloadsAreOpen_ && downloads().empty()) drawLine(c, "Nothing has been downloaded yet.", kTextSize, inset(r, 14), theme.dim);
         if (prompt_) drawLine(c, prompt_->label, kTextSize, {r.x + 14, r.y + 8, r.w - 28, 26}, theme.text);
         break;
       case Part::BarItem:
@@ -726,7 +826,8 @@ void Window::updateTextInput() {
   const float s = viewport_.scale;
   std::optional<Rect> field;
   if (isEditing()) {
-    field = Rect{112 * s, 41 * s, std::max(1.f, cssWidth() - 188) * s, 30 * s};
+    const Rect r = addressRect();
+    field = Rect{r.x * s, r.y * s, std::max(1.f, r.w) * s, r.h * s};
   } else if (activeTab() && activeTab()->textField()) {
     field = activeTab()->textField()->translated(0, static_cast<float>(viewport_.height - pageViewport().height));
   }
@@ -809,6 +910,7 @@ void Window::prompt(std::string label, std::string initial, std::function<void(c
   leaveAddress();
   menuIsOpen_ = false;
   openFolder_.reset();
+  downloadsAreOpen_ = false;
   prompt_ = Prompt{std::move(label), {}, std::move(onAnswer)};
   prompt_->field.setText(std::move(initial));
   prompt_->field.selectAll();
@@ -824,7 +926,7 @@ void Window::answerPrompt(bool accept) {
 }
 
 void Window::dismissOverlays() {
-  menuIsOpen_ = false;
+  menuIsOpen_ = downloadsAreOpen_ = false;
   openFolder_.reset();
   prompt_.reset();
   isSelecting_ = false;
@@ -852,6 +954,7 @@ void Window::runMenuItem(size_t index) {
     case kMenuNewIncognito: return browser_.openWindow(true);
     case kMenuHistory: return openInternalPage("twb:history");
     case kMenuBookmarks: return openInternalPage("twb:bookmarks");
+    case kMenuDownloads: return showDownloads();
     case kMenuSettings: return openInternalPage("twb:settings");
     case kMenuQuit: return browser_.quit(0);
     default: return;
@@ -900,7 +1003,7 @@ void Window::onInput(const PointerEvent& m) {
   if (m.action == PointerAction::Press) {
     const bool isInOverlay = spot.part >= Part::MenuItem && spot.part <= Part::Overlay;
     // These close what they opened when they are clicked again.
-    const bool isOpener = spot.part == Part::Menu || spot.part == Part::BarItem || spot.part == Part::BarMore;
+    const bool isOpener = spot.part == Part::Menu || spot.part == Part::Downloads || spot.part == Part::BarItem || spot.part == Part::BarMore;
     if (!isInOverlay && !isOpener) dismissOverlays();
     if (!isInOverlay && spot.part != Part::Address && addressHasFocus_) leaveAddress();
     if (isForPage) {
@@ -965,6 +1068,16 @@ void Window::click(const Spot& spot, const PointerEvent& m) {
       menuIsOpen_ = open;
       return;
     }
+    case Part::Downloads: return showDownloads();
+    case Part::DownloadItem: return browser_.downloads().open(static_cast<DownloadId>(spot.index), false);
+    case Part::DownloadFolder: return browser_.downloads().open(static_cast<DownloadId>(spot.index), true);
+    case Part::DownloadStop: {
+      const auto id = static_cast<DownloadId>(spot.index);
+      for (const Download* d : downloads()) {
+        if (d->id == id && d->state == Download::State::Running) return browser_.downloads().cancel(id);
+      }
+      return browser_.downloads().remove(id);
+    }
     case Part::BarMore: return showFolder(kNotInBar, spot.rect.x);
     case Part::MenuItem: return runMenuItem(spot.index);
     case Part::PromptAccept: return answerPrompt(true);
@@ -974,6 +1087,12 @@ void Window::click(const Spot& spot, const PointerEvent& m) {
       return;
     default: return;
   }
+}
+
+void Window::showDownloads() {
+  const bool open = !downloadsAreOpen_;
+  dismissOverlays();
+  downloadsAreOpen_ = open;
 }
 
 void Window::showFolder(uint32_t id, float x) {
@@ -1021,7 +1140,7 @@ void Window::onInput(const KeyPressed& m) {
   if (!activeTab() || onShortcut(m)) return;
   if (isEditing()) return onFieldKey(m);
   if (m.key == Key::Escape) {
-    if (menuIsOpen_ || openFolder_) return dismissOverlays();
+    if (menuIsOpen_ || openFolder_ || downloadsAreOpen_) return dismissOverlays();
     if (activeTab()->isLoading()) return activeTab()->stop();
   }
   if (it == keysInPage_.end()) keysInPage_.emplace_back(m.key, m.character);
@@ -1057,6 +1176,7 @@ bool Window::onShortcut(const KeyPressed& m) {
     case 'l': return focusAddress(), true;
     case 'r': return tab.reload(m.shift), true;
     case 'd': return toggleBookmark(), true;
+    case 'j': return showDownloads(), true;
     case 'h': return openInternalPage("twb:history"), true;
     case 'o':
       if (m.shift) openInternalPage("twb:bookmarks");

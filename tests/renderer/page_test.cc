@@ -59,6 +59,7 @@ class Host : public renderer::PageHost {
     links.push_back(link.url);
     lastPolicy = link.referrerPolicy;
     lastTarget = link.target;
+    if (link.isDownload) saved.push_back("link " + link.fileName);
     posted.clear();
     if (!link.post.empty()) {
       const auto map = link.post[0].map(1000);
@@ -66,6 +67,10 @@ class Host : public renderer::PageHost {
     }
   }
   std::string posted;
+  void saveBytes(const std::string& name, const std::string& type, std::string_view bytes) override {
+    saved.push_back(name + "|" + type + "|" + std::string(bytes));
+  }
+  std::vector<std::string> saved;
   void wentToPart(WentToPart m) override { parts.push_back(m.url); }
   void goInHistory(int offset) override { log("go " + std::to_string(offset)); }
   void setTextInput(bool isOn, const gfx::Rect&) override { takesText = isOn; }
@@ -374,6 +379,27 @@ TEST(follows_links) {
   h.page.onPointer({PointerAction::Press, PointerButton::Left, 10, 10});
   h.page.onPointer({PointerAction::Release, PointerButton::Left, 10, 60});
   EXPECT_EQ(h.links.size(), size_t{1});
+}
+
+TEST(links_that_download) {
+  Host h({400, 300, 1}, true);
+  h.load("<style>*{margin:0}a{display:block;height:20px}</style><a download='a b.txt' href=x>own</a><a download href='https://other.org/x'>other</a>"
+         "<a download=d.txt href='data:text/plain,hello'>data</a><a id=b download=b.json>blob</a>"
+         "<iframe sandbox=allow-scripts srcdoc=\"<a id=c download href='data:,no'>x</a><script>c.click()</script>\"></iframe>"
+         "<script>b.href = URL.createObjectURL(new Blob(['{}'], { type: 'application/json' }));"
+         "b.click(); URL.revokeObjectURL(b.href)</script>");
+  EXPECT_EQ(h.saved.size(), size_t{1});
+  EXPECT_EQ(h.saved.at(0), "b.json|application/json|{}");
+  EXPECT(h.said().find("forbids downloads") != std::string::npos);
+  EXPECT(h.links.empty());
+  h.click(10, 10);
+  EXPECT_EQ(h.saved.at(1), "link a b.txt");
+  EXPECT_EQ(h.links.at(0), "https://example.com/dir/x");
+  h.click(10, 30);
+  EXPECT_EQ(h.links.at(1), "https://other.org/x");
+  h.click(10, 50);
+  EXPECT_EQ(h.saved.size(), size_t{3});
+  EXPECT_EQ(h.saved.at(2), "d.txt|text/plain|hello");
 }
 
 TEST(scrolls_within_limits_and_to_fragments) {

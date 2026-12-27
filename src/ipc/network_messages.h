@@ -71,6 +71,14 @@ struct Deliver {
   template <typename V> void visit(V& v) { v(navigation, client); }
 };
 
+// Writes the response into this file instead. Leads to any SaveProgress and one SaveEnded, unless
+// CancelNavigation comes before that.
+struct SaveNavigation {
+  NavigationId navigation = 0;
+  UniqueFd file;
+  template <typename V> void visit(V& v) { v(navigation, file); }
+};
+
 struct CancelNavigation {
   NavigationId navigation = 0;
   template <typename V> void visit(V& v) { v(navigation); }
@@ -90,7 +98,7 @@ struct ClearData {
 };
 
 using BrowserToNetwork =
-    std::variant<AddClient, Navigate, Deliver, CancelNavigation, SetCookiePolicy, ClearData>;
+    std::variant<AddClient, Navigate, Deliver, SaveNavigation, CancelNavigation, SetCookiePolicy, ClearData>;
 
 // ---- Network to browser ----
 
@@ -101,7 +109,31 @@ struct NavigationReady {
   std::string url;
   int32_t status = 0;
   std::string mimeType;  // lower case, without parameters; sniffed if missing
-  template <typename V> void visit(V& v) { v(navigation, url, status, mimeType); }
+  bool isDownload = false;    // the server says so, or no page can show it
+  std::string fileName = {};  // as the server wants it; may be anything
+  int64_t length = -1;        // -1 if unknown
+  template <typename V> void visit(V& v) { v(navigation, url, status, mimeType, isDownload, fileName, length); }
+};
+
+// A frame of this client was to show something that is to be saved. The browser decides whether that
+// happens, as for a navigation. Its number is one from here, not less than kFirstFound.
+inline constexpr NavigationId kFirstFound = 0x80000000;
+struct DownloadFound {
+  ClientId client = 0;
+  NavigationReady ready;
+  template <typename V> void visit(V& v) { v(client, ready); }
+};
+
+struct SaveProgress {
+  NavigationId navigation = 0;
+  uint64_t received = 0;
+  template <typename V> void visit(V& v) { v(navigation, received); }
+};
+struct SaveEnded {
+  NavigationId navigation = 0;
+  uint64_t received = 0;
+  std::string error;  // empty if all of it is there
+  template <typename V> void visit(V& v) { v(navigation, received, error); }
 };
 
 struct NavigationFailed {
@@ -124,7 +156,7 @@ struct DataCleared {
 };
 
 using NetworkToBrowser =
-    std::variant<NavigationReady, NavigationFailed, ClientMisbehaved, DataCleared>;
+    std::variant<NavigationReady, NavigationFailed, ClientMisbehaved, DataCleared, DownloadFound, SaveProgress, SaveEnded>;
 
 // ---- Renderer to network ----
 
@@ -172,9 +204,10 @@ struct StartFetch {
   // An opaque one is of an origin that nothing else has.
   DocumentId parent = 0, frame = 0;
   bool isOpaque = false;
+  bool mayDownload = true;  // what comes instead of a document
   template <typename V> void visit(V& v) {
     v(fetch, kind, url, document, mode, credentials, referrerPolicy, method, headers, body, redirect, cacheMode, isKeptAlive, nonce, integrity,
-      isParserInserted, parent, frame, isOpaque);
+      isParserInserted, parent, frame, isOpaque, mayDownload);
   }
 };
 

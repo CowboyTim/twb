@@ -19,6 +19,10 @@ enum class Policy {
   // the modules for name resolution, system configuration and certificates. It
   // writes only the files it is given, starts no processes and accepts no connections.
   Network,
+  // Reads what the user can read, and writes only the files it is given. No network, and it
+  // starts no processes, but it may ask the user's desktop over D-Bus. Without Landlock only
+  // system calls are limited.
+  Files,
   // Starts the others, which can never have more rights than it does. So it may do
   // what any of them may, but has only the user's files that it is given. System
   // calls are not limited.

@@ -27,7 +27,13 @@ std::string siblingPath(const char* name) {
 
 }  // namespace
 
-Browser::Browser(EventLoop& loop, Options options) : loop_(loop), options_(std::move(options)) {}
+Browser::Browser(EventLoop& loop, Options options)
+    : loop_(loop),
+      options_(std::move(options)),
+      files_(*this, {[this](ipc::DownloadCreated m) { downloads_.on(std::move(m)); }, [this](const ipc::DownloadFinished& m) { downloads_.on(m); },
+                     [this](const ipc::DownloadFailed& m) { downloads_.on(m); }, [](const ipc::DirectoryListed&) {}, [](const ipc::FileChosen&) {},
+                     [](const ipc::ChoiceEnded&) {}, [this] { downloads_.onFilesGone(); }}),
+      downloads_(*this, files_) {}
 Browser::~Browser() = default;
 
 std::unique_ptr<sandbox::Process> Browser::launch(const char* name, Isolation isolation,
@@ -35,13 +41,15 @@ std::unique_ptr<sandbox::Process> Browser::launch(const char* name, Isolation is
                                                   sandbox::Process::ExitHandler onExit) {
   sandbox::LaunchOptions o;
   o.path = siblingPath(name);
-  o.isolate = true;
+  // That one has to stay as it is, for the user's desktop to know it.
+  o.isolate = isolation != Isolation::Files;
   o.keepNetwork = isolation == Isolation::Network;
   o.keepIpc = isolation == Isolation::Gpu;
   o.strictness = options_.sandbox;
   o.args = std::move(args);
   if (options_.sandbox == sandbox::Strictness::Off) o.args.push_back("--no-sandbox");
   o.environment = {"TWB_LOG", "ASAN_OPTIONS", "UBSAN_OPTIONS", "TZ"};
+  if (isolation == Isolation::Files) o.environment.insert(o.environment.end(), {"HOME", "DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR", "LANG", "LC_ALL"});
   if (isolation == Isolation::Gpu) {
     // What the display server and Vulkan drivers look at.
     if (options_.headless) o.args.push_back("--headless");
@@ -65,6 +73,10 @@ bool Browser::start() {
     useNoDisplay();
   } else {
     useDisplay(chooseDisplay());
+  }
+  if (!files_.start(options_.downloadDirectory)) {
+    exitCode_ = 1;
+    return false;
   }
   if (options_.sandbox != sandbox::Strictness::Off && !enterSandbox()) {
     exitCode_ = 1;
@@ -112,6 +124,7 @@ void Browser::onWindowClosed(Window& window, int code) {
   if (it == windows_.end()) return;
   loop_.post([keep = *it] {});  // the caller may be one of its methods
   windows_.erase(it);
+  if (std::none_of(windows_.begin(), windows_.end(), [](const auto& w) { return w->isIncognito(); })) downloads_.onIncognitoEnded();
   if (windows_.empty()) quit(code);
 }
 
@@ -128,6 +141,14 @@ void Browser::onSettingsChanged() {
 
 void Browser::onBookmarksChanged() {
   for (const auto& w : std::vector(windows_)) w->onBookmarksBarChanged();
+}
+
+void Browser::onDownloadsChanged() {
+  for (const auto& w : windows_) w->update();
+}
+
+bool Browser::onDownloadFound(uint32_t page, const ipc::NavigationReady& ready) {
+  return std::any_of(windows_.begin(), windows_.end(), [&](const auto& w) { return w->onDownloadFound(page, ready); });
 }
 
 void Browser::clearSiteData() {

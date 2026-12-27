@@ -50,6 +50,9 @@ std::vector<Bytes> optionalBytes(const std::optional<std::string>& s) {
 // A page that is busy with a script can catch up with this many messages later.
 constexpr size_t kMaxWaiting = 1000;
 
+// That a page may start for one thing that the user does.
+constexpr int kMaxDownloadsAtOnce = 20;
+
 std::string withoutFragment(const std::string& url) { return url.substr(0, url.find('#')); }
 
 }  // namespace
@@ -121,6 +124,7 @@ void Tab::onReady(NavigationReady m) {
     pending_->ready = std::move(m);
     return;
   }
+  if (m.isDownload) return onDownload(std::move(m));
   if (m.url.size() > kMaxUrl) {
     window_.session().network.cancel(m.navigation);
     return onFailed({m.navigation, m.url.substr(0, kMaxUrl), "the address is too long", ""});
@@ -130,6 +134,38 @@ void Tab::onReady(NavigationReady m) {
   target.url = m.url;
   createPage(std::move(target), m.status, {});
   if (nextPage_) window_.session().network.deliver(m.navigation, nextPage_->id);
+}
+
+// The page stays, or if there is none, the tab goes.
+void Tab::onDownload(NavigationReady m) {
+  const Target target = std::move(pending_->target);
+  pending_.reset();
+  if (target.mayDownload && (target.initiator.empty() || !page_ || mayDownload(*page_))) {
+    browser_.downloads().save(window_.sharedSession(), window_.isIncognito(), std::move(m));
+  } else {
+    TWB_LOG(Info) << m.url << ": a download that nobody asked for";
+    window_.session().network.cancel(m.navigation);
+  }
+  if (entries_.empty() && !page_ && !notice_) return window_.onNothingToShow(*this);
+  window_.onTabChanged(*this);
+}
+
+bool Tab::mayDownload(Page& page) {
+  if (page.downloadsLeft == 0) return false;
+  --page.downloadsLeft;
+  return true;
+}
+
+bool Tab::onDownloadFound(uint32_t id, const NavigationReady& ready) {
+  Page* const page = findPage(id);
+  if (!page || !mayDownload(*page)) return false;
+  browser_.downloads().save(window_.sharedSession(), window_.isIncognito(), ready);
+  return true;
+}
+
+void Tab::on(Page& page, SaveBytes m) {
+  if (page.isInternal() || m.bytes.size() != 1 || m.bytes[0].size > kMaxSavedBytes) return onPageGone(page.id, "forbidden download");
+  if (mayDownload(page)) browser_.downloads().saveBytes(window_.isIncognito(), m.fileName, m.type, std::move(m.bytes));
 }
 
 void Tab::onFailed(NavigationFailed m) {
@@ -381,6 +417,13 @@ void Tab::on(Page& page, FollowLink m) {
   Target target{.url = parsed->href()};
   if (!page.isInternal()) target.initiator = page.target.url;
   target.referrerPolicy = m.referrerPolicy;
+  target.mayDownload = m.mayDownload;
+  // Other sites decide themselves what is to be saved of theirs.
+  if (m.isDownload && !isInternal && m.post.empty() && parsed->origin() == page.origin) {
+    if (!m.mayDownload || !mayDownload(page)) return;
+    return browser_.downloads().load(window_.sharedSession(), window_.isIncognito(),
+                                     {.url = target.url, .initiator = target.initiator, .referrerPolicy = target.referrerPolicy}, m.fileName);
+  }
   if (!m.post.empty()) target.post = std::make_shared<Post>(Post{std::move(m.post[0]), std::move(m.contentType)});
   if (m.target == LinkTarget::Current) {
     if (!mayNavigate(page)) return;
@@ -648,6 +691,7 @@ void Tab::runAction(const InternalUrl& url) {
 void Tab::onUsed() {
   page_->lastInput = Clock::now();
   page_->mayOpenTab = page_->mayAddVisit = true;
+  page_->downloadsLeft = kMaxDownloadsAtOnce;
 }
 
 void Tab::onInput(const PointerEvent& m) {

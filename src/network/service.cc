@@ -15,13 +15,20 @@ class Service::Navigation final : public Loader::Delegate {
         id_(id),
         loader_(std::make_unique<Loader>(service.session_, std::move(request), this)) {}
 
+  // Something that a frame has come upon. It has a response already.
+  Navigation(Service& service, ipc::NavigationId id, std::unique_ptr<Loader> loader)
+      : service_(service), id_(id), loader_(std::move(loader)), ready_(true) {}
+
+  static ipc::NavigationReady messageFor(ipc::NavigationId id, const Response& r) {
+    return {.navigation = id, .url = r.url, .status = r.status, .mimeType = r.mimeType, .isDownload = r.isDownload, .fileName = r.fileName, .length = r.length};
+  }
   bool isReady() const { return ready_; }
   std::unique_ptr<Loader> takeLoader() { return std::move(loader_); }
 
  private:
   void onResponse(const Response& r) override {
     ready_ = true;
-    service_.browser_.send(ipc::NavigationReady{id_, r.url, r.status, r.mimeType});
+    service_.browser_.send(messageFor(id_, r));
   }
   void onBody(std::span<const uint8_t>) override { TWB_CHECK(false) << "not released"; }
   void onEnd(const std::string& error, const std::string& detail) override {
@@ -49,10 +56,17 @@ Service::~Service() = default;
 void Service::on(ipc::AddClient m) {
   const ipc::ClientId id = m.client;
   clients_.insert_or_assign(
-      id, std::make_unique<Client>(session_, std::move(m.channel), [this, id](bool misbehaved) {
-        if (misbehaved) browser_.send(ipc::ClientMisbehaved{id});
-        clients_.erase(id);
-      }));
+      id, std::make_unique<Client>(
+              session_, std::move(m.channel),
+              [this, id](bool misbehaved) {
+                if (misbehaved) browser_.send(ipc::ClientMisbehaved{id});
+                clients_.erase(id);
+              },
+              [this, id](std::unique_ptr<Loader> loader) {
+                const ipc::NavigationId found = ++lastFound_;
+                browser_.send(ipc::DownloadFound{id, Navigation::messageFor(found, loader->response())});
+                navigations_.emplace(found, std::make_unique<Navigation>(*this, found, std::move(loader)));
+              }));
 }
 
 void Service::on(ipc::Navigate m) {
@@ -92,7 +106,24 @@ void Service::on(ipc::Deliver m) {
   client->second->deliver(navigation.mapped()->takeLoader());
 }
 
-void Service::on(ipc::CancelNavigation m) { navigations_.erase(m.navigation); }
+void Service::on(ipc::SaveNavigation m) {
+  auto navigation = navigations_.extract(m.navigation);
+  if (navigation.empty() || !navigation.mapped()->isReady()) return void(browser_.send(ipc::SaveEnded{m.navigation, 0, "the connection is gone"}));
+  const ipc::NavigationId id = m.navigation;
+  auto download = std::make_unique<Download>(
+      session_, navigation.mapped()->takeLoader(), std::move(m.file),
+      Download::Handler{[this, id](uint64_t received) { browser_.send(ipc::SaveProgress{id, received}); },
+                        [this, id](uint64_t received, const std::string& error) {
+                          browser_.send(ipc::SaveEnded{id, received, error});
+                          downloads_.erase(id);
+                        }});
+  downloads_.emplace(id, std::move(download)).first->second->start();
+}
+
+void Service::on(ipc::CancelNavigation m) {
+  navigations_.erase(m.navigation);
+  downloads_.erase(m.navigation);
+}
 
 void Service::on(ipc::SetCookiePolicy m) { session_.cookies.setThirdPartyAllowed(m.allowThirdParty); }
 

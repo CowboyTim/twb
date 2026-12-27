@@ -2,6 +2,7 @@
 
 #include <string_view>
 
+#include "network/disposition.h"
 #include "test.h"
 
 using namespace twb;
@@ -40,6 +41,27 @@ TEST(content_type) {
   EXPECT_EQ(type({"text/css", "text/html"}), "text/html|");
   EXPECT_EQ(type({"text/css, text/html;charset=x"}), "text/html|x");
   EXPECT_EQ(type({"text/html;charset=x", "text/html", "bad"}), "text/html|x");
+}
+
+TEST(content_disposition) {
+  const auto read = [](std::string_view s) {
+    const Disposition d = parseDisposition(s);
+    return (d.isAttachment ? "save " : "show ") + d.fileName;
+  };
+  EXPECT_EQ(read("attachment"), "save ");
+  EXPECT_EQ(read("inline; filename=a.pdf"), "show a.pdf");
+  EXPECT_EQ(read("Attachment ; FileName = \"a \\\"b\\\"; c.txt\" ; size=3"), "save a \"b\"; c.txt");
+  EXPECT_EQ(read("attachment; filename=old.txt; filename*=UTF-8''%e2%82%ac%20rates.txt"), "save \u20ac rates.txt");
+  EXPECT_EQ(read("attachment; filename*=utf-8'en'new; filename=old"), "save new");
+  EXPECT_EQ(read("attachment; filename*=iso-8859-1''%e9.txt"), "save \u00e9.txt");
+  EXPECT_EQ(read("attachment; filename=\"caf\xe9.txt\""), "save caf\u00e9.txt");
+  EXPECT_EQ(read("attachment; filename=\"caf\u00e9.txt\""), "save caf\u00e9.txt");
+  // What makes no sense.
+  EXPECT_EQ(read("attachment; filename*=utf-8''%e9; filename=x"), "save x");
+  EXPECT_EQ(read("attachment; filename*=utf-8''%4; filename=\"x"), "save x");
+  EXPECT_EQ(read("filename=x"), "show ");
+  EXPECT_EQ(read(""), "show ");
+  EXPECT_EQ(read(";;=;\"=\";"), "show ");
 }
 
 TEST(sniff_text) {

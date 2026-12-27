@@ -38,6 +38,7 @@ class Client::Fetch final : public Loader::Delegate {
  public:
   Fetch(Client& client, const ipc::StartFetch& m) : client_(client), id_(m.fetch), document_(m.document) {
     if (makesDocument(m)) frame_ = {m.frame, m.parent, m.isOpaque};
+    mayDownload_ = m.mayDownload;
     isKeptAlive_ = m.isKeptAlive && m.kind == ipc::FetchKind::Fetch;
   }
   // A document outlives the one with the link that led to it.
@@ -88,6 +89,18 @@ class Client::Fetch final : public Loader::Delegate {
 
  private:
   void onResponse(const Response& r) override {
+    if (r.isDownload && frame_) {
+      if (mayDownload_) {
+        client_.onDownload_(std::move(loader_));
+      } else {
+        TWB_LOG(Info) << r.url << ": the sandbox of the frame forbids downloads";
+        // It is the one that calls this.
+        client_.session_.loop.post([loader = std::shared_ptr<Loader>(std::move(loader_))] {});
+      }
+      // The frame stays as it is.
+      client_.channel_.send(ipc::ResponseStart{.fetch = id_, .url = r.url, .status = 204});
+      return client_.fetchEnded(id_, "", 0);  // destroys this
+    }
     if (frame_) client_.documents_[frame_->id] = documentFrom(loader_->url(), r.headers, frame_->parent, frame_->isOpaque);
     ipc::ResponseStart m{.fetch = id_,
                          .url = r.url,
@@ -143,7 +156,7 @@ class Client::Fetch final : public Loader::Delegate {
     bool isOpaque;
   };
   std::optional<Frame> frame_;  // for a document or worker
-  bool isKeptAlive_ = false, isStarted_ = true;
+  bool isKeptAlive_ = false, isStarted_ = true, mayDownload_ = true;
   std::unique_ptr<Loader> loader_;  // null once it has ended
   size_t outstanding_ = 0;
   std::deque<size_t> messages_;  // the unacknowledged part of each
@@ -204,9 +217,10 @@ class Client::Socket final : public WebSocket::Delegate {
   bool isPaused_ = false;
 };
 
-Client::Client(Session& session, UniqueFd channel, GoneHandler onGone)
+Client::Client(Session& session, UniqueFd channel, GoneHandler onGone, DownloadHandler onDownload)
     : session_(session),
       onGone_(std::move(onGone)),
+      onDownload_(std::move(onDownload)),
       channel_(
           session.loop, std::move(channel),
           [this](ipc::RendererToNetwork m) {

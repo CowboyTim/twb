@@ -25,6 +25,7 @@ void Network::start() {
                                for (auto& [id, handler] : std::exchange(navigations_, {})) {
                                  handler.onFailed({id, "", "the network process has crashed", how});
                                }
+                               for (auto& [id, handler] : std::exchange(saves_, {})) handler.onEnd(0, "the network process has crashed");
                              });
   if (!process_) return browser_.quit(1);
   channel_ = std::make_unique<Channel<NetworkToBrowser, BrowserToNetwork>>(
@@ -51,7 +52,13 @@ NavigationId Network::navigate(Navigate request, Handler handler) {
 
 void Network::cancel(NavigationId id) {
   navigations_.erase(id);
+  saves_.erase(id);
   if (channel_) channel_->send(CancelNavigation{id});
+}
+
+void Network::save(NavigationId id, UniqueFd file, SaveHandler handler) {
+  saves_.insert_or_assign(id, std::move(handler));
+  send(SaveNavigation{id, std::move(file)});
 }
 
 void Network::deliver(NavigationId id, ClientId client) { send(Deliver{id, client}); }
@@ -68,6 +75,15 @@ void Network::on(NavigationReady m) {
 }
 void Network::on(NavigationFailed m) {
   if (auto n = navigations_.extract(m.navigation)) n.mapped().onFailed(std::move(m));
+}
+void Network::on(DownloadFound m) {
+  if (!browser_.onDownloadFound(m.client, m.ready)) cancel(m.ready.navigation);
+}
+void Network::on(SaveProgress m) {
+  if (const auto s = saves_.find(m.navigation); s != saves_.end()) s->second.onProgress(m.received);
+}
+void Network::on(SaveEnded m) {
+  if (auto s = saves_.extract(m.navigation)) s.mapped().onEnd(m.received, m.error);
 }
 void Network::on(ClientMisbehaved m) { browser_.onPageMisbehaved(m.client, "invalid request to the network process"); }
 

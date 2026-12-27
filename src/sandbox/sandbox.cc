@@ -116,7 +116,8 @@ void enterLandlock(Policy policy, const std::vector<Grant>& grants, long version
     // X11 clients connect to an abstract socket, and libxcb does not go on to
     // the socket file if that is denied.
     const bool usesX11 = (policy == Policy::Gpu || policy == Policy::Browser) && std::getenv("DISPLAY");
-    if (!usesX11) attr.scoped |= kScopeAbstractSockets;
+    // The bus of the session may have one, too.
+    if (!usesX11 && policy != Policy::Files) attr.scoped |= kScopeAbstractSockets;
   }
   const UniqueFd ruleset(
       static_cast<int>(::syscall(SYS_landlock_create_ruleset, &attr, sizeof attr, 0)));
@@ -188,6 +189,7 @@ std::vector<Grant> grantsFor(Policy policy, const std::vector<std::string>& read
   if (policy == Policy::Gpu) addGpu(out);
   if (policy == Policy::Network) addNetwork(out);
   if (policy == Policy::Browser) addBrowser(out);
+  if (policy == Policy::Files) out.push_back({"/", kRead});
   for (const std::string& path : readable) out.push_back({path, kRead});
   for (const std::string& path : writable) out.push_back({path, kRead | kWrite});
   return out;
@@ -426,6 +428,18 @@ void restrictNetwork() {
   f.install(kAllow);
 }
 
+void restrictFiles() {
+  Filter f;
+  f.onOther(SYS_socket, 0, {AF_UNIX}, fail(EAFNOSUPPORT));
+  f.on({SYS_listen, SYS_accept, SYS_accept4}, fail(EPERM));
+  forbidEscapes(f);
+  f.onNoBits(SYS_clone, 0, CLONE_THREAD, fail(EPERM));
+#ifdef __x86_64__
+  f.on({SYS_fork, SYS_vfork}, fail(EPERM));
+#endif
+  f.install(kAllow);
+}
+
 }  // namespace
 
 void ignoreLandlockForTests() { landlockIgnored = true; }
@@ -437,7 +451,7 @@ bool enter(Policy policy, const std::vector<std::string>& readable,
   const std::vector<Grant> grants = grantsFor(policy, readable, writable);
   // Landlock also forbids to mount anything. So the others can have their own
   // view only without it; else they stay in the one of the browser process.
-  if (policy == Policy::Browser || !landlock) {
+  if (policy == Policy::Browser || (!landlock && policy != Policy::Files)) {
     if (const std::string reason = enterView(grants, policy == Policy::Gpu); !reason.empty()) {
       if (landlock && strictness == Strictness::Partial) {
         TWB_LOG(Info) << "sandbox runs without a mount namespace: " << reason;
@@ -452,8 +466,9 @@ bool enter(Policy policy, const std::vector<std::string>& readable,
   }
   dropCapabilities();
   // Other processes of this user may not attach to or inspect this one. The browser
-  // process stays open to debuggers, as it handles no content of pages itself.
-  if (policy != Policy::Browser) {
+  // process stays open to debuggers, as it handles no content of pages itself. The portals of the
+  // desktop have to find out about the files process.
+  if (policy != Policy::Browser && policy != Policy::Files) {
     TWB_CHECK(::prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) == 0) << std::strerror(errno);
   }
   if (landlock) enterLandlock(policy, grants, landlock);
@@ -466,6 +481,9 @@ bool enter(Policy policy, const std::vector<std::string>& readable,
       break;
     case Policy::Network:
       restrictNetwork();
+      break;
+    case Policy::Files:
+      restrictFiles();
       break;
     case Policy::Browser:
       break;

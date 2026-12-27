@@ -157,6 +157,7 @@ void ChildFrame::navigate(ipc::FollowLink link, Page& from, bool isReload) {
                .options = {.javascript = parent_.options_.javascript, .holder = this, .sandbox = sandbox()}};
   next_->options.referrer = from.isOpaque() ? "" : url::referrerFor(from.selfUrl(), *url, request.referrerPolicy);
   request.frame = next_->document;
+  request.mayDownload = !((next_->options.sandbox | from.sandbox_) & csp::kNoDownloads);
   request.isOpaque = (next_->options.sandbox & csp::kNoOrigin) != 0;
   if (!link.post.empty()) {
     request.method = "POST";

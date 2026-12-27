@@ -29,6 +29,12 @@ class Network {
   ipc::NavigationId navigate(ipc::Navigate request, Handler handler);
   void cancel(ipc::NavigationId id);
   void deliver(ipc::NavigationId id, ipc::ClientId client);
+  struct SaveHandler {
+    std::function<void(uint64_t received)> onProgress;
+    std::function<void(uint64_t received, const std::string& error)> onEnd;  // unless it is cancelled
+  };
+  // Writes the response of a navigation into a file.
+  void save(ipc::NavigationId id, UniqueFd file, SaveHandler handler);
   void addClient(ipc::ClientId client, UniqueFd channel);
 
   void applySettings();
@@ -42,10 +48,14 @@ class Network {
   void on(ipc::NavigationFailed m);
   void on(ipc::ClientMisbehaved m);
   void on(ipc::DataCleared) {}
+  void on(ipc::DownloadFound m);
+  void on(ipc::SaveProgress m);
+  void on(ipc::SaveEnded m);
 
   Browser& browser_;
   const std::string dataDirectory_, cacheDirectory_;
   std::unordered_map<ipc::NavigationId, Handler> navigations_;
+  std::unordered_map<ipc::NavigationId, SaveHandler> saves_;
   std::unique_ptr<sandbox::Process> process_;
   std::unique_ptr<ipc::Channel<ipc::NetworkToBrowser, ipc::BrowserToNetwork>> channel_;
 };

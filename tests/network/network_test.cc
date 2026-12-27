@@ -2,7 +2,9 @@
 // and of renderers. Runs under server.py, which provides the TWB_TEST_*
 // variables.
 
+#include <fcntl.h>
 #include <stdlib.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <cstdlib>
@@ -202,6 +204,23 @@ struct Fixture {
   void on(NavigationReady m) { ready[m.navigation] = std::move(m); }
   void on(NavigationFailed m) { failed[m.navigation] = std::move(m); }
   void on(DataCleared) { cleared = true; }
+  std::vector<DownloadFound> found;
+  std::map<NavigationId, SaveEnded> saved;
+  void on(DownloadFound m) { found.push_back(std::move(m)); }
+  void on(SaveProgress) {}
+  void on(SaveEnded m) { saved[m.navigation] = std::move(m); }
+  // Returns what is in the file in the end.
+  std::string save(NavigationId id) {
+    char path[] = "/tmp/twb-save-XXXXXX";
+    const int fd = ::mkstemp(path);
+    ::unlink(path);
+    channel->send(SaveNavigation{id, UniqueFd(::fcntl(fd, F_DUPFD_CLOEXEC, 0))});
+    EXPECT(wait([&] { return saved.contains(id); }));
+    std::string out(static_cast<size_t>(::lseek(fd, 0, SEEK_END)), '\0');
+    EXPECT_EQ(::pread(fd, out.data(), out.size(), 0), static_cast<ssize_t>(out.size()));
+    ::close(fd);
+    return out;
+  }
   void on(ClientMisbehaved m) { misbehaved.push_back(m.client); }
 
   bool wait(const std::function<bool()>& condition) { return waitFor(loop, condition); }
@@ -312,6 +331,66 @@ TEST(page_that_breaks_off) {
   const auto& page = f.finish(*r, 0);
   EXPECT_EQ(page.body, "only this");
   EXPECT_EQ(*page.error, "response truncated");
+}
+
+TEST(downloads) {
+  Fixture f;
+  NavigationId id = f.navigate(https(content("text/html", "<p>", "&headers=content-disposition: attachment; filename=\"a.html\"")));
+  EXPECT(f.ready[id].isDownload);
+  EXPECT_EQ(f.ready[id].fileName, "a.html");
+  EXPECT_EQ(f.save(id), "<p>");
+  EXPECT_EQ(f.saved[id].error, "");
+  id = f.navigate(https("/bytes?n=5000000&type=application/zip"));
+  EXPECT(f.ready[id].isDownload);
+  pass(f.loop, 100ms);
+  EXPECT_EQ(f.save(id).size(), 5000000u);
+  EXPECT_EQ(f.saved[id].received, 5000000u);
+  // Found out only by its content, and at its end.
+  id = f.navigate(http(content("", std::string_view("\0\1\2", 3))));
+  EXPECT(f.ready[id].isDownload);
+  EXPECT_EQ(f.save(id), std::string("\0\1\2", 3));
+  id = f.navigate(http("/truncate?type=application/zip"));
+  EXPECT_EQ(f.save(id), "only this");
+  EXPECT_EQ(f.saved[id].error, "response truncated");
+  EXPECT(!f.ready[f.navigate(http(content("text/html", "x")))].isDownload);
+  EXPECT(!f.ready[f.navigate(http(content("application/zip", "x", "&status=404")))].isDownload);
+  id = f.navigate(http("/endless?key=save&type=application/zip"));
+  f.channel->send(SaveNavigation{id, UniqueFd(::open("/dev/null", O_WRONLY | O_CLOEXEC))});
+  EXPECT(f.waitActive("save", 1));
+  f.channel->send(CancelNavigation{id});
+  EXPECT(f.waitActive("save", 0));
+  f.channel->send(SaveNavigation{12345, UniqueFd(::open("/dev/null", O_WRONLY | O_CLOEXEC))});
+  EXPECT(f.wait([&] { return f.saved.contains(12345); }));
+  EXPECT(!f.saved[12345].error.empty());
+}
+
+TEST(disk_that_is_full) {
+  Fixture f;
+  const NavigationId id = f.navigate(http("/bytes?n=5000000&type=application/zip"));
+  f.channel->send(SaveNavigation{id, UniqueFd(::open("/dev/full", O_WRONLY | O_CLOEXEC))});
+  EXPECT(f.wait([&] { return f.saved.contains(id); }));
+  EXPECT_EQ(f.saved[id].error, "the disk is full");
+}
+
+TEST(downloads_in_frames) {
+  Fixture f;
+  const auto r = f.open(http(content("text/html", "page")));
+  f.finish(*r, 0);
+  const std::string file = http(content("", "file", "&headers=content-disposition: attachment"));
+  const auto load = [&](DocumentId frame, bool mayDownload) {
+    const FetchId id = r->start(StartFetch{.kind = FetchKind::Document, .url = file, .frame = frame, .mayDownload = mayDownload});
+    const auto& result = f.finish(*r, id);
+    EXPECT_EQ(result.start->status, 204);
+    EXPECT_EQ(result.body, "");
+  };
+  load(1, true);
+  EXPECT(f.wait([&] { return !f.found.empty(); }));
+  EXPECT_EQ(f.found[0].client, f.lastClient);
+  EXPECT(f.found[0].ready.navigation >= kFirstFound);
+  EXPECT_EQ(f.save(f.found[0].ready.navigation), "file");
+  load(2, false);
+  pass(f.loop, 50ms);
+  EXPECT_EQ(f.found.size(), size_t{1});
 }
 
 TEST(navigation_can_be_cancelled) {

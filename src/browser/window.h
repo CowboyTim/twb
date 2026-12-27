@@ -33,6 +33,7 @@ class Window {
 
   bool isIncognito() const { return isIncognito_; }
   Session& session() { return *session_; }
+  const std::shared_ptr<Session>& sharedSession() const { return session_; }
   Tab* activeTab() const { return tabs_.empty() ? nullptr : tabs_[active_].get(); }
   const std::vector<std::shared_ptr<Tab>>& tabs() const { return tabs_; }
 
@@ -44,6 +45,7 @@ class Window {
   UniqueFd addSurface(uint32_t id);
   void openTab(Tab::Target target, bool inBackground);
   void onTabChanged(Tab& tab);
+  void onNothingToShow(Tab& tab);  // a new one, whose address led to a download
   void onCursorChanged(Tab& tab);
   void onTextFieldChanged(Tab& tab);
   void setClipboard(const Tab& tab, std::string text);  // if it is the active one
@@ -54,6 +56,7 @@ class Window {
   void onBookmarksBarChanged();  // what is in it, or whether it is there
   void update();  // draws the browser's own part of the window soon
   bool onPageMisbehaved(uint32_t page, const std::string& reason);
+  bool onDownloadFound(uint32_t page, const ipc::NavigationReady& ready);
 
   // ---- The user ----
 
@@ -71,14 +74,14 @@ class Window {
 
  private:
   enum class Part {
-    None, Tab, CloseTab, NewTab, Strip, Back, Forward, Reload, Address, Star, Menu, Toolbar,
+    None, Tab, CloseTab, NewTab, Strip, Back, Forward, Reload, Address, Star, Downloads, Menu, Toolbar,
     BarItem, BarMore,
-    MenuItem, Suggestion, FolderItem, PromptField, PromptAccept, PromptCancel, Overlay, NoticeButton
+    MenuItem, Suggestion, FolderItem, DownloadItem, DownloadStop, DownloadFolder, PromptField, PromptAccept, PromptCancel, Overlay, NoticeButton
   };
   // Something that reacts to the pointer. In CSS pixels.
   struct Spot {
     Part part = Part::None;
-    size_t index = 0;  // of a tab or menu item, or the id of a bookmark
+    size_t index = 0;  // of a tab or menu item, or the id of a bookmark or download
     gfx::Rect rect;
     bool operator==(const Spot& o) const { return part == o.part && index == o.index; }
   };
@@ -125,6 +128,9 @@ class Window {
   float chromeHeight() const;  // of all that is above the page
   void layOut();
   void layOutBookmarks();
+  void layOutDownloads();
+  std::vector<const Download*> downloads() const;  // that this window shows, the newest first
+  gfx::Rect addressRect() const;
   Spot spotAt(float x, float y) const;
   const Spot* find(Part part, size_t index = 0) const;
 
@@ -134,6 +140,7 @@ class Window {
   void drawIcon(gfx::Canvas& canvas, Icon icon, const gfx::Rect& in, bool isEnabled);
   void drawLine(gfx::Canvas& canvas, const std::string& text, float size, const gfx::Rect& in, gfx::Color color,
                 bool isCentered = false);
+  void drawDownload(gfx::Canvas& canvas, const Download& d, const gfx::Rect& in);
   void drawField(gfx::Canvas& canvas, const TextField& field, bool hasFocus, const gfx::Rect& in, FieldView& view);
   void showAddress();
   void updateTitle();
@@ -151,7 +158,8 @@ class Window {
   TextField& focusedField() { return prompt_ ? prompt_->field : address_; }
   size_t offsetIn(const FieldView& view, const TextField& field) const;
   void answerPrompt(bool accept);
-  void dismissOverlays();  // the menu, a folder and the prompt
+  void dismissOverlays();  // the menu, a folder, the downloads and the prompt
+  void showDownloads();  // or closes them
   void showFolder(uint32_t id, float x);  // or closes it if it is open
   void clickBookmark(const Spot& spot, bool inNewTab, bool isMainButton);
   void toggleBookmark();
@@ -185,7 +193,7 @@ class Window {
   std::string typed_;  // while a suggestion is in the field
   std::vector<Suggestion> suggestions_;
   std::optional<size_t> chosenSuggestion_;
-  bool menuIsOpen_ = false;
+  bool menuIsOpen_ = false, downloadsAreOpen_ = false;
   std::optional<uint32_t> openFolder_;  // its id, or kNotInBar
   float folderX_ = 0;
   bool hadBookmarksBar_ = false;  // when pages were last told their size

@@ -352,6 +352,31 @@ TEST(browser_has_only_the_files_it_is_given) {
   std::filesystem::remove_all(path);
 }
 
+TEST(files_reads_all_and_writes_one_directory) {
+  if (withoutLandlock) return;  // there only system calls are limited
+  char directory[] = "/tmp/twb-sandbox-XXXXXX";
+  EXPECT(::mkdtemp(directory) != nullptr);
+  const std::string root = directory;
+  std::filesystem::create_directory(root + "/downloads");
+  EXPECT(canOpen(root + "/secret", O_CREAT | O_WRONLY));
+  const auto run = [&](auto what) { return inSandbox(Policy::Files, what, {}, {root + "/downloads"}); };
+  EXPECT_EQ(run([&] { return canOpen(root + "/secret", O_RDONLY); }), Allowed);
+  EXPECT_EQ(run([&] { return canOpen(root + "/secret", O_WRONLY); }), Denied);
+  EXPECT_EQ(run([&] { return canOpen(root + "/new", O_CREAT | O_WRONLY); }), Denied);
+  EXPECT_EQ(run([&] { return ::unlink((root + "/secret").c_str()) == 0; }), Denied);
+  const std::string part = root + "/downloads/a.part", whole = root + "/downloads/a";
+  EXPECT_EQ(run([&] { return canOpen(part, O_CREAT | O_EXCL | O_WRONLY) && ::rename(part.c_str(), whole.c_str()) == 0 && ::unlink(whole.c_str()) == 0; }), Allowed);
+  EXPECT_EQ(run([&] { return ::rename((root + "/secret").c_str(), whole.c_str()) == 0; }), Denied);
+  std::filesystem::remove_all(root);
+}
+
+TEST(files_has_no_network_or_programs) {
+  EXPECT_EQ(inSandbox(Policy::Files, [] { return canSocket(AF_UNIX, SOCK_STREAM); }), Allowed);
+  EXPECT_EQ(inSandbox(Policy::Files, [] { return canSocket(AF_INET, SOCK_STREAM); }), Denied);
+  EXPECT_EQ(inSandbox(Policy::Files, canExec), Denied);
+  EXPECT_EQ(inSandbox(Policy::Files, [] { return ::fork() >= 0; }), Denied);
+}
+
 TEST(network_can_resolve_and_connect) {
   EXPECT_EQ(inSandbox(Policy::Network, [] {
     addrinfo* found = nullptr;

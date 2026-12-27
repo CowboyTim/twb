@@ -56,6 +56,10 @@ struct Response {
   std::string statusText = {};
   std::vector<net::Header> headers = {};
   bool isRedirected = false, isOpaque = false, isCors = false;
+  // Of documents: it is to be saved, under this name, which may be empty or anything else.
+  bool isDownload = false;
+  std::string fileName = {};
+  int64_t length = -1;  // of the body, if known
 };
 
 // Loads one resource: follows redirects, chooses request headers, determines
@@ -83,7 +87,7 @@ class Loader final : private net::TransportClient {
   const Response& response() const { return response_; }
   ipc::CacheMode cacheMode() const { return cacheMode_; }
 
-  // A navigation stops after onResponse, until this gives it a new delegate for
+  // A navigation, or anything that is to be saved, stops after onResponse, until this gives it a new delegate for
   // the rest: the body so far, and if it has ended already, that.
   void release(Delegate* delegate);
 

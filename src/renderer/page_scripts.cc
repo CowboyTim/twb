@@ -557,6 +557,7 @@ void Page::leave(ipc::FollowLink link, const Place& place) {
   }
   link.target = place.frame ? ipc::LinkTarget::Current : place.tab;
   link.referrerPolicy = effective(link.referrerPolicy);
+  link.mayDownload = !(sandbox_ & csp::kNoDownloads);
   // The browser would name the address of the whole page, which others do not know.
   if (origin() != tab_->origin) link.referrerPolicy = url::ReferrerPolicy::NoReferrer;
   host_.followLink(std::move(link));

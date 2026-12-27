@@ -20,7 +20,10 @@ class Client {
   // destroy the client.
   using GoneHandler = std::function<void(bool misbehaved)>;
 
-  Client(Session& session, UniqueFd channel, GoneHandler onGone);
+  // For what a frame was to show, but is to be saved. It waits for release().
+  using DownloadHandler = std::function<void(std::unique_ptr<Loader> loader)>;
+
+  Client(Session& session, UniqueFd channel, GoneHandler onGone, DownloadHandler onDownload);
   ~Client();
   Client(const Client&) = delete;
   Client& operator=(const Client&) = delete;
@@ -68,6 +71,7 @@ class Client {
 
   Session& session_;
   GoneHandler onGone_;
+  const DownloadHandler onDownload_;
   std::unordered_map<ipc::DocumentId, Document> documents_;
   ipc::DocumentId lastDocument_ = 0;
   ipc::CacheMode cacheMode_ = ipc::CacheMode::Normal;  // for what belongs to the page

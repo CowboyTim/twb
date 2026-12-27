@@ -8,8 +8,10 @@
 #include "base/strings.h"
 #include "bindings/form_util.h"
 #include "bindings/glue.h"
+#include "csp/sandbox.h"
 #include "dom/editing.h"
 #include "renderer/child_frame.h"
+#include "renderer/data_url.h"
 #include "renderer/page.h"
 #include "renderer/text_edit.h"
 
@@ -616,8 +618,28 @@ void Page::follow(const Element& link, bool inNewTab) {
   const auto policy = hasWord(link.attributeOrEmpty("rel"), "noreferrer")
                           ? url::ReferrerPolicy::NoReferrer
                           : url::referrerPolicyFrom(link.attributeOrEmpty("referrerpolicy")).value_or(url::ReferrerPolicy::Default);
+  if (const std::string* name = link.attribute("download"); name && download(*target, *name, policy)) return;
   const auto place = inNewTab ? newTab(ipc::LinkTarget::BackgroundTab) : placeFor(link.attributeOrEmpty("target"), true);
   if (place) open(*target, *place, false, policy);
+}
+
+bool Page::download(const url::Url& target, const std::string& name, url::ReferrerPolicy policy) {
+  const std::string scheme = target.scheme();
+  // Other origins decide themselves what is to be saved of theirs.
+  const bool isOwn = target.isHttp() && target.origin() == origin() && origin() == tab_->origin;
+  if (!isOwn && scheme != "blob" && scheme != "data") return false;
+  if (sandbox_ & csp::kNoDownloads) {
+    host_.console("error", "The sandbox of this frame forbids downloads.");
+  } else if (isOwn) {
+    host_.followLink({.url = target.href(), .referrerPolicy = effective(policy), .isDownload = true, .fileName = name.substr(0, 1000)});
+  } else if (scheme == "data") {
+    if (const auto data = parseDataUrl(target)) {
+      host_.saveBytes(name, data->mimeType, {reinterpret_cast<const char*>(data->bytes.data()), data->bytes.size()});
+    }
+  } else if (const auto blob = context_ ? context_->blobAt(target.href(false)) : std::nullopt) {
+    host_.saveBytes(name, blob->first, *blob->second);
+  }
+  return true;
 }
 
 // ---- Forms ----

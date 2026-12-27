@@ -3,11 +3,12 @@
 #include <functional>
 #include <memory>
 #include <optional>
-#include <optional>
 #include <string>
 #include <vector>
 
 #include "base/event_loop.h"
+#include "browser/downloads.h"
+#include "browser/files.h"
 #include "browser/profile.h"
 #include "browser/ui_text.h"
 #include "gfx/font_matcher.h"
@@ -25,6 +26,7 @@ struct Options {
   bool incognito = false;
   bool javascript = true;  // in web pages, unless the settings say no
   std::string profileDirectory, cacheDirectory;  // empty: keep everything in memory
+  std::string downloadDirectory;                 // empty: nothing can be saved
 };
 
 // The trusted process: starts the others, tells them what to do, and decides
@@ -54,12 +56,16 @@ class Browser {
   // For pages, surfaces and navigations: unique in this browser, and never 0.
   uint32_t newId() { return ++lastId_; }
 
-  enum class Isolation { Full, Network, Gpu };
+  enum class Isolation { Full, Network, Gpu, Files };
   std::unique_ptr<sandbox::Process> launch(const char* name, Isolation isolation, std::vector<std::string> args,
                                            UniqueFd channel, sandbox::Process::ExitHandler onExit);
 
   void onSettingsChanged();
   void onBookmarksChanged();
+  Downloads& downloads() { return downloads_; }
+  void onDownloadsChanged();
+  // By a frame of this page. Returns false if it is not to be saved.
+  bool onDownloadFound(uint32_t page, const ipc::NavigationReady& ready);
   // What sites have kept, or the cache.
   void clearSiteData();
   void clearCache();
@@ -77,7 +83,8 @@ class Browser {
   void onPageMisbehaved(uint32_t page, const std::string& reason);
 
   // Progress for headless callers: "ready", "painted 800x600", "loaded URL", "title T",
-  // "failed URL: why", "crashed", "saved FILE", "console LEVEL TEXT".
+  // "failed URL: why", "crashed", "saved FILE", "console LEVEL TEXT",
+  // "download NAME", "downloaded NAME", "download-failed NAME: why", "download-cancelled NAME".
   std::function<void(const std::string&)> onEvent = [](const std::string&) {};
 
  private:
@@ -92,6 +99,8 @@ class Browser {
   gfx::FontMatcher fontMatcher_;
   std::unique_ptr<UiFonts> fonts_;
   std::unique_ptr<Profile> profile_;
+  Files files_;
+  Downloads downloads_;
   std::shared_ptr<Session> session_;
   // Belongs to the incognito windows, and goes with the last of them.
   std::weak_ptr<Session> incognitoSession_;

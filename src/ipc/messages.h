@@ -329,7 +329,18 @@ struct FollowLink {
   std::vector<SharedBlob> post = {};  // at most one, for a POST
   std::string contentType = {};
   url::ReferrerPolicy referrerPolicy = url::ReferrerPolicy::Default;
-  template <typename V> void visit(V& v) { v(url, target, replace, post, contentType, referrerPolicy); }
+  bool isDownload = false;    // the link is for saving, as far as that is up to the page
+  std::string fileName = {};  // for that; may be empty
+  bool mayDownload = true;    // whatever it leads to
+  template <typename V> void visit(V& v) { v(url, target, replace, post, contentType, referrerPolicy, isDownload, fileName, mayDownload); }
+};
+
+// Of what a page has made itself, such as a blob.
+inline constexpr size_t kMaxSavedBytes = 2u << 30;
+struct SaveBytes {
+  std::string fileName, type;
+  std::vector<SharedBlob> bytes;  // one
+  template <typename V> void visit(V& v) { v(fileName, type, bytes); }
 };
 
 // The same document has another address now: a part of it, or what a script has
@@ -367,6 +378,6 @@ struct RequestFont {
 using RendererToBrowser =
     std::variant<Painted, Loaded, TitleChanged, FollowLink, WentToPart, SetCursor, RequestFont, SetTextInput,
                  SetClipboard, GoInHistory, ConsoleMessage, GetStorage, ChangeStorage,
-                 SyncStorage, Broadcast>;
+                 SyncStorage, Broadcast, SaveBytes>;
 
 }  // namespace twb::ipc

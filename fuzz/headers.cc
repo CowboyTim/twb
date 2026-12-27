@@ -5,6 +5,7 @@
 
 #include "base/log.h"
 #include "network/cookies.h"
+#include "network/disposition.h"
 #include "network/hsts.h"
 #include "network/http_cache.h"
 
@@ -34,6 +35,9 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
       if (cookies.set(other, value, {page.site(), true, false}, kNow)) {
         TWB_CHECK(cookies.header(other, {other.site(), false, true}, kNow).empty());
       }
+    } else if (kind == 'd') {
+      const Disposition d = parseDisposition(value);
+      for (const char c : d.fileName) TWB_CHECK(static_cast<uint8_t>(c) >= 0x20) << d.fileName;
     } else if (kind == 'h') {
       hsts.update(page, value, kNow);
     } else {

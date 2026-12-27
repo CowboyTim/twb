@@ -75,7 +75,7 @@ std::string newTab(const PageSources& s, int64_t now) {
   if (s.incognito) {
     return document("Incognito",
                     "<p>TWB keeps no history, cookies or cache of what you do in incognito windows. All of it is gone "
-                    "once you close the last one.<p>Bookmarks that you add are kept.<p>This does not hide what you do "
+                    "once you close the last one.<p>Bookmarks that you add and files that you download are kept.<p>This does not hide what you do "
                     "from the sites you visit, from your employer or school, or from your internet provider.",
                     true);
   }

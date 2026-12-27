@@ -121,6 +121,12 @@ Process::Process(EventLoop& loop, pid_t pid, UniqueFd pidfd, ExitHandler onExit)
   });
 }
 
+void Process::letGo() {
+  if (!pidfd_) return;
+  loop_.unwatch(pidfd_.get());
+  pidfd_.reset();
+}
+
 Process::~Process() {
   if (!pidfd_) return;
   loop_.unwatch(pidfd_.get());

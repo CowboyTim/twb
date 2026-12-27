@@ -288,6 +288,8 @@ class Page final : private bindings::Client, private bindings::Frame::Owner, pri
   void setInteraction(const css::Interaction& next);
   static const dom::Element* linkAround(const dom::Node* node);
   void follow(const dom::Element& link, bool inNewTab);
+  // Returns false if it is a link like any other after all.
+  bool download(const url::Url& target, const std::string& name, url::ReferrerPolicy policy);
   // A frame, or a tab of its own.
   struct Place {
     bindings::Frame* frame = nullptr;
