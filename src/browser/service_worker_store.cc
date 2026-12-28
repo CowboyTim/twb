@@ -219,12 +219,7 @@ bool ServiceWorkerStore::validFile(const std::string& origin, const std::string&
   return !directory_.empty() && isBodyNameOf(baseOf(origin), file);
 }
 
-ServiceWorkerStore::Origin& ServiceWorkerStore::open(const std::string& origin) {
-  Origin& o = origins_[origin];
-  if (o.loaded) return o;
-  o.loaded = true;
-  if (directory_.empty() || SiteStorage::fileNameFor(origin).empty()) return o;
-
+bool ServiceWorkerStore::openLog(const std::string& origin, Origin& o) {
   o.log = storage::RecordLog::open(
       pathOf(origin),
       [&o](std::string_view key, std::optional<std::string_view> value) {
@@ -245,11 +240,24 @@ ServiceWorkerStore::Origin& ServiceWorkerStore::open(const std::string& origin) 
       [&o](const storage::RecordLog::Put& put) {
         for (const auto& [id, record] : o.records) put(std::to_string(id), encode(record));
       });
-  if (!o.log) {
+  return o.log != nullptr;
+}
+
+ServiceWorkerStore::Origin& ServiceWorkerStore::open(const std::string& origin) {
+  Origin& o = origins_[origin];
+  if (o.loaded) return o;
+  o.loaded = true;
+  if (directory_.empty() || SiteStorage::fileNameFor(origin).empty()) return o;
+  // Only a log that is there is read: asking after an origin leaves no file, and the first save makes the log.
+  if (!std::filesystem::exists(pathOf(origin))) {
+    removeOrphans(origin, o);
+    return o;
+  }
+  if (!openLog(origin, o)) {
+    // Its files are kept: the records that could name them are not known.
     TWB_LOG(Error) << "service workers of " << origin << " cannot be read";
     return o;
   }
-
   // Versions whose files are missing or of another size are dropped; so are registrations left without a version.
   const auto fileIsIntact = [&](const std::string& file, uint64_t bytes) {
     std::error_code error;
@@ -275,8 +283,17 @@ ServiceWorkerStore::Origin& ServiceWorkerStore::open(const std::string& origin) 
     if (changed) o.log->put(std::to_string(it->first), encode(r));
     ++it;
   }
+  removeOrphans(origin, o);
+  return o;
+}
 
-  // Files of this origin that no record names are left over from a crash, or from a removed record.
+// A browser that dies between writing a body and saving its record leaves the body with no record that names it. Such
+// files are removed here, once per origin: the directory is listed only at the first use of an origin, and only if the
+// directory is there at all, so that no page load lists it.
+void ServiceWorkerStore::removeOrphans(const std::string& origin, const Origin& o) {
+  if (!swept_.insert(origin).second) return;
+  std::error_code error;
+  if (!std::filesystem::is_directory(directory_, error)) return;
   std::vector<std::string> named;
   for (const auto& [id, r] : o.records) {
     for (const auto* slot : {&r.waiting, &r.active}) {
@@ -286,14 +303,12 @@ ServiceWorkerStore::Origin& ServiceWorkerStore::open(const std::string& origin) 
     }
   }
   const std::string base = baseOf(origin);
-  std::error_code error;
   for (std::filesystem::directory_iterator it(directory_, error), end; !error && it != end; it.increment(error)) {
     const std::string name = it->path().filename().string();
     if (!isBodyNameOf(base, name) || std::find(named.begin(), named.end(), name) != named.end()) continue;
     std::filesystem::remove(it->path(), error);
     error.clear();
   }
-  return o;
 }
 
 std::vector<PersistedRegistration> ServiceWorkerStore::load(const std::string& origin) {
@@ -362,7 +377,10 @@ bool ServiceWorkerStore::save(const std::string& origin, const PersistedRegistra
   if (!decode(encode(registration))) return false;
   Origin& o = open(origin);
   const bool inMemory = directory_.empty() || SiteStorage::fileNameFor(origin).empty();
-  if (!inMemory && (!o.log || !storage::makeDirectory(directory_))) return false;
+  if (!inMemory && !o.log) {
+    // The first registration of the origin makes its log, and the directory with it.
+    if (!storage::makeDirectory(directory_) || !openLog(origin, o)) return false;
+  }
   o.records[registration.key] = registration;
   if (o.log) o.log->put(std::to_string(registration.key), encode(registration));
   return true;

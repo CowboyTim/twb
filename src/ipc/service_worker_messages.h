@@ -57,8 +57,9 @@ struct ClientInfo {
 
 // ---- Renderer to browser ----
 //
-// `document` is the ipc::DocumentId of a page or frame. `request` is a number of the sender, which comes back in
-// a ServiceWorkerAnswer. In a host of a service worker, `document` is 0 and stands for the worker itself.
+// `document` is the ipc::DocumentId of a page or frame; 0 is the top page of a renderer process, a valid document.
+// `request` is a number of the sender, which comes back in a ServiceWorkerAnswer. A service worker sends `document` 0
+// for itself: the browser tells a worker from a page by the entry point, not by this number.
 
 // A document that can have service workers is about to be filled: its address is known, and none of its scripts
 // and other files have been asked for. Leads to a ClientAdded, for which the document waits.
@@ -168,7 +169,7 @@ struct ControllerChanged {
 };
 enum class ServiceWorkerError : uint8_t { None, Type, Security, InvalidState, Abort, Quota, kLast = Quota };
 struct ServiceWorkerAnswer {
-  uint32_t document = 0;  // that asked: each counts its own requests. 0 for a service worker
+  uint32_t document = 0;  // that asked: each counts its own requests. Unused for a service worker
   uint32_t request = 0;
   ServiceWorkerError error = ServiceWorkerError::None;
   std::string message;

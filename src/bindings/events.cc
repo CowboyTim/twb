@@ -207,11 +207,18 @@ Value field(Context& c, Event& e, std::string_view name) {
 
 namespace {
 // A message comes from a window or a port, and brings only ports.
-bool checkMessage(Context& c, Event& e) {
+bool checkMessage(Context& c, Event& e, bool isExtendable = false) {
   VM& vm = c.vm();
   for (auto& [name, v] : e.fields) {
-    if (std::string_view(name) == "source" && !v.isNull() && !(v.isObject() && v.asObject()->isWindow()) && !native(c, v, Id::MessagePort)) {
-      return vm.throwTypeError("'source' is neither a window nor a port"), false;
+    if (std::string_view(name) == "source" && !v.isNull()) {
+      // A message event of a service worker has a client or a worker as its source; any other event has a window or a port.
+      if (isExtendable) {
+        if (!native(c, v, Id::Client) && !native(c, v, Id::ServiceWorker) && !native(c, v, Id::MessagePort)) {
+          return vm.throwTypeError("'source' is neither a client, a service worker nor a port"), false;
+        }
+      } else if (!(v.isObject() && v.asObject()->isWindow()) && !native(c, v, Id::MessagePort)) {
+        return vm.throwTypeError("'source' is neither a window nor a port"), false;
+      }
     }
     if (std::string_view(name) != "ports") continue;
     if (!v.isObject()) return vm.throwTypeError("'ports' is no list"), false;
@@ -250,7 +257,7 @@ Event* Event_make(Context& c, Id id, const std::string& type, Value init) {
     TRY(const Value own, converted(vm, f.kind, v));
     e->fields.emplace_back(f.name, own);
   }
-  if (id == Id::MessageEvent && !checkMessage(c, *e)) return nullptr;
+  if ((id == Id::MessageEvent || id == Id::ExtendableMessageEvent) && !checkMessage(c, *e, id == Id::ExtendableMessageEvent)) return nullptr;
   return e;
 }
 Event* Event_new(Context& c, const std::string& type, Value init) { return Event_make(c, Id::Event, type, init); }

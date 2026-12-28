@@ -368,6 +368,10 @@ class Client {
   virtual bool allowsInline(csp::Inline what, const std::string& source, const csp::Credentials& credentials, dom::Element* element,
                             bool isQuiet = false) = 0;
   virtual bool allowsEval(const std::string& source) = 0;
+  // Whether a document may run code from text, with no report: taken when its context is retired, as its policy is then gone.
+  virtual bool allowsEvalSilently() { return allowsEval(std::string()); }
+  // Whether navigator.serviceWorker exists, even where there is no client for it (it throws then).
+  virtual bool hasServiceWorkerContainer() { return serviceWorkerClient() != nullptr; }
   virtual bool allowsStyle(dom::Element& e) = 0;  // its attribute
   virtual bool allowsBase(const url::Url& base) = 0;
   virtual bool allowsConnection(const std::string& url) = 0;
@@ -482,6 +486,8 @@ class Context final : private dom::Observer {
   ServiceWorkerGlobal& serviceWorkerGlobal();
   bool isShared() const { return isShared_; }
   bool isServiceWorker() const { return isServiceWorker_; }
+  // Takes the client of the page that has made this context, for as long as the context lives.
+  void keepServiceClient(std::shared_ptr<ServiceWorkerClient> client) { ownedServiceClient_ = std::move(client); }
   // Only in a worker.
   struct WorkerSide {
     std::string name;
@@ -779,6 +785,7 @@ class Context final : private dom::Observer {
   const bool runsScripts_, isWorker_, isShared_, isServiceWorker_;
   const std::shared_ptr<Frame> frame_;
   bool isRetired_ = false;
+  bool evalWhenRetired_ = false;  // what allowsEvalSilently() said when it was retired
   bool isCollected_ = false;  // nothing can reach it any more
   std::unique_ptr<dom::Document> ownDocument_;  // once retired
   std::vector<std::unique_ptr<dom::Document>> documents_;  // before the world, whose wrappers point to them
@@ -835,6 +842,9 @@ class Context final : private dom::Observer {
   std::vector<std::shared_ptr<std::function<void()>>> sharedFailures_;  // see keepShared()
   std::vector<NodeWrapper*> linkedCanvases_;
   std::shared_ptr<int> alive_ = std::make_shared<int>(0);
+  // Of the page that made this context, once that page is gone: the copy of the service workers refers to it. Declared before
+  // them, so that it outlives them.
+  std::shared_ptr<ServiceWorkerClient> ownedServiceClient_;
   std::shared_ptr<ServiceWorkers> serviceWorkers_;  // made the first time it is used, after the VM is set up
   std::shared_ptr<ServiceWorkerGlobal> serviceWorkerGlobal_;
 };

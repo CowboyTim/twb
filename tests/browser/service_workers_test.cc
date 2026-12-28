@@ -39,6 +39,7 @@ class FakeHost : public ServiceWorkers::Host {
   struct Fetch {
     JobId job = 0;
     std::string origin, url;
+    ScriptType type = ScriptType::Classic;
     RegistrationId registration = 0;
     bool bypassCache = false;
     bool bypassCacheForImports = false;
@@ -65,11 +66,11 @@ class FakeHost : public ServiceWorkers::Host {
   bool inStart = false;
   bool installWhileStarting = false;
 
-  void fetchScript(JobId job, const std::string& origin, const std::string& url, RegistrationId registration,
+  void fetchScript(JobId job, const std::string& origin, const std::string& url, ScriptType type, RegistrationId registration,
                    bool bypassCache, bool bypassCacheForImports) override {
-    fetches.push_back({job, origin, url, registration, bypassCache, bypassCacheForImports});
+    fetches.push_back({job, origin, url, type, registration, bypassCache, bypassCacheForImports});
   }
-  void startWorker(VersionId version, const ipc::StartServiceWorker& m, const std::vector<ipc::StoredImport>& imports) override {
+  void startWorker(VersionId version, ipc::StartServiceWorker m, std::vector<ipc::StoredImport> imports) override {
     Start s;
     s.version = version;
     s.url = m.url;
@@ -324,18 +325,90 @@ TEST(a_call_from_a_document_without_a_client_is_refused) {
   EXPECT(h.fetches.empty());
 }
 
-// A worker is not a document: its calls that need a page are misbehaviour, and it has no client record.
-TEST(a_worker_cannot_register_or_add_a_client) {
+// Number 0 is the top page of a renderer process: a document like any other, keyed by its process.
+TEST(a_top_page_with_number_zero_adds_registers_and_removes_a_client) {
   FakeHost h;
   ServiceWorkers sw(h, "");
-  ipc::RegisterServiceWorker m;
-  m.document = 0;
-  m.request = 1;
-  m.url = kScript;
-  EXPECT(!sw.registerWorker(1, 0, m, at(0)));
-  EXPECT(!sw.addClient(1, 0, ipc::AddServiceClient{0, kPage, false}, at(0)));
-  EXPECT(!sw.waitForReady(1, 0, ipc::WaitForReady{0, 2}, at(0)));
-  EXPECT(h.fetches.empty());
+  EXPECT(sw.addClient(1, 0, ipc::AddServiceClient{0, kPage, false}, at(0)));
+  EXPECT(!sw.addClient(1, 0, ipc::AddServiceClient{0, kPage, false}, at(0)));  // already a client
+  const Installed in = installWorker(sw, h, 1, 0, 5, at(0));
+  EXPECT(in.registration != 0);
+  EXPECT(answerIn(h.toDocs, 1, 0, 5) != nullptr);
+  EXPECT(answerIn(h.toDocs, 1, 0, 5)->error == ipc::ServiceWorkerError::None);
+  EXPECT(sw.removeClient(1, 0, at(0)));
+  EXPECT(!sw.removeClient(1, 0, at(0)));
+}
+
+// The same number in two processes is two documents, and a number 0 one is not the other process's.
+TEST(number_zero_in_two_processes_is_two_documents) {
+  FakeHost h;
+  ServiceWorkers sw(h, "");
+  EXPECT(sw.addClient(1, 0, ipc::AddServiceClient{0, kPage, false}, at(0)));
+  EXPECT(sw.addClient(2, 0, ipc::AddServiceClient{0, kPage, false}, at(0)));
+  EXPECT(sw.removeClient(2, 0, at(0)));
+  EXPECT(sw.removeClient(1, 0, at(0)));
+}
+
+// A page with number 0 receives what its worker posts to its client, and its own posts reach the worker.
+TEST(number_zero_gets_and_sends_messages_both_ways) {
+  FakeHost h;
+  ServiceWorkers sw(h, "");
+  sw.addClient(1, 0, ipc::AddServiceClient{0, kPage, false}, at(0));
+  const Installed in = installWorker(sw, h, 1, 0, 5, at(0));
+  std::string client;
+  for (const DocMessage& d : h.toDocs) {
+    if (const auto* added = std::get_if<ipc::ClientAdded>(&d.message); added && d.process == 1 && d.document == 0) {
+      client = added->id;
+    }
+  }
+  EXPECT(!client.empty());
+
+  ipc::PostToServiceWorker post;
+  post.document = 0;
+  post.worker = in.version;
+  post.message = ipc::Bytes::of("to the worker");
+  EXPECT(sw.postToServiceWorker(1, 0, std::move(post), at(0)));
+  const auto* event = std::get_if<ipc::ServiceWorkerEvent>(&h.toWorkers.back().second);
+  EXPECT(event != nullptr);
+  EXPECT_EQ(event->client.size(), size_t{1});
+
+  ipc::PostToClient reply;
+  reply.client = client;
+  reply.message = ipc::Bytes::of("to the page");
+  EXPECT(sw.postToClient(in.version, std::move(reply), at(0)));
+  bool arrived = false;
+  for (const DocMessage& d : h.toDocs) {
+    const auto* from = std::get_if<ipc::MessageFromServiceWorker>(&d.message);
+    arrived = arrived || (from && d.process == 1 && d.document == 0);
+  }
+  EXPECT(arrived);
+}
+
+// When a process ends, its number 0 page goes with it, and the number is free for a new page.
+TEST(number_zero_is_removed_when_its_process_is_gone) {
+  FakeHost h;
+  ServiceWorkers sw(h, "");
+  sw.addClient(1, 0, ipc::AddServiceClient{0, kPage, false}, at(0));
+  sw.processGone(1, at(0));
+  EXPECT(!sw.removeClient(1, 0, at(0)));
+  EXPECT(sw.addClient(1, 0, ipc::AddServiceClient{0, kPage, false}, at(0)));
+  EXPECT(sw.removeClient(1, 0, at(0)));
+}
+
+// A worker is not a document: its calls come by version. With the page of number 0 gone, its calls still answer the
+// worker, and the page's own calls are refused.
+TEST(a_worker_is_not_the_page_with_number_zero) {
+  FakeHost h;
+  ServiceWorkers sw(h, "");
+  sw.addClient(1, 0, ipc::AddServiceClient{0, kPage, false}, at(0));
+  const Installed in = installWorker(sw, h, 1, 0, 5, at(0));
+  EXPECT(sw.removeClient(1, 0, at(0)));
+  EXPECT(sw.updateRegistration(in.version, ipc::UpdateRegistration{0, 9, in.registration}, at(0)));
+  ScriptResponse same = fetchedBody(sw, "body5");
+  same.sameAsNewest = true;
+  sw.fetched(h.fetches.back().job, same, at(0));
+  EXPECT(answerToWorker(h, in.version, 9) != nullptr);
+  EXPECT(!sw.updateRegistration(1, 0, ipc::UpdateRegistration{0, 10, in.registration}, at(0)));
 }
 
 TEST(a_registration_is_fetched_started_and_activated) {
@@ -792,4 +865,92 @@ TEST(process_gone_removes_its_documents_only) {
   sw.processGone(1, at(0));
   EXPECT(!sw.removeClient(1, 1, at(0)));
   EXPECT(sw.removeClient(2, 1, at(0)));
+}
+
+// A message that waits for a worker which has not started is thrown away when the worker fails, or when the state is
+// cleared, or unregistered, or when the page that sent it is gone: its ports are dropped with it, each time.
+namespace {
+// Registers from page 1, runs the fetch, and posts a message with port 5 to the starting version; it waits there.
+VersionId postWaitingForStart(ServiceWorkers& sw, FakeHost& h, uint32_t request) {
+  sw.addClient(1, 1, ipc::AddServiceClient{1, kPage, false}, at(0));
+  ipc::RegisterServiceWorker m;
+  m.document = 1;
+  m.request = request;
+  m.url = kScript;
+  sw.registerWorker(1, 1, m, at(0));
+  sw.fetched(h.fetches.back().job, fetchedBody(sw, "body"), at(0));
+  const VersionId version = h.started.back().version;
+  ipc::PostToServiceWorker post;
+  post.document = 1;
+  post.worker = version;
+  post.message = ipc::Bytes::of("waits");
+  post.ports = {5};
+  sw.postToServiceWorker(1, 1, std::move(post), at(0));
+  return version;
+}
+}  // namespace
+
+TEST(a_message_waiting_for_a_worker_that_fails_to_start_drops_its_ports) {
+  FakeHost h;
+  ServiceWorkers sw(h, "");
+  const VersionId version = postWaitingForStart(sw, h, 5);
+  EXPECT(h.dropped.empty());
+  sw.workerGone(version, at(0));
+  EXPECT_EQ(h.dropped.size(), size_t{1});
+  EXPECT(h.dropped.front().first == 1 && h.dropped.front().second == std::vector<uint32_t>{5});
+}
+
+TEST(clear_all_drops_the_ports_of_the_messages_waiting) {
+  FakeHost h;
+  ServiceWorkers sw(h, "");
+  postWaitingForStart(sw, h, 5);
+  sw.clearAll(at(0));
+  EXPECT_EQ(h.dropped.size(), size_t{1});
+  EXPECT(h.dropped.front().second == std::vector<uint32_t>{5});
+}
+
+// A registration that is unregistered keeps its installing version while its page uses it, and the message that waits
+// for the version is not dropped at once. When the worker then fails, the version goes and the ports go with it.
+TEST(unregister_drops_the_ports_of_the_messages_waiting) {
+  FakeHost h;
+  ServiceWorkers sw(h, "");
+  const VersionId version = postWaitingForStart(sw, h, 5);
+  sw.unregister(1, 1, ipc::Unregister{1, 6, 1}, at(0));
+  EXPECT(h.dropped.empty());
+  sw.processGone(1, at(0));
+  EXPECT(h.dropped.empty());
+  sw.workerGone(version, at(0));
+  EXPECT_EQ(h.dropped.size(), size_t{1});
+  EXPECT(h.dropped.front().second == std::vector<uint32_t>{5});
+}
+
+TEST(a_message_of_a_gone_page_is_dropped_with_its_ports_when_its_worker_fails) {
+  FakeHost h;
+  ServiceWorkers sw(h, "");
+  const VersionId version = postWaitingForStart(sw, h, 5);
+  sw.processGone(1, at(0));
+  sw.workerGone(version, at(0));
+  EXPECT_EQ(h.dropped.size(), size_t{1});
+  EXPECT(h.dropped.front().first == 1 && h.dropped.front().second == std::vector<uint32_t>{5});
+}
+
+// A worker posts to a client that is gone: the message is dropped, and so are its ports.
+TEST(a_worker_posting_to_a_gone_client_drops_the_ports_of_the_message) {
+  FakeHost h;
+  ServiceWorkers sw(h, "");
+  sw.addClient(1, 1, ipc::AddServiceClient{1, kPage, false}, at(0));
+  std::string client;
+  for (const DocMessage& d : h.toDocs) {
+    if (const auto* added = std::get_if<ipc::ClientAdded>(&d.message)) client = added->id;
+  }
+  const Installed in = installWorker(sw, h, 1, 1, 5, at(0));
+  EXPECT(!client.empty());
+  sw.removeClient(1, 1, at(0));
+  ipc::PostToClient reply;
+  reply.client = client;
+  reply.message = ipc::Bytes::of("too late");
+  reply.ports = {5};
+  EXPECT(sw.postToClient(in.version, std::move(reply), at(0)));
+  EXPECT_EQ(h.dropped.size(), size_t{1});
+  EXPECT(h.dropped.front().second == std::vector<uint32_t>{5});
 }

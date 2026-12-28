@@ -249,6 +249,8 @@ void Context::retire(std::unique_ptr<Context> c, std::unique_ptr<dom::Document> 
   closeAll(*x.ports);
   x.alive_ = std::make_shared<int>(0);  // what was planned does not happen
   x.cancelFetches();
+  // A document that is gone keeps its eval policy, as a script of it may still call Function() (HTML: EnsureCSPDoesNotBlockStringCompilation).
+  x.evalWhenRetired_ = x.client_->allowsEvalSilently();
   x.client_ = &nullClient();
   x.isRetired_ = true;
   x.ownDocument_ = std::move(document);
@@ -270,7 +272,7 @@ Value Context::windowOf(Frame& other) { return &other == frame_.get() ? Value(gl
 
 void Context::install() {
   prototypes_.resize(kInterfaceCount);
-  const bool hasServiceWorkers = client().serviceWorkerClient() != nullptr;
+  const bool hasServiceWorkers = client().hasServiceWorkerContainer();
   std::vector<Object*> constructors(kInterfaceCount);
   std::unordered_map<std::string_view, std::pair<Object*, Object*>> handlers;
   Object* const global = realm_->global;
@@ -286,7 +288,9 @@ void Context::install() {
     const bool isOtherScope = (id == Id::DedicatedWorkerGlobalScope && (isShared_ || isServiceWorker_)) || (id == Id::SharedWorkerGlobalScope && !isShared_);
     // Service workers are not there where the page may not have them, so that pages can tell.
     const bool isServiceWorkerOnly = (!hasServiceWorkers && (i.flags & kWithServiceWorkers)) || ((i.flags & kOnlyInServiceWorker) && !isServiceWorker_);
-    if (isOtherScope || isServiceWorkerOnly || (isWorker_ ? !(i.flags & (kInWorker | kOnlyInWorker)) : (i.flags & kOnlyInWorker) != 0)) {
+    // What only dedicated workers have, such as Worker and XMLHttpRequest, is not in a service worker.
+    const bool isNotInServiceWorker = (i.flags & kNotInServiceWorker) && isServiceWorker_;
+    if (isOtherScope || isServiceWorkerOnly || isNotInServiceWorker || (isWorker_ ? !(i.flags & (kInWorker | kOnlyInWorker)) : (i.flags & kOnlyInWorker) != 0)) {
       prototypes_[n] = vm_.objectWith(parent);  // for the platform itself
       continue;
     }
@@ -770,6 +774,7 @@ void Context::report(Value error, bool isRejection) {
   if (!isRejection) {
     // tell() leaves out what the listeners themselves throw.
     const ScriptError e = describe(error);
+    vm.clearThrowSite();
     if (vm.hasException() || tell(e, error)) return;
     client_->scriptFailed(e);
   }
@@ -807,9 +812,19 @@ ScriptError Context::describe(Value error) {
   // Not with a getter, which would run now.
   PropertyDescriptor stack;
   Object* const o = error.isObject() ? error.asObject() : nullptr;
-  if (!o || (o->objectClass() != ObjectClass::Error && !native(*this, error, Id::DOMException)) || !o->getOwnProperty(vm_, vm_.names.stack, stack) || !stack.value.isString()) return e;
+  // What is not an Error has no stack: its place is where the VM saw it thrown, if it knows that.
+  const auto fromThrow = [&] {
+    if (const auto* site = vm_.throwSite()) {
+      e.file = site->file;
+      e.line = static_cast<int>(site->line);
+      e.column = static_cast<int>(site->column);
+      vm_.clearThrowSite();
+    }
+    return e;
+  };
+  if (!o || (o->objectClass() != ObjectClass::Error && !native(*this, error, Id::DOMException)) || !o->getOwnProperty(vm_, vm_.names.stack, stack) || !stack.value.isString()) return fromThrow();
   auto [file, line, column] = placeIn(stack.value.asString()->toUtf8());
-  if (file.empty()) return e;
+  if (file.empty()) return fromThrow();
   e.file = std::move(file);
   e.line = line;
   e.column = column;
@@ -835,7 +850,7 @@ bool Context::allowsCode(const Host::TextCode& code) {
     // What was checked is not what would run, if the policy has changed it.
     if (isRefused || checked != text) return vm.throwError(ErrorType::EvalError, "this text is not trusted to be code"), false;
   }
-  if (client_->allowsEval(text)) return true;
+  if (isRetired_ ? evalWhenRetired_ : client_->allowsEval(text)) return true;
   return vm.throwError(ErrorType::EvalError, "code from text is not allowed here"), false;
 }
 

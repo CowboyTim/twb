@@ -739,6 +739,12 @@ Value VM::resume(Generator* g, Value value, uint8_t mode) {
   return Interpreter::run(*this);
 }
 
+void VM::noteThrowSite(CodeBlock* code, uint32_t at) {
+  if (!code->source) return;
+  const auto [line, column] = code->source->lineAndColumn(code->positionAt(at));
+  throwSite_ = ThrowSite{code->source->name, line, column};
+}
+
 std::string VM::stackTrace() const {
   std::string out;
   size_t lines = 0;
@@ -1853,9 +1859,13 @@ Value Interpreter::run(VM& vm) {
       }
     }
     if (handler) {
+      // Caught: the site of the throw is not needed any more.
+      if (vm.throwSite_) vm.throwSite_.reset();
       JUMP_TO(handler->target);
       continue;
     }
+    // Not caught here: this is where it leaves the frame, and the first frame to let it go is where it was thrown.
+    if (!vm.throwSite_ && !vm.isTerminating_) vm.noteThrowSite(frame->code, at);
     if (Generator* g = frame->generator) {
       g->state = Generator::State::Completed;
       g->registers.clear();

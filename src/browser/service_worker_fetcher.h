@@ -75,6 +75,10 @@ bool timedOut(int64_t startedAt, int64_t steady);
 // if the body cannot be read, or if it is not the same.
 bool sameAsNewest(const FetchedScript& fetched, const std::optional<Script>& newest, BodyStore& store);
 
+// The newest version, if the script has its URL and type too (the Update step: the bytes alone are not enough, since
+// a script that is stored under another URL or type is a different script). Otherwise none: its body is written.
+std::optional<Script> reusable(const std::optional<Script>& newest, const std::string& url, ScriptType type);
+
 // The answer for ServiceWorkers::fetched. An import that failed counts as unchanged; one that differs from the
 // stored import makes the script changed. The body is written, through the store, only when the script changed
 // (or there is no newest version); the answer is not ok if it cannot be written.
@@ -87,7 +91,7 @@ ScriptResponse decide(const FetchedScript& fetched, const std::optional<Script>&
 class ServiceWorkerFetcher {
  public:
   // Gives a job its network client: `connect` adds the client with its socket, and makes its page the origin given.
-  // It is the process side's (Network::addClient and hostPage), which is not part of this library.
+  // It is the process side's (Network::addClient with its page), which is not part of this library.
   using Connect = std::function<void(ipc::ClientId client, UniqueFd socket, const std::string& origin)>;
   using NewId = std::function<ipc::ClientId()>;  // a number for each client, unique in the session
   ServiceWorkerFetcher(Browser& browser, Connect connect, ServiceWorkers& workers);
@@ -100,13 +104,15 @@ class ServiceWorkerFetcher {
   // ServiceWorkers::Host::fetchScript. `origin` is the scope's origin, which the client is given as its page. A job
   // that finds kMaxScriptJobs running waits, and starts when one of them ends; its 60 s count from then.
   // bypassCache is for the script; bypassCacheForImports for its imports.
-  void start(JobId job, const std::string& origin, const std::string& url, RegistrationId registration, bool bypassCache,
-             bool bypassCacheForImports, Time now);
+  void start(JobId job, const std::string& origin, const std::string& url, ScriptType type, RegistrationId registration,
+             bool bypassCache, bool bypassCacheForImports, Time now);
   // Fails the jobs that have run 60 s. The caller calls it at nextTimer().
   void timePasses(Time now);
   std::optional<int64_t> nextTimer() const;  // steady time, if a job runs
   size_t running() const;                    // the jobs that run
   size_t waiting() const { return waiting_.size(); }
+  // Called after each message of the network, which may have ended a job. Not called from start().
+  void onChange(std::function<void()> changed) { changed_ = std::move(changed); }
 
  private:
   struct Job;
@@ -133,6 +139,7 @@ class ServiceWorkerFetcher {
   ServiceWorkers& workers_;
   std::map<JobId, std::shared_ptr<Job>> jobs_;  // shared: a job is kept while the loop has a task for it
   std::deque<JobId> waiting_;                   // the jobs that wait for a slot, in the order they were given
+  std::function<void()> changed_;
   // The callbacks that the loop or the channels hold capture this weak token, as Page::poster does: they do nothing
   // once the fetcher is gone.
   std::shared_ptr<int> alive_ = std::make_shared<int>(0);

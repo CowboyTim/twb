@@ -56,6 +56,10 @@ Navigator includes NavigatorServiceWorker;
   undefined waitUntil(any promise);
 };
 
+[Cpp=Event, Exposed=OnlyServiceWorker] interface InstallEvent : ExtendableEvent {
+  constructor(DOMString type, optional any init);
+};
+
 [Cpp=Event, Fields, Exposed=OnlyServiceWorker] interface ExtendableMessageEvent : ExtendableEvent {
   constructor(DOMString type, optional any init);
   readonly attribute any data;

@@ -4,6 +4,7 @@
 #include <utility>
 #include <variant>
 
+#include "base/log.h"
 #include "base/strings.h"
 #include "url/url.h"
 #include "browser/browser.h"
@@ -24,13 +25,6 @@ class OriginBodies : public BodyStore {
   std::string origin_;
 };
 
-// The clock of the callbacks, which have no time of their own. Only the timers use steady time.
-Time currentTime() {
-  using namespace std::chrono;
-  return Time{duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count(),
-              duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count()};
-}
-
 }  // namespace
 
 // ---- Pure decisions ----
@@ -40,11 +34,13 @@ ipc::StartFetch startFor(ipc::FetchId fetch, const std::string& url, bool isImpo
   m.fetch = fetch;
   m.url = url;
   m.document = 0;  // the page of the job's client, which is the origin of the scope
-  m.cacheMode = bypassCache ? ipc::CacheMode::Bypass : ipc::CacheMode::Normal;
+  // "no-cache" of the Update step is a validation: the server is asked, with the stored ETag, and may say the copy is
+  // still good. Bypass would load everything again, which the spec does not ask for.
+  m.cacheMode = bypassCache ? ipc::CacheMode::Validate : ipc::CacheMode::Normal;
   m.credentials = ipc::Credentials::SameOrigin;
   if (isImport) {
     m.kind = ipc::FetchKind::Script;
-    m.mode = ipc::RequestMode::Cors;  // importScripts() of another origin needs its CORS header
+    m.mode = ipc::RequestMode::NoCors;  // importScripts() of another origin works without CORS: its body is still read
     m.redirect = ipc::RedirectMode::Follow;
   } else {
     m.kind = ipc::FetchKind::Fetch;
@@ -98,6 +94,11 @@ bool sameAsNewest(const FetchedScript& fetched, const std::optional<Script>& new
   return stored && *stored == fetched.body;
 }
 
+std::optional<Script> reusable(const std::optional<Script>& newest, const std::string& url, ScriptType type) {
+  if (!newest || newest->url != url || newest->type != type) return std::nullopt;
+  return newest;
+}
+
 ScriptResponse decide(const FetchedScript& fetched, const std::optional<Script>& newest,
                       const std::vector<FetchedImport>& imports, BodyStore& store) {
   ScriptResponse out = fetched.head;
@@ -115,7 +116,8 @@ ScriptResponse decide(const FetchedScript& fetched, const std::optional<Script>&
   if (same) return out;
   out.file = store.write(fetched.body);
   if (out.file.empty()) {
-    out.ok = false;
+    TWB_LOG(Error) << "a service worker script cannot be stored";
+    out.storeFailed = true;
     return out;
   }
   out.bytes = fetched.body.size();
@@ -131,7 +133,10 @@ struct ServiceWorkerFetcher::Job {
   RegistrationId registration = 0;
   bool running = false;          // given a slot; a job that waits has no start time
   int64_t startedAt = 0;         // steady time, when it started running
+  ScriptType type = ScriptType::Classic;
   std::optional<Script> newest;  // the newest version when the job started running
+  // The newest version, if the script is the same URL and type as it: only then can its body be the same.
+  std::optional<Script> reuse;
   std::unique_ptr<ipc::Channel<ipc::NetworkToRenderer, ipc::RendererToNetwork>> channel;
   ipc::FetchId fetch = 0;  // the fetch in progress: 1 for the script, then one more for each import
   bool isImport = false;   // the fetch in progress is one of the imports
@@ -151,12 +156,13 @@ ServiceWorkerFetcher::ServiceWorkerFetcher(EventLoop& loop, NewId newId, Connect
 
 ServiceWorkerFetcher::~ServiceWorkerFetcher() = default;
 
-void ServiceWorkerFetcher::start(JobId job, const std::string& origin, const std::string& url, RegistrationId registration,
-                                 bool bypassCache, bool bypassCacheForImports, Time now) {
+void ServiceWorkerFetcher::start(JobId job, const std::string& origin, const std::string& url, ScriptType type,
+                                 RegistrationId registration, bool bypassCache, bool bypassCacheForImports, Time now) {
   if (jobs_.count(job)) return;
   auto created = std::make_shared<Job>();
   created->origin = origin;
   created->url = url;
+  created->type = type;
   created->bypassCache = bypassCache;
   created->bypassCacheForImports = bypassCacheForImports;
   created->registration = registration;
@@ -181,6 +187,7 @@ void ServiceWorkerFetcher::run(JobId job, Time now) {
   j.running = true;
   j.startedAt = now.steady;
   j.newest = workers_.newestScript(j.registration);
+  j.reuse = reusable(j.newest, j.url, j.type);
   // A job that cannot be asked is answered from the loop.
   const auto u = url::Url::parse(j.url);
   const auto page = url::Url::parse(j.origin);
@@ -227,6 +234,7 @@ void ServiceWorkerFetcher::sendFetch(Job& job, bool isImport) {
 void ServiceWorkerFetcher::onMessage(JobId job, ipc::NetworkToRenderer message) {
   if (!jobs_.count(job)) return;  // ended while its messages were on the way
   std::visit([this, job](auto&& m) { on(job, std::move(m)); }, std::move(message));
+  if (changed_) changed_();
 }
 
 void ServiceWorkerFetcher::on(JobId job, ipc::ResponseStart m) {
@@ -289,8 +297,8 @@ void ServiceWorkerFetcher::stageDone(JobId job) {
   j.body.clear();
   OriginBodies bodies(workers_, j.origin);
   const FetchedScript fetched{j.head, j.script};
-  if (sameAsNewest(fetched, j.newest, bodies) && !j.newest->imports.empty()) return sendFetch(j, true);
-  end(job, decide(fetched, j.newest, {}, bodies));
+  if (sameAsNewest(fetched, j.reuse, bodies) && !j.reuse->imports.empty()) return sendFetch(j, true);
+  end(job, decide(fetched, j.reuse, {}, bodies));
 }
 
 // Fetches the next import, or answers once all of them are in.
@@ -300,7 +308,7 @@ void ServiceWorkerFetcher::nextStage(JobId job) {
   Job& j = *it->second;
   if (j.imports.size() < j.newest->imports.size()) return sendFetch(j, true);
   OriginBodies bodies(workers_, j.origin);
-  end(job, decide(FetchedScript{j.head, j.script}, j.newest, j.imports, bodies));
+  end(job, decide(FetchedScript{j.head, j.script}, j.reuse, j.imports, bodies));
 }
 
 void ServiceWorkerFetcher::end(JobId job, ScriptResponse response) { endAt(job, std::move(response), currentTime()); }

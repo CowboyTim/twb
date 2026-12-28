@@ -74,6 +74,8 @@ class PageHost {
   // Leads to one call of Page::paint() soon.
   virtual void scheduleFrame() = 0;
   virtual void runAfter(std::chrono::milliseconds delay, std::function<void()> task) = 0;
+  // Whether this process has the browser side of service workers. Off until it is connected; a page does not wait for it then.
+  virtual bool hasServiceWorkers() { return false; }
   // What other threads can call to run something on this one. Empty: there cannot be any.
   virtual bindings::Poster poster() { return {}; }
   // The ports to other processes, for the whole process: its numbers are its own.

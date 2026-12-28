@@ -6,6 +6,7 @@
 
 #include "base/strings.h"
 #include "bindings/glue.h"
+#include "bindings/service_worker.h"
 #include "bindings/objects.h"
 #include "csp/sandbox.h"
 #include "renderer/child_frame.h"
@@ -117,6 +118,12 @@ Page::Page(PageHost& host, const ipc::Viewport& viewport, PageOptions options)
 }
 
 Page::~Page() {
+  if (serviceClient_) {
+    host_.toBrowser(ipc::RemoveServiceClient{.document = options_.document});
+    // A context that is retired may still use the client, through the copy of the service workers that it has, so the
+    // context takes it over; it lives as long as the context does.
+    if (context_) context_->keepServiceClient(std::move(serviceClient_));
+  }
   // The reads that the page asked for go with it, while its script context is still there.
   clipboardReads_.clear();
   std::erase_if(tab_->plannedSubmits, [this](const Tab::Submit& one) { return one.page == this; });
@@ -197,6 +204,7 @@ bool Page::onResponseStart(const ipc::ResponseStart& m) {
   }
   document_.isXmlDocument = isXml;
   document_.isHtml = !isXml;
+  startServiceClient();  // before any script or other request of the document
   startScripts();
   parser_ = std::make_unique<html::Parser>(document_, html::ParserOptions{.scripting = context_ && context_->runsScripts(), .isXml = isXml, .hasShadows = true});
   if (kind_ == Kind::Html || kind_ == Kind::Text) {
@@ -901,7 +909,7 @@ void Page::ensureLayout() {
 }
 
 std::optional<gfx::Frame> Page::paint() {
-  if (!prepare() || !takeNeedsPaint()) return std::nullopt;
+  if (waitingForClient_ || !prepare() || !takeNeedsPaint()) return std::nullopt;  // see startServiceClient()
   if (auto next = textInputPlace(); true) {
     const gfx::Rect &a = next.second, &b = textInput_.second;
     if (next.first != textInput_.first || a.x != b.x || a.y != b.y || a.w != b.w || a.h != b.h) {

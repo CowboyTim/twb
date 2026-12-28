@@ -160,8 +160,8 @@ Response includes Body;
   attribute DOMString binaryType;
   undefined send(any data);
 };
-[Cpp=XhrUpload, Exposed=Worker] interface XMLHttpRequestUpload : XMLHttpRequestEventTarget {};
-[Cpp=Xhr, Exposed=Worker] interface XMLHttpRequest : XMLHttpRequestEventTarget {
+[Cpp=XhrUpload, Exposed=DedicatedWorker] interface XMLHttpRequestUpload : XMLHttpRequestEventTarget {};
+[Cpp=Xhr, Exposed=DedicatedWorker] interface XMLHttpRequest : XMLHttpRequestEventTarget {
   constructor();
   attribute EventHandler onreadystatechange;
   const unsigned short UNSENT = 0;

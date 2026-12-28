@@ -90,28 +90,28 @@ TEST(script_request_is_a_same_origin_fetch_that_refuses_redirects) {
   EXPECT(!m.wantsProgress);
 }
 
-TEST(import_request_is_a_cors_script_without_the_header) {
+TEST(import_request_is_a_no_cors_script_without_the_header) {
   const ipc::StartFetch m = startFor(3, "https://a.test/lib.js", true, false);
   EXPECT_EQ(m.fetch, 3u);
   EXPECT(m.kind == ipc::FetchKind::Script);
   EXPECT_EQ(m.url, std::string("https://a.test/lib.js"));
   EXPECT_EQ(m.document, 0u);
-  EXPECT(m.mode == ipc::RequestMode::Cors);  // another origin's import must allow CORS, as importScripts() does
+  EXPECT(m.mode == ipc::RequestMode::NoCors);  // importScripts() of another origin works without CORS
   EXPECT(m.credentials == ipc::Credentials::SameOrigin);
   EXPECT(m.redirect == ipc::RedirectMode::Follow);
   EXPECT(m.headers.empty());
   EXPECT(m.cacheMode == ipc::CacheMode::Normal);
 }
 
-TEST(bypass_asks_for_the_server_copy_for_both_kinds) {
-  EXPECT(startFor(1, "https://a.test/sw.js", false, true).cacheMode == ipc::CacheMode::Bypass);
-  EXPECT(startFor(2, "https://a.test/lib.js", true, true).cacheMode == ipc::CacheMode::Bypass);
+TEST(no_cache_validates_with_the_server_for_both_kinds) {
+  EXPECT(startFor(1, "https://a.test/sw.js", false, true).cacheMode == ipc::CacheMode::Validate);
+  EXPECT(startFor(2, "https://a.test/lib.js", true, true).cacheMode == ipc::CacheMode::Validate);
   EXPECT(startFor(1, "https://a.test/sw.js", false, false).cacheMode == ipc::CacheMode::Normal);
 }
 
 // The fetcher asks for an import with the job's bypassCacheForImports; the request itself is startFor's.
 TEST(the_import_requests_get_the_cache_mode_of_the_imports) {
-  EXPECT(startFor(2, "https://a.test/lib.js", true, true).cacheMode == ipc::CacheMode::Bypass);
+  EXPECT(startFor(2, "https://a.test/lib.js", true, true).cacheMode == ipc::CacheMode::Validate);
   EXPECT(startFor(2, "https://a.test/lib.js", true, false).cacheMode == ipc::CacheMode::Normal);
   EXPECT(startFor(1, "https://a.test/sw.js", false, false).cacheMode == ipc::CacheMode::Normal);
 }
@@ -310,11 +310,13 @@ TEST(without_a_newest_version_the_body_is_always_written) {
   EXPECT_EQ(store.writes, 1);
 }
 
-TEST(a_body_that_cannot_be_written_fails_the_fetch) {
+TEST(a_body_that_cannot_be_written_is_a_store_failure_not_a_failed_fetch) {
   FakeStore store;
   store.refuses = true;
   const ScriptResponse response = decide(fetchedBody("A"), std::nullopt, {}, store);
-  EXPECT(!response.ok);
+  // The script was fetched fine; only the store refused it, so the state reports a quota error instead.
+  EXPECT(response.ok);
+  EXPECT(response.storeFailed);
   EXPECT(response.file.empty());
 }
 
@@ -388,8 +390,8 @@ Time at(int64_t d) { return Time{kSteady0 + d, kWall0 + kSteady0 + d}; }
 // A Host that is never asked for anything: the jobs of these tests do not reach the state's scripts.
 class NoHost : public ServiceWorkers::Host {
  public:
-  void fetchScript(JobId, const std::string&, const std::string&, RegistrationId, bool, bool) override {}
-  void startWorker(VersionId, const ipc::StartServiceWorker&, const std::vector<ipc::StoredImport>&) override {}
+  void fetchScript(JobId, const std::string&, const std::string&, ScriptType, RegistrationId, bool, bool) override {}
+  void startWorker(VersionId, ipc::StartServiceWorker, std::vector<ipc::StoredImport>) override {}
   void endWorker(VersionId) override {}
   void toDocument(uint32_t, uint32_t, ipc::BrowserToRenderer) override {}
   void toProcess(uint32_t, ipc::BrowserToRenderer) override {}
@@ -417,7 +419,7 @@ struct FetcherRig {
   // Each job's origin is distinct, and it is the job's number in the order it was given.
   static std::string originOf(JobId job) { return "https://w" + std::to_string(job) + ".test"; }
   void give(JobId job, int64_t at_) {
-    fetcher.start(job, originOf(job), originOf(job) + "/sw.js", 0, false, false, at(at_));
+    fetcher.start(job, originOf(job), originOf(job) + "/sw.js", ScriptType::Classic, 0, false, false, at(at_));
   }
   ~FetcherRig() { loop.runPending(); }  // the jobs that were answered from the loop go before the loop does
 };
@@ -472,7 +474,7 @@ TEST(waiting_jobs_start_in_the_order_they_were_given) {
 
 TEST(a_job_that_cannot_be_asked_fails_from_the_loop_and_frees_its_slot) {
   FetcherRig r;
-  r.fetcher.start(1, "https://a.test", "not a url", 0, false, false, at(0));
+  r.fetcher.start(1, "https://a.test", "not a url", ScriptType::Classic, 0, false, false, at(0));
   EXPECT_EQ(r.fetcher.running(), size_t{1});  // answered from the loop, not in the call
   EXPECT_EQ(r.started.size(), size_t{0});
   r.loop.runPending();
@@ -487,8 +489,36 @@ TEST(a_failure_posted_by_a_fetcher_that_is_gone_does_nothing) {
   ServiceWorkers workers{host, ""};
   auto fetcher = std::make_unique<ServiceWorkerFetcher>(
       loop, []() { return ipc::ClientId{1}; }, [](ipc::ClientId, UniqueFd, const std::string&) {}, workers);
-  fetcher->start(1, "https://a.test", "not a url", 0, false, false, at(0));
+  fetcher->start(1, "https://a.test", "not a url", ScriptType::Classic, 0, false, false, at(0));
   EXPECT_EQ(fetcher->running(), size_t{1});
   fetcher.reset();
   loop.runPending();  // the posted failure runs now, after the fetcher is gone: no crash, no use of it
+}
+
+// A script that is stored under another URL or type is not the newest version, though its bytes are the same: its
+// body must be written, or the state would have no body for the new version.
+TEST(a_script_is_reusable_only_with_the_url_and_type_of_the_newest_version) {
+  Script newest;
+  newest.url = "https://a.test/sw.js";
+  newest.type = ScriptType::Classic;
+  newest.file = "old";
+  EXPECT(reusable(newest, newest.url, ScriptType::Classic).has_value());
+  EXPECT(!reusable(newest, "https://a.test/sw.js?new", ScriptType::Classic).has_value());
+  EXPECT(!reusable(newest, newest.url, ScriptType::Module).has_value());
+  EXPECT(!reusable(std::nullopt, newest.url, ScriptType::Classic).has_value());
+}
+
+TEST(a_same_body_under_another_url_is_written_again) {
+  FakeStore store;
+  store.files["old"] = "A";
+  Script newest;
+  newest.url = "https://a.test/sw.js";
+  newest.file = "old";
+  // The reuse for a new URL is none, so the body is written, not taken as the same as the newest version.
+  const ScriptResponse response =
+      decide(fetchedBody("A"), reusable(newest, "https://a.test/sw.js?new", ScriptType::Classic), {}, store);
+  EXPECT(response.ok);
+  EXPECT(!response.sameAsNewest);
+  EXPECT(!response.file.empty());
+  EXPECT_EQ(store.writes, 1);
 }

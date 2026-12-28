@@ -189,7 +189,49 @@ class RendererProcess final : public renderer::PageHost {
   }
   void on(WorkerFailed m) { remotePorts_.onWorkerFailed(m); }
   void on(PortMessage m) { remotePorts_.onPortMessage(m); }
-  void on(ServiceWorkerNotice auto&&) {}  // service workers: not yet
+  // ---- Service workers: the page of a document, or the host of a service worker ----
+
+  void on(ClientAdded m) {
+    if (page_) page_->clientAdded(m);
+  }
+  void on(ControllerChanged m) {
+    if (page_) page_->controllerChanged(m);
+  }
+  void on(MessageFromServiceWorker m) {
+    if (page_) page_->messageFromServiceWorker(std::move(m));
+  }
+  void on(RegistrationChanged m) {
+    if (page_) page_->registrationChanged(m);
+  }
+  void on(ServiceWorkerAnswer m) {
+    if (page_) page_->serviceAnswered(m);
+  }
+  void on(ClientsFound m) {
+    if (page_) page_->clientsFound(m);
+  }
+  void on(StoredImport m) {
+    if (page_) page_->storedImport(m);
+  }
+  void on(ServiceWorkerEvent m) {
+    if (page_) page_->serviceWorkerEvent(m);
+  }
+  // A service worker host: like a worker host, an empty page at the address of the script, which runs the worker.
+  void on(StartServiceWorker m) {
+    if (page_) return;
+    // The browser has checked the address; one too long is from a browser that is misbehaving, and the worker fails.
+    if (m.url.size() > ipc::kMaxServiceWorkerUrl) {
+      browser_.send(WorkerGone{.hasFailed = true});
+      return;
+    }
+    connectChannels(std::move(m.network), std::move(m.decoder));
+    viewport_ = Viewport{400, 300, 1};
+    page_ = std::make_unique<renderer::Page>(*this, viewport_, renderer::PageOptions{.javascript = true});
+    page_->setVisible(false);
+    page_->startAsHost(m.url);
+    page_->runServiceWorker(m, bindings::WorkerHandler{.onFailed = [this] { browser_.send(WorkerGone{.hasFailed = true}); },
+                                                       .onError = [this](const bindings::ScriptError& e) { console("error", e.message); },
+                                                       .onEnd = [this] { browser_.send(WorkerGone{.hasFailed = false}); }});
+  }
   void on(PortClosed m) { remotePorts_.onPortClosed(m); }
   void on(UserAnswered) {}  // only as answers, see askUser()
   void on(ClipboardAnswer m) {
@@ -353,6 +395,7 @@ class RendererProcess final : public renderer::PageHost {
   void runAfter(std::chrono::milliseconds delay, std::function<void()> task) override {
     loop_.addTimer(delay, std::move(task));
   }
+  bool hasServiceWorkers() override { return true; }
   bindings::Poster poster() override {
     return [this](std::function<void()> task) { loop_.post(std::move(task)); };
   }

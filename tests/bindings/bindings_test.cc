@@ -1462,6 +1462,145 @@ std::vector<ipc::ClientInfo> sampleClients() {
 
 }  // namespace
 
+// A service worker has none of what only dedicated workers and windows have.
+TEST(service_worker_scope_has_no_worker_xhr_or_local_storage) {
+  auto p = serviceWorkerPage();
+  EXPECT_EQ(p->eval("[typeof Worker, typeof XMLHttpRequest, typeof XMLHttpRequestUpload, typeof localStorage].join()"), "undefined,undefined,undefined,undefined");
+  EXPECT_EQ(p->eval("['Worker' in self, 'XMLHttpRequest' in self, 'localStorage' in self].join()"), "false,false,false");
+}
+
+// Where they are meant to be, Worker and XMLHttpRequest are still there.
+TEST(worker_and_xhr_are_in_dedicated_workers_and_windows) {
+  Context::Settings settings;
+  settings.isWorker = true;
+  Fake dedicated("", {}, std::move(settings));
+  EXPECT_EQ(dedicated.eval("[typeof Worker, typeof XMLHttpRequest, typeof XMLHttpRequestUpload].join()"), "function,function,function");
+  Fake window("<!DOCTYPE html><body>");
+  EXPECT_EQ(window.eval("[typeof Worker, typeof XMLHttpRequest, typeof localStorage].join()"), "function,function,object");
+}
+
+// import() in a service worker always rejects with a TypeError, even where the module is there.
+TEST(import_in_a_service_worker_rejects_with_a_type_error) {
+  const std::map<std::string, Fake::Answer> files = {{"https://example.com/app/x.js", {"export default 1"}}};
+  Context::Settings settings;
+  settings.isWorker = true;
+  settings.isServiceWorker = true;
+  Fake p("", files, std::move(settings), "https://example.com/app/sw.js", true);
+  p.eval("globalThis.report = 'none'; globalThis.pending = import('x.js'); pending.catch(e => { globalThis.report = e.name + ' ' + (e instanceof TypeError) })");
+  p.run();
+  EXPECT_EQ(p.eval("report"), "TypeError true");
+}
+
+// The same import in a dedicated worker still loads the module.
+TEST(import_in_a_dedicated_worker_still_loads) {
+  const std::map<std::string, Fake::Answer> files = {{"https://example.com/dir/x.js", {"export default 1"}}};
+  Context::Settings settings;
+  settings.isWorker = true;
+  Fake p("", files, std::move(settings));
+  p.eval("globalThis.report = 'none'; globalThis.pending = import('https://example.com/dir/x.js'); pending.then(m => { globalThis.report = 'loaded ' + m.default }, e => { globalThis.report = 'failed ' + e.name })");
+  p.run();
+  EXPECT_EQ(p.eval("report"), "loaded 1");
+}
+
+// A service worker whose script throws at its top level, or does not parse, does not start.
+TEST(service_worker_script_that_throws_does_not_start) {
+  auto p = serviceWorkerPage();
+  bool called = false, started = true;
+  p->context->scripts().runWorker("throw new Error('boom')", "https://example.com/app/sw.js", false, FetchRequest::Credentials::SameOrigin,
+                                  [&](bool ok) { called = true; started = ok; });
+  p->run();
+  EXPECT_EQ(called, true);
+  EXPECT_EQ(started, false);
+}
+
+TEST(service_worker_script_that_does_not_parse_does_not_start) {
+  auto p = serviceWorkerPage();
+  bool called = false, started = true;
+  p->context->scripts().runWorker("var = ;", "https://example.com/app/sw.js", false, FetchRequest::Credentials::SameOrigin,
+                                  [&](bool ok) { called = true; started = ok; });
+  p->run();
+  EXPECT_EQ(called, true);
+  EXPECT_EQ(started, false);
+}
+
+TEST(service_worker_module_that_throws_does_not_start) {
+  auto p = serviceWorkerPage();
+  bool called = false, started = true;
+  p->context->scripts().runWorker("export default 1; throw new Error('boom')", "https://example.com/app/sw.js", true, FetchRequest::Credentials::SameOrigin,
+                                  [&](bool ok) { called = true; started = ok; });
+  p->run();
+  EXPECT_EQ(called, true);
+  EXPECT_EQ(started, false);
+}
+
+// A dedicated worker whose script throws still starts: the error is only reported.
+TEST(dedicated_worker_script_that_throws_still_starts) {
+  Context::Settings settings;
+  settings.isWorker = true;
+  Fake p("", {}, std::move(settings));
+  bool called = false, started = false;
+  p.context->scripts().runWorker("throw new Error('boom')", "https://example.com/dir/w.js", false, FetchRequest::Credentials::SameOrigin,
+                                 [&](bool ok) { called = true; started = ok; });
+  p.run();
+  EXPECT_EQ(called, true);
+  EXPECT_EQ(started, true);
+}
+
+// A service worker module with top-level await does not start: the spec forbids it, and it would wait for ever.
+TEST(service_worker_module_with_top_level_await_does_not_start) {
+  auto p = serviceWorkerPage();
+  bool called = false, started = true;
+  p->context->scripts().runWorker("await 1;", "https://example.com/app/sw.js", true, FetchRequest::Credentials::SameOrigin,
+                                  [&](bool ok) { called = true; started = ok; });
+  p->run();
+  EXPECT_EQ(called, true);
+  EXPECT_EQ(started, false);
+}
+
+// A dedicated worker module with top-level await still starts.
+TEST(dedicated_worker_module_with_top_level_await_still_starts) {
+  Context::Settings settings;
+  settings.isWorker = true;
+  Fake p("", {}, std::move(settings));
+  bool called = false, started = false;
+  p.context->scripts().runWorker("await 1;", "https://example.com/dir/w.js", true, FetchRequest::Credentials::SameOrigin,
+                                 [&](bool ok) { called = true; started = ok; });
+  p.run();
+  EXPECT_EQ(called, true);
+  EXPECT_EQ(started, true);
+}
+
+// The install event of a service worker is an InstallEvent, which is an ExtendableEvent.
+TEST(install_event_is_an_extendable_event) {
+  auto p = serviceWorkerPage();
+  EXPECT_EQ(p->eval("var e = new InstallEvent('install'); [e instanceof InstallEvent, e instanceof ExtendableEvent, e.type].join()"), "true,true,install");
+}
+
+// A thrown value that is no Error has the line where it was thrown, in the error event of a page and of a worker.
+TEST(thrown_string_has_its_line_in_the_error_event) {
+  Fake p("");
+  p.eval("globalThis.line = -1; addEventListener('error', e => { globalThis.line = e.lineno; });");
+  p.eval("var x = 1;\n\n  throw 'testError';");
+  EXPECT_EQ(p.eval("line"), "3");
+}
+
+TEST(thrown_string_in_a_worker_has_its_line_in_the_error_event) {
+  Context::Settings settings;
+  settings.isWorker = true;
+  Fake p("", {}, std::move(settings));
+  p.eval("globalThis.line = -1; addEventListener('error', e => { globalThis.line = e.lineno; });");
+  p.eval("var x = 1;\n\n  throw 'testError';");
+  EXPECT_EQ(p.eval("line"), "3");
+}
+
+// A value that was caught earlier does not give its line to the next one that is not caught.
+TEST(caught_thrown_string_leaves_no_line_behind) {
+  Fake p("");
+  p.eval("globalThis.line = -1; addEventListener('error', e => { globalThis.line = e.lineno; });");
+  p.eval("try { throw 'caught'; } catch (e) {}\n\n\nthrow 'later';");
+  EXPECT_EQ(p.eval("line"), "4");
+}
+
 TEST(service_worker_clients_are_there) {
   auto p = serviceWorkerPage();
   EXPECT_EQ(p->eval("[typeof self.clients.get, typeof self.clients.matchAll, typeof self.clients.claim, typeof self.clients.openWindow,"
@@ -1582,7 +1721,12 @@ TEST(service_worker_client_properties_and_messages) {
   const auto* post = lastSent<ipc::PostToClient>(*p);
   EXPECT(post != nullptr);
   if (post) EXPECT_EQ(post->client, std::string("b"));
-  EXPECT_EQ(p->eval("try { cl.postMessage(1, [new ArrayBuffer(1)]); 'no' } catch (e) { e.name }"), "DataCloneError");
+  // An ArrayBuffer is copied into the message, and its own buffer is detached.
+  EXPECT_EQ(p->eval("globalThis.buf = new ArrayBuffer(4); cl.postMessage(1, [buf]); buf.byteLength"), "0");
+  const auto* buffered = lastSent<ipc::PostToClient>(*p);
+  EXPECT(buffered != nullptr);
+  // What cannot be sent is still a DataCloneError.
+  EXPECT_EQ(p->eval("try { cl.postMessage(1, [new ReadableStream()]); 'no' } catch (e) { e.name }"), "DataCloneError");
 
   // A shared worker is a client too, with no frame.
   p->eval("globalThis.w = null; self.clients.get('w').then(c => { globalThis.w = c; })");
@@ -1818,4 +1962,13 @@ TEST(client_and_worker_messages_carry_ports) {
                                          .message = packedText(*p->context, "in worker"), .ports = {56}});
   p->run();
   EXPECT_EQ(p->eval("gotPorts"), "1:true");
+}
+
+TEST(extendable_message_event_checks_its_ports_and_source) {
+  auto p = serviceWorkerPage();
+  EXPECT_EQ(p->eval("(() => { try { new ExtendableMessageEvent('message', { ports: [1, 2, 3] }); return 'no'; } catch (e) { return e.name; } })()"),
+            "TypeError");
+  EXPECT_EQ(p->eval("(() => { try { new ExtendableMessageEvent('message', { source: self }); return 'no'; } catch (e) { return e.name; } })()"),
+            "TypeError");
+  EXPECT_EQ(p->eval("new ExtendableMessageEvent('message', { source: null, ports: [] }).type"), "message");
 }

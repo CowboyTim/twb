@@ -4,6 +4,7 @@
 #include <charconv>
 #include <cmath>
 #include <ctime>
+#include <type_traits>
 #include <utility>
 
 #include "base/log.h"
@@ -115,7 +116,7 @@ void Tab::close() {
   auto dropped = std::exchange(leave_, std::nullopt);  // its callback is not called any more
   cancelPending();
   questions_.clear();
-  if (page_) window_.session().workers.onPageGone(page_->id);
+  if (page_) leftPage(page_->id);
   page_ = nullptr;
 }
 
@@ -127,7 +128,7 @@ void Tab::cancelPending() {
   pending_.reset();
   if (nextPage_) {
     dropQuestions(nextPage_->id);
-    window_.session().workers.onPageGone(nextPage_->id);
+    leftPage(nextPage_->id);
   }
   nextPage_ = nullptr;
 }
@@ -446,7 +447,7 @@ void Tab::createPage(Target target, int32_t status, std::optional<std::string> h
   if (window_.activeTab() != this) p->channel->send(VisibilityChanged{false});
   if (nextPage_) {
     dropQuestions(nextPage_->id);
-    window_.session().workers.onPageGone(nextPage_->id);
+    leftPage(nextPage_->id);
   }
   nextPage_ = std::move(p);
 }
@@ -467,7 +468,7 @@ void Tab::onPageGone(uint32_t id, const std::string& reason) {
   const Page* page = findPage(id);
   if (!page) return;  // both its channel and its exit report this
   dropQuestions(id);
-  window_.session().workers.onPageGone(id);
+  leftPage(id);
   TWB_LOG(Info) << "renderer " << page->process->pid() << " is gone: " << reason;
   const Notice notice{"This page has crashed", "Press F5 to load it again", "", ""};
   if (page == nextPage_.get()) {
@@ -489,7 +490,7 @@ void Tab::on(Page& page, Painted m) {
   if (&page == nextPage_.get()) {
     if (page_) {
       dropQuestions(page_->id);
-      window_.session().workers.onPageGone(page_->id);
+      leftPage(page_->id);
     }
     page_ = std::move(nextPage_);
     notice_.reset();
@@ -757,6 +758,8 @@ void Tab::finishUnload(uint32_t id) {
   then();
 }
 
+bool Tab::isShown() const { return window_.activeTab() == this; }
+
 void Tab::setVisible(bool isVisible) {
   for (Page* p : {page_.get(), nextPage_.get()}) {
     if (p && !p->isUnloaded) p->channel->send(VisibilityChanged{isVisible});
@@ -848,6 +851,56 @@ void Tab::clipboardGiven(uint32_t id, uint32_t request, std::string text) {
   // The page gets the text only if it is still shown, and it is not told anything about a page that is not.
   const bool isShown = page == page_.get() && window_.activeTab() == this;
   page->channel->send(ClipboardAnswer{request, isShown, isShown ? text.substr(0, kMaxClipboardText) : ""});
+}
+
+void Tab::leftPage(uint32_t id) {
+  Session& session = window_.session();
+  session.workers.onPageGone(id);
+  session.serviceWorkers.processGone(id, currentTime());
+  session.scheduleServiceWorkers();
+}
+
+bool Tab::mayHaveServiceWorkers(uint32_t id, const std::string& url) {
+  const Page* page = findPage(id);
+  if (!page || !page->hasScripts || page->isInternal()) return false;
+  if (!browser_.options().javascript || !browser_.profile().settings().runsScripts()) return false;
+  // The top page is the one that the browser knows, which may be a page that is still loading.
+  return serviceWorkersAllowed(url, page->target.url);
+}
+
+void Tab::onServiceRequest(Page& page, ipc::RendererToBrowser m) {
+  if (!page.hasScripts || page.isInternal()) return onPageGone(page.id, "no service workers here");
+  ServiceWorkers& workers = window_.session().serviceWorkers;
+  const Time now = currentTime();
+  const uint32_t process = page.id;
+  // A call that the state refuses, or one that only a worker may make, is a page that breaks the contract.
+  const bool isOk = std::visit(
+      [&](auto&& message) -> bool {
+        using T = std::decay_t<decltype(message)>;
+        if constexpr (std::is_same_v<T, ipc::AddServiceClient>) {
+          return workers.addClient(process, message.document, message, now);
+        } else if constexpr (std::is_same_v<T, ipc::RemoveServiceClient>) {
+          return workers.removeClient(process, message.document, now);
+        } else if constexpr (std::is_same_v<T, ipc::RegisterServiceWorker>) {
+          return workers.registerWorker(process, message.document, message, now);
+        } else if constexpr (std::is_same_v<T, ipc::UpdateRegistration>) {
+          return workers.updateRegistration(process, message.document, message, now);
+        } else if constexpr (std::is_same_v<T, ipc::Unregister>) {
+          return workers.unregister(process, message.document, message, now);
+        } else if constexpr (std::is_same_v<T, ipc::GetRegistrations>) {
+          return workers.getRegistrations(process, message.document, message, now);
+        } else if constexpr (std::is_same_v<T, ipc::WaitForReady>) {
+          return workers.waitForReady(process, message.document, message, now);
+        } else if constexpr (std::is_same_v<T, ipc::PostToServiceWorker>) {
+          const uint32_t document = message.document;
+          return workers.postToServiceWorker(process, document, std::move(message), now);
+        } else {
+          return false;
+        }
+      },
+      std::move(m));
+  if (!isOk) return onPageGone(page.id, "invalid service worker call");
+  window_.session().scheduleServiceWorkers();
 }
 
 void Tab::on(Page& page, ConnectWorker m) {

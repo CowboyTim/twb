@@ -45,12 +45,12 @@ class ServiceWorkers {
    public:
     virtual ~Host() = default;
     // Fetch the script for a job (see FetchScript). Answer later with fetched(job, response, now).
-    virtual void fetchScript(JobId job, const std::string& origin, const std::string& url, RegistrationId registration,
-                             bool bypassCache, bool bypassCacheForImports) = 0;
+    virtual void fetchScript(JobId job, const std::string& origin, const std::string& url, ScriptType type,
+                             RegistrationId registration, bool bypassCache, bool bypassCacheForImports) = 0;
     // Start the worker of a version, with its message (no descriptors: the Host adds them) and its imports.
     // Answer later with serviceWorkerReady / workerGone.
-    virtual void startWorker(VersionId version, const ipc::StartServiceWorker& message,
-                             const std::vector<ipc::StoredImport>& imports) = 0;
+    // Taken by value: the Host keeps them as they are, and moves them on, without a copy.
+    virtual void startWorker(VersionId version, ipc::StartServiceWorker message, std::vector<ipc::StoredImport> imports) = 0;
     virtual void endWorker(VersionId version) = 0;
     // A message to a document of a process, and one to every document of a process at once (RegistrationChanged,
     // which names no document). A message to a worker goes to its version.
@@ -207,6 +207,7 @@ class ServiceWorkers {
   std::optional<ipc::ServiceWorkerInfo> versionInfo(VersionId version) const;
   std::vector<ipc::ServiceWorkerInfo> controllerInfo(PageId page) const;
   ipc::RegistrationInfo registrationInfo(const Registration& r) const;
+  ipc::RegistrationInfo registrationInfoOf(const RegistrationSnapshot& view) const;
   ipc::ClientInfo clientInfo(const Document& d) const;
   uint32_t nextRequest();
   uint32_t nextEvent();

@@ -30,7 +30,7 @@ std::unique_ptr<Profile> Profile::open(const std::string& directory, const std::
   if (!directory.empty()) {
     if (!storage::makeDirectory(directory) || !storage::makeDirectory(within(directory, "network")) ||
         !storage::makeDirectory(within(directory, "storage")) ||
-        !storage::makeDirectory(cacheDirectory)) {
+        !storage::makeDirectory(within(directory, "serviceworkers")) || !storage::makeDirectory(cacheDirectory)) {
       std::cerr << "twb: cannot use the profile directory " << directory << '\n';
       return nullptr;
     }
@@ -48,6 +48,7 @@ Profile::Profile(const std::string& directory, std::string cacheDirectory, Uniqu
     : lock_(std::move(lock)),
       networkDirectory_(within(directory, "network")),
       storageDirectory_(within(directory, "storage")),
+      serviceWorkersDirectory_(within(directory, "serviceworkers")),
       cacheDirectory_(std::move(cacheDirectory)),
       history_(within(directory, "history"), std::time(nullptr)),
       bookmarks_(within(directory, "bookmarks.json")),

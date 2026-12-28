@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <deque>
+#include <utility>
 #include <vector>
 
 #include "base/log.h"
@@ -33,6 +34,7 @@ RemotePorts::~RemotePorts() = default;
 // Makes `end` the forwarded end of `number`. What was waiting for it is returned, to go out after the message that gives it.
 std::deque<Message> RemotePorts::attach(const std::shared_ptr<PortEnd>& end, PortId number) {
   ends_[number] = end;
+  numberOf_[end.get()] = number;
   auto forward = [this, post = post_, alive = std::weak_ptr(alive_), number](Message m) {
     postGuarded(post, alive, [this, number, m = std::make_shared<Message>(std::move(m))]() mutable { sendOut(number, std::move(*m)); });
   };
@@ -52,6 +54,65 @@ std::deque<Message> RemotePorts::attach(const std::shared_ptr<PortEnd>& end, Por
 void RemotePorts::bridge(const std::shared_ptr<PortEnd>& end, PortId number, std::function<void()> onFailed) {
   if (onFailed) onFailed_[number] = std::move(onFailed);
   for (Message& m : attach(end, number)) sendOut(number, std::move(m));
+}
+
+std::vector<PortId> RemotePorts::numbersOf(const std::vector<std::shared_ptr<PortEnd>>& ends) {
+  std::vector<PortId> numbers;
+  numbers.reserve(ends.size());
+  for (const std::shared_ptr<PortEnd>& end : ends) {
+    // An end that is forwarded already keeps its number.
+    if (const auto it = numberOf_.find(end.get()); it != numberOf_.end()) {
+      numbers.push_back(it->second);
+      continue;
+    }
+    const PortId number = newNumber();
+    // Held back: sent only after the message that carries the number, in releaseDeferred().
+    for (Message& m : attach(end, number)) deferred_[number].push_back(std::move(m));
+    numbers.push_back(number);
+  }
+  return numbers;
+}
+
+std::vector<std::shared_ptr<PortEnd>> RemotePorts::endsOf(const std::vector<PortId>& numbers) {
+  std::vector<std::shared_ptr<PortEnd>> ends;
+  ends.reserve(numbers.size());
+  for (const PortId number : numbers) {
+    auto [stand, end] = makeChannel();
+    // A number from the browser is new, and at most once in a message. Otherwise the end gets nothing.
+    if (number < kFirstGivenPort || ends_.contains(number)) {
+      TWB_LOG(Warning) << "a message with a port that is not new has been dropped";
+    } else {
+      bridge(stand, number);
+    }
+    ends.push_back(std::move(end));
+  }
+  return ends;
+}
+
+void RemotePorts::releaseDeferred() {
+  // Taken first: sending may attach more ports, and nothing here may touch the map while it is walked.
+  auto held = std::exchange(deferred_, {});
+  for (auto& [number, messages] : held) {
+    for (Message& m : messages) sendOut(number, std::move(m));
+  }
+}
+
+void RemotePorts::closeNumbers(const std::vector<PortId>& numbers) {
+  for (const PortId number : numbers) {
+    // What was held for a message that did not go is dropped with it.
+    deferred_.erase(number);
+    onFailed_.erase(number);
+    forget(number);
+    send_(ClosePort{.port = number});
+  }
+}
+
+bool RemotePorts::forget(PortId number) {
+  const auto it = ends_.find(number);
+  if (it == ends_.end()) return false;
+  if (const auto rev = numberOf_.find(it->second.get()); rev != numberOf_.end() && rev->second == number) numberOf_.erase(rev);
+  ends_.erase(it);
+  return true;
 }
 
 void RemotePorts::sendOut(PortId number, Message m) {
@@ -114,7 +175,7 @@ void RemotePorts::onPortMessage(const PortMessage& m) {
 void RemotePorts::onPortClosed(const PortClosed& m) {
   onFailed_.erase(m.port);
   // The end goes away here, and what is waiting on it with it. Nothing is sent back: the browser knows.
-  ends_.erase(m.port);
+  forget(m.port);
 }
 
 void RemotePorts::onWorkerFailed(const WorkerFailed& m) {
@@ -126,7 +187,7 @@ void RemotePorts::onWorkerFailed(const WorkerFailed& m) {
 }
 
 void RemotePorts::closeLocal(PortId number) {
-  if (ends_.erase(number)) send_(ClosePort{.port = number});
+  if (forget(number)) send_(ClosePort{.port = number});
   onFailed_.erase(number);
 }
 

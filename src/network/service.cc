@@ -55,9 +55,13 @@ Service::~Service() = default;
 
 void Service::on(ipc::AddClient m) {
   const ipc::ClientId id = m.client;
+  // The browser has checked the address already; a page that does not fit is left out, as a client without one.
+  auto url = m.page.size() == 1 && m.page[0].size() <= kMaxUrlLength ? url::Url::parse(m.page[0]) : std::nullopt;
+  // An opaque host has the address of no site, which is data:.
+  const bool fits = url && (m.isOpaque ? url->scheme() == "data" : url->isHttp());
   clients_.insert_or_assign(
       id, std::make_unique<Client>(
-              session_, std::move(m.channel),
+              session_, std::move(m.channel), fits ? url : std::nullopt, fits && m.isOpaque,
               [this, id](bool misbehaved) {
                 if (misbehaved) browser_.send(ipc::ClientMisbehaved{id});
                 clients_.erase(id);
@@ -126,16 +130,6 @@ void Service::on(ipc::CancelNavigation m) {
 }
 
 void Service::on(ipc::SetCookiePolicy m) { session_.cookies.setThirdPartyAllowed(m.allowThirdParty); }
-void Service::on(ipc::HostPage m) {
-  const auto client = clients_.find(m.client);
-  // The browser has checked the address already; a host is never given a page twice.
-  auto url = m.url.size() <= kMaxUrlLength ? url::Url::parse(m.url) : std::nullopt;
-  // An opaque host has the address of no site, which is data:.
-  const bool fits = m.isOpaque ? url && url->scheme() == "data" : url && url->isHttp();
-  if (client == clients_.end() || !fits) return;
-  client->second->hostPage(*url, m.isOpaque);
-}
-
 void Service::on(ipc::ClearData m) {
   if (m.cookies) {
     session_.cookies.clear();

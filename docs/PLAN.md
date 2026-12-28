@@ -372,7 +372,7 @@ document, with the address and the policies that its script came with. A worker 
 is ended from outside, as the engine looks for that in every loop; a page that goes waits for its workers.
 Threads give no protection from each other, which does not matter here: a worker is always of the same site as its page.
 
-**Shared and service workers** (shared ones work, service workers come next) belong to several tabs, and tabs never share a process. So each
+**Shared and service workers** (both work, but service workers cannot answer the requests of pages yet) belong to several tabs, and tabs never share a process. So each
 gets a process of its own, a *worker host*: the renderer program with an empty page that is never shown, whose
 address is that of the script. The worker runs there on a thread as others do, and the empty page loads for
 it. Hosts belong to a session, so incognito has its own, and there is one for each origin, address and name.
@@ -389,7 +389,13 @@ it. Hosts belong to a session, so incognito has its own, and there is one for ea
   only if the worker leaves them alone. For a navigation the browser process asks the worker
   before the network process, and with a time limit: a broken worker must not make a site unreachable.
 - Order: worker hosts with ports and `SharedWorker`; registration, life cycle and messages of service workers;
-  the Cache API; then `fetch` events.
+  the Cache API; then `fetch` events. The first three are done, except for the Cache API.
+- A document that may have service workers tells the browser process its address before any of its scripts run, and
+  waits for the answer, which names the worker that controls it: at most two seconds, and normally too short to measure.
+- Messages and ports to a service worker that still starts wait in the browser process and go on in order.
+- Nothing is written to the profile for pages without service workers, nor when a page with one is merely visited again.
+- Missing in service workers: the current address of a page after `pushState()` or a fragment, the order of clients by
+  focus, workers as clients, `openWindow()` and `navigate()`, the header `Clear-Site-Data`, and `blob:` addresses made by a page.
 - `SharedWorker` scripts from `blob:` and `data:` addresses exist in one process only, so their text goes along with
   the request, and the policies of the page with it. A `data:` one has an origin that nobody else has: no cookies,
   no storage. Missing: `extendedLifetime`.
@@ -406,7 +412,7 @@ whether it minds, not counting the time that the user takes, and half a second f
 after that it is left anyway, so no page can hold on to its tab.
 
 **What scripts cannot use yet** (each is simply not there, so that pages can
-tell): service workers, IndexedDB, synchronous
+tell): `fetch` events of service workers and the Cache API, IndexedDB, synchronous
 `XMLHttpRequest` in pages. Workers can draw text only with fonts that they have loaded. `Intl.DurationFormat`
 takes objects, but no texts such as "PT1H" yet. `window.open()` opens a tab after the user has clicked, but
 the page gets no handle to it. A stream that is uploaded is read to its end first, and
@@ -461,8 +467,9 @@ is tested in an emulator, but the measurements on a Raspberry Pi 5 are on hold. 
 
 - Done: shadow DOM, custom elements, import maps, `Range`, selection and editing, streams,
   `MessageChannel`, WebSocket, workers on threads of their own, downloads and uploads,
-  `alert()`, `confirm()` and `prompt()`, the events for leaving a page, `navigator.clipboard`, and fonts in workers.
-- Next: service workers.
+  `alert()`, `confirm()` and `prompt()`, the events for leaving a page, `navigator.clipboard`, fonts in workers, and the
+  registration, life cycle and messages of service workers.
+- Next: the Cache API, then `fetch` events of service workers.
 - On hold: IndexedDB, in a file format of its own and without SQLite.
 
 Each milestone ends with something that runs.

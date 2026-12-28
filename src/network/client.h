@@ -23,7 +23,10 @@ class Client {
   // For what a frame was to show, but is to be saved. It waits for release().
   using DownloadHandler = std::function<void(std::unique_ptr<Loader> loader)>;
 
-  Client(Session& session, UniqueFd channel, GoneHandler onGone, DownloadHandler onDownload);
+  // `page`, if any, is the address of a worker host: its document 0, with no policies. Of an opaque host, the
+  // document is opaque too: its requests have origin null and no cookies of its own.
+  Client(Session& session, UniqueFd channel, std::optional<url::Url> page, bool isOpaque, GoneHandler onGone,
+         DownloadHandler onDownload);
   ~Client();
   Client(const Client&) = delete;
   Client& operator=(const Client&) = delete;
@@ -31,9 +34,6 @@ class Client {
   bool hasPage() const { return !documents_.empty(); }
   // Takes over a navigation that has a response, as fetch 0.
   void deliver(std::unique_ptr<Loader> navigation);
-  // A worker host: gives it an empty document 0 with this address, and no policies. Only if it has none yet.
-  // Of an opaque host, the document is opaque too: its requests have origin null and no cookies of its own.
-  void hostPage(const url::Url& url, bool isOpaque = false);
 
  private:
   class Fetch;

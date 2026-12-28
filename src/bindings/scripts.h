@@ -1,6 +1,8 @@
 #pragma once
 
 #include <deque>
+#include <functional>
+#include <map>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -58,6 +60,8 @@ class Scripts {
   void trace(js::Tracer& t);
 
  private:
+  std::map<uint32_t, std::function<void(bool)>> evaluations_;  // waiting for runModule()
+  uint32_t nextEvaluation_ = 1;
   // How a script is to be loaded. A module passes it on to those that it needs.
   struct Terms {
     FetchRequest::Mode mode = FetchRequest::Mode::NoCors;
@@ -94,7 +98,10 @@ class Scripts {
   void ready(const ScriptPtr& s);
   void execute(const ScriptPtr& s);
   bool canRun(const Script& s) const;
-  void runModule(js::Module* m);
+  // done, if any, gets whether the module was evaluated without a rejection, once that is known.
+  void runModule(js::Module* m, std::function<void(bool)> done = nullptr);
+  // The end of an evaluation that runModule() waits for: `id` is what it was given.
+  void evaluated(uint32_t id, bool ok);
   void runBlocking();
   void runDeferred();
   void runInOrder();

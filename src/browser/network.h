@@ -4,6 +4,7 @@
 #include <memory>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 #include "ipc/channel.h"
 #include "ipc/network_messages.h"
@@ -36,9 +37,8 @@ class Network {
   };
   // Writes the response of a navigation into a file.
   void save(ipc::NavigationId id, UniqueFd file, SaveHandler handler);
-  void addClient(ipc::ClientId client, UniqueFd channel);
-  // The client is a worker host: it gets an empty page at this address, instead of a navigation.
-  void hostPage(ipc::ClientId client, std::string url, bool isOpaque = false);
+  // A worker host gives its page with the client: `page` is its address (none for a tab's client).
+  void addClient(ipc::ClientId client, UniqueFd channel, std::vector<std::string> page = {}, bool isOpaque = false);
 
   void applySettings();
   void clear(bool cookies, bool cache);

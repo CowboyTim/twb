@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <chrono>
 #include <cstdint>
 #include <deque>
 #include <map>
@@ -33,9 +34,16 @@ struct Time {
   int64_t wall = 0;
 };
 
+// The clock of the calls that have no time of their own.
+inline Time currentTime() {
+  using namespace std::chrono;
+  return Time{duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count(),
+              duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count()};
+}
+
 // Limits of the contract.
 inline constexpr size_t kMaxRecordString = size_t{64} << 10;  // a string in a stored record
-inline constexpr size_t kMaxUrl = size_t{16} << 10;           // a script or scope URL
+inline constexpr size_t kMaxWorkerUrl = size_t{16} << 10;           // a script or scope URL
 inline constexpr size_t kMaxWaitingJobs = 100;                // per origin, not started yet
 inline constexpr size_t kMaxWaitingEvents = 1000;             // per version, not sent yet
 
@@ -124,6 +132,8 @@ struct ScriptResponse {
   std::string referrerPolicy;
   // The bytes equal those of the newest version (waiting, else active) of the registration named by the fetch.
   bool sameAsNewest = false;
+  // The body was fetched, but the caller could not write it: a storage failure, not a failed fetch.
+  bool storeFailed = false;
   // Where the caller wrote the body; the state removes it if the body is not used.
   std::string file;
   uint64_t bytes = 0;
@@ -138,6 +148,8 @@ struct ScriptResponse {
 struct FetchScript {
   JobId job = 0;
   std::string url;
+  // The type is part of what makes the script the same as the newest version (see the Update step).
+  ScriptType type = ScriptType::Classic;
   RegistrationId registration = 0;
   bool bypassCache = false;
   bool bypassCacheForImports = false;
@@ -161,11 +173,27 @@ struct EventFailed {
   VersionId version = 0;
   uint32_t eventId = 0;
 };
-// The installing, waiting or active version of a registration changed, or the registration is gone. The caller
-// tells the pages and workers of the origin, which may hold the registration object of any scope.
+// A version as it was when its registration changed.
+struct VersionSnapshot {
+  VersionId id = 0;
+  RegistrationId registration = 0;
+  WorkerState state = WorkerState::Parsed;
+  std::string url;
+};
+// A registration as it was when it changed. The pages see each change in turn, so the change carries the state it
+// made, not the state the registration is in when the message is sent: a later change may come in the same batch.
+struct RegistrationSnapshot {
+  RegistrationId id = 0;
+  std::string scope;
+  UpdateViaCache updateViaCache = UpdateViaCache::Imports;
+  std::optional<VersionSnapshot> installing, waiting, active;
+};
+// The installing, waiting or active version of a registration changed, or the registration is gone (no view). The
+// caller tells the pages and workers of the origin, which may hold the registration object of any scope.
 struct RegistrationChanged {
   RegistrationId registration = 0;
   std::string origin;
+  std::optional<RegistrationSnapshot> view;
 };
 struct ControllerChanged {
   PageId page = 0;

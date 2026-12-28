@@ -125,8 +125,9 @@ ServiceWorkers::~ServiceWorkers() = default;
 
 // ---- Callers ----
 
+// A document is found by its process and number. Number 0 is the top page of a process, so it is a document too; a
+// worker is never found here, because its calls come by version (workerCaller).
 std::optional<ServiceWorkers::Caller> ServiceWorkers::documentCaller(uint32_t process, uint32_t document) const {
-  if (document == 0) return std::nullopt;  // 0 is a worker, never a document
   const auto it = documents_.find({process, document});
   if (it == documents_.end()) return std::nullopt;
   return Caller{process, document, false, 0, it->second.page, it->second.origin};
@@ -150,7 +151,7 @@ bool serviceWorkersAllowed(const std::string& url, const std::string& topPageUrl
 
 bool ServiceWorkers::addClient(uint32_t process, uint32_t document, const ipc::AddServiceClient& m, Time now) {
   const DocKey key{process, document};
-  if (document == 0 || documents_.count(key) || m.url.size() > ipc::kMaxServiceWorkerUrl) return false;
+  if (documents_.count(key) || m.url.size() > ipc::kMaxServiceWorkerUrl) return false;
   Document d;
   d.process = process;
   d.document = document;
@@ -613,7 +614,7 @@ void ServiceWorkers::fetchScript(const FetchScript& f) {
   const auto u = url::Url::parse(f.url);
   const std::string origin = u ? u->origin() : std::string();
   fetching_[f.job] = origin;
-  host_.fetchScript(f.job, origin, f.url, f.registration, f.bypassCache, f.bypassCacheForImports);
+  host_.fetchScript(f.job, origin, f.url, f.type, f.registration, f.bypassCache, f.bypassCacheForImports);
 }
 
 // The start message is built from the store and the state. A body that cannot be read fails the start.
@@ -625,7 +626,7 @@ void ServiceWorkers::startWorker(const StartWorker& s, Time now) {
     return;
   }
   running_[s.version] = originOfVersion(s.version);
-  host_.startWorker(s.version, message, imports);
+  host_.startWorker(s.version, std::move(message), std::move(imports));
 }
 
 bool ServiceWorkers::startMessage(VersionId version, ipc::StartServiceWorker& message, std::vector<ipc::StoredImport>& imports) {
@@ -707,12 +708,11 @@ void ServiceWorkers::eventFailed(const EventFailed& f) {
 // Once to each process that has a document of the origin, and once to each running worker of it. A registration
 // that is still in the state is described, even if it is unregistered, so that the pages that hold it keep it.
 void ServiceWorkers::registrationChanged(const RegistrationChanged& c) {
-  const Registration* r = state_.registration(c.registration);
   // Each receiver gets its own message: the info may be in shared memory, which cannot be copied.
   const auto message = [&] {
     ipc::RegistrationChanged m;
     m.registration = c.registration;
-    if (r) m.info = encodeOne(registrationInfo(*r));
+    if (c.view) m.info = encodeOne(registrationInfoOf(*c.view));
     return m;
   };
   std::set<uint32_t> processes;
@@ -916,6 +916,24 @@ ipc::RegistrationInfo ServiceWorkers::registrationInfo(const Registration& r) co
   if (r.active) {
     if (const auto v = versionInfo(*r.active)) info.active.push_back(*v);
   }
+  return info;
+}
+
+// The registration as it was at its change (see RegistrationSnapshot): the stages are those of that time.
+ipc::RegistrationInfo ServiceWorkers::registrationInfoOf(const RegistrationSnapshot& view) const {
+  const auto describe = [](const std::optional<VersionSnapshot>& v, std::vector<ipc::ServiceWorkerInfo>& out) {
+    if (!v) return;
+    const auto stage = stageOf(v->state);
+    if (!stage) return;
+    out.push_back(ipc::ServiceWorkerInfo{.id = v->id, .registration = v->registration, .stage = *stage, .url = v->url});
+  };
+  ipc::RegistrationInfo info;
+  info.id = view.id;
+  info.scope = view.scope;
+  info.updateViaCache = cacheOf(view.updateViaCache);
+  describe(view.installing, info.installing);
+  describe(view.waiting, info.waiting);
+  describe(view.active, info.active);
   return info;
 }
 

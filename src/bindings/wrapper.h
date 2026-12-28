@@ -32,7 +32,8 @@ struct Constant {
   const char* name;
   double value;
 };
-enum InterfaceFlags : uint8_t { kGlobal = 1, kNoObject = 2, kNamespace = 4, kInWorker = 8, kOnlyInWorker = 16, kWithServiceWorkers = 32, kOnlyInServiceWorker = 64 };
+enum InterfaceFlags : uint8_t { kGlobal = 1, kNoObject = 2, kNamespace = 4, kInWorker = 8, kOnlyInWorker = 16, kWithServiceWorkers = 32, kOnlyInServiceWorker = 64,
+                                 kNotInServiceWorker = 128 };  // a dedicated worker's, which a service worker does not have
 struct Interface {
   const char* name;
   uint16_t id, last;  // those derived from it have the numbers between

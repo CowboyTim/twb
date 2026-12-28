@@ -64,6 +64,7 @@ void Page::pump() {
     documentDone_ = inputEnded_;
     return;
   }
+  if (waitingForClient_) return;  // the scripts wait for ClientAdded; see startServiceClient()
   if (std::exchange(isPumping_, true)) return;
   bool goesOn = true;
   while (goesOn && parser_->isPaused()) {

@@ -287,7 +287,19 @@ bool ServiceWorkerState::isStale(const Registration& r, Time now) const {
 }
 
 void ServiceWorkerState::notify(const Registration& r, Actions& out) {
-  out.push_back(RegistrationChanged{r.id, r.origin});
+  const auto snapshot = [this](const std::optional<VersionId>& id) -> std::optional<VersionSnapshot> {
+    const Version* v = id ? version(*id) : nullptr;
+    if (!v) return std::nullopt;
+    return VersionSnapshot{*id, v->registration, v->state, v->script.url};
+  };
+  RegistrationSnapshot view;
+  view.id = r.id;
+  view.scope = r.scope;
+  view.updateViaCache = r.updateViaCache;
+  view.installing = snapshot(r.installing);
+  view.waiting = snapshot(r.waiting);
+  view.active = snapshot(r.active);
+  out.push_back(RegistrationChanged{r.id, r.origin, std::move(view)});
 }
 
 void ServiceWorkerState::resolveAll(const std::vector<RequestId>& requests, Actions& out, ErrorType error,
@@ -311,18 +323,19 @@ Actions ServiceWorkerState::registerWorker(PageId page, RequestId request, const
     resolveAll({request}, out, ErrorType::Type, "service workers need a secure context");
     return out;
   }
-  if (scriptInput.size() > kMaxUrl || (scopeInput && scopeInput->size() > kMaxUrl)) {
+  if (scriptInput.size() > kMaxWorkerUrl || (scopeInput && scopeInput->size() > kMaxWorkerUrl)) {
     resolveAll({request}, out, ErrorType::Type, "the URL is too long");
     return out;
   }
   const auto pageUrl = parse(pit->second.url);
   const auto script = parse(scriptInput, &*pageUrl);
-  if (!script || !script->isHttp()) {
-    resolveAll({request}, out, ErrorType::Type, "the script URL is not valid");
+  // Malformed addresses are TypeErrors, whatever origin they name; only then is the origin looked at.
+  if (!script || !script->isHttp() || hasEncodedSlash(script->path())) {
+    resolveAll({request}, out, ErrorType::Type, "the script URL is not valid, or has %2f or %5c");
     return out;
   }
-  if (script->origin() != origin || hasEncodedSlash(script->path())) {
-    resolveAll({request}, out, ErrorType::Security, "the script is not of this origin, or has %2f or %5c");
+  if (script->origin() != origin) {
+    resolveAll({request}, out, ErrorType::Security, "the script is not of this origin");
     return out;
   }
   std::string scope = directoryOf(*script);
@@ -332,8 +345,12 @@ Actions ServiceWorkerState::registerWorker(PageId page, RequestId request, const
       resolveAll({request}, out, ErrorType::Type, "the scope URL is not valid");
       return out;
     }
-    if (s->origin() != origin || hasEncodedSlash(s->path())) {
-      resolveAll({request}, out, ErrorType::Security, "the scope is not of this origin, or has %2f or %5c");
+    if (hasEncodedSlash(s->path())) {
+      resolveAll({request}, out, ErrorType::Type, "the scope has %2f or %5c");
+      return out;
+    }
+    if (s->origin() != origin) {
+      resolveAll({request}, out, ErrorType::Security, "the scope is not of this origin");
       return out;
     }
     scope = withoutFragment(*s);
@@ -377,8 +394,12 @@ Actions ServiceWorkerState::update(PageId page, RequestId request, RegistrationI
 Actions ServiceWorkerState::updateFor(const std::string& origin, RequestId request, RegistrationId id, Time now) {
   Actions out;
   const Registration* r = registration(id);
-  if (!r || r->unregistered || r->origin != origin) {
+  if (!r || r->origin != origin) {
     resolveAll({request}, out, ErrorType::InvalidState, "the registration is gone");
+    return out;
+  }
+  if (r->unregistered) {
+    resolveAll({request}, out, ErrorType::Type, "the registration is being unregistered");
     return out;
   }
   if (!hasRoom(r->origin, r->scope)) {
@@ -591,7 +612,9 @@ void ServiceWorkerState::startNext(const std::string& scope, Time now, Actions& 
     const Registration* r = registration(job.registration);
     const Version* newest = r && !r->unregistered ? newestOf(*r) : nullptr;
     if (!newest) {
-      resolveAll(job.requests, out, ErrorType::InvalidState, "the registration is gone");
+      // A registration with a pending unregister() (the uninstalling flag) is a TypeError, as the spec's Update has it.
+      if (r && r->unregistered) resolveAll(job.requests, out, ErrorType::Type, "the registration is being unregistered");
+      else resolveAll(job.requests, out, ErrorType::InvalidState, "the registration is gone");
       completeJob(scope, now, out);
       return;
     }
@@ -608,7 +631,7 @@ void ServiceWorkerState::startNext(const std::string& scope, Time now, Actions& 
   }
   bypass = bypass || stale;
   const bool bypassImports = job.updateViaCache == UpdateViaCache::None || stale;
-  out.push_back(FetchScript{id, job.scriptUrl, target, bypass, bypassImports});
+  out.push_back(FetchScript{id, job.scriptUrl, job.type, target, bypass, bypassImports});
 }
 
 void ServiceWorkerState::completeJob(const std::string& scope, Time now, Actions& out) {
@@ -632,8 +655,18 @@ Actions ServiceWorkerState::scriptFetched(JobId id, const ScriptResponse& respon
     completeJob(scope, now, out);
   };
 
-  if (!response.ok || response.redirected) {
-    fail(ErrorType::Type, response.redirected ? "the script redirects" : "the script cannot be fetched");
+  // Fetched, but not stored: the quota error, which is the one that a store that is full or not writable gives.
+  if (response.storeFailed) {
+    fail(ErrorType::Quota, "the script cannot be stored");
+    return out;
+  }
+  // A redirected script is a SecurityError, a failed fetch a TypeError (the spec's Update step).
+  if (response.redirected) {
+    fail(ErrorType::Security, "the script redirects");
+    return out;
+  }
+  if (!response.ok) {
+    fail(ErrorType::Type, "the script cannot be fetched");
     return out;
   }
   if (!isJavaScript(response.mimeType)) {
@@ -696,6 +729,8 @@ Actions ServiceWorkerState::scriptFetched(JobId id, const ScriptResponse& respon
     if (settingChanged || now.wall - r.savedLastCheck > kSaveAge || r.savedLastCheck > now.wall) {
       saveRegistration(rid, out);
     }
+    // The pages hold the registration as a live object: they must see the new updateViaCache before this answer.
+    if (settingChanged) notify(r, out);
     if (!response.file.empty()) out.push_back(RemoveFiles{job.origin, {response.file}});
     resolveAll(job.requests, out, ErrorType::None, "", rid, true);
     completeJob(scope, now, out);
@@ -1035,6 +1070,8 @@ void ServiceWorkerState::activate(RegistrationId id, Time now, Actions& out) {
   r.active = next;
   r.waiting.reset();
   saveRegistration(id, out);  // before the old version's files go
+  // The registration comes first: a page that sees its controller change must find the new active version in it.
+  notify(r, out);
   for (auto& [page, p] : pages_) {
     if (!p.controller || *p.controller == next) continue;
     const auto ctrl = versions_.find(*p.controller);
@@ -1043,7 +1080,6 @@ void ServiceWorkerState::activate(RegistrationId id, Time now, Actions& out) {
     out.push_back(ControllerChanged{page, next});
   }
   if (old && *old != next) retire(*old, out);
-  notify(r, out);
   queueEvent(next, Event{EventKind::Activate, 0, false, 0}, now, out);
 }
 
@@ -1162,7 +1198,7 @@ void ServiceWorkerState::drop(RegistrationId id, Actions& out) {
   }
   registrations_.erase(id);
   out.push_back(Remove{r.origin, r.key, std::move(files)});
-  notify(r, out);
+  out.push_back(RegistrationChanged{r.id, r.origin, std::nullopt});  // gone: no view
 }
 
 }  // namespace twb::browser

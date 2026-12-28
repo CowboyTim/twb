@@ -10,7 +10,9 @@
 #include <vector>
 
 #include "bindings/context.h"
+#include "ipc/messages.h"
 #include "ipc/network_messages.h"
+#include "ipc/service_worker_messages.h"
 
 // The threads of workers. Each has an engine, a Context and an event loop of its own, and
 // shares nothing with the page but what is made for it. Only the page talks to other
@@ -18,6 +20,7 @@
 namespace twb::renderer {
 
 class PageLink;
+class ServiceSide;
 
 // What the network process knows a worker by. The number belongs to the thread of the page.
 struct WorkerDocument {
@@ -56,7 +59,24 @@ class WorkerServices {
   virtual ipc::DocumentId ownDocument() const = 0;
   virtual ipc::DocumentId addWorkerDocument(std::optional<ipc::DocumentId> creator, bool isOpaque) = 0;
   virtual void removeWorkerDocument(ipc::DocumentId id) = 0;
+  // For a service worker's host and its worker: what the browser is sent, and whether a policy lets a script be loaded.
+  // `ends` are the ports that the message carries: they are numbered here, and sent with it in the same task; see ServiceSide.
+  virtual void sendForService(ipc::RendererToBrowser message, std::vector<std::shared_ptr<bindings::PortEnd>> ends) = 0;
+  virtual bool mayLoadForService(const std::string& url) = 0;
+  // The install of the worker has failed (a script that it keeps is too large): the browser hears of it, once.
+  virtual void failInstallForService() = 0;
 };
+
+// What a host of a service worker gives its worker, besides the setup: the version, its registration as the browser gave
+// it, and the imports that the browser has stored with it, by URL. A worker with one of these is a service worker.
+struct ServiceScript {
+  ipc::ServiceWorkerId worker = 0;
+  ipc::RegistrationInfo registration;
+  std::map<std::string, std::string> imports;  // as the browser has them: raw bytes
+};
+
+// A task for the context of a service worker, on its thread, with the client that talks to the page.
+using ServiceTask = std::function<void(bindings::Context&, ServiceSide&)>;
 
 // The way from any thread to the page.
 class PageLink : public std::enable_shared_from_this<PageLink> {
@@ -104,6 +124,11 @@ class WorkerSet {
   void stop(uint32_t id);
   // A page has connected to the shared worker `id`; the worker gets `end` on its own thread.
   void accept(uint32_t id, std::shared_ptr<bindings::PortEnd> end);
+  // Starts a service worker: a worker with `service`, whose imports must all be in it already (the page waits for them).
+  uint32_t start(bindings::WorkerSetup setup, bindings::WorkerHandler handler, const WorkerDocumentPtr& creator, std::shared_ptr<const ServiceScript> service);
+  // Runs `task` in the context of the service worker `id`, in order with the others. False, and the task is dropped, if
+  // there is no such worker or it has stopped.
+  bool onService(uint32_t id, ServiceTask task);
 
  private:
   const bindings::Poster post_;

@@ -34,10 +34,15 @@ inline constexpr size_t kMaxSocketMessage = 128u << 20;
 
 // ---- Browser to network ----
 
+// A worker host has its page from the start: `page` is its address (at most one), and `isOpaque` is for a data: host,
+// which has the address of no site: its origin is its own, so it has no cookies, referrer or origin of any other.
+// A client without a page has none until a navigation is delivered to it.
 struct AddClient {
   ClientId client = 0;
   UniqueFd channel;
-  template <typename V> void visit(V& v) { v(client, channel); }
+  std::vector<std::string> page;  // at most one
+  bool isOpaque = false;          // only with a page
+  template <typename V> void visit(V& v) { v(client, channel, page, isOpaque); }
 };
 
 enum class CacheMode : uint8_t {
@@ -78,16 +83,6 @@ struct SaveNavigation {
   template <typename V> void visit(V& v) { v(navigation, file); }
 };
 
-// This client is a worker host: instead of a navigation it gets an empty page with this address, and no fetch 0.
-struct HostPage {
-  ClientId client = 0;
-  std::string url;
-  // Of a data: host, which has the address of no site: its origin is its own, so it has no cookies, referrer or
-  // origin of any other. Only the browser asks for it.
-  bool isOpaque = false;
-  template <typename V> void visit(V& v) { v(client, url, isOpaque); }
-};
-
 struct CancelNavigation {
   NavigationId navigation = 0;
   template <typename V> void visit(V& v) { v(navigation); }
@@ -107,7 +102,7 @@ struct ClearData {
 };
 
 using BrowserToNetwork =
-    std::variant<AddClient, Navigate, Deliver, SaveNavigation, CancelNavigation, SetCookiePolicy, ClearData, HostPage>;
+    std::variant<AddClient, Navigate, Deliver, SaveNavigation, CancelNavigation, SetCookiePolicy, ClearData>;
 
 // ---- Network to browser ----
 

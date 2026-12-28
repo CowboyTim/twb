@@ -89,7 +89,7 @@ bool Browser::start() {
   }
   fonts_ = std::make_unique<UiFonts>(fontMatcher_);
   session_ = std::make_shared<Session>(*this, profile_->networkDirectory(), profile_->cacheDirectory(),
-                                       profile_->storageDirectory());
+                                       profile_->storageDirectory(), profile_->serviceWorkersDirectory());
   openWindow(options_.incognito, options_.url);
   return exitCode_ == 0;
 }
@@ -117,7 +117,7 @@ void Browser::quit(int code) {
 void Browser::openWindow(bool incognito, const std::string& typedAddress) {
   std::shared_ptr<Session> session = session_;
   if (incognito && !(session = incognitoSession_.lock())) {
-    session = std::make_shared<Session>(*this, "", "", "");
+    session = std::make_shared<Session>(*this, "", "", "", "");
     incognitoSession_ = session;
   }
   windows_.push_back(std::make_shared<Window>(*this, std::move(session), incognito));
@@ -249,6 +249,9 @@ void Browser::clearSiteData() {
   for (const auto& s : sessions()) {
     s->network.clear(true, false);
     s->storage.clear();
+    // The registrations and the workers of the service workers go with the storage.
+    s->serviceWorkers.clearAll(currentTime());
+    s->scheduleServiceWorkers();
   }
   for (const auto& w : windows_) {
     for (const auto& t : w->tabs()) t->onSiteDataCleared();

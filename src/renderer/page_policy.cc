@@ -2,6 +2,7 @@
 // does not.
 
 #include "bindings/objects.h"
+#include "csp/sandbox.h"
 #include "renderer/page.h"
 #include "renderer/violations.h"
 
@@ -97,6 +98,16 @@ bool Page::allowsEval(const std::string& source) {
   const bool isAllowed = policies_.allowsEval(source, &violations);
   report(violations, nullptr);
   return isAllowed;
+}
+
+bool Page::allowsEvalSilently() {
+  // Eval is allowed or not for every source alike, so the empty text tells.
+  return policies_.isEmpty() || policies_.allowsEval(std::string_view(), nullptr);
+}
+
+bool Page::hasServiceWorkerContainer() {
+  // A sandboxed frame without an origin of its own has no client, but its navigator has the container, which throws.
+  return serviceClient_ || (host_.hasServiceWorkers() && (sandbox_ & csp::kNoOrigin));
 }
 
 bool Page::allowsUntrusted(const std::string& sink, const std::string& source) {

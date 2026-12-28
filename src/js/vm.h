@@ -3,6 +3,7 @@
 #include <atomic>
 #include <deque>
 #include <functional>
+#include <optional>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -218,8 +219,19 @@ class VM {
   Thrown throwValue(Value v) {
     exception_ = v;
     hasException_ = true;
+    throwSite_.reset();
     return {};
   }
+  // Where an exception that is no Error was thrown, as far as the script that threw it: set while it leaves its frames,
+  // by the first frame that does not catch it. Null when unknown (for instance, thrown by native code).
+  struct ThrowSite {
+    std::string file;
+    uint32_t line = 0, column = 0;
+  };
+  const ThrowSite* throwSite() const { return throwSite_ ? &*throwSite_ : nullptr; }
+  void clearThrowSite() { throwSite_.reset(); }
+  void noteThrowSite(CodeBlock* code, uint32_t at);
+  std::optional<ThrowSite> throwSite_;
   Value takeException() {
     hasException_ = false;
     return std::exchange(exception_, Value());

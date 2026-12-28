@@ -226,7 +226,8 @@ class ServiceWorkerGlobal {
   std::map<uint32_t, Running> running_;   // by number of the event
   uint32_t lastEvent_ = 0;
   std::map<uint32_t, Pending> pending_;
-  uint32_t lastRequest_ = 0;
+  // In the range of its own: the copy of a worker and the copy of its page share the answers of a worker, so their numbers do not meet.
+  uint32_t lastRequest_ = uint32_t{1} << 31;
 };
 
 // The objects of clients, as ExtendableMessageEvent.source and Clients give them. Made in service_worker_clients.cc.

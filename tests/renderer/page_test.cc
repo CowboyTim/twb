@@ -7,6 +7,8 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <deque>
 #include <fstream>
 #include <iterator>
@@ -15,6 +17,7 @@
 
 #include "bindings/canvas.h"
 #include "dom/forms.h"
+#include "ipc/serialize.h"
 #include "renderer/data_url.h"
 #include "renderer/remote_ports.h"
 #include "test.h"
@@ -3323,4 +3326,589 @@ TEST(shared_worker_from_a_200_kb_data_address_sends_all_of_it) {
   if (m == nullptr) return;
   EXPECT(addressOf(*m).size() > 200 * 1024);
   EXPECT(!policiesOf(*m).empty());
+}
+
+// ---- Service workers: the page side ----
+
+namespace {
+
+// The first message of a kind that the page has sent to the browser.
+template <typename T>
+const T* firstSent(const Host& h) {
+  for (const auto& m : h.toBrowserMessages) {
+    if (const T* t = std::get_if<T>(&m)) return t;
+  }
+  return nullptr;
+}
+
+// A page that may have service workers, as a process does once the browser side is connected.
+struct ServiceHost : ScriptHost {
+  bool hasServiceWorkers() override { return true; }
+};
+
+}  // namespace
+
+TEST(service_page_asks_for_its_client_and_waits_for_the_answer) {
+  ServiceHost h;
+  h.start("https://example.com/app/");
+  const auto* add = firstSent<ipc::AddServiceClient>(h);
+  EXPECT(add != nullptr);
+  if (add) {
+    EXPECT_EQ(add->document, uint32_t{0});
+    EXPECT_EQ(add->url, std::string("https://example.com/app/"));
+    EXPECT(!add->isNested);
+  }
+  // The script waits for the answer, and so does everything after it. Nothing runs before the timer or ClientAdded.
+  h.send("<script>console.log('ran')</script>");
+  EXPECT_EQ(h.said(), "");
+  h.page.clientAdded(ipc::ClientAdded{.document = 0, .id = "client-1"});
+  h.end();
+  h.settle();
+  EXPECT_EQ(h.said(), "ran");
+}
+
+TEST(service_page_goes_on_without_an_answer_after_the_wait) {
+  ServiceHost h;
+  h.start("https://example.com/app/");
+  h.send("<script>console.log('ran anyway')</script>");
+  EXPECT_EQ(h.said(), "");
+  // settle() runs the timer of the wait, which is the two seconds without an answer.
+  h.end();
+  h.settle();
+  EXPECT_EQ(h.said(), "ran anyway");
+}
+
+TEST(service_page_without_the_browser_side_has_no_client) {
+  ScriptHost h;
+  h.start("https://example.com/app/");
+  EXPECT(firstSent<ipc::AddServiceClient>(h) == nullptr);
+  h.send("<script>console.log('at once')</script>");
+  EXPECT_EQ(h.said(), "at once");
+}
+
+TEST(service_page_closes_the_ports_of_a_message_for_a_document_that_is_gone) {
+  ServiceHost h;
+  h.start("https://example.com/app/");
+  ipc::MessageFromServiceWorker m;
+  m.document = 99;
+  m.ports = {5, 6};
+  h.page.messageFromServiceWorker(std::move(m));
+  int closed = 0;
+  for (const auto& t : h.toBrowserMessages) {
+    if (const auto* c = std::get_if<ipc::ClosePort>(&t)) closed += (c->port == 5 || c->port == 6) ? 1 : 0;
+  }
+  EXPECT_EQ(closed, 2);
+}
+
+// ---- Service workers: the host of a worker, which runs the script on a thread of its own ----
+
+namespace {
+
+ipc::Bytes encodedInfo(const ipc::RegistrationInfo& info) {
+  const std::vector<uint8_t> bytes = ipc::encode(info);
+  return ipc::Bytes::of(std::string(bytes.begin(), bytes.end()));
+}
+
+}  // namespace
+
+TEST(service_worker_host_runs_its_script_and_finishes_an_event_with_its_imports) {
+  ServiceHost h;
+  h.page.startAsHost("https://example.com/sw.js");
+  const ipc::ServiceWorkerInfo version{.id = 9, .registration = 1, .stage = ipc::ServiceWorkerStage::Installing, .url = "https://example.com/sw.js"};
+  const ipc::RegistrationInfo registration{.id = 1, .scope = "https://example.com/", .installing = {version}};
+  std::atomic<int> failed{0};
+  ipc::StartServiceWorker start;
+  start.url = "https://example.com/sw.js";
+  start.worker = 9;
+  start.registration = encodedInfo(registration);
+  const std::string script =
+      "importScripts('/lib.js'); self.oninstall = e => { e.waitUntil(Promise.resolve()); }; console.log('started ' + typeof libLoaded);";
+  start.source = ipc::Bytes::of(script);
+  start.mimeType = "text/javascript";
+  start.importCount = 1;
+  h.page.runServiceWorker(start, bindings::WorkerHandler{.onFailed = [&failed] { ++failed; },
+                                                          .onError = [](const bindings::ScriptError&) {},
+                                                          .onEnd = [] {}});
+  // The import comes after the start, and the script runs once it is in.
+  h.page.storedImport(ipc::StoredImport{.url = "https://example.com/lib.js", .source = ipc::Bytes::of(std::string("var libLoaded = 1;"))});
+  auto waitUntil = [&h](auto done) {
+    for (int i = 0; i < 2000 && !done(); ++i) {
+      h.runPosted();
+      h.settle();
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    return done();
+  };
+  EXPECT(waitUntil([&h] { return firstSent<ipc::ServiceWorkerReady>(h) != nullptr; }));
+  EXPECT_EQ(failed.load(), 0);
+  // An install event: its waitUntil() is settled, and the browser hears that it is over, without a failure.
+  h.page.serviceWorkerEvent(ipc::ServiceWorkerEvent{.event = 3, .kind = ipc::ServiceWorkerEventKind::Install, .worker = {version}});
+  EXPECT(waitUntil([&h] {
+    for (const auto& m : h.toBrowserMessages) {
+      if (const auto* d = std::get_if<ipc::ServiceWorkerEventDone>(&m); d && d->event == 3) return true;
+    }
+    return false;
+  }));
+  const auto* done = firstSent<ipc::ServiceWorkerEventDone>(h);
+  EXPECT(done != nullptr);
+  if (done) {
+    EXPECT(done->isOk);
+  }
+}
+
+// The imports of a service worker that installs. Each test starts a worker with one installing version.
+namespace {
+void startInstalling(ServiceHost& h, const std::string& script, ipc::ServiceWorkerCache cache = ipc::ServiceWorkerCache::Imports) {
+  h.page.startAsHost("https://example.com/sw.js");
+  const ipc::ServiceWorkerInfo version{.id = 9, .registration = 1, .stage = ipc::ServiceWorkerStage::Installing, .url = "https://example.com/sw.js"};
+  const ipc::RegistrationInfo registration{.id = 1, .scope = "https://example.com/", .updateViaCache = cache, .installing = {version}};
+  ipc::StartServiceWorker start;
+  start.url = "https://example.com/sw.js";
+  start.worker = 9;
+  start.registration = encodedInfo(registration);
+  start.source = ipc::Bytes::of(script);
+  start.mimeType = "text/javascript";
+  h.page.runServiceWorker(start, bindings::WorkerHandler{.onFailed = [] {}, .onError = [](const bindings::ScriptError&) {}, .onEnd = [] {}});
+}
+
+// Runs the posted tasks until `done` is true of what the worker has logged so far, and returns that.
+template <typename F>
+std::string untilLogged(ServiceHost& h, F done) {
+  std::string logged;
+  for (int i = 0; i < 2000 && !done(logged); ++i) {
+    h.runPosted();
+    h.settle();
+    logged += h.said();
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  return logged + h.said();
+}
+}  // namespace
+
+// A script that is not JavaScript is refused by importScripts(), and is not kept for the next start.
+TEST(service_worker_import_that_is_not_javascript_is_refused_and_not_kept) {
+  ServiceHost h;
+  startInstalling(h, "try { importScripts('/lib.js'); console.log('loaded') } catch (e) { console.log(e.name) }");
+  EXPECT(h.waitForFetches(1));
+  h.respond(1, "text/plain", "var x = 1;");
+  const std::string logged = untilLogged(h, [](const std::string& s) { return s.find("Error") != std::string::npos || s.find("loaded") != std::string::npos; });
+  EXPECT(logged.find("NetworkError") != std::string::npos);
+  EXPECT(logged.find("loaded") == std::string::npos);
+  EXPECT(firstSent<ipc::KeepImport>(h) == nullptr);
+}
+
+// A second import of the same address, during the installation, is answered from what was kept: no second request.
+TEST(service_worker_second_import_during_installation_uses_the_kept_bytes) {
+  ServiceHost h;
+  startInstalling(h, "importScripts('/lib.js'); importScripts('/lib.js'); console.log('twice ' + libValue)");
+  EXPECT(h.waitForFetches(1));
+  h.respond(1, "text/javascript", "var libValue = 2;");
+  const std::string logged = untilLogged(h, [](const std::string& s) { return s.find("twice") != std::string::npos; });
+  EXPECT(logged.find("twice 2") != std::string::npos);
+  EXPECT_EQ(h.fetches.size(), size_t{1});
+  EXPECT(firstSent<ipc::KeepImport>(h) != nullptr);
+}
+
+// With updateViaCache "none", the imports of an installation are checked with the server.
+TEST(service_worker_import_during_installation_with_update_via_cache_none_is_validated) {
+  ServiceHost h;
+  startInstalling(h, "importScripts('/lib.js')", ipc::ServiceWorkerCache::None);
+  EXPECT(h.waitForFetches(1));
+  EXPECT(h.fetches.at(0).cacheMode == ipc::CacheMode::Validate);
+}
+
+// With the default updateViaCache, the imports of an installation use the default cache mode.
+TEST(service_worker_import_during_installation_with_default_update_via_cache_is_normal) {
+  ServiceHost h;
+  startInstalling(h, "importScripts('/lib.js')", ipc::ServiceWorkerCache::Imports);
+  EXPECT(h.waitForFetches(1));
+  EXPECT(h.fetches.at(0).cacheMode == ipc::CacheMode::Normal);
+}
+
+// ---- Service workers: ports of messages ----
+
+namespace {
+
+constexpr size_t kNone = static_cast<size_t>(-1);
+
+ipc::ServiceWorkerInfo versionInfo() {
+  return ipc::ServiceWorkerInfo{.id = 9, .registration = 1, .stage = ipc::ServiceWorkerStage::Activated, .url = "https://example.com/sw.js"};
+}
+
+// Gives the page a controller, the version 9, as the browser does once the page is a client.
+void withController(ServiceHost& h) {
+  // The version has to be known from its registration, as the browser tells it, before it can be a controller.
+  const ipc::RegistrationInfo registration{.id = 1, .scope = "https://example.com/app/", .active = {versionInfo()}};
+  h.page.registrationChanged(ipc::RegistrationChanged{.registration = 1, .info = encodedInfo(registration)});
+  h.page.clientAdded(ipc::ClientAdded{.document = 0, .id = "client-1"});
+  h.page.controllerChanged(ipc::ControllerChanged{.document = 0, .controller = {versionInfo()}});
+  // The notices are applied as tasks of the page.
+  h.runPosted();
+  h.settle();
+}
+
+// The text of a message that a page sends for "hi" to its controller. The browser gives such a message back as it is.
+std::string helloText() {
+  ServiceHost h;
+  h.start("https://example.com/app/");
+  withController(h);
+  h.send("<script>navigator.serviceWorker.controller.postMessage('hi')</script>");
+  h.end();
+  h.settle();
+  for (const auto& m : h.toBrowserMessages) {
+    if (const auto* p = std::get_if<ipc::PostToServiceWorker>(&m)) {
+      if (auto text = p->message.take(ipc::kMaxServiceWorkerMessage)) return *text;
+    }
+  }
+  return {};
+}
+
+// Runs the posted tasks and the timers until `done` says so, or for long enough.
+bool runUntil(Host& h, const std::function<bool()>& done) {
+  for (int i = 0; i < 2000 && !done(); ++i) {
+    h.runPosted();
+    h.settle();
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  return done();
+}
+
+// The index of the first message to the browser from `from` on that sends on `port`; kNone if there is none.
+size_t sentToPortFrom(const Host& h, ipc::PortId port, size_t from) {
+  for (size_t i = from; i < h.toBrowserMessages.size(); ++i) {
+    if (const auto* s = std::get_if<ipc::SendToPort>(&h.toBrowserMessages[i]); s && s->port == port) return i;
+  }
+  return kNone;
+}
+
+// Starts `script` as the service worker of this host, and waits until it is ready.
+bool startHostWorker(ServiceHost& h, const std::string& script) {
+  h.page.startAsHost("https://example.com/sw.js");
+  const ipc::ServiceWorkerInfo installing{.id = 9, .registration = 1, .stage = ipc::ServiceWorkerStage::Installing, .url = "https://example.com/sw.js"};
+  const ipc::RegistrationInfo registration{.id = 1, .scope = "https://example.com/", .installing = {installing}};
+  ipc::StartServiceWorker start;
+  start.url = "https://example.com/sw.js";
+  start.worker = 9;
+  start.registration = encodedInfo(registration);
+  start.source = ipc::Bytes::of(script);
+  start.mimeType = "text/javascript";
+  start.importCount = 0;
+  h.page.runServiceWorker(start, bindings::WorkerHandler{.onFailed = [] {}, .onError = [](const bindings::ScriptError&) {}, .onEnd = [] {}});
+  return runUntil(h, [&h] { return firstSent<ipc::ServiceWorkerReady>(h) != nullptr; });
+}
+
+}  // namespace
+
+// Ports that a message from the worker carries: the browser numbers them, and the page gives them to the script.
+TEST(service_page_gets_and_sends_ports_of_a_message_from_its_worker) {
+  const std::string hi = helloText();
+  EXPECT(!hi.empty());
+  ServiceHost h;
+  h.start("https://example.com/app/");
+  withController(h);
+  h.send("<script>navigator.serviceWorker.onmessage = e => { console.log('ports ' + e.ports.length); const p = e.ports[0];"
+         " p.onmessage = f => console.log('in ' + f.data); p.start(); p.postMessage('out'); }</script>");
+  h.end();
+  h.settle();
+  // The browser numbers the ports of a message to the page from kFirstGivenPort on.
+  ipc::MessageFromServiceWorker m;
+  m.document = 0;
+  m.source = {versionInfo()};
+  m.message = ipc::Bytes::of(hi);
+  m.ports = {ipc::kFirstGivenPort + 55};
+  h.page.messageFromServiceWorker(std::move(m));
+  EXPECT(runUntil(h, [&h] { return sentToPortFrom(h, ipc::kFirstGivenPort + 55, 0) != kNone; }));
+  EXPECT_EQ(h.said(), "ports 1");
+  // What the browser sends on the port reaches the script.
+  h.ports.onPortMessage({.port = ipc::kFirstGivenPort + 55, .message = ipc::Bytes::of(hi), .ports = {}});
+  h.runPosted();
+  h.settle();
+  EXPECT_EQ(h.said(), "in hi");
+}
+
+// Ports in a ServiceWorkerEvent of a worker of this host: the worker gets one, and what it sends on it goes to the browser.
+TEST(service_worker_event_with_a_port_gives_the_worker_a_port_that_sends_back) {
+  const std::string hi = helloText();
+  ServiceHost h;
+  EXPECT(startHostWorker(h, "self.onmessage = e => e.ports[0].postMessage('back ' + e.data);"));
+  h.page.serviceWorkerEvent(ipc::ServiceWorkerEvent{.event = 4,
+                                                    .kind = ipc::ServiceWorkerEventKind::Message,
+                                                    .message = ipc::Bytes::of(hi),
+                                                    .ports = {ipc::kFirstGivenPort + 56},
+                                                    .worker = {versionInfo()}});
+  EXPECT(runUntil(h, [&h] { return sentToPortFrom(h, ipc::kFirstGivenPort + 56, 0) != kNone; }));
+}
+
+// A page: what it sends on a port right after the message that gives the port goes out after that message.
+TEST(service_page_sends_on_a_port_only_after_the_message_that_gives_it) {
+  ServiceHost h;
+  h.start("https://example.com/app/");
+  withController(h);
+  h.send("<script>console.log('controller ' + (navigator.serviceWorker.controller !== null)); const c = new MessageChannel(); navigator.serviceWorker.controller.postMessage('carrier', [c.port2]); c.port1.postMessage('after');</script>");
+  h.end();
+  h.settle();
+  h.runPosted();
+  h.settle();
+  size_t carrier = kNone, sent = kNone;
+  ipc::PortId carried = 0;
+  for (size_t i = 0; i < h.toBrowserMessages.size(); ++i) {
+    const auto& m = h.toBrowserMessages[i];
+    if (const auto* p = std::get_if<ipc::PostToServiceWorker>(&m)) {
+      if (carrier == kNone && !p->ports.empty()) {
+        carrier = i;
+        carried = p->ports[0];
+      }
+    } else if (const auto* s = std::get_if<ipc::SendToPort>(&m)) {
+      if (carrier != kNone && sent == kNone && s->port == carried) sent = i;
+    }
+  }
+  EXPECT(carrier != kNone);
+  EXPECT(sent != kNone);
+  EXPECT(sent > carrier);
+}
+
+// Two messages from the worker, each with a port, while the ports of the worker send too: the numbers to the browser rise,
+// and nothing for a port comes before the message that carries it.
+TEST(service_worker_messages_with_ports_are_numbered_in_order_and_sent_after_their_carrier) {
+  const std::string hi = helloText();
+  ServiceHost h;
+  EXPECT(startHostWorker(h, "self.onmessage = e => { const c = new MessageChannel(); e.source.postMessage('carrier ' + e.data, [c.port2]);"
+                            " c.port1.postMessage('after ' + e.data); e.ports[0].postMessage('own ' + e.data); };"));
+  const ipc::ClientInfo client{.id = "client-1", .url = "https://example.com/app/", .kind = ipc::ClientKind::Window};
+  for (uint32_t i = 0; i < 2; ++i) {
+    h.page.serviceWorkerEvent(ipc::ServiceWorkerEvent{.event = 10 + i,
+                                                      .kind = ipc::ServiceWorkerEventKind::Message,
+                                                      .message = ipc::Bytes::of(hi),
+                                                      .ports = {ipc::kFirstGivenPort + 60 + i},
+                                                      .client = {client},
+                                                      .worker = {versionInfo()}});
+  }
+  EXPECT(runUntil(h, [&h] {
+    size_t sends = 0;
+    for (const auto& m : h.toBrowserMessages) sends += std::holds_alternative<ipc::SendToPort>(m) ? 1 : 0;
+    return sends >= 4;
+  }));
+  std::vector<size_t> carriers;
+  std::vector<ipc::PortId> carried;
+  for (size_t i = 0; i < h.toBrowserMessages.size(); ++i) {
+    if (const auto* c = std::get_if<ipc::PostToClient>(&h.toBrowserMessages[i]); c && !c->ports.empty()) {
+      carriers.push_back(i);
+      carried.push_back(c->ports[0]);
+    }
+  }
+  EXPECT_EQ(carriers.size(), size_t{2});
+  if (carriers.size() != 2) return;
+  EXPECT(carried[0] < carried[1]);
+  for (size_t k = 0; k < carriers.size(); ++k) {
+    // The first message on the port is after its carrier, and there is one.
+    EXPECT(sentToPortFrom(h, carried[k], 0) != kNone);
+    EXPECT(sentToPortFrom(h, carried[k], 0) > carriers[k]);
+  }
+}
+
+// A frame that is removed by a task of an earlier frame, during a registration change, is skipped, not used.
+TEST(a_frame_removed_by_a_task_of_an_earlier_frame_is_skipped_by_a_registration_change) {
+  ServiceHost h;
+  h.start("https://example.com/app/");
+  withController(h);
+  h.send("<iframe id=one src=/one></iframe><iframe id=two src=/two></iframe>");
+  h.end();
+  h.settle();
+  const FetchId one = frameFetch(h, "https://example.com/one"), two = frameFetch(h, "https://example.com/two");
+  EXPECT(one != 0 && two != 0);
+  if (one == 0 || two == 0 || h.documents.size() != 2) return;
+  // The first frame removes the second when its controller goes away.
+  h.respond(one, "text/html", "<script>navigator.serviceWorker.oncontrollerchange = () => { if (!navigator.serviceWorker.controller)"
+                              " parent.document.getElementById('two').remove(); }</script>");
+  h.respond(two, "text/html", "<p>two</p>");
+  h.settle();
+  const ipc::DocumentId oneDocument = h.documents[0].document, twoDocument = h.documents[1].document;
+  h.page.controllerChanged(ipc::ControllerChanged{.document = oneDocument, .controller = {versionInfo()}});
+  h.settle();
+  // The registration is gone, so the controller of the first frame goes too. The second frame is then gone: nothing of it is used.
+  h.page.registrationChanged(ipc::RegistrationChanged{.registration = 1});
+  h.runPosted();
+  h.settle();
+  EXPECT(std::find(h.removed.begin(), h.removed.end(), twoDocument) != h.removed.end());
+}
+
+// A ServiceWorkerEvent whose worker never started cannot be delivered: its ports are closed at the browser.
+TEST(service_worker_event_for_a_worker_that_never_started_closes_its_ports) {
+  ServiceHost h;
+  h.start("https://example.com/app/");
+  h.page.serviceWorkerEvent(ipc::ServiceWorkerEvent{.event = 4,
+                                                    .kind = ipc::ServiceWorkerEventKind::Message,
+                                                    .ports = {ipc::kFirstGivenPort + 70},
+                                                    .worker = {versionInfo()}});
+  bool closed = false;
+  for (const auto& m : h.toBrowserMessages) {
+    if (const auto* c = std::get_if<ipc::ClosePort>(&m)) closed = closed || c->port == ipc::kFirstGivenPort + 70;
+  }
+  EXPECT(closed);
+}
+
+// Measures, and asserts nothing: run with TWB_MEASURE=1. A page of 50 inline scripts, loaded with the service worker path
+// (the client is answered at once) and without it, median of 21 runs each.
+TEST(measure_pages_with_fifty_scripts_with_and_without_service_workers) {
+  if (std::getenv("TWB_MEASURE") == nullptr) return;
+  std::string html = "<!DOCTYPE html><body>";
+  for (int i = 0; i < 50; ++i) html += "<p>" + std::to_string(i) + "</p><script>var x" + std::to_string(i) + " = " + std::to_string(i) + ";</script>";
+  auto timeOne = [&html](bool withWorkers) {
+    const auto begin = std::chrono::steady_clock::now();
+    if (withWorkers) {
+      ServiceHost h;
+      h.start("https://example.com/app/");
+      h.page.clientAdded(ipc::ClientAdded{.document = 0, .id = "client-1"});
+      h.send(html);
+      h.end();
+      h.settle();
+    } else {
+      ScriptHost h;
+      h.start("https://example.com/app/");
+      h.send(html);
+      h.end();
+      h.settle();
+    }
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count();
+  };
+  std::vector<double> without, with;
+  for (int i = 0; i < 21; ++i) {
+    without.push_back(timeOne(false));
+    with.push_back(timeOne(true));
+  }
+  std::sort(without.begin(), without.end());
+  std::sort(with.begin(), with.end());
+  std::fprintf(stderr, "measure: 50 scripts, median without service workers %.2f ms, with the client answered at once %.2f ms\n",
+               without[10], with[10]);
+}
+
+// ---- Frames whose whole response comes while they wait for ClientAdded ----
+
+namespace {
+
+// The fetch of the first document of a frame, which the page of the frame asks for.
+FetchId documentFetch(const Host& h) {
+  for (const StartFetch& f : h.fetches) {
+    if (f.kind == FetchKind::Document) return f.fetch;
+  }
+  return 0;  // fetch numbers start at 1
+}
+
+// The document number of the first document of a frame: the frame's own fetch carries it.
+DocumentId documentOf(const Host& h) {
+  for (const StartFetch& f : h.fetches) {
+    if (f.kind == FetchKind::Document) return f.frame;
+  }
+  return 0;
+}
+
+}  // namespace
+
+TEST(frame_whose_response_came_while_it_waited_still_loads) {
+  ServiceHost h;
+  h.start("https://example.com/app/");
+  h.send("<iframe src=/app/child></iframe><script>window.onload = () => console.log('parent load')</script>");
+  h.end();
+  h.page.clientAdded(ipc::ClientAdded{.document = 0, .id = "parent"});
+  h.settle();
+  // The frame asks for its page; the whole of it comes, and the parent lays out the frame, which still waits.
+  const FetchId child = documentFetch(h);
+  EXPECT(child != 0);
+  if (child == 0) return;
+  h.respond(child, "text/html", "");
+  h.settle();
+  const DocumentId document = documentOf(h);
+  EXPECT(document != 0);
+  if (document == 0) return;
+  h.page.clientAdded(ipc::ClientAdded{.document = document, .id = "child"});
+  h.settle();
+  const std::string said = h.said();
+  EXPECT(said.find("parent load") != std::string::npos);
+  // The page and its frame are complete: the load of the frame has fired, which needs a layout after its end.
+  EXPECT(h.page.isComplete());
+}
+
+TEST(script_run_by_the_end_of_the_wait_removes_its_frame) {
+  ServiceHost h;
+  h.start("https://example.com/app/");
+  h.send("<iframe id=f src=/app/child></iframe><script>window.onload = () => console.log('parent load')</script>");
+  h.end();
+  h.page.clientAdded(ipc::ClientAdded{.document = 0, .id = "parent"});
+  h.settle();
+  const FetchId child = documentFetch(h);
+  EXPECT(child != 0);
+  if (child == 0) return;
+  // The child's script removes its own frame from the parent, when its wait ends. Nothing of the child is used after that.
+  h.respond(child, "text/html", "<script>parent.document.getElementById('f').remove(); console.log('removed')</script>");
+  h.settle();
+  const DocumentId document = documentOf(h);
+  EXPECT(document != 0);
+  if (document == 0) return;
+  h.page.clientAdded(ipc::ClientAdded{.document = document, .id = "child"});
+  h.settle();
+  EXPECT(h.said().find("removed") != std::string::npos);
+}
+
+TEST(frame_of_the_same_site_has_a_service_worker_container) {
+  ServiceHost h;
+  h.start("https://example.com/app/");
+  h.send("<iframe src=/app/child></iframe>");
+  h.end();
+  h.page.clientAdded(ipc::ClientAdded{.document = 0, .id = "parent"});
+  h.settle();
+  const FetchId child = documentFetch(h);
+  EXPECT(child != 0);
+  if (child == 0) return;
+  h.respond(child, "text/html", "<script>console.log('nav ' + typeof navigator.serviceWorker)</script>");
+  h.settle();
+  const DocumentId document = documentOf(h);
+  EXPECT(document != 0);
+  if (document == 0) return;
+  h.page.clientAdded(ipc::ClientAdded{.document = document, .id = "child"});
+  h.settle();
+  EXPECT_EQ(h.said(), "nav object");
+}
+
+// A frame of any kind has the container, as its script context is there; a JSON or a text frame has it too.
+TEST(frames_of_other_kinds_have_a_service_worker_container) {
+  for (const char* type : {"application/json", "text/plain"}) {
+    ServiceHost h;
+    h.start("https://example.com/app/");
+    h.send("<iframe src=/app/child></iframe>");
+    h.end();
+    h.page.clientAdded(ipc::ClientAdded{.document = 0, .id = "parent"});
+    h.settle();
+    const FetchId child = documentFetch(h);
+    EXPECT(child != 0);
+    if (child == 0) return;
+    h.respond(child, type, "{\"a\": 1}");
+    h.settle();
+    const DocumentId document = documentOf(h);
+    EXPECT(document != 0);
+    if (document == 0) return;
+    h.page.clientAdded(ipc::ClientAdded{.document = document, .id = "child"});
+    h.settle();
+    EXPECT(h.page.isComplete());
+    // The frame has a container when it has sent AddServiceClient, which is made with the container.
+    bool asked = false;
+    for (const auto& m : h.toBrowserMessages) {
+      if (const auto* a = std::get_if<ipc::AddServiceClient>(&m); a && a->document == document) asked = true;
+    }
+    EXPECT(asked);
+  }
+}
+
+// A transferred ArrayBuffer goes to the service worker as a copy, and the sender's buffer is detached.
+TEST(service_page_sends_a_transferred_buffer_to_its_controller) {
+  ServiceHost h;
+  h.start("https://example.com/app/");
+  withController(h);
+  h.send("<script>const ab = new Uint8Array([1, 2, 3]); navigator.serviceWorker.controller.postMessage(ab, [ab.buffer]);"
+         " console.log('left ' + ab.byteLength)</script>");
+  h.end();
+  h.settle();
+  h.runPosted();
+  h.settle();
+  EXPECT_EQ(h.said(), "left 0");
+  EXPECT(firstSent<ipc::PostToServiceWorker>(h) != nullptr);
 }

@@ -5,6 +5,7 @@
 #include "base/strings.h"
 #include "bindings/glue.h"
 #include "bindings/scripts.h"
+#include "bindings/service_worker.h"
 #include "html/encoding.h"
 
 namespace twb::bindings {
@@ -222,6 +223,8 @@ void runWorker(Context& c, const WorkerSetup& setup) {
   }
   c.scripts().runWorker(setup.source, setup.url.href(), setup.isModule, setup.credentials, [&c](bool isFine) {
     if (!isFine) return c.client().closeWorker(true);
+    // A service worker's events come after this: its script has run to the end.
+    if (c.isServiceWorker()) c.serviceWorkerGlobal().send(ipc::ServiceWorkerReady{});
     if (c.worker.port && !c.worker.isClosing) c.worker.port->start();
     c.worker.isRunning = true;
     // Those that came earlier are in order, as they came.

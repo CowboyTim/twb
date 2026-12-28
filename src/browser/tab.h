@@ -8,6 +8,7 @@
 #include <optional>
 #include <string>
 #include <variant>
+#include <utility>
 #include <vector>
 
 #include "browser/address.h"
@@ -66,6 +67,8 @@ class Tab : public std::enable_shared_from_this<Tab> {
   uint32_t surface() const { return page_ ? page_->id : 0; }
   ipc::Cursor cursor() const { return page_ ? page_->cursor : ipc::Cursor::Default; }
   bool isLoading() const { return pending_ || nextPage_; }
+  // Whether this is the tab the window shows.
+  bool isShown() const;
   // For the address bar: of the page, or what the user wants to see instead.
   std::string shownUrl() const;
   std::string url() const { return entries_.empty() ? "" : entries_[index_].url; }
@@ -112,6 +115,9 @@ class Tab : public std::enable_shared_from_this<Tab> {
   void unload(std::function<void()> then);
   // Whether the user can see the tab.
   void setVisible(bool isVisible);
+  // Whether a document of the page `id` at `url` may have service workers: the top page of the page must be one, as the
+  // browser knows it, and the document must be on its site.
+  bool mayHaveServiceWorkers(uint32_t id, const std::string& url);
 
   // A dialog that the page waits for. The tab shows the first of them.
   struct Question {
@@ -232,8 +238,11 @@ class Tab : public std::enable_shared_from_this<Tab> {
   void on(Page& page, ipc::SendToPort m);
   void on(Page& page, ipc::ClosePort m);
   void on(Page& page, ipc::WorkerGone m);
-  // Service workers: not yet.
-  void on(Page& page, ipc::ServiceWorkerRequest auto&&) { onPageGone(page.id, "no service workers here"); }
+  // Service workers: the calls of the documents of the page.
+  template <ipc::ServiceWorkerRequest T> void on(Page& page, T&& m) { onServiceRequest(page, ipc::RendererToBrowser(std::forward<T>(m))); }
+  void onServiceRequest(Page& page, ipc::RendererToBrowser m);
+  // The page is gone, or about to be replaced: its documents leave the service workers, too.
+  void leftPage(uint32_t id);
   void on(Page& page, ipc::MayLeave m);
   void on(Page& page, ipc::Unloaded);
   void on(Page& page, ipc::Painted m);

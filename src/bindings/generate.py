@@ -24,6 +24,7 @@ Extended attributes beyond those of WebIDL:
   [Exposed=ServiceWorker] on interfaces and members: only where the page may have service workers
                        (see ServiceWorkerClient); elsewhere they are not there at all
   [Exposed=ServiceWorkerInWorker] on interfaces: the same, and in a service worker too
+  [Exposed=DedicatedWorker] on interfaces: workers have it, except a service worker, which does not
   [Fields]             on interfaces: attributes of the type `any` are what field() returns
 """
 
@@ -602,7 +603,8 @@ class Generator:
                 tables.append(f"constexpr Constant {consts}[] = {{" + ", ".join(constants) + "};")
             parent = self.all[i.parent].id if i.parent else 0
             flags = [f for e, f in (("Global", "kGlobal"), ("NoObject", "kNoObject"), ("Namespace", "kNamespace")) if e in i.ext]
-            flags += {"Worker": ["kInWorker"], "OnlyWorker": ["kOnlyInWorker"], "ServiceWorker": ["kWithServiceWorkers"],
+            flags += {"Worker": ["kInWorker"], "DedicatedWorker": ["kInWorker", "kNotInServiceWorker"], "OnlyWorker": ["kOnlyInWorker"],
+                      "ServiceWorker": ["kWithServiceWorkers"],
                       "OnlyServiceWorker": ["kOnlyInWorker", "kOnlyInServiceWorker"],
                       "ServiceWorkerInWorker": ["kWithServiceWorkers", "kInWorker"]}.get(i.ext.get("Exposed"), [])
             i.row = (f"{{{quoted(i.name)}, {i.id}, {i.last}, {parent}, {table}, {len(rows)}, {consts}, {len(constants)}, "

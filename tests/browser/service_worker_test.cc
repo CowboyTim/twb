@@ -131,12 +131,16 @@ TEST(register_refuses_other_origins_schemes_and_encoded_slashes) {
   EXPECT_EQ(errorOf(cross, 3), static_cast<int>(ErrorType::Security));
   const Actions scope = s.registerWorker(1, 4, kScript, "https://b.test/", ScriptType::Classic, UpdateViaCache::Imports, at(0));
   EXPECT_EQ(errorOf(scope, 4), static_cast<int>(ErrorType::Security));
+  // The spec makes an encoded slash or backslash a TypeError, in the script's URL and in the scope.
   const Actions encoded = s.registerWorker(1, 5, "https://a.test/sw/a%2fb.js", std::nullopt, ScriptType::Classic,
                                            UpdateViaCache::Imports, at(0));
-  EXPECT_EQ(errorOf(encoded, 5), static_cast<int>(ErrorType::Security));
+  EXPECT_EQ(errorOf(encoded, 5), static_cast<int>(ErrorType::Type));
   const Actions encodedScope = s.registerWorker(1, 6, kScript, "https://a.test/sw/%5C", ScriptType::Classic,
                                                 UpdateViaCache::Imports, at(0));
-  EXPECT_EQ(errorOf(encodedScope, 6), static_cast<int>(ErrorType::Security));
+  EXPECT_EQ(errorOf(encodedScope, 6), static_cast<int>(ErrorType::Type));
+  // A scope of another scheme is a TypeError, even when its origin is the page's own.
+  const Actions ftpScope = s.registerWorker(1, 8, kScript, "ftp://a.test/sw/", ScriptType::Classic, UpdateViaCache::Imports, at(0));
+  EXPECT_EQ(errorOf(ftpScope, 8), static_cast<int>(ErrorType::Type));
   const Actions scheme = s.registerWorker(1, 7, "ftp://a.test/sw.js", std::nullopt, ScriptType::Classic,
                                           UpdateViaCache::Imports, at(0));
   EXPECT_EQ(errorOf(scheme, 7), static_cast<int>(ErrorType::Type));
@@ -153,7 +157,7 @@ TEST(register_needs_a_secure_page) {
 TEST(urls_over_16_KiB_are_a_type_error) {
   ServiceWorkerState s;
   openPage(s, 1, "https://a.test/index.html");
-  const std::string longUrl = "https://a.test/sw/" + std::string(kMaxUrl, 'x') + ".js";
+  const std::string longUrl = "https://a.test/sw/" + std::string(kMaxWorkerUrl, 'x') + ".js";
   const Actions a = s.registerWorker(1, 1, longUrl, std::nullopt, ScriptType::Classic, UpdateViaCache::Imports, at(0));
   EXPECT_EQ(errorOf(a, 1), static_cast<int>(ErrorType::Type));
 }
@@ -211,7 +215,7 @@ TEST(the_script_must_be_javascript_and_fetched_without_redirects) {
   const Actions b = s.registerWorker(1, 2, kScript, std::nullopt, ScriptType::Classic, UpdateViaCache::Imports, at(0));
   ScriptResponse redirected = fetched("x");
   redirected.redirected = true;
-  EXPECT_EQ(errorOf(s.scriptFetched(jobOf(b), redirected, at(0)), 2), static_cast<int>(ErrorType::Type));
+  EXPECT_EQ(errorOf(s.scriptFetched(jobOf(b), redirected, at(0)), 2), static_cast<int>(ErrorType::Security));
 
   const Actions c = s.registerWorker(1, 3, kScript, std::nullopt, ScriptType::Classic, UpdateViaCache::Imports, at(0));
   ScriptResponse failed;
@@ -295,6 +299,8 @@ TEST(activation_moves_the_pages_and_ends_the_old_version_at_once) {
   EXPECT(!s.registration(rid)->waiting.has_value());
   EXPECT(s.version(v)->state == WorkerState::Activating);
   EXPECT_EQ(count<ControllerChanged>(c), size_t{1});  // page 2 moves to the new one
+  // The pages learn the new active version before they hear that their controller changed.
+  EXPECT(indexOf<RegistrationChanged>(c) < indexOf<ControllerChanged>(c));
   EXPECT(s.controller(2) == v);
   EXPECT(s.version(old) == nullptr);                  // redundant, and no page uses it any more
   EXPECT_EQ(count<EndWorker>(c), size_t{1});
@@ -978,6 +984,24 @@ TEST(imports_bypass_the_cache_by_the_setting_when_the_check_is_fresh) {
   }
 }
 
+TEST(a_register_that_only_changes_updateViaCache_tells_the_pages) {
+  ServiceWorkerState s;
+  openPage(s, 1, "https://a.test/index.html");
+  const RegistrationId rid = installScript(s, 1, 1, kScript, std::nullopt, UpdateViaCache::Imports);
+  // The same script again, with another updateViaCache: no new version, but the pages hold the registration object.
+  // A changed setting fetches the script again (the bypass of the cache changes with it); the bytes are the same.
+  const Actions again = s.registerWorker(1, 2, kScript, std::nullopt, ScriptType::Classic, UpdateViaCache::All, at(0));
+  EXPECT_EQ(count<FetchScript>(again), size_t{1});
+  ScriptResponse same = fetched();
+  same.sameAsNewest = true;
+  const Actions answered = s.scriptFetched(jobOf(again), same, at(0));
+  EXPECT_EQ(errorOf(answered, 2), 0);
+  EXPECT_EQ(count<RegistrationChanged>(answered), size_t{1});
+  EXPECT(indexOf<RegistrationChanged>(answered) < indexOf<Resolve>(answered));
+  EXPECT_EQ(first<RegistrationChanged>(answered)->registration, rid);
+  EXPECT(s.registration(rid)->updateViaCache == UpdateViaCache::All);
+}
+
 TEST(imports_bypass_the_cache_on_a_stale_check_whatever_the_setting) {
   for (const UpdateViaCache setting : {UpdateViaCache::Imports, UpdateViaCache::All, UpdateViaCache::None}) {
     ServiceWorkerState s;
@@ -1119,6 +1143,28 @@ TEST(the_store_directory_is_made_by_the_first_write_only) {
   const std::string file = store.writeBody(kOrigin, "body");
   EXPECT(!file.empty());
   EXPECT(std::filesystem::exists(sub + "/" + file));
+}
+
+TEST(asking_after_an_origin_leaves_no_log_until_it_has_a_registration) {
+  Directory dir;
+  const std::string sub = dir.path + "/serviceworkers";
+  const std::string log = sub + "/" + SiteStorage::fileNameFor(kOrigin);
+  {
+    ServiceWorkerStore store(sub);
+    EXPECT(store.load(kOrigin).empty());
+    EXPECT(!std::filesystem::exists(log));
+    EXPECT(!std::filesystem::exists(sub));
+    PersistedRegistration empty;
+    empty.key = 9;
+    empty.scope = "https://a.test/sw/";
+    EXPECT(!store.save(kOrigin, empty));  // no version: nothing to keep, so no log either
+    EXPECT(!std::filesystem::exists(log));
+    const std::string file = store.writeBody(kOrigin, "body");
+    EXPECT(store.save(kOrigin, record(9, "https://a.test/sw/", file, 4)));
+    EXPECT(std::filesystem::exists(log));
+  }
+  ServiceWorkerStore again(sub);
+  EXPECT_EQ(again.load(kOrigin).size(), size_t{1});
 }
 
 TEST(a_store_reopened_has_the_registrations_and_their_bodies) {
@@ -1557,6 +1603,46 @@ TEST(a_restored_waiting_version_with_no_pages_activates_at_the_next_navigation) 
   EXPECT_EQ(starts(pc), size_t{1});  // its activate event starts the worker
 }
 
+// The install of a first version activates it at once, in the same batch: each change must say the state it made,
+// so that the page sees installed, then activating, one by one.
+TEST(each_registration_change_carries_the_state_it_made) {
+  ServiceWorkerState s;
+  openPage(s, 1, "https://a.test/index.html");
+  const Actions a = s.registerWorker(1, 1, kScript, std::nullopt, ScriptType::Classic, UpdateViaCache::Imports, at(0));
+  const Actions b = s.scriptFetched(jobOf(a), fetched(), at(0));
+  const RegistrationId rid = first<Resolve>(b)->registration;
+  const VersionId v = *s.registration(rid)->installing;
+  s.workerReady(v, at(0));
+  const Actions install = s.installFinished(v, true, at(0));
+  std::vector<const RegistrationChanged*> changes;
+  for (const Action& action : install) {
+    if (const auto* c = std::get_if<RegistrationChanged>(&action)) changes.push_back(c);
+  }
+  EXPECT(changes.size() >= 2);
+  if (changes.size() < 2) return;
+  EXPECT(changes[0]->view.has_value());
+  EXPECT(changes[0]->view->waiting.has_value());
+  EXPECT(changes[0]->view->waiting->state == WorkerState::Installed);
+  EXPECT(!changes[0]->view->active.has_value());
+  const auto& last = changes.back()->view;
+  EXPECT(last.has_value());
+  EXPECT(last->active.has_value());
+  EXPECT(last->active->state == WorkerState::Activating);
+  EXPECT(!last->waiting.has_value());
+}
+
+// A pending unregister() (the uninstalling flag) makes update() a TypeError while a page still holds the registration.
+TEST(update_of_a_registration_being_unregistered_is_a_type_error) {
+  ServiceWorkerState s;
+  openPage(s, 1, "https://a.test/index.html");
+  const RegistrationId rid = installScript(s, 1, 1, kScript);
+  openPage(s, 2, "https://a.test/sw/page");
+  const Actions unreg = s.unregister(1, 60, rid, at(0));
+  EXPECT(s.registration(rid)->unregistered);  // the page 2 holds it, so it stays
+  (void)unreg;
+  EXPECT_EQ(errorOf(s.update(1, 61, rid, at(0)), 61), static_cast<int>(ErrorType::Type));
+}
+
 TEST(a_registration_change_names_the_origin_and_no_page) {
   ServiceWorkerState s;
   openPage(s, 1, "https://a.test/index.html");
@@ -1637,4 +1723,27 @@ TEST(the_register_answer_comes_before_the_change_of_the_new_installing_version) 
   EXPECT(indexOf<Resolve>(b) < indexOf<RegistrationChanged>(b));
   EXPECT_EQ(count<RegistrationChanged>(b), size_t{1});
   EXPECT(first<RegistrationChanged>(b)->registration == first<Resolve>(b)->registration);
+}
+
+// A browser that dies between a body and its record leaves the body with no record. Its origin's first use removes it,
+// while a named body stays; a body written after that first use is not looked for again.
+TEST(a_body_that_no_record_names_is_removed_at_the_first_use_of_its_origin) {
+  Directory dir;
+  const std::string sub = dir.path + "/serviceworkers";
+  std::string kept, orphan;
+  {
+    ServiceWorkerStore store(sub);
+    kept = store.writeBody(kOrigin, "kept");
+    EXPECT(store.save(kOrigin, record(9, "https://a.test/sw/", kept, 4)));
+    orphan = store.writeBody(kOrigin, "orphan");  // no record is saved for it
+  }
+  ServiceWorkerStore again(sub);
+  EXPECT(std::filesystem::exists(sub + "/" + orphan));  // nothing has been asked yet
+  EXPECT_EQ(again.load(kOrigin).size(), size_t{1});
+  EXPECT(!std::filesystem::exists(sub + "/" + orphan));
+  EXPECT(std::filesystem::exists(sub + "/" + kept));
+  EXPECT(again.readBody(kOrigin, kept).has_value());
+  const std::string later = again.writeBody(kOrigin, "later");
+  EXPECT_EQ(again.load(kOrigin).size(), size_t{1});
+  EXPECT(std::filesystem::exists(sub + "/" + later));  // swept once per origin, not again
 }

@@ -1,30 +1,26 @@
 #pragma once
 
 #include <cstdint>
-#include <map>
-#include <memory>
-#include <optional>
-#include <set>
 #include <string>
-#include <utility>
 #include <vector>
 
 #include "browser/worker_ports.h"
+#include "browser/worker_processes.h"
 #include "ipc/messages.h"
 
 namespace twb::browser {
 
 class Browser;
 class Session;
-class Tab;
 
 // The shared workers of one session. Each runs in a worker host: a renderer with an empty page at the address
 // of its script, which pages cannot see. Pages and hosts exchange messages through ports that this passes on
-// without reading them. Hosts end when no page is connected to them any more, and when they fail.
+// without reading them (WorkerProcesses does that, for service workers as well). Hosts end when no page is
+// connected to them any more, and when they fail.
 //
 // Every entry point takes the id of the process that sent the message. Nothing keeps a pointer to a page
 // or host: both are found again by their id, as the page or host may be gone after any call.
-class WorkerHosts {
+class WorkerHosts : private WorkerProcesses::Owner {
  public:
   WorkerHosts(Browser& browser, Session& session);
   // Ends all hosts.
@@ -45,8 +41,6 @@ class WorkerHosts {
   void endAll();
 
  private:
-  struct Host;
-
   // What a host is started with. The script of a blob: or data: address is given by its page, or decoded
   // by the host itself; `origin` is the key, which for an opaque host is that of the page.
   struct Spec {
@@ -60,39 +54,21 @@ class WorkerHosts {
   };
   // Creates a host for the script, and returns its id, or zero if it cannot be started.
   uint32_t launch(Spec spec);
-  Host* findHost(uint32_t id);
-  Host* findKnownHost(const std::string& origin, const std::string& url, const std::string& name);
+  WorkerProcesses::Process* findKnownHost(const std::string& origin, const std::string& url, const std::string& name);
   // Connects the page's port to the host, which gets a new number. False if there are too many ports.
-  bool attach(Host& host, uint32_t page, ipc::PortId port);
-  // How many messages wait for this process, or nothing if it is not there.
-  std::optional<size_t> queued(uint32_t process);
-  // Ends the host. Each page that connected to it is told, unless it is told already: that it has failed, if `failed`.
-  void endHost(uint32_t id, bool failed);
-  void onHostMessage(uint32_t id, ipc::RendererToBrowser m);
-  template <typename T> void onHostMessage(uint32_t id, T&&) { endHost(id, true); }
-  void onHostMessage(uint32_t, ipc::Loaded) {}
-  void onHostMessage(uint32_t, ipc::Painted) {}
-  void onHostMessage(uint32_t, ipc::TitleChanged) {}
-  void onHostMessage(uint32_t id, ipc::ConnectWorker m);
-  void onHostMessage(uint32_t id, ipc::SendToPort m);
-  void onHostMessage(uint32_t id, ipc::ClosePort m);
-  void onHostMessage(uint32_t id, ipc::WorkerGone m);
-  void onHostMessage(uint32_t id, ipc::ConsoleMessage m);
-  void onHostMessage(uint32_t id, ipc::Broadcast m);
-  // Takes the link at `end` away, and tells the other end that it is closed.
-  void close(WorkerPorts::End end);
-  void scheduleEnd(Host& host);
-  // Sends to a host or to a page of this session. False if there is none.
-  bool sendTo(uint32_t process, ipc::BrowserToRenderer m);
-  // The tab that has this page, in this session.
-  Tab* tabOf(uint32_t process);
+  bool attach(WorkerProcesses::Process& host, uint32_t page, ipc::PortId port);
+  // The hosts of this session, which are not the other kind.
+  size_t hostCount();
+  // A host that no page is connected to any more ends, after a while.
+  void scheduleEnd(WorkerProcesses::Process& host);
+
+  // WorkerProcesses::Owner: the messages of a host that are not the common ones.
+  void onMessage(uint32_t id, ipc::RendererToBrowser m) override;
 
   Browser& browser_;
   Session& session_;
-  WorkerPorts ports_;
-  std::map<uint32_t, std::shared_ptr<Host>> hosts_;
-  // Per receiving process: the large messages that may still wait in its channel. Zero while it has none queued.
-  std::map<uint32_t, size_t> largeWaiting_;
+  WorkerPorts& ports_;
+  WorkerProcesses& processes_;
 };
 
 }  // namespace twb::browser

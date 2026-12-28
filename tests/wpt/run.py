@@ -43,6 +43,11 @@ GENERATED, ONE_IN = re.compile(r"/gen/|/html/canvas/offscreen/"), 4
 # Lines of text that run from top to bottom are not supported, which would fail all of these.
 VERTICAL = re.compile(r"writing-mode|vertical-(lr|rl)|sideways-|vertWM|-vert\b|wmvert|orthogonal")
 NEEDS = re.compile(r"testdriver\.js|serviceWorker\.")
+# With --service-workers, the tests of these directories run too. Their names may say https and service
+# worker, which is what they are for; the others of LEFT_OUT still do not run. They run over http, as
+# names below localhost are secure, too.
+SERVICE_WORKERS = ["service-workers/service-worker"]
+SERVICE_WORKERS_LEFT_OUT = re.compile(r"/(resources|support|tools|crashtests)/|-manual\.|/tentative/")
 GLOBAL = re.compile(r"^//\s*META:\s*global=(.*)$", re.M)
 REPORT = """
 const here = location.pathname + location.search  // tests may change it
@@ -67,20 +72,22 @@ add_completion_callback((tests, harness) => {
 """
 
 
-def find_tests():
+def find_tests(service_workers=False):
     out = []
-    for directory in DIRECTORIES:
+    for directory in DIRECTORIES + (SERVICE_WORKERS if service_workers else []):
+        isServiceWorker = directory in SERVICE_WORKERS
         for root, _, files in os.walk(os.path.join(WPT, directory)):
             for name in files:
                 path = "/" + os.path.relpath(os.path.join(root, name), WPT)
                 script = re.search(r"\.(any|window|worker)\.js$", name)
-                if LEFT_OUT.search(path) or not (script or name.endswith((".html", ".htm"))):
+                left_out = SERVICE_WORKERS_LEFT_OUT if isServiceWorker else LEFT_OUT
+                if left_out.search(path) or not (script or name.endswith((".html", ".htm"))):
                     continue
                 with open(os.path.join(root, name), encoding="utf-8", errors="replace") as f:
                     source = f.read()
                 if directory.startswith("css/") and VERTICAL.search(path + source):
                     continue
-                if NEEDS.search(source) or not (script or "testharness.js" in source):
+                if (NEEDS.search(source) and not isServiceWorker) or not (script or "testharness.js" in source):
                     continue
                 variants = re.findall(r"""<meta name=["']?variant["']? content=["']([^"']*)["']""", source) or [""]
                 if directory == "websockets":  # with certificates, and over HTTP/2 and 3
@@ -181,12 +188,14 @@ def main():
     p.add_argument("--update", action="store_true")
     p.add_argument("--verbose", action="store_true")
     p.add_argument("--all", action="store_true", help="show all that fails, whatever expected.txt says")
+    p.add_argument("--service-workers", action="store_true",
+                   help="also the tests of service workers, which need the feature (not switched on yet)")
     args = p.parse_args()
     if not os.path.isdir(WPT):
         print("the Web Platform Tests are missing; run scripts/deps.sh")
         return 77
     shard, shards = map(int, args.shard.split("/"))
-    tests = [t for t in find_tests() if not args.paths or any(path in t for path in args.paths)][::args.step][shard::shards]
+    tests = [t for t in find_tests(args.service_workers) if not args.paths or any(path in t for path in args.paths)][::args.step][shard::shards]
     expected = {} if args.all else read_expected()
     if not args.update and not args.paths:
         tests = [t for t in tests if expected.get(t, ()) is not None]

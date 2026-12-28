@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <map>
+#include <set>
 #include <memory>
 #include <optional>
 #include <string>
@@ -61,6 +62,12 @@ class ServiceWorkerStore {
   };
 
   Origin& open(const std::string& origin);
+  // Opens the log of the origin, which makes its file if there is none. False if it cannot be opened.
+  bool openLog(const std::string& origin, Origin& o);
+  // Removes the body files of the origin that no record of `o` names. Done once per origin, at its first use.
+  void removeOrphans(const std::string& origin, const Origin& o);
+  // The origins whose orphans were removed in this run: a clear() of an origin does not make its next use list again.
+  std::set<std::string> swept_;
   std::string pathOf(const std::string& origin) const;
   bool validFile(const std::string& origin, const std::string& file) const;
 

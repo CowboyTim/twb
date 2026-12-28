@@ -426,18 +426,42 @@ void Scripts::execute(const ScriptPtr& s) {
   done();
 }
 
-void Scripts::runModule(Module* m) {
+void Scripts::runModule(Module* m, std::function<void(bool)> done) {
   VM& vm = c_.vm();
-  if (m->link(vm)) {
-    if (PromiseObject* p = m->evaluate(vm)) {
-      const NativeCode nothing = [](VM&, Args&) -> Value { return {}; };
-      thenNative(vm, p, nothing, [](VM& v, Args& args) -> Value {
-        Context::of(v).report(args[0]);
-        return {};
-      }, {});
-    }
+  if (!m->link(vm)) {
+    c_.reportException();
+    if (done) done(false);
+    return;
   }
+  PromiseObject* const p = m->evaluate(vm);
+  if (!p) {
+    c_.reportException();
+    if (done) done(true);
+    return;
+  }
+  // Without a callback nothing waits, so the answer is not kept.
+  const uint32_t id = nextEvaluation_++;
+  if (done) evaluations_[id] = std::move(done);
+  thenNative(vm, p,
+             [](VM& v, Args& args) -> Value {
+               Context::of(v).scripts().evaluated(static_cast<uint32_t>(captured(args, 0).asNumber()), true);
+               return {};
+             },
+             [](VM& v, Args& args) -> Value {
+               Context::of(v).report(args[0]);
+               Context::of(v).scripts().evaluated(static_cast<uint32_t>(captured(args, 0).asNumber()), false);
+               return {};
+             },
+             {Value::number(id)});
   c_.reportException();
+}
+
+void Scripts::evaluated(uint32_t id, bool ok) {
+  const auto it = evaluations_.find(id);
+  if (it == evaluations_.end()) return;
+  std::function<void(bool)> done = std::move(it->second);
+  evaluations_.erase(it);
+  done(ok);
 }
 
 void Scripts::runWorker(const std::string& source, const std::string& url, bool isModule, FetchRequest::Credentials credentials,
@@ -453,12 +477,19 @@ void Scripts::runWorker(const std::string& source, const std::string& url, bool 
       return then(false);
     }
     vm.runCompiled(script);
+    // A service worker whose script throws at its top level does not start: the other workers go on.
+    const bool threw = vm.hasException();
     c_.reportException();
-    return then(true);
+    return then(!threw || !c_.isServiceWorker());
   }
   Module* const m = Module::parse(vm, fromUtf8(source), url);
   if (!m) {
     complain(vm.takeException());
+    return then(false);
+  }
+  // The spec forbids top-level await in a service worker: the script would never finish starting, so it fails here.
+  if (c_.isServiceWorker() && m->hasTopLevelAwait()) {
+    c_.client().console("error", "a service worker's module may not use top-level await: " + url);
     return then(false);
   }
   // Others may import it, too.
@@ -468,12 +499,16 @@ void Scripts::runWorker(const std::string& source, const std::string& url, bool 
   slot->isLoading = false;
   slot->terms = terms_[m] = terms;
   loadGraph(m, [this, m, then = std::move(then)](bool ok, Value error, bool) {
-    if (ok) {
-      runModule(m);
-    } else {
+    if (!ok) {
       complain(error);
+      return then(false);
     }
-    then(ok);
+    // A service worker whose module rejects while it is evaluated does not start, as a top-level throw does not.
+    if (!c_.isServiceWorker()) {
+      runModule(m);
+      return then(true);
+    }
+    runModule(m, [then = std::move(then)](bool evaluated) { then(evaluated); });
   });
 }
 
@@ -618,6 +653,13 @@ void Scripts::visitModule(const std::shared_ptr<Graph>& g, Module* start) {
 
 void Scripts::importModule(Module* referrer, const std::string& from, const std::string& specifier, const std::string& type, uint32_t token) {
   VM& vm = c_.vm();
+  const auto fail = [this, token](Value error) {
+    c_.vm().throwValue(error);
+    c_.vm().finishImport(token, nullptr);
+  };
+  // This is only the dynamic path: static imports of modules are loaded by loadGraph(). In a service worker
+  // import() always rejects, before anything is looked up or fetched.
+  if (c_.isServiceWorker()) return fail(vm.makeError(ErrorType::TypeError, "import() is not allowed in a service worker"));
   std::string problem;
   if (!referrer) {  // eval() in a module
     const auto in = std::find_if(modules_.begin(), modules_.end(), [&](const auto& m) { return m.second->module && m.second->module->name == from; });
@@ -626,10 +668,6 @@ void Scripts::importModule(Module* referrer, const std::string& from, const std:
   const auto script = referrer ? scriptTerms_.end() : scriptTerms_.find(from);
   const bool isKnown = script != scriptTerms_.end();
   const auto url = resolveModule(referrer ? referrer->name : isKnown && from != c_.url().href() ? from : c_.baseUrl().href(), specifier, problem);
-  const auto fail = [this, token](Value error) {
-    c_.vm().throwValue(error);
-    c_.vm().finishImport(token, nullptr);
-  };
   if (!url) return fail(vm.makeError(ErrorType::TypeError, problem));
   // Code that may run decides itself what else it needs.
   Terms terms = termsOfModule(referrer);

@@ -251,6 +251,12 @@ struct Fixture {
     channel->send(AddClient{++lastClient, std::move(theirs)});
     return std::make_unique<Renderer>(loop, std::move(ours));
   }
+  // A worker host: its client has the page at this address from the start, and no fetch 0.
+  std::unique_ptr<Renderer> addHost(const std::string& page, bool isOpaque = false) {
+    auto [ours, theirs] = createSocketPair();
+    channel->send(AddClient{++lastClient, std::move(theirs), {page}, isOpaque});
+    return std::make_unique<Renderer>(loop, std::move(ours));
+  }
   // A renderer that has this page.
   std::unique_ptr<Renderer> open(const std::string& url, const std::string& initiator = "",
                                  CacheMode mode = CacheMode::Normal) {
@@ -1188,6 +1194,17 @@ TEST(scripts_honour_the_cache_mode) {
   EXPECT_EQ(f.finish(*r, r->start(std::move(bypass))).body, "2");
 }
 
+// importScripts() of another origin without CORS: the status and the body still reach the browser, so it can be compared.
+TEST(cross_origin_scripts_without_cors_keep_their_status_and_body) {
+  Fixture f;
+  const auto r = f.open(https("/hello"));
+  const std::string url = elsewhere(https("/counted?key=nocors-import&type=text/javascript&control=no-store"));
+  const auto got = f.finish(*r, r->start(StartFetch{.kind = FetchKind::Script, .url = url, .mode = RequestMode::NoCors}));
+  EXPECT_EQ(*got.error, "");
+  EXPECT_EQ(got.start->status, 200);
+  EXPECT_EQ(got.body, "1");
+}
+
 TEST(servers_may_keep_things_to_themselves) {
   Fixture f;
   const auto r = f.open(https("/hello"));
@@ -1714,9 +1731,7 @@ TEST(files_are_sent_as_they_are_read) {
 
 TEST(hosted_client_loads_its_worker_script) {
   Fixture f;
-  auto r = f.addRenderer();
-  const ClientId host = f.lastClient;
-  f.channel->send(HostPage{host, https("/hello")});
+  auto r = f.addHost(https("/hello"));
   // Its worker is a document of the host, and a fetch of the host is no page before.
   StartFetch m = request(https("/hello"));
   m.kind = FetchKind::Worker;
@@ -1727,8 +1742,7 @@ TEST(hosted_client_loads_its_worker_script) {
   EXPECT(got.start && got.start->status == 200);
   EXPECT(contains(got.body, "hello"));
   EXPECT(f.misbehaved.empty());
-  // The host has its page once; a second one does not change it.
-  f.channel->send(HostPage{host, https("/cors")});
+  // A second worker of the host is answered too.
   StartFetch again = request(https("/hello"));
   again.kind = FetchKind::Worker;
   again.frame = 2;
@@ -1738,10 +1752,8 @@ TEST(hosted_client_loads_its_worker_script) {
 
 TEST(opaque_host_fetches_with_origin_null_and_no_cookies_or_referrer) {
   Fixture f;
-  auto r = f.addRenderer();
-  const ClientId host = f.lastClient;
   f.body(https(withHeaders("set-cookie: a=1")));
-  f.channel->send(HostPage{host, "data:,", true});
+  auto r = f.addHost("data:,", true);
   // Its origin is null: a cross-origin request is answered only if the server allows all, and sends no referrer.
   const auto& ok = f.finish(*r, r->start(request(elsewhere(https("/cors?origin=*")))));
   EXPECT_EQ(*ok.error, "");
@@ -1757,5 +1769,35 @@ TEST(opaque_host_fetches_with_origin_null_and_no_cookies_or_referrer) {
   EXPECT(got.body.find("\"cookie\"") == std::string::npos);
   // The same cookie does reach its server from a page of that server, so the test means something.
   EXPECT(contains(f.body(https("/echo")), "a=1"));
+  EXPECT(f.misbehaved.empty());
+}
+
+// Two clients with a page each fetch the same address at once: each gets its answer.
+TEST(same_address_from_two_pages_at_once_both_answer) {
+  Fixture f;
+  auto a = f.open(https("/"));
+  auto b = f.open(https("/"));
+  const FetchId ia = a->start(request(https("/echo?same=1")));
+  const FetchId ib = b->start(request(https("/echo?same=1")));
+  EXPECT_EQ(*f.finish(*a, ia).error, "");
+  EXPECT_EQ(*f.finish(*b, ib).error, "");
+  EXPECT(f.misbehaved.empty());
+}
+
+// A page and an opaque host fetch the same address with credentials at once: both get their answers.
+TEST(same_address_from_a_page_and_an_opaque_host_both_answer) {
+  Fixture f;
+  f.body(https(withHeaders("set-cookie: a=1")));
+  auto page = f.open(https("/"));
+  auto host = f.addHost("data:,", true);
+  const std::string url = https("/cors?origin=null&credentials");
+  StartFetch fromPage = request(url);
+  fromPage.credentials = Credentials::Include;
+  StartFetch fromHost = request(url);
+  fromHost.credentials = Credentials::Include;
+  const FetchId ip = page->start(std::move(fromPage));
+  const FetchId ih = host->start(std::move(fromHost));
+  EXPECT_EQ(*f.finish(*page, ip).error, "");
+  EXPECT_EQ(*f.finish(*host, ih).error, "");
   EXPECT(f.misbehaved.empty());
 }

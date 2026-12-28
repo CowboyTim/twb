@@ -7,9 +7,11 @@
 #include "base/event_loop.h"
 #include "base/log.h"
 #include "bindings/null_client.h"
+#include "bindings/scripts.h"
 #include "bindings/worker.h"
 #include "layout/layout.h"
 #include "renderer/script_fetch.h"
+#include "renderer/service_worker_host.h"
 #include "renderer/violations.h"
 #include "renderer/web_fonts.h"
 
@@ -35,6 +37,9 @@ struct Control {
   std::function<void(std::shared_ptr<bindings::PortEnd>)> accept;
   // Connections that come before the worker's loop is there; they go in when it is.
   std::vector<std::shared_ptr<bindings::PortEnd>> waitingAccepts;
+  // For a service worker: runs a task in its context. Tasks that come before its loop is there wait for it.
+  std::function<void(ServiceTask)> runService;
+  std::vector<ServiceTask> waitingServiceTasks;
 
   // Runs it in the worker.
   void post(std::function<void()> task) {
@@ -61,10 +66,11 @@ struct Remote {
 class WorkerClient final : public bindings::NullClient {
  public:
   WorkerClient(EventLoop& loop, std::shared_ptr<Control> control, bindings::WorkerSetup setup, bindings::Poster toOwner, bindings::WorkerHandler owner,
-               std::shared_ptr<PageLink> link, std::shared_ptr<BroadcastHub> hub, WorkerDocumentPtr own, WorkerDocumentPtr creator, WorkerSet::Report reportToOwner)
+               std::shared_ptr<PageLink> link, std::shared_ptr<BroadcastHub> hub, WorkerDocumentPtr own, WorkerDocumentPtr creator, WorkerSet::Report reportToOwner,
+               std::shared_ptr<const ServiceScript> service)
       : loop_(loop), control_(std::move(control)), setup_(std::move(setup)), toOwner_(std::move(toOwner)), owner_(std::move(owner)),
         link_(std::move(link)), hub_(std::move(hub)), own_(std::move(own)), creator_(std::move(creator)), reportToOwner_(std::move(reportToOwner)),
-        policies_(setup_.policies), ofOwner_(setup_.ofOwner),
+        policies_(setup_.policies), ofOwner_(setup_.ofOwner), service_(std::move(service)),
         webFonts_(nullptr, [this](ipc::StartFetch m) { return fetchFont(std::move(m)); }, [this](const ipc::StartFetch& m) { return mayLoad(csp::Load::Font, m.url, {}); },
                   [this](const std::string& url) {
                     const auto blob = context_ ? context_->blobAt(url) : std::nullopt;
@@ -78,9 +84,23 @@ class WorkerClient final : public bindings::NullClient {
         });
       });
     }
+    if (service_) {
+      serviceSide_ = std::make_unique<ServiceSide>(ServiceSide::Hooks{
+          // The message and its ports go to the page as one task: the page numbers the ports and sends the message then.
+          .send =
+              [this](ipc::RendererToBrowser m, std::vector<std::shared_ptr<bindings::PortEnd>> ends) {
+                link_->ask([message = std::make_shared<ipc::RendererToBrowser>(std::move(m)),
+                            ends = std::make_shared<std::vector<std::shared_ptr<bindings::PortEnd>>>(std::move(ends))](WorkerServices& page) {
+                  page.sendForService(std::move(*message), std::move(*ends));
+                });
+              },
+          .mayLoad = [this](const std::string& url) { return askPage<bool>(false, [url](WorkerServices& page) { return page.mayLoadForService(url); }); },
+          .failInstall = [this] { link_->ask([](WorkerServices& page) { page.failInstallForService(); }); }});
+      control_->runService = [this](ServiceTask task) { run([&] { task(*context_, *serviceSide_); }); };
+    }
     const auto world = std::make_shared<bindings::World>();
     if (setup_.blobs) world->blobs = setup_.blobs;
-    Context::Settings settings{.world = world, .isWorker = true, .isShared = setup_.isShared};
+    Context::Settings settings{.world = world, .isWorker = true, .isShared = setup_.isShared, .isServiceWorker = service_ != nullptr};
     if (setup_.origin != setup_.url.origin()) settings.origin = setup_.origin;
     context_ = std::make_unique<Context>(*this, document_, setup_.url, std::move(settings));
     // There is no document to wait for, so the fonts that are loading are the only thing to wait for.
@@ -92,6 +112,7 @@ class WorkerClient final : public bindings::NullClient {
 
   ~WorkerClient() override {
     control_->accept = nullptr;
+    control_->runService = nullptr;
     if (hub_) hub_->remove(this);
     for (const auto& [id, f] : fetches_) {
       if (f.remote && !f.isKeptAlive) link_->ask([r = f.remote](WorkerServices& page) { page.cancelForWorker(r->id); });
@@ -105,7 +126,11 @@ class WorkerClient final : public bindings::NullClient {
   js::VM& vm() { return context_->vm(); }
 
   void begin() {
-    run([this] { bindings::runWorker(*context_, setup_); });
+    run([this] {
+      // A service worker's copy of its own registration comes before its script, as its events come after it.
+      if (service_) context_->serviceWorkerGlobal().start(service_->worker, service_->registration);
+      bindings::runWorker(*context_, setup_);
+    });
     setup_.source.clear();
   }
 
@@ -170,6 +195,7 @@ class WorkerClient final : public bindings::NullClient {
   // ---- Policies ----
 
   bindings::PolicySet policies() override { return policies_; }
+  bindings::ServiceWorkerClient* serviceWorkerClient() override { return serviceSide_.get(); }
 
   void report(const std::vector<csp::Violation>& violations) {
     if (violations.empty()) return;
@@ -270,6 +296,10 @@ class WorkerClient final : public bindings::NullClient {
   }
 
   uint32_t fetch(bindings::FetchRequest request, bindings::FetchHandler handler) override {
+    if (service_ && isScriptKind(request.kind)) return fetchForService(std::move(request), std::move(handler));
+    return fetchOf(std::move(request), std::move(handler));
+  }
+  uint32_t fetchOf(bindings::FetchRequest request, bindings::FetchHandler handler) {
     const uint32_t id = ++lastId_;
     Fetch& f = fetches_[id];
     f = {.handler = std::make_shared<bindings::FetchHandler>(std::move(handler)), .remote = nullptr, .what = loadOf(kindOf(request.kind)), .address = request.url, .isKeptAlive = request.isKeptAlive, .isForOwner = request.isForOwner};
@@ -321,6 +351,54 @@ class WorkerClient final : public bindings::NullClient {
   }
 
   bindings::FetchResult fetchNow(bindings::FetchRequest request) override {
+    if (!service_ || !isScriptKind(request.kind)) return fetchNowOf(std::move(request));
+    bindings::FetchResult result;
+    // What was kept by this installation, and what the browser stored, are answered first, also while it installs. The bytes
+    // of a kept import are held once, here, and only copied into the answer.
+    if (const auto it = kept_.find(request.url); it != kept_.end()) {
+      result.head = scriptHead(request.url);
+      result.body = *it->second;
+      return result;
+    }
+    if (const auto it = service_->imports.find(request.url); it != service_->imports.end()) {
+      result.head = scriptHead(request.url);
+      result.body = it->second;
+      return result;
+    }
+    if (!isInstalling()) return result.error = "the script is not stored, and the worker is not installing", result;
+    // While it installs, a script that is not stored is loaded, and kept for the next start. Its cache mode follows updateViaCache:
+    // with "none", the registration's own imports are checked with the server.
+    const std::string url = request.url;
+    if (service_->registration.updateViaCache == ipc::ServiceWorkerCache::None) request.cache = bindings::FetchRequest::Cache::NoCache;
+    result = fetchNowOf(std::move(request));
+    if (!result.error.empty() || result.head.status < 200 || result.head.status > 299) return result;
+    // A script that is not JavaScript is refused, and not kept.
+    if (!bindings::isJavaScriptType(result.head.mimeType)) {
+      result.error = "the script '" + url + "' has a type that is not JavaScript";
+      result.body.clear();
+      return result;
+    }
+    if (!keepImportOf(url, result.body)) {
+      result.error = "the script is too large to be kept with the worker";
+      result.body.clear();
+      return result;
+    }
+    kept_[url] = std::make_shared<const std::string>(result.body);
+    return result;
+  }
+  // The imports that this worker keeps for its next start, by URL, shared with the answers to importScripts().
+  std::map<std::string, std::shared_ptr<const std::string>> kept_;
+  // Sends an import to be kept for the next start. One too large cannot be sent: the browser would fail the install on it, so
+  // the install is failed here instead, and the import with it. False if it is too large.
+  bool keepImportOf(const std::string& url, const std::string& body) {
+    if (body.size() > ipc::kMaxServiceWorkerScript) {
+      serviceSide_->failInstall();
+      return false;
+    }
+    serviceSide_->send(ipc::KeepImport{.url = url, .source = ipc::Bytes::of(body)});
+    return true;
+  }
+  bindings::FetchResult fetchNowOf(bindings::FetchRequest request) {
     bindings::FetchResult result;
     const csp::Load what = loadOf(kindOf(request.kind));
     const std::string address = request.url;
@@ -371,6 +449,77 @@ class WorkerClient final : public bindings::NullClient {
     lock.unlock();
     check(*answer->end, what, address);
     return result;
+  }
+
+  // ---- Service workers ----
+
+  // The scripts that a service worker loads, as importScripts() and its module imports do. Those it has stored are answered
+  // from the stored bytes; others are loaded only while its version installs, and then kept for the next start.
+  static bool isScriptKind(bindings::FetchRequest::Kind kind) { return kind == bindings::FetchRequest::Kind::Script || kind == bindings::FetchRequest::Kind::Module; }
+  static bindings::ResponseHead scriptHead(const std::string& url) {
+    bindings::ResponseHead head;
+    head.url = url;
+    head.status = 200;
+    head.mimeType = "text/javascript";
+    return head;
+  }
+  bool isInstalling() {
+    const auto* version = context_->serviceWorkers().version(context_->serviceWorkerGlobal().version);
+    return version && version->stage == ipc::ServiceWorkerStage::Installing;
+  }
+  uint32_t fetchForService(bindings::FetchRequest request, bindings::FetchHandler handler) {
+    const auto h = std::make_shared<bindings::FetchHandler>(std::move(handler));
+    if (const auto it = service_->imports.find(request.url); it != service_->imports.end()) {
+      runAfter(milliseconds(0), [h, head = scriptHead(request.url), body = it->second] {
+        h->onStart(head);
+        if (!body.empty()) h->onData(std::span(reinterpret_cast<const uint8_t*>(body.data()), body.size()));
+        h->onEnd("");
+      });
+      return ++lastId_;
+    }
+    if (!isInstalling()) {
+      runAfter(milliseconds(0), [h] { h->onEnd("the script is not stored, and the worker is not installing"); });
+      return ++lastId_;
+    }
+    const auto bytes = std::make_shared<std::string>();
+    const auto isOk = std::make_shared<bool>(false);
+    bindings::FetchHandler kept;
+    kept.onSent = [h](uint64_t n) {
+      if (h->onSent) h->onSent(n);
+    };
+    kept.onStart = [h, isOk](const bindings::ResponseHead& head) {
+      *isOk = head.status >= 200 && head.status <= 299;
+      h->onStart(head);
+    };
+    kept.onData = [h, bytes](std::span<const uint8_t> data) {
+      bytes->append(reinterpret_cast<const char*>(data.data()), data.size());
+      h->onData(data);
+    };
+    kept.onEnd = [this, h, isOk, bytes, url = request.url](const std::string& error) {
+      if (error.empty() && *isOk && !keepImportOf(url, *bytes)) {
+        h->onEnd("the script is too large to be kept with the worker");
+        return;
+      }
+      h->onEnd(error);
+    };
+    return fetchOf(std::move(request), std::move(kept));
+  }
+  // Asks the page and waits for its answer, which is `fallback` if the worker is ended first.
+  template <typename R, typename Ask>
+  R askPage(R fallback, Ask ask) {
+    struct Answer {
+      std::optional<R> value;
+    };
+    const auto answer = std::make_shared<Answer>();
+    link_->ask([answer, c = control_, ask = std::move(ask)](WorkerServices& page) {
+      R value = ask(page);
+      const std::lock_guard lock(c->mutex);
+      answer->value = std::move(value);
+      c->changed.notify_all();
+    });
+    std::unique_lock lock(control_->mutex);
+    control_->changed.wait(lock, [&] { return control_->isStopped || answer->value.has_value(); });
+    return answer->value ? std::move(*answer->value) : fallback;
   }
 
   // ---- Fonts ----
@@ -501,7 +650,10 @@ class WorkerClient final : public bindings::NullClient {
   const WorkerDocumentPtr own_, creator_;  // the latter is null for the page
   const WorkerSet::Report reportToOwner_;
   const bindings::PolicySet policies_, ofOwner_;
+  const std::shared_ptr<const ServiceScript> service_;  // null unless this is a service worker
   dom::Document document_;  // empty
+  // Before the context, which uses it for as long as it is there.
+  std::unique_ptr<ServiceSide> serviceSide_;
   std::unique_ptr<Context> context_;
   std::unique_ptr<WorkerSet> workers_;
   WebFonts webFonts_;
@@ -548,9 +700,10 @@ void BroadcastHub::tell(const std::string& name, const std::string& message, con
 class WorkerThread {
  public:
   WorkerThread(bindings::WorkerSetup setup, bindings::WorkerHandler handler, bindings::Poster toOwner, std::function<void()> onGone,
-               std::shared_ptr<PageLink> link, std::shared_ptr<BroadcastHub> hub, WorkerDocumentPtr own, WorkerDocumentPtr creator, WorkerSet::Report report)
+               std::shared_ptr<PageLink> link, std::shared_ptr<BroadcastHub> hub, WorkerDocumentPtr own, WorkerDocumentPtr creator, WorkerSet::Report report,
+               std::shared_ptr<const ServiceScript> service)
       : setup_(std::move(setup)), handler_(std::move(handler)), toOwner_(std::move(toOwner)), onGone_(std::move(onGone)), link_(std::move(link)),
-        hub_(std::move(hub)), own_(std::move(own)), creator_(std::move(creator)), report_(std::move(report)) {
+        hub_(std::move(hub)), own_(std::move(own)), creator_(std::move(creator)), report_(std::move(report)), service_(std::move(service)) {
     pthread_attr_t attributes;
     pthread_attr_init(&attributes);
     pthread_attr_setstacksize(&attributes, kStackSize);
@@ -567,6 +720,20 @@ class WorkerThread {
 
   bool hasStarted() const { return hasStarted_; }
   void stop() { control_->stop(); }
+  // A task for the context of a service worker, on its thread. Before the thread has its loop, it waits for it.
+  // False if the worker has stopped, and the task is dropped.
+  bool postService(ServiceTask task) {
+    const std::lock_guard lock(control_->mutex);
+    if (control_->isStopped) return false;
+    if (!control_->loop) {
+      control_->waitingServiceTasks.push_back(std::move(task));
+      return true;
+    }
+    control_->loop->post([c = control_, task = std::move(task)]() mutable {
+      if (c->runService) c->runService(std::move(task));
+    });
+    return true;
+  }
   // A page has connected: the worker gets the end, on its own thread. Unlike other tasks, this one waits for the thread.
   void accept(std::shared_ptr<bindings::PortEnd> end) {
     const std::lock_guard lock(control_->mutex);
@@ -582,7 +749,7 @@ class WorkerThread {
     {
       EventLoop loop;
       WorkerClient client(loop, control_, std::move(setup_), toOwner_, std::move(handler_), std::move(link_), std::move(hub_), std::move(own_),
-                          std::move(creator_), std::move(report_));
+                          std::move(creator_), std::move(report_), std::move(service_));
       {
         const std::lock_guard lock(control_->mutex);
         control_->loop = &loop;
@@ -590,6 +757,11 @@ class WorkerThread {
         for (auto& end : std::exchange(control_->waitingAccepts, {})) {
           loop.post([c = control_, end = std::move(end)]() mutable {
             if (c->accept) c->accept(std::move(end));
+          });
+        }
+        for (auto& task : std::exchange(control_->waitingServiceTasks, {})) {
+          loop.post([c = control_, task = std::move(task)]() mutable {
+            if (c->runService) c->runService(std::move(task));
           });
         }
         if (control_->isStopped) {
@@ -618,6 +790,7 @@ class WorkerThread {
   std::shared_ptr<BroadcastHub> hub_;
   WorkerDocumentPtr own_, creator_;
   WorkerSet::Report report_;
+  std::shared_ptr<const ServiceScript> service_;
   pthread_t thread_{};
   bool hasStarted_ = false;
 };
@@ -632,6 +805,10 @@ WorkerSet::~WorkerSet() {
 }
 
 uint32_t WorkerSet::start(bindings::WorkerSetup setup, bindings::WorkerHandler handler, const WorkerDocumentPtr& creator) {
+  return start(std::move(setup), std::move(handler), creator, nullptr);
+}
+
+uint32_t WorkerSet::start(bindings::WorkerSetup setup, bindings::WorkerHandler handler, const WorkerDocumentPtr& creator, std::shared_ptr<const ServiceScript> service) {
   if (++link_->workers > kMaxWorkers) return --link_->workers, 0;
   auto own = std::static_pointer_cast<const WorkerDocument>(std::exchange(setup.document, nullptr));
   const bool isOpaque = setup.origin == "null", isStranger = setup.url.scheme() == "data";
@@ -646,7 +823,7 @@ uint32_t WorkerSet::start(bindings::WorkerSetup setup, bindings::WorkerHandler h
     if (threads_.erase(id)) --link_->workers;
   };
   auto t = std::make_unique<WorkerThread>(std::move(setup), std::move(handler), post_, std::move(onGone), link_, isStranger ? nullptr : hub_, std::move(own),
-                                          creator, report_);
+                                          creator, report_, std::move(service));
   if (!t->hasStarted()) {
     TWB_LOG(Warning) << "there can be no more threads";
     return --link_->workers, 0;
@@ -661,6 +838,11 @@ void WorkerSet::stop(uint32_t id) {
 
 void WorkerSet::accept(uint32_t id, std::shared_ptr<bindings::PortEnd> end) {
   if (const auto it = threads_.find(id); it != threads_.end()) it->second->accept(std::move(end));
+}
+
+bool WorkerSet::onService(uint32_t id, ServiceTask task) {
+  const auto it = threads_.find(id);
+  return it != threads_.end() && it->second->postService(std::move(task));
 }
 
 }  // namespace twb::renderer

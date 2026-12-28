@@ -253,6 +253,24 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path == "/shared":
             return self.shared()
+        if self.path.startswith("/sw-import/imported.js"):
+            type(self).seen["imports"] = type(self).seen.get("imports", 0) + 1
+        if self.path == "/sw-update/worker.js":
+            # Its text changes with /sw-update/flip, so that an update of it is a new script.
+            version = type(self).seen.get("sw-update", 1)
+            return self.answer(200, {"Content-Type": "text/javascript"}, f"// version {version}\n".encode() + SW_UPDATE_WORKER)
+        if self.path == "/sw-update/flip":
+            type(self).seen["sw-update"] = 2
+            return self.answer(204, {}, b"")
+        if self.path == "/sw-restart/worker.js" and type(self).seen.get("sw-restart-down"):
+            # The server is down for this script: a worker that starts must come from the store.
+            return self.answer(503, {}, b"")
+        if self.path == "/sw-frames/worker.js":
+            # Only a frame of the same site may ask for it: the test checks that nobody did.
+            type(self).seen["sw-frames-worker"] = True
+        if self.path == "/sw-frames/":
+            other = f"http://localhost:{self.server.server_port}/sw-frames/cross"
+            return self.answer(200, {"Content-Type": "text/html"}, SW_FRAMES.replace("@OTHER@", other).encode())
         if self.path.startswith("/cors-cookie"):
             # Allows the null origin with credentials, and says which cookies came along.
             return self.answer(200, {"Content-Type": "text/plain", "Access-Control-Allow-Origin": "null",
@@ -2101,7 +2119,6 @@ for (const [name, url] of [['allowed', other + '/shared'], ['refused', other + '
     # A data: worker has no cookies of the server of its page, not even with credentials, unless they are allowed.
     "/data-cookie": ("text/html", b"""<title>Cookie</title><script>
 const data = "data:text/javascript,onconnect=e=>{const p=e.ports[0];p.onmessage=async()=>{try{const r=await fetch('" + location.origin + "/cors-cookie',{credentials:'include'});p.postMessage('cookies ' + await r.text())}catch(x){p.postMessage('failed ' + x.name)}}}"
-// The page asks only after the worker has answered: while both fetch the same address, the worker's answer is lost.
 const w = new SharedWorker(data)
 w.port.onmessage = e => {
   console.log(e.data)
@@ -2280,8 +2297,9 @@ class WorkerTest(unittest.TestCase):
     def test_a_data_worker_sends_no_cookies_of_the_server_of_its_page(self):
         with Browser("--headless", self.url + "/cookie1") as b:
             b.expect("loaded .*")
-            b.go(self.url + "/data-cookie")
-            b.expect_all("console log page \\[secret=crumb\\]", "console log cookies \\[\\]")
+            # Not go(), which skips what comes before "loaded": the worker may be faster than that.
+            b.send(f"go {self.url}/data-cookie")
+            b.expect_all("loaded .*", "console log page \\[secret=crumb\\]", "console log cookies \\[\\]")
 
     def test_a_data_worker_starts_a_dedicated_worker(self):
         with Browser("--headless", self.url + "/data-nested") as b:
@@ -2296,10 +2314,414 @@ class WorkerTest(unittest.TestCase):
             wait_until(lambda: not any(alive(p) for p in pids), "the worker's host to end with the browser")
 
 
+# ---- Service workers: the pages and scripts of ServiceWorkerTest, one scope or one profile per test ----
+
+SW_UPDATE_WORKER = b"""addEventListener('install', e => e.waitUntil(Promise.resolve()))
+addEventListener('activate', e => e.waitUntil(clients.claim()))
+addEventListener('message', e => { if (e.data === 'skip') skipWaiting() })"""
+SW_CLAIM_WORKER = b"""addEventListener('install', e => e.waitUntil(Promise.resolve()))
+addEventListener('activate', e => e.waitUntil(clients.claim()))"""
+DATA_FRAME = urllib.parse.quote("<script>console.log('data', typeof navigator.serviceWorker)</script>")
+SW_FRAMES = f"""<!DOCTYPE html><title>Frames</title><iframe src="@OTHER@"></iframe><iframe src="data:text/html,{DATA_FRAME}"></iframe>"""
+
+FILES.update({
+    "/sw-life/": ("text/html", b"""<title>Life</title><script>
+navigator.serviceWorker.addEventListener('message', e => console.log('worker', e.data));
+(async () => {
+  const reg = await navigator.serviceWorker.register('/sw-life/worker.js')
+  console.log('registered', reg.scope.replace(location.origin, ''))
+  const w = reg.installing
+  if (w) w.onstatechange = () => console.log('state', w.state)
+  const ready = await navigator.serviceWorker.ready
+  console.log('ready', ready.scope.replace(location.origin, ''))
+  console.log('registrations', (await navigator.serviceWorker.getRegistrations()).length)
+  const found = await navigator.serviceWorker.getRegistration('/sw-life/')
+  console.log('found', found ? found.scope.replace(location.origin, '') : 'none')
+})()</script>"""),
+    # Reports its install and activate to the pages: a page only sees the states that come after its register().
+    "/sw-life/worker.js": ("text/javascript", b"""addEventListener('install', e => e.waitUntil(notify('install')))
+addEventListener('activate', e => e.waitUntil(notify('activate')))
+async function notify(what) { for (const c of await clients.matchAll({includeUncontrolled: true})) c.postMessage(what) }"""),
+    "/sw-msg/": ("text/html", b"""<title>Messages</title><script>
+navigator.serviceWorker.addEventListener('message', e => console.log('page heard', e.data));
+(async () => {
+  const reg = await navigator.serviceWorker.register('/sw-msg/worker.js')
+  await navigator.serviceWorker.ready
+  reg.active.postMessage('hello')
+  reg.active.postMessage('list')
+})()</script>"""),
+    "/sw-msg/worker.js": ("text/javascript", SW_CLAIM_WORKER + b"""
+addEventListener('message', async e => {
+  if (e.data === 'hello') return e.source.postMessage('worker heard ' + e.data)
+  const list = await clients.matchAll({includeUncontrolled: true})
+  for (const c of list) c.postMessage('to client ' + list.length)
+})"""),
+    "/sw-port/": ("text/html", b"""<title>Port</title><script>
+(async () => {
+  const reg = await navigator.serviceWorker.register('/sw-port/worker.js')
+  const channel = new MessageChannel()
+  // What comes back is logged, and after the answer to b the page sends c, which is answered too.
+  channel.port1.onmessage = e => {
+    console.log('answer', e.data)
+    if (e.data === 're b') channel.port1.postMessage('c')
+  }
+  // The worker is still starting: the port and the messages on it go along, in order.
+  const worker = reg.installing || reg.waiting || reg.active
+  worker.postMessage('first', [channel.port2])
+  channel.port1.postMessage('a')
+  channel.port1.postMessage('b')
+})()</script>"""),
+    "/sw-port/worker.js": ("text/javascript", SW_CLAIM_WORKER + b"""
+addEventListener('message', e => {
+  const port = e.ports[0]
+  port.onmessage = m => port.postMessage('re ' + m.data)
+})"""),
+    "/sw-claim/": ("text/html", b"""<title>Claim</title><script>
+navigator.serviceWorker.addEventListener('controllerchange', () => console.log('changed'))
+console.log('controller', navigator.serviceWorker.controller ? 'yes' : 'no')
+navigator.serviceWorker.register('/sw-claim/worker.js')</script>"""),
+    "/sw-claim/worker.js": ("text/javascript", SW_CLAIM_WORKER),
+    "/sw-update/": ("text/html", b"""<title>Update</title><script>
+(async () => {
+  const reg = await navigator.serviceWorker.register('/sw-update/worker.js')
+  await navigator.serviceWorker.ready
+  if (!navigator.serviceWorker.controller) {
+    await new Promise(r => navigator.serviceWorker.addEventListener('controllerchange', r, {once: true}))
+  }
+  console.log('controlled')
+  reg.addEventListener('updatefound', () => {
+    console.log('updatefound')
+    const w = reg.installing
+    w.addEventListener('statechange', () => {
+      if (w.state === 'installed') { console.log('waiting'); w.postMessage('skip') }
+    })
+  })
+  navigator.serviceWorker.addEventListener('controllerchange', () => console.log('takeover'))
+  await reg.update()  // the same script: no update
+  console.log('unchanged done')
+  await fetch('/sw-update/flip')
+  await reg.update()  // a new script
+})()</script>"""),
+    "/sw-import/": ("text/html", b"""<title>Import</title><script>
+navigator.serviceWorker.addEventListener('message', e => console.log('greeting', e.data));
+(async () => {
+  await navigator.serviceWorker.register('/sw-import/worker.js')
+  const ready = await navigator.serviceWorker.ready
+  ready.active.postMessage('hi')
+})()</script>"""),
+    "/sw-import/worker.js": ("text/javascript", b"""importScripts('/sw-import/imported.js')
+addEventListener('message', e => e.source.postMessage(self.greeting))"""),
+    "/sw-import/imported.js": ("text/javascript", b"self.greeting = 'imported hello'"),
+    "/sw-unreg/": ("text/html", b"""<title>Unregister</title><script>
+(async () => {
+  const reg = await navigator.serviceWorker.register('/sw-unreg/worker.js')
+  await navigator.serviceWorker.ready
+  console.log('unregistered', await reg.unregister())
+  console.log('registrations', (await navigator.serviceWorker.getRegistrations()).length)
+})()</script>"""),
+    "/sw-unreg/worker.js": ("text/javascript", SW_CLAIM_WORKER),
+    "/sw-clear/": ("text/html", b"""<title>Clear</title><script>
+(async () => {
+  await navigator.serviceWorker.register('/sw-clear/worker.js')
+  await navigator.serviceWorker.ready
+  console.log('registered')
+})()</script>"""),
+    "/sw-clear/check": ("text/html", b"""<title>Check</title><script>
+(async () => {
+  console.log('registrations', (await navigator.serviceWorker.getRegistrations()).length)
+})()</script>"""),
+    "/sw-clear/worker.js": ("text/javascript", SW_CLAIM_WORKER),
+    "/sw-frame/": ("text/html", b"""<title>Frame</title><script>
+const frame = document.createElement('iframe')
+frame.src = '/sw-frame/inner'
+let stage = 0
+navigator.serviceWorker.onmessage = e => {
+  console.log('clients', e.data)
+  if (stage === 1) { stage = 2; frame.remove(); ask() }
+}
+function ask() { navigator.serviceWorker.ready.then(ready => ready.active.postMessage('count')) }
+frame.onload = () => { if (stage === 0) { stage = 1; ask() } }
+navigator.serviceWorker.register('/sw-frame/worker.js').then(() => document.body.append(frame))</script>"""),
+    "/sw-frame/inner": ("text/html", b"<title>Inner</title><p>inside"),
+    "/sw-frame/worker.js": ("text/javascript", SW_CLAIM_WORKER + b"""
+addEventListener('message', async e => {
+  const list = await clients.matchAll({includeUncontrolled: true, type: 'window'})
+  e.source.postMessage(list.length)
+})"""),
+    "/sw-private/": ("text/html", b"""<title>Private</title><script>
+(async () => {
+  console.log('before', (await navigator.serviceWorker.getRegistrations()).length)
+  if (location.search === '?register') {
+    await navigator.serviceWorker.register('/sw-private/worker.js')
+    await navigator.serviceWorker.ready
+    console.log('registered')
+  }
+  if (location.search === '?inner') {
+    await navigator.serviceWorker.register('/sw-private/worker.js', {scope: '/sw-private/inner/'})
+    console.log('inner registered')
+  }
+  console.log('registrations', (await navigator.serviceWorker.getRegistrations()).length)
+})()</script>"""),
+    "/sw-private/worker.js": ("text/javascript", SW_CLAIM_WORKER),
+    "/sw-restart/": ("text/html", b"""<title>Restart</title><script>
+navigator.serviceWorker.onmessage = e => console.log(e.data);
+(async () => {
+  const existing = await navigator.serviceWorker.getRegistration('/sw-restart/')
+  if (!existing) await navigator.serviceWorker.register('/sw-restart/worker.js')
+  console.log('kept', existing ? 'yes' : 'no')
+  const ready = await navigator.serviceWorker.ready
+  console.log('ready')
+  ready.active.postMessage('hi')
+})()</script>"""),
+    "/sw-restart/worker.js": ("text/javascript", SW_CLAIM_WORKER + b"""
+addEventListener('message', e => e.source.postMessage('worker answers ' + e.data))"""),
+    # Sends a message every 100 ms: each one that comes after a kill of the worker's host starts it again.
+    "/sw-kill/": ("text/html", b"""<title>Kill</title><script>
+navigator.serviceWorker.addEventListener('message', e => console.log('page heard', e.data));
+(async () => {
+  await navigator.serviceWorker.register('/sw-kill/worker.js');
+  const ready = await navigator.serviceWorker.ready;
+  let n = 0;
+  setInterval(() => ready.active.postMessage('n' + n++), 100);
+})()</script>"""),
+    "/sw-kill/worker.js": ("text/javascript", SW_CLAIM_WORKER + b"""
+addEventListener('message', e => e.source.postMessage('worker heard ' + e.data))"""),
+    "/sw-insecure/": ("text/html", b"""<title>Insecure</title><script>
+console.log('insecure', typeof navigator.serviceWorker)
+try {
+  navigator.serviceWorker.register('/sw-insecure/worker.js')
+  console.log('insecure register accepted')
+} catch (e) {
+  console.log('insecure register refused')
+}</script>"""),
+    "/sw-frames/cross": ("text/html", b"""<title>Cross</title><script>
+navigator.serviceWorker.register('/sw-frames/worker.js')
+  .then(() => console.log('cross registered'), () => console.log('cross refused'))</script>"""),
+    "/sw-bad/": ("text/html", b"""<title>Bad</title><script>
+(async () => {
+  try {
+    const reg = await navigator.serviceWorker.register('/sw-bad/throws.js')
+    // A failed install can be over before register() resolves: then there is no installing worker to watch.
+    const w = reg.installing
+    if (!w) console.log('no installing worker')
+    else {
+      console.log('installing', w.state)
+      w.onstatechange = () => { if (w.state === 'redundant') console.log('redundant') }
+    }
+  } catch (e) {
+    console.log('register failed')
+  }
+  console.log('after')
+})()</script>"""),
+    "/sw-bad/throws.js": ("text/javascript", b"throw new Error('the script throws')"),
+    "/sw-loop/": ("text/html", b"""<title>Loop</title><script>
+navigator.serviceWorker.register('/sw-loop/loops.js').then(() => console.log('registered'), () => console.log('refused'))
+console.log('after')</script>"""),
+    "/sw-loop/loops.js": ("text/javascript", b"addEventListener('install', () => { for (;;); })"),
+})
+
+
+def ordered(b, *patterns):
+    """Each pattern comes, all of them, and each one's first line comes after the one before it. The page's 'loaded'
+    comes last whatever the page does, so it is not in the order."""
+    b.expect_all(*patterns)
+    ordering = [p for p in patterns if not p.startswith("loaded")]
+    found = [next(i for i, line in enumerate(b.lines) if re.fullmatch(p, line)) for p in ordering]
+    assert found == sorted(found), f"out of order: {b.lines}"
+
+
+class ServiceWorkerTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=cls.server.serve_forever, daemon=True).start()
+        cls.url = f"http://127.0.0.1:{cls.server.server_port}"
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        cls.server.server_close()
+
+    def setUp(self):
+        self.profile = tempfile.TemporaryDirectory()
+        self.addCleanup(self.profile.cleanup)
+
+    def browser(self, *args):
+        return Browser("--headless", "--profile", self.profile.name, *args)
+
+    def test_register_installs_activates_and_is_ready(self):
+        with self.browser(self.url + "/sw-life/") as b:
+            b.expect_all("loaded .*", "console log registered /sw-life/", "console log worker install",
+                         "console log worker activate", "console log state activated", "console log ready /sw-life/",
+                         "console log registrations 1", "console log found /sw-life/")
+
+    def test_messages_go_both_ways_and_clients_are_listed(self):
+        with self.browser(self.url + "/sw-msg/") as b:
+            b.expect_all("loaded .*", "console log page heard worker heard hello", "console log page heard to client 1")
+
+    def test_a_port_sent_at_once_while_the_worker_starts_carries_all_messages(self):
+        with self.browser(self.url + "/sw-port/") as b:
+            ordered(b, "loaded .*", "console log answer re a", "console log answer re b", "console log answer re c")
+
+    def test_claim_gives_a_controller_that_a_reload_keeps(self):
+        with self.browser(self.url + "/sw-claim/") as b:
+            b.expect_all("loaded .*", "console log controller no", "console log changed")
+            b.send("reload")
+            b.expect_all("loaded .*", "console log controller yes")
+
+    def test_update_with_a_changed_script_waits_until_skip_waiting(self):
+        with self.browser(self.url + "/sw-update/") as b:
+            # The same script does not start an update: the update of the changed one comes after 'unchanged done'.
+            ordered(b, "loaded .*", "console log controlled", "console log unchanged done", "console log updatefound",
+                    "console log waiting", "console log takeover")
+
+    def test_import_scripts_comes_from_the_store_when_the_worker_starts_again(self):
+        Handler.seen["imports"] = 0
+        with self.browser(self.url + "/sw-import/") as b:
+            b.expect_all("loaded .*", "console log greeting imported hello")
+            b.quit()
+        self.assertEqual(Handler.seen["imports"], 1)
+        with self.browser(self.url + "/sw-import/") as b:
+            b.expect_all("loaded .*", "console log greeting imported hello")
+        self.assertEqual(Handler.seen["imports"], 1)  # the store gave it, not the server
+
+    def test_unregister_removes_the_registration(self):
+        with self.browser(self.url + "/sw-unreg/") as b:
+            b.expect_all("loaded .*", "console log unregistered true", "console log registrations 0")
+
+    def test_clearing_site_data_removes_the_registrations(self):
+        with self.browser(self.url + "/sw-clear/") as b:
+            b.expect_all("loaded .*", "console log registered")
+            # The settings page asks before it deletes the cookies, which are the site data.
+            b.send("resize 1024 1100")
+            b.go("twb:settings")
+            b.click(249, 892)
+            b.expect("loaded twb:settings.ask=cookies")
+            b.click(165, 154)
+            b.expect("loaded twb:settings")
+            b.send("go " + self.url + "/sw-clear/check")
+            b.expect_all("loaded .*", "console log registrations 0")
+
+    def test_a_frame_of_the_same_origin_is_a_client_of_its_own(self):
+        with self.browser(self.url + "/sw-frame/") as b:
+            b.expect_all("loaded .*", "console log clients 2", "console log clients 1")
+
+    def test_incognito_windows_do_not_share_registrations(self):
+        with self.browser(self.url + "/sw-private/?register") as b:
+            b.expect_all("loaded .*", "console log before 0", "console log registered", "console log registrations 1")
+            b.send("key ctrl+shift+n")
+            b.expect("loaded twb:newtab")
+            b.send("go " + self.url + "/sw-private/")
+            b.expect_all("loaded .*", "console log before 0", "console log registrations 0")
+            # Its own registration, in a scope of its own, is made in incognito as well.
+            b.send("go " + self.url + "/sw-private/?inner")
+            b.expect_all("loaded .*", "console log before 0", "console log inner registered", "console log registrations 1")
+            # The normal window sees its own registration only, not the two made in incognito.
+            b.send("window 0")
+            b.send("key ctrl+t")
+            b.expect("loaded twb:newtab")
+            b.send("go " + self.url + "/sw-private/")
+            b.expect_all("loaded .*", "console log before 1", "console log registrations 1")
+
+    def test_a_registration_survives_a_restart_with_the_server_down_for_the_script(self):
+        with self.browser(self.url + "/sw-restart/") as b:
+            b.expect_all("loaded .*", "console log kept no", "console log ready")
+            b.quit()
+        Handler.seen["sw-restart-down"] = True
+        try:
+            with self.browser(self.url + "/sw-restart/") as b:
+                b.expect_all("loaded .*", "console log kept yes", "console log ready", "console log worker answers hi")
+        finally:
+            Handler.seen["sw-restart-down"] = False
+
+    def test_a_killed_service_worker_host_is_started_again_by_the_next_message(self):
+        with self.browser(self.url + "/sw-kill/") as b:
+            b.expect_all("loaded .*", "console log page heard worker heard n.*")  # the worker runs
+            page = b.renderer()
+            host = wait_until(lambda: [p for p in renderers(b.process.pid) if p != page] or None, "the worker's host")
+            os.kill(host[0], signal.SIGKILL)
+            # The page goes on, and a later message starts the worker in a new host.
+            b.expect("console log page heard worker heard n.*")
+            wait_until(lambda: [p for p in renderers(b.process.pid) if p not in (page, host[0])] or None, "a new host")
+            self.assertIsNone(b.process.poll())
+
+    def test_a_service_worker_host_killed_at_the_load_is_started_again(self):
+        # The page's first messages start the worker's host, which is killed as soon as the page has loaded: there is
+        # no way to hold it in its start from here, as the install and the first messages are already done by then.
+        with self.browser(self.url + "/sw-kill/") as b:
+            b.expect("loaded .*")
+            page = b.renderer()
+            host = wait_until(lambda: [p for p in renderers(b.process.pid) if p != page] or None, "the worker's host")
+            os.kill(host[0], signal.SIGKILL)
+            b.expect("console log page heard worker heard n.*")
+            wait_until(lambda: [p for p in renderers(b.process.pid) if p not in (page, host[0])] or None, "a new host")
+            self.assertIsNone(b.process.poll())
+
+    def snapshot(self, directory):
+        """What is in a directory, with the sizes and the times of the files."""
+        out = {}
+        for root, dirs, files in os.walk(directory):
+            for name in dirs + files:
+                path = os.path.join(root, name)
+                st = os.stat(path, follow_symlinks=False)
+                out[os.path.relpath(path, directory)] = (st.st_size, st.st_mtime_ns)
+        return out
+
+    def test_the_store_is_not_written_by_pages_without_service_workers(self):
+        store = os.path.join(self.profile.name, "serviceworkers")
+        with Browser("--headless", "--profile", self.profile.name, self.url + "/plain") as b:
+            b.expect("loaded .*")
+            for address in ("/second", "/", "/sw-frame/inner", "/parts"):
+                b.send("go " + self.url + address)
+                b.expect("loaded .*")
+            b.quit()
+        self.assertEqual(os.listdir(store), [])
+
+    def test_a_visit_to_a_page_with_a_service_worker_writes_nothing_new(self):
+        store = os.path.join(self.profile.name, "serviceworkers")
+        with self.browser(self.url + "/sw-life/") as b:
+            b.expect_all("loaded .*", "console log ready /sw-life/")
+            b.quit()
+        before = self.snapshot(store)
+        self.assertTrue(before)  # the registration is there
+        with Browser("--headless", "--profile", self.profile.name, self.url + "/sw-life/") as b:
+            b.expect_all("loaded .*", "console log ready /sw-life/")
+            b.quit()
+        self.assertEqual(self.snapshot(store), before)
+
+    def test_no_service_workers_on_an_insecure_address(self):
+        address = socket.gethostbyname(socket.gethostname())
+        if address.startswith("127."):
+            self.skipTest("no address of this machine that is not loopback")
+        # A server on that one address, which the one of the class does not listen on.
+        server = ThreadingHTTPServer((address, 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(lambda: (server.shutdown(), server.server_close()))
+        with self.browser(f"http://{address}:{server.server_port}/sw-insecure/") as b:
+            b.expect_all("loaded .*", "console log insecure undefined", "console log insecure register refused")
+
+    def test_a_frame_of_another_site_is_not_run(self):
+        # TWB shows a note in place of a frame of another site, so its script never runs and never asks for a worker.
+        with self.browser(self.url + "/sw-frames/") as b:
+            b.expect_all("loaded .*", "console log data undefined")
+        self.assertNotIn("sw-frames-worker", Handler.seen)
+
+    def test_a_worker_whose_script_throws_leaves_the_page_going(self):
+        with self.browser(self.url + "/sw-bad/") as b:
+            b.expect_all("loaded .*", "console log after", "console log (register failed|no installing worker|redundant)")
+            self.assertTrue(b.state())
+
+    def test_an_install_that_never_ends_leaves_the_page_going(self):
+        with self.browser(self.url + "/sw-loop/") as b:
+            b.expect_all("loaded .*", "console log after")
+            b.go(self.url + "/plain")
+            self.assertTrue(b.state())
+
+
 if __name__ == "__main__":
     TWB = sys.argv[1]
     # The test may be in any of the classes below.
-    classes = [BrowserTest, WorkerTest]
+    classes = [BrowserTest, WorkerTest, ServiceWorkerTest]
     names = [next(f"{c.__name__}.test_{n}" for c in classes if hasattr(c, f"test_{n}")) for n in sys.argv[2:]] or None
     program = unittest.main(argv=sys.argv[:1], defaultTest=names, exit=False)
     result = program.result

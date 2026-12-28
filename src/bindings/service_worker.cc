@@ -7,6 +7,7 @@
 #include "bindings/glue.h"
 #include "bindings/messages.h"
 #include "bindings/objects.h"
+#include "csp/sandbox.h"
 
 namespace twb::bindings {
 
@@ -402,7 +403,11 @@ std::optional<std::string> addressOf(Context& c, const std::string& text) {
 
 // ---- navigator.serviceWorker ----
 
-ServiceWorkerContainer* NavigatorServiceWorker_serviceWorker(Context& c, Plain&) { return c.serviceWorkers().container(); }
+// A sandboxed frame without allow-same-origin has an origin of its own, and no service workers.
+ServiceWorkerContainer* NavigatorServiceWorker_serviceWorker(Context& c, Plain&) {
+  if (c.sandbox() & csp::kNoOrigin) return c.throwDom("SecurityError", "this frame has an origin of its own, and may not use service workers");
+  return c.serviceWorkers().container();
+}
 
 ServiceWorker* ServiceWorkerContainer_controller(Context& c, ServiceWorkerContainer&) {
   ServiceWorkers& sw = c.serviceWorkers();
@@ -542,6 +547,8 @@ std::string ServiceWorker_state(Context& c, ServiceWorker& self) {
 }
 
 void ServiceWorker_postMessage(Context& c, ServiceWorker& self, Value message, Value options) {
+  // A removed frame (or one whose document was replaced) cannot post any more.
+  if (!c.isFullyActive()) return domError(c, "InvalidStateError", "the document is not active");
   ServiceWorkers& sw = c.serviceWorkers();
   const ServiceWorkers::Version* v = sw.version(self.number);
   if (!v || v->isRedundant) return domError(c, "InvalidStateError", "the service worker is redundant");
@@ -581,11 +588,12 @@ bool packForBrowser(Context& c, ServiceWorkerClient& client, Value message, Valu
   }
   std::vector<std::shared_ptr<PortEnd>> ends;
   for (const Message::Given& g : m.given) {
-    if (!g.port || g.canvas || g.readable || g.writable) {
-      domError(c, "DataCloneError", "only ports can be sent along with a message here");
+    // An entry with nothing in it is a transferred ArrayBuffer, which is copied into the bytes already, as with a Worker.
+    if (g.canvas || g.readable || g.writable) {
+      domError(c, "DataCloneError", "only ports and buffers can be sent along with a message here");
       return false;
     }
-    ends.push_back(g.port);
+    if (g.port) ends.push_back(g.port);
   }
   if (ends.size() > ipc::kMaxPortsInMessage) {
     domError(c, "DataCloneError", "too many ports in one message");
@@ -637,7 +645,8 @@ void ServiceWorkerGlobal::run(const ipc::ServiceWorkerEvent& event) {
                  {{"data", data}, {"origin", vm_.string(c_.origin())}, {"lastEventId", vm_.string(std::string())}, {"source", source},
                   {"ports", Value(vm_.arrayFrom(ports))}});
   } else {
-    e = c_.event(Id::ExtendableEvent, event.kind == ipc::ServiceWorkerEventKind::Install ? "install" : "activate", false, false);
+    if (event.kind == ipc::ServiceWorkerEventKind::Install) e = c_.event(Id::InstallEvent, "install", false, false);
+    else e = c_.event(Id::ExtendableEvent, "activate", false, false);
   }
   Running& r = running_[number];
   r.number = number;
@@ -751,6 +760,7 @@ ServiceWorker* ServiceWorkerGlobalScope_serviceWorker(Context& c, EventTarget&) 
 
 // new ExtendableEvent() and new ExtendableMessageEvent(): made by the script, so not running, and they cannot wait.
 Event* ExtendableEvent_new(Context& c, const std::string& type, Value init) { return Event_make(c, Id::ExtendableEvent, type, init); }
+Event* InstallEvent_new(Context& c, const std::string& type, Value init) { return Event_make(c, Id::InstallEvent, type, init); }
 Event* ExtendableMessageEvent_new(Context& c, const std::string& type, Value init) {
   return Event_make(c, Id::ExtendableMessageEvent, type, init);
 }

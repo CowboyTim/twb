@@ -27,6 +27,7 @@ class Module final : public Cell {
   // All of `requested` have to be there by then, and those of theirs.
   bool link(VM& vm);
   PromiseObject* evaluate(VM& vm);
+  bool hasTopLevelAwait() const { return hasAwait_; }
   ModuleNamespace* nameSpace(VM& vm);
 
   struct Resolution {

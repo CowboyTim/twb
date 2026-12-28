@@ -29,6 +29,7 @@ namespace twb::renderer {
 class TextEdit;
 
 class ChildFrame;
+struct ServiceWorkerStart;
 
 // What a document without an address of its own has from the one that made it.
 struct Inherited {
@@ -104,6 +105,20 @@ class Page final : private bindings::Client, private bindings::Frame::Owner, pri
   void runSharedWorker(const bindings::SharedRequest& request, bindings::WorkerHandler handler);
   // A page has connected to the shared worker of this host.
   void acceptConnection(std::shared_ptr<bindings::PortEnd> end);
+
+  // ---- Service workers. The page side is in page_service_workers.cc; the host side in service_worker_host.cc ----
+  // Browser notices: each goes to the document it names. A document that is gone gets none, and its ports are closed.
+  void clientAdded(const ipc::ClientAdded& m);
+  void controllerChanged(const ipc::ControllerChanged& m);
+  void messageFromServiceWorker(ipc::MessageFromServiceWorker m);
+  void registrationChanged(const ipc::RegistrationChanged& m);
+  // For a document: its own answer. For a host of a service worker (document 0): the answer goes to its worker.
+  void serviceAnswered(const ipc::ServiceWorkerAnswer& m);
+  // Only for a host of a service worker: starts its script; `handler` tells how it goes on.
+  void runServiceWorker(const ipc::StartServiceWorker& start, bindings::WorkerHandler handler);
+  void storedImport(const ipc::StoredImport& m);
+  void serviceWorkerEvent(const ipc::ServiceWorkerEvent& m);
+  void clientsFound(const ipc::ClientsFound& m);
   // Shows a part of the page that was shown before.
   void returnTo(const std::string& url, float x, float y, const std::string& state = "");
   void onHistoryChanged(uint32_t length) { tab_->historyLength = length; }
@@ -205,6 +220,35 @@ class Page final : private bindings::Client, private bindings::Frame::Owner, pri
   std::vector<const dom::Element*> frameElements() const;
   bool isUnloaded_ = false;  // its end has been fired, and nothing may go out any more
   bool isWorkerHost_ = false;  // an empty page that runs a shared worker, at any address; see startAsHost()
+  // Page side of service workers (page_service_workers.cc). Null where the document may not have any.
+  std::unique_ptr<bindings::ServiceWorkerClient> serviceClient_;
+  // Documents of this page that have sent AddServiceClient and wait for ClientAdded, with the time of the wait's end.
+  bool waitingForClient_ = false;
+  // ---- Host of a service worker; see service_worker_host.cc ----
+  void sendForService(ipc::RendererToBrowser message, std::vector<std::shared_ptr<bindings::PortEnd>> ends) override;
+  bool mayLoadForService(const std::string& url) override;
+  void failInstallForService() override;
+  // The install of the worker: its event once it has come, and whether it is over (its EventDone went out, or it has failed).
+  std::optional<uint32_t> installEvent_;
+  bool isInstallOver_ = false;
+  void answerToWorker(const ipc::ServiceWorkerAnswer& m);
+  void registrationToWorker(const ipc::RegistrationChanged& m);
+  void startServiceScript();
+  std::shared_ptr<ServiceWorkerStart> serviceStart_;  // until its imports are in and the script runs
+  uint32_t serviceWorker_ = 0;                          // the worker of this host; 0 if none has started
+  // Service workers, added to the page side (page_service_workers.cc): the client of this document, and where it is.
+  friend class PageServiceWorkers;
+  bindings::ServiceWorkerClient* serviceWorkerClient() override { return serviceClient_.get(); }
+  // Sends AddServiceClient for this document, if it may have service workers, and makes its scripts wait for the answer.
+  void startServiceClient();
+  // Ends the wait, if there is one: the scripts and the painting go on. Also after the 2 seconds without an answer.
+  void finishClientWait();
+  // Whether the address of this document and of each frame around it is a secure context.
+  bool isSecureChain();
+  // The page of the document with this number: this one, or one of its frames. Null if there is none.
+  Page* pageOfDocument(ipc::DocumentId document);
+  // Runs afterTask() of the document, if it is still there: looked up again, as the task before it may have removed it.
+  void afterTaskOf(ipc::DocumentId document);
   bool isHidden_ = false;    // as the document shows it
   uint32_t lastRequest_ = 0;  // of the questions that the page asks
 
@@ -260,6 +304,8 @@ class Page final : private bindings::Client, private bindings::Frame::Owner, pri
   bool allowsInline(csp::Inline what, const std::string& source, const csp::Credentials& credentials, dom::Element* element,
                     bool isQuiet) override;
   bool allowsEval(const std::string& source) override;
+  bool allowsEvalSilently() override;
+  bool hasServiceWorkerContainer() override;
   bool allowsStyle(dom::Element& e) override;
   bool allowsConnection(const std::string& address) override;
   bool hidesNonces() override { return policies_.hasHeader(); }

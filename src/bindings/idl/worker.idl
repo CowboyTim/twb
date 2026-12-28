@@ -1,4 +1,4 @@
-[Exposed=Worker] interface Worker : EventTarget {
+[Exposed=DedicatedWorker] interface Worker : EventTarget {
   constructor([Trusted=ScriptURL] USVString url, optional any options);
   undefined postMessage(any message, optional any options);
   undefined terminate();

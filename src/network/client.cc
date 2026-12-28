@@ -218,7 +218,8 @@ class Client::Socket final : public WebSocket::Delegate {
   bool isPaused_ = false;
 };
 
-Client::Client(Session& session, UniqueFd channel, GoneHandler onGone, DownloadHandler onDownload)
+Client::Client(Session& session, UniqueFd channel, std::optional<url::Url> page, bool isOpaque, GoneHandler onGone,
+               DownloadHandler onDownload)
     : session_(session),
       onGone_(std::move(onGone)),
       onDownload_(std::move(onDownload)),
@@ -233,7 +234,9 @@ Client::Client(Session& session, UniqueFd channel, GoneHandler onGone, DownloadH
             }
             const auto handler = std::move(onGone_);
             handler(false);
-          }) {}
+          }) {
+  if (page) documents_.emplace(0, Document{.url = *page, .parent = 0, .isOpaque = isOpaque, .policies = nullptr});
+}
 
 Client::~Client() {
   for (const auto& [id, f] : fetches_) f->abandon();
@@ -263,11 +266,6 @@ void Client::deliver(std::unique_ptr<Loader> navigation) {
   Fetch& fetch = *fetches_.emplace(0, std::make_unique<Fetch>(*this, ipc::StartFetch())).first->second;
   ++running_;
   fetch.adopt(std::move(navigation));
-}
-
-void Client::hostPage(const url::Url& url, bool isOpaque) {
-  if (!documents_.empty()) return;
-  documents_.emplace(0, Document{.url = url, .parent = 0, .isOpaque = isOpaque, .policies = nullptr});
 }
 
 void Client::on(ipc::StartFetch m) {
