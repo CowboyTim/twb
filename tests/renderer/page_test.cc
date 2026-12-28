@@ -3346,6 +3346,77 @@ TEST(shared_worker_from_a_200_kb_data_address_sends_all_of_it) {
   EXPECT(!policiesOf(*m).empty());
 }
 
+TEST(shared_worker_from_blob_sends_the_referrer_policy_of_the_page) {
+  Host h({400, 300, 1}, true);
+  h.load("<meta name=referrer content=no-referrer><script>"
+         "new SharedWorker(URL.createObjectURL(new Blob(['onconnect = () => {}'], {type: 'text/javascript'})))</script>");
+  h.settle();
+  const ipc::ConnectWorker* m = lastConnection(h);
+  EXPECT(m != nullptr);
+  if (m == nullptr) return;
+  EXPECT(m->referrerPolicy == url::ReferrerPolicy::NoReferrer);
+}
+
+TEST(shared_worker_from_data_sends_the_referrer_policy_of_the_page) {
+  Host h({400, 300, 1}, true);
+  h.load("<meta name=referrer content=origin>"
+         "<meta http-equiv=content-security-policy content=\"script-src 'self' 'unsafe-inline' data:\">"
+         "<script>new SharedWorker('data:text/javascript,1')</script>");
+  h.settle();
+  const ipc::ConnectWorker* m = lastConnection(h);
+  EXPECT(m != nullptr);
+  if (m == nullptr) return;
+  EXPECT(m->referrerPolicy == url::ReferrerPolicy::Origin);
+}
+
+TEST(shared_worker_from_blob_sends_the_referrer_policy_in_force_at_the_call) {
+  Host h({400, 300, 1}, true);
+  h.load("<meta name=referrer content=no-referrer><script>"
+         "const meta = document.createElement('meta'); meta.name = 'referrer'; meta.content = 'origin';"
+         "document.head.append(meta);"
+         "new SharedWorker(URL.createObjectURL(new Blob(['onconnect = () => {}'], {type: 'text/javascript'})))</script>");
+  h.settle();
+  const ipc::ConnectWorker* m = lastConnection(h);
+  EXPECT(m != nullptr);
+  if (m == nullptr) return;
+  EXPECT(m->referrerPolicy == url::ReferrerPolicy::Origin);
+}
+
+TEST(shared_worker_from_blob_of_a_page_without_referrer_policy_sends_the_default) {
+  Host h({400, 300, 1}, true);
+  h.load("<script>new SharedWorker(URL.createObjectURL(new Blob(['onconnect = () => {}'], {type: 'text/javascript'})))</script>");
+  h.settle();
+  const ipc::ConnectWorker* m = lastConnection(h);
+  EXPECT(m != nullptr);
+  if (m == nullptr) return;
+  EXPECT(m->referrerPolicy == url::ReferrerPolicy::Default);
+}
+
+TEST(shared_worker_of_an_http_address_sends_no_referrer_policy_of_the_page) {
+  Host h({400, 300, 1}, true);
+  h.load("<meta name=referrer content=no-referrer><script>new SharedWorker('w.js')</script>");
+  h.settle();
+  const ipc::ConnectWorker* m = lastConnection(h);
+  EXPECT(m != nullptr);
+  if (m == nullptr) return;
+  EXPECT(m->referrerPolicy == url::ReferrerPolicy::Default);
+}
+
+TEST(shared_worker_host_of_a_blob_fetches_with_the_referrer_policy_it_was_given) {
+  Host h({400, 300, 1}, true);
+  h.page.startAsHost("https://example.com/");
+  bindings::SharedRequest request{.url = "blob:https://example.com/id",
+                                  .name = "r",
+                                  .source = std::string("fetch('https://other.example/x').catch(() => {})"),
+                                  .referrerPolicy = url::ReferrerPolicy::NoReferrer};
+  h.page.runSharedWorker(request, bindings::WorkerHandler{.onFailed = [] {}, .onError = [](const bindings::ScriptError&) {}, .onEnd = [] {}});
+  waitFor(h, [&] { return !h.fetches.empty(); });
+  EXPECT(!h.fetches.empty());
+  if (h.fetches.empty()) return;
+  EXPECT(h.fetches.back().kind == FetchKind::Fetch);
+  EXPECT(h.fetches.back().referrerPolicy == url::ReferrerPolicy::NoReferrer);
+}
+
 // ---- Service workers: the page side ----
 
 namespace {

@@ -51,6 +51,7 @@ class WorkerHosts : private WorkerProcesses::Owner {
     ipc::Bytes source;
     std::string mimeType;
     std::vector<ipc::PolicyText> policies;
+    url::ReferrerPolicy referrerPolicy = url::ReferrerPolicy::Default;
   };
   // Creates a host for the script, and returns its id, or zero if it cannot be started.
   uint32_t launch(Spec spec);

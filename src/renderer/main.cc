@@ -77,7 +77,8 @@ class RendererProcess final : public renderer::PageHost {
     bindings::SharedRequest request{.url = *address,
                                     .name = m.name,
                                     .isModule = m.isModule,
-                                    .credentials = static_cast<bindings::FetchRequest::Credentials>(m.credentials)};
+                                    .credentials = static_cast<bindings::FetchRequest::Credentials>(m.credentials),
+                                    .referrerPolicy = m.referrerPolicy};
     for (const PolicyText& p : *policies) request.policies.emplace_back(p.text, p.isReportOnly);
     const auto script = url::Url::parse(*address);
     if (script && script->scheme() == "data") {

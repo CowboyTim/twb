@@ -251,6 +251,8 @@ struct SharedRequest {
   std::string mimeType;
   // The policies of the page that connected, for a worker of a blob: or data: address: the text, and whether it only reports.
   std::vector<std::pair<std::string, bool>> policies;
+  // The referrer policy of the page that connected, for the same addresses. Default for the others.
+  url::ReferrerPolicy referrerPolicy = url::ReferrerPolicy::Default;
 };
 
 // What the page around the scripts has to provide.

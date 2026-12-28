@@ -355,6 +355,12 @@ class Fake final : public Client {
   }
   std::vector<std::pair<SharedRequest, std::shared_ptr<PortEnd>>> shared;
   std::vector<std::function<void()>> failures;
+  // Each worker that is started, as it is set up. None runs: the start fails, as it does without a thread.
+  std::vector<WorkerSetup> started;
+  uint32_t startWorker(WorkerSetup setup, WorkerHandler) override {
+    started.push_back(std::move(setup));
+    return 0;
+  }
   StorageArea* storage(bool isSession) override { return isSession ? &session : &local; }
 
   Frame* frameOf(const dom::Element& e) override {
@@ -1304,6 +1310,18 @@ TEST(shared_worker_from_blob_takes_its_bytes_when_it_is_made) {
   if (p.shared.size() != 1) return;
   EXPECT(p.shared[0].first.source.value_or("") == "onconnect = 1");
   EXPECT_EQ(p.shared[0].first.mimeType, "text/javascript");
+}
+
+TEST(shared_worker_from_blob_starts_with_the_referrer_policy_it_was_given) {
+  Fake p("");
+  SharedRequest request{.url = "blob:https://example.com/id",
+                        .source = std::string("onconnect = () => {}"),
+                        .mimeType = "text/javascript",
+                        .referrerPolicy = url::ReferrerPolicy::NoReferrer};
+  startSharedWorker(*p.context, request, WorkerHandler{.onFailed = [] {}, .onError = [](const ScriptError&) {}, .onEnd = [] {}}, [](uint32_t) {});
+  EXPECT_EQ(p.started.size(), size_t{1});
+  if (p.started.size() != 1) return;
+  EXPECT(p.started[0].policies.referrerPolicy == url::ReferrerPolicy::NoReferrer);
 }
 
 TEST(shared_worker_from_a_revoked_blob_connects_without_a_source) {

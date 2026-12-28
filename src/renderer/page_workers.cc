@@ -194,6 +194,8 @@ bool Page::connectShared(const bindings::SharedRequest& request, std::shared_ptr
   std::vector<ipc::PolicyText> list;
   if (isBlob || isData) {
     for (const csp::Policy& p : policies_.all()) list.push_back({.isReportOnly = p.isReportOnly(), .text = p.text()});
+    // The referrer policy in force now, as a meta element added later counts too.
+    m.referrerPolicy = effective(url::ReferrerPolicy::Default);
   }
   // Too many, or too large once encoded, is an error at the constructor, as a forbidden policy is.
   if (list.size() > ipc::kMaxWorkerPolicies) return false;

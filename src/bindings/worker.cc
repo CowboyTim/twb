@@ -369,6 +369,7 @@ void startSharedWorker(Context& c, const SharedRequest& request, WorkerHandler h
     setup->source = decoded(*request.source);
     setup->policies.self = *url;
     for (const auto& [text, isReportOnly] : request.policies) setup->policies.policies.addHeader(text, isReportOnly);
+    setup->policies.referrerPolicy = request.referrerPolicy;
     const uint32_t id = c.startWorker(std::move(*setup), handler);
     started(id);
     if (id == 0) handler.onFailed();

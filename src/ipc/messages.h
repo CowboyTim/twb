@@ -387,7 +387,10 @@ struct StartWorker {
   Bytes source;             // as in ConnectWorker
   std::string mimeType;
   Bytes policies;           // as in ConnectWorker
-  template <typename V> void visit(V& v) { v(network, decoder, url, name, isModule, credentials, pageUrl, source, mimeType, policies); }
+  url::ReferrerPolicy referrerPolicy = url::ReferrerPolicy::Default;  // as in ConnectWorker
+  template <typename V> void visit(V& v) {
+    v(network, decoder, url, name, isModule, credentials, pageUrl, source, mimeType, policies, referrerPolicy);
+  }
 };
 // To a shared worker: another page has connected. May come while the script is still loading.
 struct WorkerConnected {
@@ -543,7 +546,9 @@ struct ConnectWorker {
   Bytes source;
   std::string mimeType;              // the essence, at most kMaxWorkerMimeType
   Bytes policies;                    // of the page, for those two: an encoded std::vector<PolicyText>
-  template <typename V> void visit(V& v) { v(port, url, name, isModule, credentials, source, mimeType, policies); }
+  // Of the page, for those two: the referrer policy in force when the page connects. Default for the others.
+  url::ReferrerPolicy referrerPolicy = url::ReferrerPolicy::Default;
+  template <typename V> void visit(V& v) { v(port, url, name, isModule, credentials, source, mimeType, policies, referrerPolicy); }
 };
 struct SendToPort {
   PortId port = 0;

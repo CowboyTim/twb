@@ -114,6 +114,7 @@ bool WorkerHosts::connect(uint32_t page, const std::string& origin, ConnectWorke
   spec.credentials = m.credentials;
   spec.mimeType = std::move(m.mimeType);
   spec.policies = std::move(*policies);
+  spec.referrerPolicy = m.referrerPolicy;
   const uint32_t id = launch(std::move(spec));
   if (!id) return true;  // the browser is quitting
   WorkerProcesses::Process* host = processes_.find(id);
@@ -159,7 +160,8 @@ uint32_t WorkerHosts::launch(Spec spec) {
                                     .pageUrl = spec.pageUrl,
                                     .source = std::move(spec.source),
                                     .mimeType = std::move(spec.mimeType),
-                                    .policies = encodePolicies(spec.policies)});
+                                    .policies = encodePolicies(spec.policies),
+                                    .referrerPolicy = spec.referrerPolicy});
   return id;
 }
 

@@ -2107,6 +2107,13 @@ w.onerror = () => { console.log('error'); setTimeout(() => console.log('after'),
 })
 
 FILES.update({
+    # A blob: worker inherits the referrer policy of its page, as it inherits the policies: it sends no Referer.
+    "/shared-referrer": ("text/html", b"""<title>Referrer</title><meta name=referrer content=no-referrer><script>
+const other = `http://localhost:${location.port}`
+const script = `onconnect = e => { const p = e.ports[0]; p.onmessage = async () => { try { const r = await fetch('${other}/shared'); p.postMessage('worker ' + await r.text()) } catch (x) { p.postMessage('failed ' + x.name) } } }`
+const w = new SharedWorker(URL.createObjectURL(new Blob([script], {type: 'text/javascript'})))
+w.port.onmessage = e => console.log(e.data)
+w.port.postMessage('go')</script>"""),
     # A data: worker has the origin null: a server that allows all answers it, and it has no referrer.
     "/data-fetch": ("text/html", b"""<title>Fetch</title><script>
 const other = location.origin.replace('127.0.0.1', 'localhost')
@@ -2275,6 +2282,10 @@ class WorkerTest(unittest.TestCase):
     def test_a_blob_script_shares_a_worker_of_its_page(self):
         with Browser("--headless", self.url + "/blob-shared") as b:
             b.expect_all("loaded .*", "console log count 1")
+
+    def test_a_blob_worker_sends_the_referrer_policy_of_its_page(self):
+        with Browser("--headless", self.url + "/shared-referrer") as b:
+            b.expect_all("loaded .*", "console log worker GET .* None")
 
     def test_a_data_script_answers_its_page(self):
         with Browser("--headless", self.url + "/data-shared") as b:
