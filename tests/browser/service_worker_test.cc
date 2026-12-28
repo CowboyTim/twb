@@ -960,6 +960,36 @@ TEST(with_updateViaCache_all_a_fresh_check_may_use_the_cache) {
   EXPECT(first<FetchScript>(stale)->bypassCache);
 }
 
+// The imports go around the cache with updateViaCache none, or on an old check; with imports (the default) or all, a
+// fresh check lets them use the cache, and the script itself follows bypassCache as before.
+TEST(imports_bypass_the_cache_by_the_setting_when_the_check_is_fresh) {
+  const struct {
+    UpdateViaCache setting;
+    bool scriptBypass, importsBypass;
+  } cases[] = {{UpdateViaCache::Imports, true, false}, {UpdateViaCache::All, false, false}, {UpdateViaCache::None, true, true}};
+  for (const auto& c : cases) {
+    ServiceWorkerState s;
+    openPage(s, 1, "https://a.test/index.html");
+    installScript(s, 1, 1, kScript, std::nullopt, c.setting);
+    const Actions late = s.pageCreated(3, "https://a.test/sw/b", at(61'000));
+    EXPECT_EQ(count<FetchScript>(late), size_t{1});
+    EXPECT_EQ(first<FetchScript>(late)->bypassCache, c.scriptBypass);
+    EXPECT_EQ(first<FetchScript>(late)->bypassCacheForImports, c.importsBypass);
+  }
+}
+
+TEST(imports_bypass_the_cache_on_a_stale_check_whatever_the_setting) {
+  for (const UpdateViaCache setting : {UpdateViaCache::Imports, UpdateViaCache::All, UpdateViaCache::None}) {
+    ServiceWorkerState s;
+    openPage(s, 1, "https://a.test/index.html");
+    installScript(s, 1, 1, kScript, std::nullopt, setting);
+    const Actions stale = s.pageCreated(3, "https://a.test/sw/b", Time{kSteady0 + kDay, kWall0 + kSteady0 + kDay + 61'000});
+    EXPECT_EQ(count<FetchScript>(stale), size_t{1});
+    EXPECT(first<FetchScript>(stale)->bypassCache);
+    EXPECT(first<FetchScript>(stale)->bypassCacheForImports);
+  }
+}
+
 TEST(a_registration_restored_from_the_store_is_back_with_its_versions) {
   ServiceWorkerState first1;
   openPage(first1, 1, "https://a.test/index.html");
@@ -1563,4 +1593,48 @@ TEST(a_store_after_an_erase_and_removal_reopens_without_the_files) {
   EXPECT(!std::filesystem::exists(dir.path + "/" + file));
   ServiceWorkerStore again(dir.path);
   EXPECT(again.load(kOrigin).empty());
+}
+
+TEST(a_worker_updates_a_registration_of_its_own_origin_only) {
+  ServiceWorkerState s;
+  openPage(s, 1, "https://a.test/index.html");
+  const RegistrationId rid = installScript(s, 1, 1, kScript);
+  EXPECT(first<FetchScript>(s.updateFor(kOrigin, 50, rid, at(0))).has_value());
+  EXPECT_EQ(errorOf(s.updateFor("https://b.test", 51, rid, at(0)), 51), static_cast<int>(ErrorType::InvalidState));
+  EXPECT_EQ(errorOf(s.updateFor(kOrigin, 52, 999, at(0)), 52), static_cast<int>(ErrorType::InvalidState));
+}
+
+TEST(a_worker_unregisters_a_registration_of_its_own_origin_only) {
+  ServiceWorkerState s;
+  openPage(s, 1, "https://a.test/index.html");
+  const RegistrationId rid = installScript(s, 1, 1, kScript);
+  const Actions other = s.unregisterFor("https://b.test", 52, rid, at(0));
+  EXPECT_EQ(errorOf(other, 52), static_cast<int>(ErrorType::InvalidState));
+  EXPECT(!first<EndPage>(other).has_value());
+  EXPECT(s.registration(rid) != nullptr && !s.registration(rid)->unregistered);
+  const Actions own = s.unregisterFor(kOrigin, 53, rid, at(0));
+  EXPECT_EQ(errorOf(own, 53), static_cast<int>(ErrorType::None));
+  EXPECT(first<Resolve>(own)->value);
+  EXPECT_EQ(errorOf(s.unregisterFor(kOrigin, 54, 999, at(0)), 54), static_cast<int>(ErrorType::None));
+}
+
+TEST(registrations_of_lists_the_registrations_of_one_origin) {
+  ServiceWorkerState s;
+  openPage(s, 1, "https://a.test/index.html");
+  const RegistrationId rid = installScript(s, 1, 1, kScript);
+  EXPECT_EQ(s.registrationsOf(kOrigin).size(), size_t{1});
+  EXPECT_EQ(s.registrationsOf(kOrigin).front(), rid);
+  EXPECT(s.registrationsOf("https://b.test").empty());
+  s.unregisterFor(kOrigin, 60, rid, at(0));
+  EXPECT(s.registrationsOf(kOrigin).empty());
+}
+
+TEST(the_register_answer_comes_before_the_change_of_the_new_installing_version) {
+  ServiceWorkerState s;
+  openPage(s, 1, "https://a.test/index.html");
+  const Actions a = s.registerWorker(1, 1, kScript, std::nullopt, ScriptType::Classic, UpdateViaCache::Imports, at(0));
+  const Actions b = s.scriptFetched(jobOf(a), fetched(), at(0));
+  EXPECT(indexOf<Resolve>(b) < indexOf<RegistrationChanged>(b));
+  EXPECT_EQ(count<RegistrationChanged>(b), size_t{1});
+  EXPECT(first<RegistrationChanged>(b)->registration == first<Resolve>(b)->registration);
 }

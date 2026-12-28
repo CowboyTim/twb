@@ -313,3 +313,18 @@ TEST(clipboard_messages_round_trip) {
   EXPECT(decode<RendererToBrowser>(kinds));
   EXPECT(!decode<RendererToBrowser>(encode<RendererToBrowser>(AskUser{1, static_cast<QuestionKind>(5)})));
 }
+
+TEST(service_worker_messages_come_back_as_they_were) {
+  RegistrationInfo info{.id = 3, .scope = "https://a.test/", .active = {{.id = 9, .registration = 3, .stage = ServiceWorkerStage::Activated, .url = "https://a.test/sw.js"}}};
+  const auto list = encode<std::vector<RegistrationInfo>>({info});
+  const auto answer = decode<BrowserToRenderer>(encode<BrowserToRenderer>(
+      ServiceWorkerAnswer{.request = 5, .registrations = Bytes::of(std::string(list.begin(), list.end())), .value = true}));
+  EXPECT(answer && std::holds_alternative<ServiceWorkerAnswer>(*answer));
+  if (!answer) return;
+  const std::string bytes = std::get<ServiceWorkerAnswer>(*answer).registrations.take(kMaxServiceWorkerList).value_or("");
+  const auto back = decode<std::vector<RegistrationInfo>>({reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size()});
+  EXPECT(back && back->size() == 1 && back->at(0).active.size() == 1 && back->at(0).active[0].id == 9 && back->at(0).scope == info.scope);
+  // A stage that there is not is refused.
+  info.active[0].stage = static_cast<ServiceWorkerStage>(4);
+  EXPECT(!decode<RegistrationInfo>(encode(info)));
+}

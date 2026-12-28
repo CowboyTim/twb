@@ -304,8 +304,10 @@ SharedWorker* SharedWorker_new(Context& c, const std::string& address, Value opt
   if (!readSharedOptions(c, options, o)) return nullptr;
   const auto url = c.resolve(address);
   if (!url) return c.throwDom("SyntaxError", "'" + address + "' is no valid URL");
+  const bool isBlob = url->scheme() == "blob", isData = url->scheme() == "data";
   // Only the scripts of the origin of the page can be shared with it; for others, as for the others below, the page hears of it as an error.
-  const bool isOther = url->scheme() != "blob" && url->scheme() != "data" && url->origin() != c.origin() && c.origin() != "null";
+  // A blob: address has the origin inside it, which the page checks, and a data: one has an origin of its own.
+  const bool isOther = !isBlob && !isData && url->origin() != c.origin() && c.origin() != "null";
   auto* const w = c.make<SharedWorker>(Id::SharedWorker);
   auto [here, there] = makeChannel();
   w->port = c.make<MessagePort>(Id::MessagePort, c, here);
@@ -316,12 +318,23 @@ SharedWorker* SharedWorker_new(Context& c, const std::string& address, Value opt
       if (kept->get()) c.fire(*kept->get(), "error");
     });
   };
-  // Scripts of blob: and data: addresses cannot be shared between processes; the page hears of it as an error.
-  if (isOther || !url->isHttp() || c.origin() == "null") {
+  if (isOther || !(url->isHttp() || isBlob || isData) || c.origin() == "null") {
     failed();
     return w;
   }
-  const SharedRequest request{.url = url->href(), .name = o.name, .isModule = o.isModule, .credentials = o.credentials};
+  SharedRequest request{.url = url->href(), .name = o.name, .isModule = o.isModule, .credentials = o.credentials};
+  if (isBlob) {
+    // Looked up now, as the page may revoke it at once. A revoked one connects to a worker that is running.
+    const std::string known = url->href(false);
+    if (const auto found = c.blobAt(known)) {
+      request.source = *found->second;
+      request.mimeType = found->first;
+    } else if (c.world().blobs->find(known)) {
+      // Too big to be read: the page hears of it as an error.
+      failed();
+      return w;
+    }
+  }
   if (!c.client().connectShared(request, there, c.keepShared(failed))) failed();
   return w;
 }
@@ -330,7 +343,8 @@ MessagePort* SharedWorker_port(Context&, SharedWorker& self) { return self.port;
 
 void startSharedWorker(Context& c, const SharedRequest& request, WorkerHandler handler, std::function<void(uint32_t)> started) {
   const auto url = c.resolve(request.url);
-  if (!url || !url->isHttp()) {
+  const bool isBlobOrData = url && (url->scheme() == "blob" || url->scheme() == "data");
+  if (!url || !(url->isHttp() || isBlobOrData)) {
     started(0);
     return handler.onFailed();
   }
@@ -342,6 +356,20 @@ void startSharedWorker(Context& c, const SharedRequest& request, WorkerHandler h
                                                                .isShared = true});
   setup->blobs = c.world().blobs;
   setup->ofOwner = c.client().policies();
+  if (isBlobOrData) {
+    // The script is the one that the page had; its policies are those of the page. Nothing is loaded.
+    if (!request.source || (request.isModule && !isJavaScriptType(request.mimeType))) {
+      started(0);
+      return handler.onFailed();
+    }
+    setup->source = decoded(*request.source);
+    setup->policies.self = *url;
+    for (const auto& [text, isReportOnly] : request.policies) setup->policies.policies.addHeader(text, isReportOnly);
+    const uint32_t id = c.startWorker(std::move(*setup), handler);
+    started(id);
+    if (id == 0) handler.onFailed();
+    return;
+  }
   loadScript(c, setup, request.isModule, [&c, setup, handler, started] {
     const uint32_t id = c.startWorker(std::move(*setup), handler);
     started(id);

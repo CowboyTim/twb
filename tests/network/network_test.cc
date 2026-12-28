@@ -1177,6 +1177,17 @@ TEST(what_was_read_without_cors_is_kept_apart) {
   EXPECT_EQ(*f.finish(*r, r->start(std::move(m))).error, "blocked");
 }
 
+// A script of a service worker is fetched around the cache when asked: its cache mode is honoured.
+TEST(scripts_honour_the_cache_mode) {
+  Fixture f;
+  const auto r = f.open(https("/hello"));
+  const std::string url = https("/counted?key=script-mode&type=text/javascript&control=max-age%3D1000");
+  EXPECT_EQ(f.fetch(*r, FetchKind::Script, url).body, "1");
+  EXPECT_EQ(f.fetch(*r, FetchKind::Script, url).body, "1");  // fresh: from the cache
+  StartFetch bypass{.kind = FetchKind::Script, .url = url, .cacheMode = CacheMode::Bypass};
+  EXPECT_EQ(f.finish(*r, r->start(std::move(bypass))).body, "2");
+}
+
 TEST(servers_may_keep_things_to_themselves) {
   Fixture f;
   const auto r = f.open(https("/hello"));
@@ -1283,6 +1294,24 @@ TEST(redirects_of_requests_with_a_body) {
   EXPECT_EQ(manual.start->status, 0);
   EXPECT_EQ(manual.body, "");
   EXPECT(f.finish(*r, r->start(request(https("/redirect-to?url=/echo")))).start->isRedirected);
+}
+
+// An import of another origin (importScripts, Cors): one that allows it is answered in full, with its status and its
+// body, so the service worker can compare it; one that does not allow it is blocked.
+TEST(cross_origin_imports_that_allow_cors_are_answered_in_full) {
+  Fixture f;
+  const auto r = f.open(https("/hello"));
+  const std::string url = elsewhere(https(content("text/javascript", "x()", "&headers=Access-Control-Allow-Origin:%20*")));
+  const auto got = f.finish(*r, r->start(StartFetch{.kind = FetchKind::Script, .url = url, .mode = RequestMode::Cors,
+                                                     .credentials = Credentials::SameOrigin}));
+  EXPECT_EQ(*got.error, "");
+  EXPECT(got.start && !got.start->isOpaque);
+  EXPECT_EQ(got.start->status, 200);
+  EXPECT_EQ(got.body, std::string("x()"));
+  const std::string plain = elsewhere(https(content("text/javascript", "x()")));
+  const auto refused = f.finish(*r, r->start(StartFetch{.kind = FetchKind::Script, .url = plain, .mode = RequestMode::Cors,
+                                                        .credentials = Credentials::SameOrigin}));
+  EXPECT_EQ(*refused.error, "blocked");
 }
 
 TEST(scripts_from_elsewhere_must_look_like_scripts) {
@@ -1704,5 +1733,29 @@ TEST(hosted_client_loads_its_worker_script) {
   again.kind = FetchKind::Worker;
   again.frame = 2;
   EXPECT_EQ(*f.finish(*r, r->start(std::move(again))).error, "");
+  EXPECT(f.misbehaved.empty());
+}
+
+TEST(opaque_host_fetches_with_origin_null_and_no_cookies_or_referrer) {
+  Fixture f;
+  auto r = f.addRenderer();
+  const ClientId host = f.lastClient;
+  f.body(https(withHeaders("set-cookie: a=1")));
+  f.channel->send(HostPage{host, "data:,", true});
+  // Its origin is null: a cross-origin request is answered only if the server allows all, and sends no referrer.
+  const auto& ok = f.finish(*r, r->start(request(elsewhere(https("/cors?origin=*")))));
+  EXPECT_EQ(*ok.error, "");
+  EXPECT(contains(ok.body, R"(["origin", "null"])"));
+  EXPECT(ok.body.find("\"referer\"") == std::string::npos);
+  // A server that allows another origin only is refused.
+  EXPECT_EQ(*f.finish(*r, r->start(request(elsewhere(https("/cors?origin=https://other.test"))))).error, "blocked");
+  // Its cookies are not sent, not even with credentials: include, since the request is cross-site to it.
+  StartFetch with = request(https("/cors?origin=null&credentials"));
+  with.credentials = Credentials::Include;
+  const auto& got = f.finish(*r, r->start(std::move(with)));
+  EXPECT_EQ(*got.error, "");
+  EXPECT(got.body.find("\"cookie\"") == std::string::npos);
+  // The same cookie does reach its server from a page of that server, so the test means something.
+  EXPECT(contains(f.body(https("/echo")), "a=1"));
   EXPECT(f.misbehaved.empty());
 }

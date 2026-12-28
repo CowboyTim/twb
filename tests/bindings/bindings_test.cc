@@ -5,11 +5,13 @@
 
 #include "bindings/form_util.h"
 #include "bindings/messages.h"
+#include "bindings/service_worker.h"
 #include "bindings/worker.h"
 #include "csp/sandbox.h"
 #include "bindings/objects.h"
 #include "bindings/scripts.h"
 #include "html/parser.h"
+#include "ipc/serialize.h"
 #include "test.h"
 
 using namespace twb;
@@ -29,6 +31,36 @@ struct Area final : StorageArea {
   std::map<std::u16string, std::u16string> values;
 };
 
+// The browser as service workers see it from a page: it keeps what the page sends, and the test answers it.
+struct FakeBrowser final : ServiceWorkerClient {
+  uint32_t document() override { return 7; }
+  void send(ipc::RendererToBrowser message) override { sent.push_back(std::move(message)); }
+  bool mayLoadWorker(const std::string&) override { return mayLoad; }
+  std::vector<ipc::RendererToBrowser> sent;
+  bool mayLoad = true;  // what the policy of the page says
+  // Ports: each end that goes out gets the next number from 100; a number that comes in gets a new end, whose other end is kept.
+  uint32_t nextNumber = 100;
+  size_t numbersCalls = 0;
+  std::vector<uint32_t> lastInbound;
+  std::vector<std::shared_ptr<PortEnd>> theirs;
+  std::vector<uint32_t> numbersOf(const std::vector<std::shared_ptr<PortEnd>>& ends) override {
+    ++numbersCalls;
+    std::vector<uint32_t> out;
+    for (size_t i = 0; i < ends.size(); ++i) out.push_back(nextNumber++);
+    return out;
+  }
+  std::vector<std::shared_ptr<PortEnd>> endsOf(const std::vector<uint32_t>& numbers) override {
+    lastInbound = numbers;
+    std::vector<std::shared_ptr<PortEnd>> out;
+    for (size_t i = 0; i < numbers.size(); ++i) {
+      auto [mine, other] = makeChannel();
+      theirs.push_back(other);
+      out.push_back(mine);
+    }
+    return out;
+  }
+};
+
 // A page without a layout, with time that only passes when the tests say so.
 class Fake final : public Client {
  public:
@@ -39,20 +71,28 @@ class Fake final : public Client {
   };
 
   explicit Fake(const std::string& html, std::map<std::string, Answer> files = {}, Context::Settings settings = {},
-                const std::string& address = "https://example.com/dir/page?q=1#part")
+                const std::string& address = "https://example.com/dir/page?q=1#part", bool serviceWorkers = false,
+                bool loadLater = false)
       : answers(std::move(files)) {
     document.url = address;
+    withServiceWorkers = serviceWorkers;
     context = std::make_unique<Context>(*this, document, *url::Url::parse(document.url), std::move(settings));
     // To find objects that are collected too early.
     if (const char* n = std::getenv("TWB_GC_STRESS")) context->vm().heap().setStress(static_cast<uint32_t>(std::atoi(n)));
     parser = std::make_unique<html::Parser>(document, html::ParserOptions{.scripting = true});
     parser->write(html);
+    if (!loadLater) load();
+  }
+  // The end of the document: its DOMContentLoaded, and what is waiting for it.
+  void load() {
     parser->finish();
     pump();
     run();
   }
   ~Fake() override {
     parser.reset();
+    // The handles of these hold the VM, so they go before the context does.
+    reads.clear();
     context.reset();
   }
 
@@ -92,6 +132,13 @@ class Fake final : public Client {
     }
     run();
     return out;
+  }
+
+  // Service workers: the page has them only if the test says so, and only from a secure address.
+  FakeBrowser browser;
+  bool withServiceWorkers = false;
+  ServiceWorkerClient* serviceWorkerClient() override {
+    return withServiceWorkers && document.url.starts_with("https://") ? &browser : nullptr;
   }
 
   // The clipboard: writes go to `written`; each read waits in `reads` until the test answers it.
@@ -1152,13 +1199,31 @@ TEST(shared_worker_of_another_origin_fires_an_error) {
   EXPECT_EQ(p.shared.size(), size_t{0});
 }
 
-TEST(shared_worker_from_data_or_blob_fails_later) {
+TEST(shared_worker_from_data_connects_and_its_host_decodes_it) {
   Fake p("");
-  p.eval("globalThis.errors = 0; const w = new SharedWorker('data:text/javascript,1'); w.onerror = () => errors++");
-  // The error comes as a task of its own, so it is there once the page has settled.
-  p.run();
-  EXPECT_EQ(p.eval("errors"), "1");
-  EXPECT_EQ(p.shared.size(), size_t{0});
+  p.eval("globalThis.w = new SharedWorker('data:text/javascript,1')");
+  EXPECT_EQ(p.shared.size(), size_t{1});
+  if (p.shared.size() != 1) return;
+  EXPECT_EQ(p.shared[0].first.url, "data:text/javascript,1");
+  // The address holds the script, so nothing else comes along.
+  EXPECT(!p.shared[0].first.source.has_value());
+}
+
+TEST(shared_worker_from_blob_takes_its_bytes_when_it_is_made) {
+  Fake p("");
+  p.eval("globalThis.u = URL.createObjectURL(new Blob(['onconnect = 1'], {type: 'text/javascript'})); globalThis.w = new SharedWorker(u)");
+  EXPECT_EQ(p.shared.size(), size_t{1});
+  if (p.shared.size() != 1) return;
+  EXPECT(p.shared[0].first.source.value_or("") == "onconnect = 1");
+  EXPECT_EQ(p.shared[0].first.mimeType, "text/javascript");
+}
+
+TEST(shared_worker_from_a_revoked_blob_connects_without_a_source) {
+  Fake p("");
+  p.eval("globalThis.u = URL.createObjectURL(new Blob(['x'])); URL.revokeObjectURL(u); globalThis.w = new SharedWorker(u)");
+  EXPECT_EQ(p.shared.size(), size_t{1});
+  if (p.shared.size() != 1) return;
+  EXPECT(!p.shared[0].first.source.has_value());
 }
 
 TEST(shared_worker_failure_fires_error_at_it) {
@@ -1203,3 +1268,554 @@ TEST(shared_worker_global_scope_gets_connections) {
   EXPECT_EQ(p.eval("got.join()"), ":1:true");
 }
 
+
+namespace {
+
+ipc::Bytes encodedBytes(const auto& value) {
+  const auto encoded = ipc::encode(value);
+  return ipc::Bytes::of(std::string(encoded.begin(), encoded.end()));
+}
+
+ipc::ServiceWorkerInfo versionOf(ipc::ServiceWorkerId id, ipc::RegistrationId registration, ipc::ServiceWorkerStage stage) {
+  return {.id = id, .registration = registration, .stage = stage, .url = "https://example.com/app/sw.js"};
+}
+
+}  // namespace
+
+TEST(service_workers_are_missing_where_the_page_may_not_have_them) {
+  Fake page("<!DOCTYPE html><body>", {}, {}, "https://example.com/", true);
+  EXPECT_EQ(page.eval("[typeof navigator.serviceWorker, 'serviceWorker' in navigator, typeof ServiceWorkerContainer].join()"), "object,true,function");
+  Fake plain("<!DOCTYPE html><body>");
+  EXPECT_EQ(plain.eval("[typeof navigator.serviceWorker, 'serviceWorker' in navigator, typeof ServiceWorkerContainer].join()"), "undefined,false,undefined");
+  // Only where the address is secure: here the browser would have them, but the page is not secure.
+  Fake insecure("<!DOCTYPE html><body>", {}, {}, "http://example.com/", true);
+  EXPECT_EQ(insecure.eval("'serviceWorker' in navigator"), "false");
+}
+
+TEST(service_worker_register_asks_the_browser) {
+  Fake page("<!DOCTYPE html><body>", {}, {}, "https://example.com/app/page", true);
+  page.eval("void navigator.serviceWorker.register('sw.js', {scope: './', type: 'module', updateViaCache: 'none'})");
+  EXPECT_EQ(page.browser.sent.size(), size_t{1});
+  const auto* m = std::get_if<ipc::RegisterServiceWorker>(&page.browser.sent[0]);
+  EXPECT(m != nullptr);
+  if (!m) return;
+  EXPECT_EQ(m->document, uint32_t{7});
+  EXPECT_EQ(m->url, std::string("https://example.com/app/sw.js"));
+  EXPECT_EQ(m->scope.size(), size_t{1});
+  EXPECT_EQ(m->scope.empty() ? std::string() : m->scope[0], std::string("https://example.com/app/"));
+  EXPECT(m->isModule);
+  EXPECT(m->updateViaCache == ipc::ServiceWorkerCache::None);
+  // Options that WebIDL does not allow are a TypeError, and nothing is sent.
+  EXPECT_EQ(page.eval("void navigator.serviceWorker.register('sw.js', {type: 'worker'}).catch(e => console.log(e.name))"), "TypeError");
+  EXPECT_EQ(page.eval("void navigator.serviceWorker.register('sw.js', {updateViaCache: 'maybe'}).catch(e => console.log(e.name))"), "TypeError");
+  EXPECT_EQ(page.browser.sent.size(), size_t{1});
+  // An address of more than 16 KiB is refused before anything is sent.
+  EXPECT_EQ(page.eval("void navigator.serviceWorker.register('/' + 'a'.repeat(17000)).catch(e => console.log(e.name))"), "TypeError");
+  EXPECT_EQ(page.browser.sent.size(), size_t{1});
+}
+
+TEST(service_worker_registration_changes_and_events) {
+  Fake page("<!DOCTYPE html><body>", {}, {}, "https://example.com/app/page", true);
+  page.eval("navigator.serviceWorker.getRegistration().then(r => { globalThis.reg = r; })");
+  const auto* ask = std::get_if<ipc::GetRegistrations>(&page.browser.sent.back());
+  EXPECT(ask != nullptr);
+  if (!ask) return;
+  const ipc::RegistrationInfo first{.id = 1, .scope = "https://example.com/app/", .installing = {versionOf(10, 1, ipc::ServiceWorkerStage::Installing)}};
+  page.context->serviceWorkers().registrationChanged({.registration = 1, .info = encodedBytes(first)});
+  page.context->serviceWorkers().answered({.request = ask->request, .registrations = encodedBytes(std::vector{first})});
+  page.run();
+  EXPECT_EQ(page.eval("[reg.scope, reg.installing.state, reg.active, reg.updateViaCache].join('|')"), "https://example.com/app/|installing||imports");
+  EXPECT_EQ(page.eval("globalThis.log = []; globalThis.first = reg.installing; reg.onupdatefound = () => log.push('updatefound');"
+                      "reg.installing.onstatechange = function () { log.push('statechange ' + this.state) }; 'ok'"),
+            "ok");
+  // The first version is installed, and a new one comes after it.
+  const ipc::RegistrationInfo installed{.id = 1, .scope = "https://example.com/app/", .installing = {versionOf(10, 1, ipc::ServiceWorkerStage::Installed)}};
+  page.context->serviceWorkers().registrationChanged({.registration = 1, .info = encodedBytes(installed)});
+  page.run();
+  const ipc::RegistrationInfo updated{.id = 1, .scope = "https://example.com/app/", .installing = {versionOf(11, 1, ipc::ServiceWorkerStage::Installing)},
+                                      .waiting = {versionOf(10, 1, ipc::ServiceWorkerStage::Installed)}};
+  page.context->serviceWorkers().registrationChanged({.registration = 1, .info = encodedBytes(updated)});
+  page.run();
+  EXPECT_EQ(page.eval("[log.join('|'), reg.waiting === first, reg.installing.state, reg.waiting.state].join(' ')"),
+            "statechange installed|updatefound true installing installed");
+  // The waiting one becomes active, and then the old one is redundant. Objects with listeners see that.
+  const ipc::RegistrationInfo activated{.id = 1, .scope = "https://example.com/app/", .installing = {versionOf(11, 1, ipc::ServiceWorkerStage::Installed)},
+                                        .active = {versionOf(10, 1, ipc::ServiceWorkerStage::Activated)}};
+  page.context->serviceWorkers().registrationChanged({.registration = 1, .info = encodedBytes(activated)});
+  page.run();
+  const ipc::RegistrationInfo replaced{.id = 1, .scope = "https://example.com/app/", .active = {versionOf(11, 1, ipc::ServiceWorkerStage::Activating)}};
+  page.context->serviceWorkers().registrationChanged({.registration = 1, .info = encodedBytes(replaced)});
+  page.run();
+  EXPECT_EQ(page.eval("[log.join('|'), first.state, reg.active.state, reg.active === reg.active].join(' ')"),
+            "statechange installed|updatefound|statechange activated|statechange redundant redundant activating true");
+  // Unregistered: the registration keeps what it had, and it has no worker any more.
+  page.context->serviceWorkers().registrationChanged({.registration = 1, .info = {}});
+  page.run();
+  EXPECT_EQ(page.eval("[reg.active, reg.scope].join('|')"), "|https://example.com/app/");
+}
+
+TEST(service_worker_same_id_gives_same_object) {
+  Fake page("<!DOCTYPE html><body>", {}, {}, "https://example.com/app/page", true);
+  const ipc::RegistrationInfo info{.id = 3, .scope = "https://example.com/app/", .active = {versionOf(30, 3, ipc::ServiceWorkerStage::Activated)}};
+  page.context->serviceWorkers().registrationChanged({.registration = 3, .info = encodedBytes(info)});
+  page.context->serviceWorkers().answered({.request = 0, .registrations = {}});  // an unknown answer is ignored
+  page.eval("navigator.serviceWorker.getRegistrations().then(list => { globalThis.list = list; })");
+  page.context->serviceWorkers().answered({.request = page.browser.sent.size() ? std::get<ipc::GetRegistrations>(page.browser.sent.back()).request : 0,
+                                           .registrations = encodedBytes(std::vector{info})});
+  page.run();
+  EXPECT_EQ(page.eval("[list.length, list[0] === list[0], list[0].active === list[0].active, list[0].active.scriptURL].join()"),
+            "1,true,true,https://example.com/app/sw.js");
+}
+
+TEST(service_worker_answers_settle_promises) {
+  Fake page("<!DOCTYPE html><body>", {}, {}, "https://example.com/app/page", true);
+  page.eval("navigator.serviceWorker.register('sw.js').catch(e => console.log('refused', e.name))");
+  const uint32_t request = std::get<ipc::RegisterServiceWorker>(page.browser.sent.back()).request;
+  page.context->serviceWorkers().answered({.request = request, .error = ipc::ServiceWorkerError::Security, .message = "no"});
+  EXPECT_EQ(page.eval("void 0"), "refused SecurityError");
+  page.eval("navigator.serviceWorker.getRegistration('/nothing').then(r => console.log('found', r))");
+  const uint32_t later = std::get<ipc::GetRegistrations>(page.browser.sent.back()).request;
+  page.context->serviceWorkers().answered({.request = later, .registrations = {}});
+  EXPECT_EQ(page.eval("void 0"), "found undefined");
+  page.eval("navigator.serviceWorker.ready.then(r => console.log('ready', r.scope))");
+  const ipc::RegistrationInfo info{.id = 4, .scope = "https://example.com/app/"};
+  page.context->serviceWorkers().registrationChanged({.registration = 4, .info = encodedBytes(info)});
+  page.context->serviceWorkers().answered({.request = std::get<ipc::WaitForReady>(page.browser.sent.back()).request,
+                                           .registrations = encodedBytes(std::vector{info})});
+  EXPECT_EQ(page.eval("void 0"), "ready https://example.com/app/");
+}
+
+TEST(service_worker_controller_and_change_events) {
+  Fake page("<!DOCTYPE html><body>", {}, {}, "https://example.com/app/page", true);
+  page.eval("globalThis.log = []; navigator.serviceWorker.oncontrollerchange = () => log.push('controllerchange ' + String(navigator.serviceWorker.controller));");
+  EXPECT_EQ(page.eval("String(navigator.serviceWorker.controller)"), "null");
+  const auto active = versionOf(50, 5, ipc::ServiceWorkerStage::Activating);
+  page.context->serviceWorkers().clientAdded({.document = 7, .id = "client-1", .controller = {active}});
+  page.run();
+  EXPECT_EQ(page.eval("navigator.serviceWorker.controller.state"), "activating");
+  page.context->serviceWorkers().controllerChanged({.document = 7, .controller = {}});
+  page.run();
+  EXPECT_EQ(page.eval("[log.join(), String(navigator.serviceWorker.controller)].join(' ')"), "controllerchange null null");
+}
+
+TEST(service_worker_messages_wait_until_started) {
+  Fake page("<!DOCTYPE html><body>", {}, {}, "https://example.com/app/page", true);
+  page.eval("globalThis.got = []; navigator.serviceWorker.onmessage = e => got.push(e.data)");
+  Message m;
+  {
+    const Context::Entry entry(*page.context);
+    js::ValueList transfer(page.context->vm());
+    pack(*page.context, page.context->vm().string(std::string("hello")), transfer, m, true);
+  }
+  const auto version = versionOf(60, 6, ipc::ServiceWorkerStage::Activated);
+  ipc::MessageFromServiceWorker from{.document = 7, .source = {version}, .message = ipc::Bytes::of(std::string(m.bytes))};
+  page.context->serviceWorkers().messageFrom(std::move(from));
+  page.run();
+  EXPECT_EQ(page.eval("got.join()"), "hello");
+}
+
+TEST(service_worker_postmessage_and_redundant) {
+  Fake page("<!DOCTYPE html><body>", {}, {}, "https://example.com/app/page", true);
+  const ipc::RegistrationInfo info{.id = 8, .scope = "https://example.com/app/", .active = {versionOf(80, 8, ipc::ServiceWorkerStage::Activated)}};
+  page.context->serviceWorkers().registrationChanged({.registration = 8, .info = encodedBytes(info)});
+  page.eval("globalThis.worker = null; navigator.serviceWorker.getRegistrations().then(l => { worker = l[0].active; });");
+  page.context->serviceWorkers().answered({.request = std::get<ipc::GetRegistrations>(page.browser.sent.back()).request,
+                                           .registrations = encodedBytes(std::vector{info})});
+  page.run();
+  EXPECT_EQ(page.eval("worker.postMessage({a: 1}); 'sent'"), "sent");
+  const auto* post = std::get_if<ipc::PostToServiceWorker>(&page.browser.sent.back());
+  EXPECT(post != nullptr);
+  if (post) {
+    EXPECT_EQ(post->worker, ipc::ServiceWorkerId{80});
+    EXPECT_EQ(post->document, uint32_t{7});
+  }
+  // A worker that is gone is redundant, and its messages are refused.
+  page.context->serviceWorkers().registrationChanged({.registration = 8, .info = {}});
+  page.run();
+  EXPECT_EQ(page.eval("try { worker.postMessage(1); 'no' } catch (e) { e.name }"), "InvalidStateError");
+  EXPECT_EQ(page.eval("worker.state"), "redundant");
+}
+
+namespace {
+
+// A service worker page; what it sends goes to the fake browser.
+std::unique_ptr<Fake> serviceWorkerPage() {
+  Context::Settings settings;
+  settings.isWorker = true;
+  settings.isServiceWorker = true;
+  return std::make_unique<Fake>("", std::map<std::string, Fake::Answer>{}, std::move(settings), "https://example.com/app/sw.js", true);
+}
+
+// The last request sent, which has to be of this kind.
+template <typename T>
+const T* lastSent(const Fake& p) {
+  return p.browser.sent.empty() ? nullptr : std::get_if<T>(&p.browser.sent.back());
+}
+
+std::vector<ipc::ClientInfo> sampleClients() {
+  return {
+      {.id = "a", .url = "https://example.com/app/", .kind = ipc::ClientKind::Window, .isNested = false, .isVisible = true, .isFocused = true},
+      {.id = "b", .url = "https://example.com/app/frame", .kind = ipc::ClientKind::Window, .isNested = true},
+      {.id = "w", .url = "https://example.com/app/w.js", .kind = ipc::ClientKind::SharedWorker},
+  };
+}
+
+}  // namespace
+
+TEST(service_worker_clients_are_there) {
+  auto p = serviceWorkerPage();
+  EXPECT_EQ(p->eval("[typeof self.clients.get, typeof self.clients.matchAll, typeof self.clients.claim, typeof self.clients.openWindow,"
+                    " self.clients === self.clients].join()"),
+            "function,function,function,function,true");
+}
+
+TEST(service_worker_match_all_asks_the_browser_and_filters_by_type) {
+  auto p = serviceWorkerPage();
+  p->eval("globalThis.got = ''; self.clients.matchAll({includeUncontrolled: true, type: 'all'})"
+          ".then(l => { globalThis.got = l.map(c => c.id + ':' + c.type + ':' + c.frameType).join(); })");
+  const auto* ask = lastSent<ipc::FindClients>(*p);
+  EXPECT(ask != nullptr);
+  if (!ask) return;
+  EXPECT(ask->id.empty());
+  EXPECT(ask->withUncontrolled);
+  p->context->serviceWorkerGlobal().clientsFound({.request = ask->request, .clients = encodedBytes(sampleClients())});
+  p->run();
+  EXPECT_EQ(p->eval("got"), "a:window:top-level,b:window:nested,w:sharedworker:none");
+
+  // The default is windows, and without includeUncontrolled the browser is told so.
+  p->eval("globalThis.got = ''; self.clients.matchAll().then(l => { globalThis.got = l.length; })");
+  const auto* windows = lastSent<ipc::FindClients>(*p);
+  EXPECT(windows != nullptr);
+  if (!windows) return;
+  EXPECT(!windows->withUncontrolled);
+  p->context->serviceWorkerGlobal().clientsFound({.request = windows->request, .clients = encodedBytes(sampleClients())});
+  p->run();
+  EXPECT_EQ(p->eval("got"), "2");
+
+  // The type filter works for worker clients on their own, and an unknown type is a TypeError with nothing sent.
+  p->eval("globalThis.got = ''; self.clients.matchAll({type: 'sharedworker'}).then(l => { globalThis.got = l.map(c => c.id).join(); })");
+  const auto* workers = lastSent<ipc::FindClients>(*p);
+  EXPECT(workers != nullptr);
+  if (!workers) return;
+  p->context->serviceWorkerGlobal().clientsFound({.request = workers->request, .clients = encodedBytes(sampleClients())});
+  p->run();
+  EXPECT_EQ(p->eval("got"), "w");
+  const size_t sent = p->browser.sent.size();
+  EXPECT_EQ(p->eval("self.clients.matchAll({type: 'tab'}).catch(e => { globalThis.bad = e.name; }); 'ok'"), "ok");
+  p->run();
+  EXPECT_EQ(p->eval("bad"), "TypeError");
+  EXPECT_EQ(p->browser.sent.size(), sent);
+}
+
+TEST(service_worker_get_asks_for_one_client) {
+  auto p = serviceWorkerPage();
+  p->eval("globalThis.got = 'none'; self.clients.get('b').then(c => { globalThis.got = c ? c.id : 'none'; })");
+  const auto* ask = lastSent<ipc::FindClients>(*p);
+  EXPECT(ask != nullptr);
+  if (!ask) return;
+  EXPECT(ask->id == std::vector<std::string>{"b"});
+  EXPECT(ask->withUncontrolled);
+  p->context->serviceWorkerGlobal().clientsFound({.request = ask->request, .clients = encodedBytes(std::vector{sampleClients()[1]})});
+  p->run();
+  EXPECT_EQ(p->eval("got"), "b");
+
+  // Nothing found resolves with undefined.
+  p->eval("globalThis.got = 'none'; self.clients.get('zz').then(c => { globalThis.got = String(c); })");
+  const auto* none = lastSent<ipc::FindClients>(*p);
+  EXPECT(none != nullptr);
+  if (!none) return;
+  p->context->serviceWorkerGlobal().clientsFound({.request = none->request, .clients = encodedBytes(std::vector<ipc::ClientInfo>{})});
+  p->run();
+  EXPECT_EQ(p->eval("got"), "undefined");
+
+  // An id of more than 16 KiB resolves undefined, and nothing is sent for it.
+  const size_t sent = p->browser.sent.size();
+  p->eval("globalThis.got = 'none'; self.clients.get('a'.repeat(17000)).then(c => { globalThis.got = String(c); })");
+  p->run();
+  EXPECT_EQ(p->eval("got"), "undefined");
+  EXPECT_EQ(p->browser.sent.size(), sent);
+}
+
+TEST(service_worker_claim_resolves_when_answered) {
+  auto p = serviceWorkerPage();
+  p->eval("globalThis.claimed = 'no'; self.clients.claim().then(() => { globalThis.claimed = 'yes'; })");
+  const auto* ask = lastSent<ipc::ClaimClients>(*p);
+  EXPECT(ask != nullptr);
+  if (!ask) return;
+  p->run();
+  EXPECT_EQ(p->eval("claimed"), "no");
+  p->context->serviceWorkerGlobal().answered({.request = ask->request});
+  p->run();
+  EXPECT_EQ(p->eval("claimed"), "yes");
+}
+
+TEST(service_worker_open_window_is_refused) {
+  auto p = serviceWorkerPage();
+  const size_t sent = p->browser.sent.size();
+  p->eval("globalThis.refused = 'no'; self.clients.openWindow('https://example.com/').catch(e => { globalThis.refused = e.name; })");
+  p->run();
+  EXPECT_EQ(p->eval("refused"), "InvalidAccessError");
+  EXPECT_EQ(p->browser.sent.size(), sent);
+}
+
+TEST(service_worker_client_properties_and_messages) {
+  auto p = serviceWorkerPage();
+  p->eval("globalThis.cl = null; self.clients.get('b').then(c => { globalThis.cl = c; })");
+  const auto* ask = lastSent<ipc::FindClients>(*p);
+  EXPECT(ask != nullptr);
+  if (!ask) return;
+  p->context->serviceWorkerGlobal().clientsFound({.request = ask->request, .clients = encodedBytes(std::vector{sampleClients()[1]})});
+  p->run();
+  EXPECT_EQ(p->eval("[cl.id, cl.url, cl.type, cl.frameType, cl.visibilityState, cl.focused].join('|')"),
+            "b|https://example.com/app/frame|window|nested|hidden|false");
+
+  // A window that cannot be focused or navigated from here is refused; a bad address is a TypeError.
+  const size_t sent = p->browser.sent.size();
+  p->eval("globalThis.focus = ''; globalThis.nav = ''; cl.focus().catch(e => { globalThis.focus = e.name; });"
+          "cl.navigate('https://[').catch(e => { globalThis.nav = e.name; });");
+  p->run();
+  EXPECT_EQ(p->eval("focus + ' ' + nav"), "InvalidAccessError TypeError");
+  EXPECT_EQ(p->browser.sent.size(), sent);
+
+  // A message goes to the client, and a transfer is refused.
+  EXPECT_EQ(p->eval("cl.postMessage({a: 1}); 'sent'"), "sent");
+  const auto* post = lastSent<ipc::PostToClient>(*p);
+  EXPECT(post != nullptr);
+  if (post) EXPECT_EQ(post->client, std::string("b"));
+  EXPECT_EQ(p->eval("try { cl.postMessage(1, [new ArrayBuffer(1)]); 'no' } catch (e) { e.name }"), "DataCloneError");
+
+  // A shared worker is a client too, with no frame.
+  p->eval("globalThis.w = null; self.clients.get('w').then(c => { globalThis.w = c; })");
+  const auto* find = lastSent<ipc::FindClients>(*p);
+  EXPECT(find != nullptr);
+  if (!find) return;
+  p->context->serviceWorkerGlobal().clientsFound({.request = find->request, .clients = encodedBytes(std::vector{sampleClients()[2]})});
+  p->run();
+  EXPECT_EQ(p->eval("[w.type, w.frameType, w.id].join('|')"), "sharedworker|none|w");
+}
+
+namespace {
+
+// A service worker's own context, with a fake browser behind it.
+Fake serviceWorkerContext() {
+  Context::Settings settings;
+  settings.isWorker = true;
+  settings.isServiceWorker = true;
+  return Fake("", {}, std::move(settings), "https://example.com/app/sw.js", true);
+}
+
+// The last request of the page, of the kind the test asks for.
+uint32_t requestOf(const FakeBrowser& browser, size_t back = 1) {
+  const auto& m = browser.sent[browser.sent.size() - back];
+  if (const auto* r = std::get_if<ipc::RegisterServiceWorker>(&m)) return r->request;
+  if (const auto* g = std::get_if<ipc::GetRegistrations>(&m)) return g->request;
+  return std::get<ipc::WaitForReady>(m).request;
+}
+
+}  // namespace
+
+TEST(register_update_event_comes_after_the_reactions_of_register) {
+  Fake page("<!DOCTYPE html><body>", {}, {}, "https://example.com/app/page", true);
+  page.eval("globalThis.log = []; navigator.serviceWorker.register('sw.js').then(r => {"
+            " log.push('first ' + r.installing.state); r.onupdatefound = () => log.push('updatefound ' + r.installing.state); })");
+  const uint32_t request = requestOf(page.browser);
+  const ipc::RegistrationInfo info{.id = 2, .scope = "https://example.com/app/", .installing = {versionOf(20, 2, ipc::ServiceWorkerStage::Installing)}};
+  // The answer comes before the change of the registration, which then brings nothing new.
+  page.context->serviceWorkers().answered({.request = request, .registrations = encodedBytes(std::vector{info})});
+  page.context->serviceWorkers().registrationChanged({.registration = 2, .info = encodedBytes(info)});
+  page.run();
+  EXPECT_EQ(page.eval("log.join('|')"), "first installing|updatefound installing");
+}
+
+TEST(service_worker_messages_arrive_once_the_document_has_loaded) {
+  Fake page("<!DOCTYPE html><body>", {}, {}, "https://example.com/app/page", true);
+  page.eval("globalThis.got = []; navigator.serviceWorker.addEventListener('message', e => got.push(e.data))");
+  Message m;
+  {
+    const Context::Entry entry(*page.context);
+    js::ValueList transfer(page.context->vm());
+    pack(*page.context, page.context->vm().string(std::string("loaded")), transfer, m, true);
+  }
+  const auto version = versionOf(61, 6, ipc::ServiceWorkerStage::Activated);
+  page.context->serviceWorkers().messageFrom({.document = 7, .source = {version}, .message = ipc::Bytes::of(std::string(m.bytes))});
+  page.run();
+  EXPECT_EQ(page.eval("got.join()"), "loaded");
+}
+
+TEST(extendable_events_and_wait_until_in_a_service_worker) {
+  Fake p = serviceWorkerContext();
+  EXPECT_EQ(p.eval("[typeof ExtendableEvent, typeof ExtendableMessageEvent, typeof self.clients, typeof self.skipWaiting].join()"),
+            "function,function,object,function");
+  // Events that the script made are not running, so they cannot wait.
+  EXPECT_EQ(p.eval("try { new ExtendableEvent('x').waitUntil(Promise.resolve()); 'no' } catch (e) { e.name }"), "InvalidStateError");
+  EXPECT_EQ(p.eval("new ExtendableMessageEvent('message', {data: 5}).data"), "5");
+  // The install event waits for what its handler gives, and reports it when that is settled.
+  p.eval("globalThis.resolveIt = null; self.oninstall = e => { e.waitUntil(new Promise(r => { resolveIt = r; })); globalThis.ev = e; }");
+  p.context->serviceWorkerGlobal().run({.event = 1, .kind = ipc::ServiceWorkerEventKind::Install});
+  p.run();
+  EXPECT(p.browser.sent.empty());
+  p.eval("resolveIt(1); 'ok'");
+  const auto* done = std::get_if<ipc::ServiceWorkerEventDone>(&p.browser.sent.back());
+  EXPECT(done != nullptr);
+  if (done) {
+    EXPECT_EQ(done->event, uint32_t{1});
+    EXPECT(done->isOk);
+  }
+  // Once it is over, waitUntil() is an InvalidStateError.
+  EXPECT_EQ(p.eval("try { ev.waitUntil(Promise.resolve()); 'no' } catch (e) { e.name }"), "InvalidStateError");
+  // A rejected promise makes the event fail; a handler that throws does not.
+  p.eval("self.oninstall = e => { e.waitUntil(Promise.reject(1)); }; 'ok'");
+  p.context->serviceWorkerGlobal().run({.event = 2, .kind = ipc::ServiceWorkerEventKind::Install});
+  p.run();
+  const auto* failed = std::get_if<ipc::ServiceWorkerEventDone>(&p.browser.sent.back());
+  EXPECT(failed != nullptr);
+  if (failed) {
+    EXPECT(!failed->isOk);
+  }
+}
+
+TEST(service_worker_global_scope_has_its_registration_and_worker) {
+  Fake p = serviceWorkerContext();
+  const ipc::RegistrationInfo info{.id = 9, .scope = "https://example.com/app/", .active = {versionOf(70, 9, ipc::ServiceWorkerStage::Activating)}};
+  p.context->serviceWorkerGlobal().start(70, info);
+  EXPECT_EQ(p.eval("[registration.scope, serviceWorker.state, serviceWorker.scriptURL, registration.active === serviceWorker].join()"),
+            "https://example.com/app/,activating,https://example.com/app/sw.js,true");
+}
+
+TEST(service_worker_register_is_refused_by_the_policy_of_the_page) {
+  Fake page("<!DOCTYPE html><body>", {}, {}, "https://example.com/app/page", true);
+  page.browser.mayLoad = false;
+  const size_t before = page.browser.sent.size();
+  page.eval("globalThis.refused = ''; navigator.serviceWorker.register('sw.js').catch(e => { refused = e.name })");
+  EXPECT_EQ(page.eval("refused"), "SecurityError");
+  EXPECT_EQ(page.browser.sent.size(), before);
+  // A blob: address is a TypeError for a service worker.
+  page.browser.mayLoad = true;
+  page.eval("globalThis.blobName = ''; navigator.serviceWorker.register('blob:https://example.com/x').catch(e => { blobName = e.name })");
+  EXPECT_EQ(page.eval("blobName"), "TypeError");
+}
+
+namespace {
+
+// The bytes of a text message, as a page packs them, for a message from the browser.
+ipc::Bytes packedText(Context& c, const std::string& text) {
+  Message m;
+  {
+    const Context::Entry entry(c);
+    js::ValueList transfer(c.vm());
+    pack(c, c.vm().string(text), transfer, m, true);
+  }
+  return ipc::Bytes::of(std::string(m.bytes));
+}
+
+// A service worker of the page, active, from its registration: the worker is kept in `worker`.
+void activeWorker(Fake& page, ipc::ServiceWorkerId id) {
+  const ipc::RegistrationInfo info{.id = 8, .scope = "https://example.com/app/", .active = {versionOf(id, 8, ipc::ServiceWorkerStage::Activated)}};
+  page.eval("globalThis.worker = null; navigator.serviceWorker.getRegistrations().then(l => { worker = l[0].active; });");
+  page.context->serviceWorkers().answered({.request = requestOf(page.browser), .registrations = encodedBytes(std::vector{info})});
+  page.run();
+}
+
+}  // namespace
+
+TEST(service_worker_onmessage_starts_the_messages_that_wait) {
+  Fake page("<!DOCTYPE html><body>", {}, {}, "https://example.com/app/page", true, true);
+  page.eval("globalThis.got = []; navigator.serviceWorker.addEventListener('message', e => got.push(e.data))");
+  page.context->serviceWorkers().messageFrom({.document = 7, .source = {versionOf(61, 6, ipc::ServiceWorkerStage::Activated)},
+                                              .message = packedText(*page.context, "hello")});
+  page.run();
+  // A listener does not start the messages; the document has not loaded yet.
+  EXPECT_EQ(page.eval("got.length"), "0");
+  // Setting onmessage starts them, and the message that waited goes to both.
+  page.eval("globalThis.got2 = []; navigator.serviceWorker.onmessage = e => got2.push(e.data)");
+  EXPECT_EQ(page.eval("got.join() + '|' + got2.join()"), "hello|hello");
+}
+
+TEST(service_worker_document_that_goes_inactive_gets_no_more_events) {
+  Fake page("<!DOCTYPE html><body>", {}, {}, "https://example.com/app/page", true);
+  Context& c = *page.context;
+  // A native function that closes the frame of the document, as a navigation would. It reaches the context through `closing`.
+  static Context* closing = nullptr;
+  closing = &c;
+  c.global()->setDirect(c.vm(), c.vm().key("closeIt"),
+                        js::Value(js::makeClosure(c.vm(), [](js::VM&, js::Args&) -> js::Value {
+                          closing->frame().close();
+                          return {};
+                        }, 0, {})),
+                        js::kHidden);
+  const ipc::RegistrationInfo first{.id = 1, .scope = "https://example.com/app/", .installing = {versionOf(10, 1, ipc::ServiceWorkerStage::Installing)}};
+  page.eval("globalThis.log = []; navigator.serviceWorker.getRegistration().then(r => {"
+            " r.onupdatefound = () => { log.push('updatefound'); closeIt(); };"
+            " r.installing.onstatechange = () => log.push('statechange'); })");
+  page.context->serviceWorkers().answered({.request = requestOf(page.browser), .registrations = encodedBytes(std::vector{first})});
+  page.run();
+  // The change makes two events: updatefound closes the document, so the statechange after it does not come.
+  const ipc::RegistrationInfo changed{.id = 1, .scope = "https://example.com/app/", .installing = {versionOf(11, 1, ipc::ServiceWorkerStage::Installing)},
+                                      .waiting = {versionOf(10, 1, ipc::ServiceWorkerStage::Installed)}};
+  page.context->serviceWorkers().registrationChanged({.registration = 1, .info = encodedBytes(changed)});
+  page.run();
+  EXPECT(!c.isFullyActive());
+  closing = nullptr;
+  EXPECT_EQ(page.eval("log.join('|')"), "updatefound");
+}
+
+TEST(wait_until_counts_a_thenable_that_waits_again) {
+  auto p = serviceWorkerPage();
+  p->eval("globalThis.reads = 0; self.oninstall = e => { const t = { get then() { reads++; e.waitUntil(Promise.resolve()); return (res) => res(1); } };"
+          " e.waitUntil(t); }");
+  p->context->serviceWorkerGlobal().run({.event = 5, .kind = ipc::ServiceWorkerEventKind::Install});
+  p->run();
+  size_t dones = 0;
+  bool ok = false;
+  for (const auto& m : p->browser.sent) {
+    if (const auto* d = std::get_if<ipc::ServiceWorkerEventDone>(&m); d && d->event == 5) {
+      ++dones;
+      ok = d->isOk;
+    }
+  }
+  EXPECT_EQ(dones, size_t{1});
+  EXPECT(ok);
+  EXPECT_EQ(p->eval("reads > 0"), "true");
+}
+
+TEST(service_worker_ports_go_out_with_the_message_and_come_in_with_it) {
+  Fake page("<!DOCTYPE html><body>", {}, {}, "https://example.com/app/page", true);
+  activeWorker(page, 80);
+  // Out: a MessagePort in the transfer list is a number on the wire, and the browser gets it with the message.
+  EXPECT_EQ(page.eval("globalThis.ch = new MessageChannel(); worker.postMessage('x', [ch.port1]); 'sent'"), "sent");
+  const auto* post = lastSent<ipc::PostToServiceWorker>(page);
+  EXPECT(post != nullptr);
+  if (post) {
+    EXPECT_EQ(post->ports.size(), size_t{1});
+    EXPECT_EQ(post->ports.empty() ? uint32_t{0} : post->ports[0], uint32_t{100});
+  }
+  EXPECT_EQ(page.browser.numbersCalls, size_t{1});
+  // In: numbers from the browser become ports of the event.
+  page.eval("globalThis.gotPorts = ''; navigator.serviceWorker.onmessage = e => { gotPorts = e.ports.length + ':' + (e.ports[0] instanceof MessagePort) }");
+  page.context->serviceWorkers().messageFrom({.document = 7, .source = {versionOf(80, 8, ipc::ServiceWorkerStage::Activated)},
+                                              .message = packedText(*page.context, "with port"), .ports = {55}});
+  page.run();
+  EXPECT_EQ(page.eval("gotPorts"), "1:true");
+  EXPECT_EQ(page.browser.lastInbound.size(), size_t{1});
+}
+
+TEST(client_and_worker_messages_carry_ports) {
+  auto p = serviceWorkerPage();
+  p->eval("globalThis.cl = null; self.clients.get('a').then(c => { cl = c; })");
+  const auto* find = lastSent<ipc::FindClients>(*p);
+  EXPECT(find != nullptr);
+  if (!find) return;
+  const std::vector<ipc::ClientInfo> one{sampleClients()[0]};
+  p->context->serviceWorkerGlobal().clientsFound({.request = find->request, .clients = encodedBytes(one)});
+  p->run();
+  EXPECT_EQ(p->eval("globalThis.ch2 = new MessageChannel(); cl.postMessage('y', [ch2.port2]); 'sent'"), "sent");
+  const auto* post = lastSent<ipc::PostToClient>(*p);
+  EXPECT(post != nullptr);
+  if (post) EXPECT_EQ(post->ports.size(), size_t{1});
+  // In the worker, a message with a port gets it in its event.
+  p->eval("globalThis.gotPorts = ''; self.onmessage = e => { gotPorts = e.ports.length + ':' + (e.ports[0] instanceof MessagePort) }");
+  p->context->serviceWorkerGlobal().run({.event = 7, .kind = ipc::ServiceWorkerEventKind::Message,
+                                         .message = packedText(*p->context, "in worker"), .ports = {56}});
+  p->run();
+  EXPECT_EQ(p->eval("gotPorts"), "1:true");
+}

@@ -14,6 +14,7 @@
 #include "bindings/objects.h"
 #include "bindings/observers.h"
 #include "bindings/scripts.h"
+#include "bindings/service_worker.h"
 #include "bindings/streams.h"
 #include "csp/sandbox.h"
 #include "dom/forms.h"
@@ -169,7 +170,7 @@ double wallTime() {
 
 Context::Context(Client& client, dom::Document& document, const url::Url& url, Settings settings)
     : client_(&client), document_(document), url_(url), origin_(std::move(settings.origin)), base_(std::move(settings.base)),
-      sandbox_(settings.sandbox), runsScripts_(!(sandbox_ & csp::kNoScripts)), isWorker_(settings.isWorker), isShared_(settings.isShared),
+      sandbox_(settings.sandbox), runsScripts_(!(sandbox_ & csp::kNoScripts)), isWorker_(settings.isWorker), isShared_(settings.isShared), isServiceWorker_(settings.isServiceWorker),
       frame_(settings.frame ? std::move(settings.frame) : std::make_shared<Frame>()),
       keptWorld_(settings.world ? std::move(settings.world) : std::make_shared<World>()), world_(*keptWorld_), vm_(world_.vm_) {
   timeOrigin = wallTime();
@@ -269,6 +270,7 @@ Value Context::windowOf(Frame& other) { return &other == frame_.get() ? Value(gl
 
 void Context::install() {
   prototypes_.resize(kInterfaceCount);
+  const bool hasServiceWorkers = client().serviceWorkerClient() != nullptr;
   std::vector<Object*> constructors(kInterfaceCount);
   std::unordered_map<std::string_view, std::pair<Object*, Object*>> handlers;
   Object* const global = realm_->global;
@@ -281,8 +283,10 @@ void Context::install() {
     Object* parent = i.parent ? prototypes_[i.parent] : vm_.intrinsic(Intrinsic::ObjectPrototype);
     if (id == Id::DOMException) parent = vm_.intrinsic(Intrinsic::ErrorPrototype);
     // Each global scope puts its members on the global object, so only the one of this worker may be there.
-    const bool isOtherScope = (id == Id::DedicatedWorkerGlobalScope && isShared_) || (id == Id::SharedWorkerGlobalScope && !isShared_);
-    if (isOtherScope || (isWorker_ ? !(i.flags & (kInWorker | kOnlyInWorker)) : (i.flags & kOnlyInWorker) != 0)) {
+    const bool isOtherScope = (id == Id::DedicatedWorkerGlobalScope && (isShared_ || isServiceWorker_)) || (id == Id::SharedWorkerGlobalScope && !isShared_);
+    // Service workers are not there where the page may not have them, so that pages can tell.
+    const bool isServiceWorkerOnly = (!hasServiceWorkers && (i.flags & kWithServiceWorkers)) || ((i.flags & kOnlyInServiceWorker) && !isServiceWorker_);
+    if (isOtherScope || isServiceWorkerOnly || (isWorker_ ? !(i.flags & (kInWorker | kOnlyInWorker)) : (i.flags & kOnlyInWorker) != 0)) {
       prototypes_[n] = vm_.objectWith(parent);  // for the platform itself
       continue;
     }
@@ -311,6 +315,7 @@ void Context::install() {
     for (size_t k = 0; k < i.memberCount; ++k) {
       const Member& m = i.members[k];
       if (isWorker_ && m.flags & kNotInWorker) continue;
+      if (!hasServiceWorkers && (m.flags & kOnlyWithServiceWorkers)) continue;
       // What cannot be changed would have to be on each object. Only those of the
       // window, of which there is one, are.
       Object* const o = m.flags & kStatic ? statics : i.flags & kGlobal ? global : p;
@@ -349,6 +354,8 @@ void Context::install() {
               if (!t) return vm.throwTypeError("'this' is no event target");
               t->setHandler(type_, args[0].isObject() ? args[0] : Value::null());
               if (t->isA(Id::MessagePort) && type_ == "message") static_cast<MessagePort*>(t)->start();
+              // Setting onmessage starts the messages of a service worker container, as startMessages() does.
+              if (t->isA(Id::ServiceWorkerContainer) && type_ == "message") c.serviceWorkers().startMessages();
               return {};
             }, 1, {type});
           }
@@ -381,7 +388,7 @@ void Context::install() {
       }
     }
   }
-  const Id own = !isWorker_ ? Id::Window : isShared_ ? Id::SharedWorkerGlobalScope : Id::DedicatedWorkerGlobalScope;
+  const Id own = !isWorker_ ? Id::Window : isServiceWorker_ ? Id::ServiceWorkerGlobalScope : isShared_ ? Id::SharedWorkerGlobalScope : Id::DedicatedWorkerGlobalScope;
   global->setPrototype(vm_, prototype(own));
   installStreams(*this, prototype(Id::ReadableStream));
   // What the platform uses itself.
@@ -464,6 +471,7 @@ void Context::trace(Tracer& t) {
   t.visitAll(rejections_);
   t.visitAll(selectedControls_);
   watchers_->trace(t);
+  if (serviceWorkers_) serviceWorkers_->trace(t);
   for (MessagePort* p : *ports) {
     if (p->isAwaited()) t.visit(p);
   }

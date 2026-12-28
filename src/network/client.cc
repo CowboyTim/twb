@@ -265,9 +265,9 @@ void Client::deliver(std::unique_ptr<Loader> navigation) {
   fetch.adopt(std::move(navigation));
 }
 
-void Client::hostPage(const url::Url& url) {
+void Client::hostPage(const url::Url& url, bool isOpaque) {
   if (!documents_.empty()) return;
-  documents_.emplace(0, Document{.url = url, .parent = 0, .isOpaque = false, .policies = nullptr});
+  documents_.emplace(0, Document{.url = url, .parent = 0, .isOpaque = isOpaque, .policies = nullptr});
 }
 
 void Client::on(ipc::StartFetch m) {
@@ -318,7 +318,10 @@ void Client::startWaiting() {
         request.kind = LoadKind::Font;
         request.mode = ipc::RequestMode::Cors;
         break;
-      case ipc::FetchKind::Script: request.kind = LoadKind::Script; break;
+      case ipc::FetchKind::Script:
+        request.kind = LoadKind::Script;
+        if (m.cacheMode != ipc::CacheMode::Normal) request.cacheMode = m.cacheMode;
+        break;
       case ipc::FetchKind::Module: request.kind = LoadKind::Module; break;
       case ipc::FetchKind::Worker:
         request.kind = LoadKind::Worker;

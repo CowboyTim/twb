@@ -68,7 +68,7 @@ void Network::save(NavigationId id, UniqueFd file, SaveHandler handler) {
 
 void Network::deliver(NavigationId id, ClientId client) { send(Deliver{id, client}); }
 void Network::addClient(ClientId client, UniqueFd channel) { send(AddClient{client, std::move(channel)}); }
-void Network::hostPage(ClientId client, std::string url) { send(HostPage{client, std::move(url)}); }
+void Network::hostPage(ClientId client, std::string url, bool isOpaque) { send(HostPage{client, std::move(url), isOpaque}); }
 
 void Network::applySettings() {
   if (channel_) channel_->send(SetCookiePolicy{browser_.profile().settings().allowsThirdPartyCookies()});

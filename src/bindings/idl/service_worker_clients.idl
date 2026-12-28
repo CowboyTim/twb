@@ -1,0 +1,23 @@
+// The clients of a service worker: the documents and workers of its origin that it may see. Only in a service worker.
+
+[Cpp=Plain, Exposed=OnlyServiceWorker] interface Clients {
+  Promise<any> get(any id);
+  Promise<any> matchAll(optional any options);
+  Promise<undefined> openWindow(any url);
+  Promise<undefined> claim();
+};
+
+[Cpp=ClientObject, Exposed=OnlyServiceWorker] interface Client {
+  readonly attribute USVString url;
+  readonly attribute DOMString frameType;
+  readonly attribute DOMString id;
+  readonly attribute DOMString type;
+  undefined postMessage(any message, optional any transfer);
+};
+
+[Cpp=WindowClientObject, Exposed=OnlyServiceWorker] interface WindowClient : Client {
+  readonly attribute DOMString visibilityState;
+  readonly attribute boolean focused;
+  Promise<WindowClient> focus();
+  Promise<WindowClient?> navigate(any url);
+};

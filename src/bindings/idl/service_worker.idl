@@ -1,0 +1,66 @@
+// Service workers, as pages see them. They are there only where the page may have them (see ServiceWorkerClient);
+// elsewhere the interfaces and navigator.serviceWorker are missing altogether.
+
+[Exposed=ServiceWorker] interface ServiceWorkerContainer : EventTarget {
+  readonly attribute ServiceWorker? controller;
+  readonly attribute Promise<ServiceWorkerRegistration> ready;
+  Promise<ServiceWorkerRegistration> register(USVString scriptURL, optional any options);
+  Promise<any> getRegistration(optional any clientURL);
+  Promise<any> getRegistrations();
+  undefined startMessages();
+  attribute EventHandler oncontrollerchange;
+  attribute EventHandler onmessage;
+  attribute EventHandler onmessageerror;
+};
+
+[Exposed=ServiceWorkerInWorker] interface ServiceWorkerRegistration : EventTarget {
+  readonly attribute ServiceWorker? installing;
+  readonly attribute ServiceWorker? waiting;
+  readonly attribute ServiceWorker? active;
+  readonly attribute USVString scope;
+  readonly attribute DOMString updateViaCache;
+  Promise<ServiceWorkerRegistration> update();
+  Promise<boolean> unregister();
+  attribute EventHandler onupdatefound;
+};
+
+[Exposed=ServiceWorkerInWorker] interface ServiceWorker : EventTarget {
+  readonly attribute USVString scriptURL;
+  readonly attribute DOMString state;
+  undefined postMessage(any message, optional any options);
+  attribute EventHandler onstatechange;
+  attribute EventHandler onerror;
+};
+
+[Cpp=Plain] interface mixin NavigatorServiceWorker {
+  [Exposed=ServiceWorker] readonly attribute ServiceWorkerContainer serviceWorker;
+};
+Navigator includes NavigatorServiceWorker;
+
+// ---- What only a service worker has ----
+
+[Global, Cpp=EventTarget, Exposed=OnlyServiceWorker] interface ServiceWorkerGlobalScope : WorkerGlobalScope {
+  readonly attribute Clients clients;
+  readonly attribute ServiceWorkerRegistration registration;
+  readonly attribute ServiceWorker serviceWorker;
+  Promise<undefined> skipWaiting();
+  attribute EventHandler oninstall;
+  attribute EventHandler onactivate;
+  attribute EventHandler onmessage;
+  attribute EventHandler onmessageerror;
+};
+
+// Events of a service worker. Those that are its life cycle may wait for promises with waitUntil().
+[Cpp=Event, Exposed=OnlyServiceWorker] interface ExtendableEvent : Event {
+  constructor(DOMString type, optional any init);
+  undefined waitUntil(any promise);
+};
+
+[Cpp=Event, Fields, Exposed=OnlyServiceWorker] interface ExtendableMessageEvent : ExtendableEvent {
+  constructor(DOMString type, optional any init);
+  readonly attribute any data;
+  readonly attribute any origin;
+  readonly attribute any lastEventId;
+  readonly attribute any source;
+  readonly attribute any ports;
+};

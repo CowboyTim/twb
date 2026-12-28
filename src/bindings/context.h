@@ -40,6 +40,9 @@ class Scripts;
 class DataTransfer;
 class Editor;
 class MessagePort;
+class ServiceWorkerClient;
+class ServiceWorkers;
+class ServiceWorkerGlobal;
 struct EditMemory;
 struct PortEnd;
 struct Watchers;
@@ -236,6 +239,12 @@ struct SharedRequest {
   std::string url, name;
   bool isModule = false;
   FetchRequest::Credentials credentials = FetchRequest::Credentials::SameOrigin;
+  // Of a blob: address, as the page had it when it connected: its bytes and type. Nothing if it was revoked.
+  // Set by the host for a data: address, from the address itself.
+  std::optional<std::string> source;
+  std::string mimeType;
+  // The policies of the page that connected, for a worker of a blob: or data: address: the text, and whether it only reports.
+  std::vector<std::pair<std::string, bool>> policies;
 };
 
 // What the page around the scripts has to provide.
@@ -409,6 +418,8 @@ class Client {
   virtual void broadcast(const std::string& /*name*/, const std::string& /*message*/) {}
   // Null if the page may not have any.
   virtual StorageArea* storage(bool isSession) = 0;
+  // What the page tells the browser about its service workers. Null: the document has none, and their interfaces are not there.
+  virtual ServiceWorkerClient* serviceWorkerClient() { return nullptr; }
 };
 
 // One that has nothing and does nothing, for documents that are gone.
@@ -430,6 +441,7 @@ class Context final : private dom::Observer {
     uint32_t sandbox = 0;                    // see csp::Sandbox
     bool isWorker = false;                   // then the document is only there because something has to be
     bool isShared = false;                   // a shared worker: its global scope is SharedWorkerGlobalScope
+    bool isServiceWorker = false;            // a service worker: its global scope is ServiceWorkerGlobalScope
   };
   Context(Client& client, dom::Document& document, const url::Url& url) : Context(client, document, url, Settings()) {}
   Context(Client& client, dom::Document& document, const url::Url& url, Settings settings);
@@ -464,7 +476,12 @@ class Context final : private dom::Observer {
   // Whether its document is fully active, so that tasks for it may run: its frame shows it, and so does every
   // frame around that. A worker has no frame that shows it, and is active as long as it runs.
   bool isFullyActive() const;
+  // The copy of the service workers that the browser has told this document of. Only where serviceWorkerClient() is not null.
+  ServiceWorkers& serviceWorkers();
+  // The worker's side of a service worker, for a context that is one.
+  ServiceWorkerGlobal& serviceWorkerGlobal();
   bool isShared() const { return isShared_; }
+  bool isServiceWorker() const { return isServiceWorker_; }
   // Only in a worker.
   struct WorkerSide {
     std::string name;
@@ -759,7 +776,7 @@ class Context final : private dom::Observer {
   const std::string origin_;
   const std::optional<url::Url> base_;
   const uint32_t sandbox_;
-  const bool runsScripts_, isWorker_, isShared_;
+  const bool runsScripts_, isWorker_, isShared_, isServiceWorker_;
   const std::shared_ptr<Frame> frame_;
   bool isRetired_ = false;
   bool isCollected_ = false;  // nothing can reach it any more
@@ -818,6 +835,8 @@ class Context final : private dom::Observer {
   std::vector<std::shared_ptr<std::function<void()>>> sharedFailures_;  // see keepShared()
   std::vector<NodeWrapper*> linkedCanvases_;
   std::shared_ptr<int> alive_ = std::make_shared<int>(0);
+  std::shared_ptr<ServiceWorkers> serviceWorkers_;  // made the first time it is used, after the VM is set up
+  std::shared_ptr<ServiceWorkerGlobal> serviceWorkerGlobal_;
 };
 
 }  // namespace twb::bindings

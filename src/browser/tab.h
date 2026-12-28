@@ -232,6 +232,8 @@ class Tab : public std::enable_shared_from_this<Tab> {
   void on(Page& page, ipc::SendToPort m);
   void on(Page& page, ipc::ClosePort m);
   void on(Page& page, ipc::WorkerGone m);
+  // Service workers: not yet.
+  void on(Page& page, ipc::ServiceWorkerRequest auto&&) { onPageGone(page.id, "no service workers here"); }
   void on(Page& page, ipc::MayLeave m);
   void on(Page& page, ipc::Unloaded);
   void on(Page& page, ipc::Painted m);

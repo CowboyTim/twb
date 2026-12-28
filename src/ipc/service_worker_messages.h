@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 #include "base/unique_fd.h"
@@ -61,13 +62,13 @@ struct ClientInfo {
 
 // A document that can have service workers is about to be filled: its address is known, and none of its scripts
 // and other files have been asked for. Leads to a ClientAdded, for which the document waits.
-struct AddClient {
+struct AddServiceClient {
   uint32_t document = 0;
   std::string url;
   bool isNested = false;
   template <typename V> void visit(V& v) { v(document, url, isNested); }
 };
-struct RemoveClient {
+struct RemoveServiceClient {
   uint32_t document = 0;
   template <typename V> void visit(V& v) { v(document); }
 };
@@ -167,18 +168,21 @@ struct ControllerChanged {
 };
 enum class ServiceWorkerError : uint8_t { None, Type, Security, InvalidState, Abort, Quota, kLast = Quota };
 struct ServiceWorkerAnswer {
+  uint32_t document = 0;  // that asked: each counts its own requests. 0 for a service worker
   uint32_t request = 0;
   ServiceWorkerError error = ServiceWorkerError::None;
   std::string message;
   Bytes registrations;  // an encoded std::vector<RegistrationInfo>; empty for none
   bool value = false;
-  template <typename V> void visit(V& v) { v(request, error, message, registrations, value); }
+  template <typename V> void visit(V& v) { v(document, request, error, message, registrations, value); }
 };
-// To every process with a document or a worker of the origin. Always comes before an answer or an event that
-// follows from the change. The receiver ignores registrations that none of its scripts has.
+// To every process with a document or a worker of the origin, once each. Comes before an answer or an event that
+// follows from the change, with one exception: the answer to register() or update() comes before the change that
+// shows the new installing version, and has it already. The receiver ignores registrations that none of its
+// scripts has.
 struct RegistrationChanged {
   RegistrationId registration = 0;
-  Bytes info;  // an encoded RegistrationInfo; empty once the registration is gone
+  Bytes info;  // an encoded RegistrationInfo; empty once it is gone, which is after its last page if it is unregistered
   template <typename V> void visit(V& v) { v(registration, info); }
 };
 // For navigator.serviceWorker of the document.
@@ -200,7 +204,7 @@ struct StartServiceWorker {
   ServiceWorkerId worker = 0;
   Bytes registration;  // an encoded RegistrationInfo
   Bytes source;
-  std::string mimeType;
+  std::string mimeType;  // without parameters, at most 256 bytes
   Bytes policy;  // the Content-Security-Policy headers of the script, one per line
   Bytes referrerPolicy;
   uint32_t importCount = 0;
@@ -229,5 +233,16 @@ struct ClientsFound {
   Bytes clients;  // an encoded std::vector<ClientInfo>; the last focused one first
   template <typename V> void visit(V& v) { v(request, clients); }
 };
+
+// For the catch-all handlers of processes that cannot be sent these, or do nothing with them.
+template <typename T, typename... Any>
+inline constexpr bool kIsOneOf = (std::is_same_v<T, Any> || ...);
+template <typename T>
+concept ServiceWorkerRequest = kIsOneOf<T, AddServiceClient, RemoveServiceClient, RegisterServiceWorker, UpdateRegistration, Unregister, GetRegistrations,
+                                        WaitForReady, PostToServiceWorker, ServiceWorkerReady, ServiceWorkerEventDone, KeepImport, SkipWaiting,
+                                        ClaimClients, FindClients, PostToClient>;
+template <typename T>
+concept ServiceWorkerNotice = kIsOneOf<T, ClientAdded, ControllerChanged, ServiceWorkerAnswer, RegistrationChanged, MessageFromServiceWorker,
+                                       StartServiceWorker, StoredImport, ServiceWorkerEvent, ClientsFound>;
 
 }  // namespace twb::ipc

@@ -133,11 +133,14 @@ struct ScriptResponse {
 
 // Fetch the script of a job. The caller reads the newest version's body of `registration` (0 if none) to compare.
 // bypassCache: go around the HTTP cache (the last check is old or in the future, or updateViaCache is not all).
+// bypassCacheForImports: the same for the imports: true if updateViaCache is none, or the last check is old or in
+// the future; with imports (the default) or all, a fresh check may use the cache.
 struct FetchScript {
   JobId job = 0;
   std::string url;
   RegistrationId registration = 0;
   bool bypassCache = false;
+  bool bypassCacheForImports = false;
 };
 // Start the worker of a version. When it runs, the caller calls workerReady(), or workerFailedToStart().
 // workerReady() for a version that was not started (or was given up) is ignored.
@@ -219,6 +222,10 @@ class ServiceWorkerState {
   Actions update(PageId page, RequestId request, RegistrationId registration, Time now);
   // registration.unregister(). Resolves with value false if there is no such registration.
   Actions unregister(PageId page, RequestId request, RegistrationId registration, Time now);
+  // The same for a worker, which has no page: `origin` is the origin of the worker. Another origin's registration
+  // resolves with InvalidState.
+  Actions updateFor(const std::string& origin, RequestId request, RegistrationId registration, Time now);
+  Actions unregisterFor(const std::string& origin, RequestId request, RegistrationId registration, Time now);
 
   // A document is created at `url`. It is controlled from now on if the URL matches an
   // active registration. A navigation in scope checks for an update if the last check is over a minute old.
@@ -274,6 +281,8 @@ class ServiceWorkerState {
   // The registration with this scope, if it is not unregistered.
   std::optional<RegistrationId> registrationFor(const std::string& scope) const;
   std::optional<VersionId> controller(PageId page) const;
+  // The registrations of an origin that are not unregistered.
+  std::vector<RegistrationId> registrationsOf(const std::string& origin) const;
   // What to store of a registration; nullopt if it has no kept version. Not for unregistered ones.
   std::optional<PersistedRegistration> persisted(RegistrationId id) const;
 
@@ -309,7 +318,8 @@ class ServiceWorkerState {
   bool isUsed(const Registration& r) const;
   uint32_t users(VersionId version) const;
   bool isStale(const Registration& r, Time now) const;
-  void enqueue(const std::string& scope, Job job, Time now, Actions& out);
+  // Takes the scope by value: an unregister drops the registration that may own the string it was given.
+  void enqueue(std::string scope, Job job, Time now, Actions& out);
   void startNext(const std::string& scope, Time now, Actions& out);
   void completeJob(const std::string& scope, Time now, Actions& out);
   void queueEvent(VersionId version, Event event, Time now, Actions& out);

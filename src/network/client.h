@@ -32,7 +32,8 @@ class Client {
   // Takes over a navigation that has a response, as fetch 0.
   void deliver(std::unique_ptr<Loader> navigation);
   // A worker host: gives it an empty document 0 with this address, and no policies. Only if it has none yet.
-  void hostPage(const url::Url& url);
+  // Of an opaque host, the document is opaque too: its requests have origin null and no cookies of its own.
+  void hostPage(const url::Url& url, bool isOpaque = false);
 
  private:
   class Fetch;

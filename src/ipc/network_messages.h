@@ -82,7 +82,10 @@ struct SaveNavigation {
 struct HostPage {
   ClientId client = 0;
   std::string url;
-  template <typename V> void visit(V& v) { v(client, url); }
+  // Of a data: host, which has the address of no site: its origin is its own, so it has no cookies, referrer or
+  // origin of any other. Only the browser asks for it.
+  bool isOpaque = false;
+  template <typename V> void visit(V& v) { v(client, url, isOpaque); }
 };
 
 struct CancelNavigation {
@@ -200,7 +203,7 @@ struct StartFetch {
   std::vector<HttpHeader> headers = {};
   std::vector<RequestBody> body = {};  // at most one
   RedirectMode redirect = RedirectMode::Follow;
-  CacheMode cacheMode = CacheMode::Normal;
+  CacheMode cacheMode = CacheMode::Normal;  // for FetchKind::Fetch, Script and Document
   bool isKeptAlive = false;  // goes on after the page is gone
   // What the Content Security Policy goes by, for scripts and stylesheets.
   std::string nonce = {}, integrity = {};

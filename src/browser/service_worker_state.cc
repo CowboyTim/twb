@@ -169,6 +169,14 @@ std::optional<RegistrationId> ServiceWorkerState::registrationFor(const std::str
   return std::nullopt;
 }
 
+std::vector<RegistrationId> ServiceWorkerState::registrationsOf(const std::string& origin) const {
+  std::vector<RegistrationId> ids;
+  for (const auto& [id, r] : registrations_) {
+    if (!r.unregistered && r.origin == origin) ids.push_back(id);
+  }
+  return ids;
+}
+
 std::optional<VersionId> ServiceWorkerState::controller(PageId page) const {
   const auto it = pages_.find(page);
   return it == pages_.end() ? std::nullopt : it->second.controller;
@@ -355,18 +363,21 @@ Actions ServiceWorkerState::registerWorker(PageId page, RequestId request, const
 }
 
 Actions ServiceWorkerState::update(PageId page, RequestId request, RegistrationId id, Time now) {
-  Actions out;
   const auto pit = pages_.find(page);
   if (pit == pages_.end()) {
+    Actions out;
     resolveAll({request}, out, ErrorType::Abort, "the page is gone");
     return out;
   }
   const Registration* r = registration(id);
-  if (r && r->origin != pit->second.origin) {
-    out.push_back(EndPage{page});
-    return out;
-  }
-  if (!r || r->unregistered) {
+  if (r && r->origin != pit->second.origin) return Actions{EndPage{page}};
+  return updateFor(pit->second.origin, request, id, now);
+}
+
+Actions ServiceWorkerState::updateFor(const std::string& origin, RequestId request, RegistrationId id, Time now) {
+  Actions out;
+  const Registration* r = registration(id);
+  if (!r || r->unregistered || r->origin != origin) {
     resolveAll({request}, out, ErrorType::InvalidState, "the registration is gone");
     return out;
   }
@@ -386,19 +397,26 @@ Actions ServiceWorkerState::update(PageId page, RequestId request, RegistrationI
 }
 
 Actions ServiceWorkerState::unregister(PageId page, RequestId request, RegistrationId id, Time now) {
-  Actions out;
   const auto pit = pages_.find(page);
   if (pit == pages_.end()) {
+    Actions out;
     resolveAll({request}, out, ErrorType::Abort, "the page is gone");
     return out;
   }
   const Registration* r = registration(id);
-  if (!r) {
-    resolveAll({request}, out, ErrorType::None, "", 0, false);
+  if (r && r->origin != pit->second.origin) return Actions{EndPage{page}};
+  return unregisterFor(pit->second.origin, request, id, now);
+}
+
+Actions ServiceWorkerState::unregisterFor(const std::string& origin, RequestId request, RegistrationId id, Time now) {
+  Actions out;
+  const Registration* r = registration(id);
+  if (r && r->origin != origin) {
+    resolveAll({request}, out, ErrorType::InvalidState, "the registration is gone");
     return out;
   }
-  if (r->origin != pit->second.origin) {
-    out.push_back(EndPage{page});
+  if (!r) {
+    resolveAll({request}, out, ErrorType::None, "", 0, false);
     return out;
   }
   if (!hasRoom(r->origin, r->scope)) {
@@ -511,7 +529,7 @@ Actions ServiceWorkerState::clearMatching(const std::string* origin) {
 // ---- Jobs ----
 
 // A job joins the last job of its scope's queue if that has not started and is the same thing; never an earlier one.
-void ServiceWorkerState::enqueue(const std::string& scope, Job job, Time now, Actions& out) {
+void ServiceWorkerState::enqueue(std::string scope, Job job, Time now, Actions& out) {
   std::deque<JobId>& queue = queues_[scope];
   if (!queue.empty()) {
     Job& last = jobs_.at(queue.back());
@@ -583,11 +601,14 @@ void ServiceWorkerState::startNext(const std::string& scope, Time now, Actions& 
   }
   RegistrationId target = job.registration;
   bool bypass = job.updateViaCache != UpdateViaCache::All;
+  bool stale = false;
   if (job.kind == JobKind::Register) target = registrationFor(scope).value_or(0);
   if (target) {
-    if (const Registration* r = registration(target)) bypass = bypass || isStale(*r, now);
+    if (const Registration* r = registration(target)) stale = isStale(*r, now);
   }
-  out.push_back(FetchScript{id, job.scriptUrl, target, bypass});
+  bypass = bypass || stale;
+  const bool bypassImports = job.updateViaCache == UpdateViaCache::None || stale;
+  out.push_back(FetchScript{id, job.scriptUrl, target, bypass, bypassImports});
 }
 
 void ServiceWorkerState::completeJob(const std::string& scope, Time now, Actions& out) {
@@ -713,8 +734,9 @@ Actions ServiceWorkerState::scriptFetched(JobId id, const ScriptResponse& respon
   v.script.bytes = response.bytes;
   versions_[v.id] = v;
   r.installing = v.id;
-  notify(r, out);
+  // The register() promise resolves first; pages then see the installing version (updatefound).
   resolveAll(job.requests, out, ErrorType::None, "", rid, true);
+  notify(r, out);
   queueEvent(v.id, Event{EventKind::Install, 0, false, 0}, now, out);
   return out;
 }

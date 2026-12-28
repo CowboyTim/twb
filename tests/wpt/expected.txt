@@ -44659,8 +44659,6 @@ timeout /webmessaging/broadcastchannel/messageerror-listener-gc.html
 timeout /webmessaging/broadcastchannel/opaque-origin.html
 timeout /webmessaging/broadcastchannel/workers.html
 timeout /webmessaging/event.origin.sub.htm
-/webmessaging/message-channels/detached-iframe.window.html
-  "MessageChannel created from a detached iframe should not send messages (remove after create)"
 /webmessaging/multi-globals/broadcastchannel-current.sub.html
   ""
 /webmessaging/multi-globals/broadcastchannel-incumbent.sub.html
@@ -44824,31 +44822,13 @@ timeout /workers/modules/dedicated-worker-import-referrer.html
   "new Worker() with type=module and credentials=include should send the credentials for cross-origin dynamic imports"
   "new Worker() with type=module and credentials=include should send the credentials for cross-origin static imports"
 /workers/modules/shared-worker-import-blob-url.window.html
-  "Dynamic import and then static import."
-  "Dynamic import."
-  "Nested dynamic import."
-  "Nested static import."
   "Static import (cross-origin)."
-  "Static import (redirect)."
-  "Static import and then dynamic import."
-  "Static import."
-  "eval(import())."
 timeout /workers/modules/shared-worker-import-csp.html
 /workers/modules/shared-worker-import-data-url-cross-origin.html
-  "dynamic import data url from data: URL should be allowed."
-  "dynamic import script from data: URL should be blocked."
-  "static import data url from data: URL should be allowed."
   "static import script from data: URL should be allowed."
 /workers/modules/shared-worker-import-data-url.window.html
-  "Dynamic import and then static import."
-  "Dynamic import."
-  "Nested dynamic import."
-  "Nested static import."
   "Static import (cross-origin)."
   "Static import (redirect)."
-  "Static import and then dynamic import."
-  "Static import."
-  "eval(import())."
 timeout /workers/modules/shared-worker-import-referrer.html
 /workers/modules/shared-worker-import.window.html
   "Static import (cross-origin)."
@@ -44868,8 +44848,6 @@ timeout /workers/modules/shared-worker-import-referrer.html
   "The IDBRequest interface object should be exposed."
   "The IDBTransaction interface object should be exposed."
   "The IDBVersionChangeEvent interface object should be exposed."
-/workers/semantics/multiple-workers/exposure.any.html
-  "SharedWorker exposure"
 timeout /workers/semantics/navigation/001.html
 /workers/semantics/structured-clone/dedicated.html
   "Array FileList object, FileList empty"

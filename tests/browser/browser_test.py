@@ -253,6 +253,11 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path == "/shared":
             return self.shared()
+        if self.path.startswith("/cors-cookie"):
+            # Allows the null origin with credentials, and says which cookies came along.
+            return self.answer(200, {"Content-Type": "text/plain", "Access-Control-Allow-Origin": "null",
+                                     "Access-Control-Allow-Credentials": "true"},
+                               f"[{self.headers.get('Cookie', '')}]".encode())
         if self.path == "/moved.js":
             return self.answer(302, {"Location": f"http://localhost:{self.server.server_port}/there.js"})
         if self.path == "/there.js":
@@ -2056,6 +2061,61 @@ w.onerror = () => { console.log('error'); setTimeout(() => console.log('after'),
 })
 
 
+FILES.update({
+    "/blob-shared": ("text/html", b"""<title>Blob</title><script>
+const url = URL.createObjectURL(new Blob(["let count = 0\\nonconnect = e => { const port = e.ports[0]; port.onmessage = () => port.postMessage(++count) }"], {type: 'text/javascript'}))
+const w = new SharedWorker(url)
+w.port.onmessage = e => console.log('count', e.data)
+w.port.postMessage('count')</script>"""),
+    "/data-shared": ("text/html", b"""<title>Data</title><script>
+const w = new SharedWorker("data:text/javascript,onconnect=e=>{const p=e.ports[0];p.onmessage=()=>p.postMessage('data ok')}")
+w.port.onmessage = e => console.log(e.data)
+w.port.postMessage('go')</script>"""),
+})
+
+
+
+
+FILES.update({
+    # A data: script of 200 KB: the address is larger than a message, so it goes as a shared blob.
+    "/data-200k": ("text/html", b"""<title>Data</title><script>
+const w = new SharedWorker("data:text/javascript,/*" + 'x'.repeat(200 * 1024) + "*/onconnect=e=>{const p=e.ports[0];p.onmessage=()=>p.postMessage('data ok')}")
+w.port.onmessage = e => console.log(e.data)
+w.port.postMessage('go')</script>"""),
+    # A name of 100 KB is an error at the constructor, and the page goes on.
+    "/long-name-100k": ("text/html", b"""<title>Long</title><script>
+const w = new SharedWorker('/counter.js', 'x'.repeat(100 * 1024))
+w.onerror = () => { console.log('error'); setTimeout(() => console.log('after'), 50) }</script>"""),
+})
+
+FILES.update({
+    # A data: worker has the origin null: a server that allows all answers it, and it has no referrer.
+    "/data-fetch": ("text/html", b"""<title>Fetch</title><script>
+const other = location.origin.replace('127.0.0.1', 'localhost')
+const worker = (name, url) => new SharedWorker("data:text/javascript,onconnect=e=>{const p=e.ports[0];p.onmessage=async()=>{try{const r=await fetch('" + url + "');p.postMessage('" + name + " ' + await r.text())}catch(x){p.postMessage('" + name + " failed ' + x.name)}}}", name)
+for (const [name, url] of [['allowed', other + '/shared'], ['refused', other + '/counter.js']]) {
+  const w = worker(name, url)
+  w.port.onmessage = e => console.log(e.data)
+  w.port.postMessage('go')
+}</script>"""),
+    # A data: worker has no cookies of the server of its page, not even with credentials, unless they are allowed.
+    "/data-cookie": ("text/html", b"""<title>Cookie</title><script>
+const data = "data:text/javascript,onconnect=e=>{const p=e.ports[0];p.onmessage=async()=>{try{const r=await fetch('" + location.origin + "/cors-cookie',{credentials:'include'});p.postMessage('cookies ' + await r.text())}catch(x){p.postMessage('failed ' + x.name)}}}"
+// The page asks only after the worker has answered: while both fetch the same address, the worker's answer is lost.
+const w = new SharedWorker(data)
+w.port.onmessage = e => {
+  console.log(e.data)
+  if (e.data.startsWith('cookies')) fetch(location.origin + '/cors-cookie', {credentials: 'include'}).then(r => r.text()).then(t => console.log('page ' + t))
+}
+w.port.postMessage('go')</script>"""),
+    # A data: worker starts a dedicated worker of its own, which it has.
+    "/data-nested": ("text/html", b"""<title>Nested</title><script>
+const w = new SharedWorker("data:text/javascript,onconnect=e=>{const p=e.ports[0];p.onmessage=()=>{const n=new Worker('data:text/javascript,postMessage(7)');n.onmessage=m=>p.postMessage('nested ' + m.data)}}")
+w.port.onmessage = e => console.log(e.data)
+w.port.postMessage('go')</script>"""),
+})
+
+
 class WorkerTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -2194,6 +2254,38 @@ class WorkerTest(unittest.TestCase):
             self.assertIsNone(b.process.poll())
             b.send("reload")
             b.expect_all("loaded .*", "console log count 1")
+
+    def test_a_blob_script_shares_a_worker_of_its_page(self):
+        with Browser("--headless", self.url + "/blob-shared") as b:
+            b.expect_all("loaded .*", "console log count 1")
+
+    def test_a_data_script_answers_its_page(self):
+        with Browser("--headless", self.url + "/data-shared") as b:
+            b.expect_all("loaded .*", "console log data ok")
+
+    def test_a_data_script_of_200_kb_runs(self):
+        with Browser("--headless", self.url + "/data-200k") as b:
+            b.expect_all("loaded .*", "console log data ok")
+            self.assertIsNone(b.process.poll())
+
+    def test_a_name_of_100_kb_is_an_error_and_the_page_lives(self):
+        with Browser("--headless", self.url + "/long-name-100k") as b:
+            b.expect_all("loaded .*", "console log error", "console log after")
+            self.assertIsNone(b.process.poll())
+
+    def test_a_data_worker_is_of_the_null_origin_for_cross_origin_fetches(self):
+        with Browser("--headless", self.url + "/data-fetch") as b:
+            b.expect_all("loaded .*", "console log allowed GET null None", "console log refused failed TypeError")
+
+    def test_a_data_worker_sends_no_cookies_of_the_server_of_its_page(self):
+        with Browser("--headless", self.url + "/cookie1") as b:
+            b.expect("loaded .*")
+            b.go(self.url + "/data-cookie")
+            b.expect_all("console log page \\[secret=crumb\\]", "console log cookies \\[\\]")
+
+    def test_a_data_worker_starts_a_dedicated_worker(self):
+        with Browser("--headless", self.url + "/data-nested") as b:
+            b.expect_all("loaded .*", "console log nested 7")
 
     def test_closing_the_browser_leaves_no_worker_process(self):
         with Browser("--headless", self.url + "/shared?name=quit") as b:

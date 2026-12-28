@@ -4,6 +4,7 @@
 
 #include "base/strings.h"
 #include "bindings/glue.h"
+#include "bindings/service_worker.h"
 #include "html/encoding.h"
 
 namespace twb::bindings {
@@ -382,6 +383,8 @@ void Scripts::runDeferred() {
   if (!deferred_.empty() || !isParsed_) return;
   isContentLoaded_ = true;
   c_.fire(c_.document(), "DOMContentLoaded", true);
+  // Service worker messages wait until the document has loaded, as they do for startMessages().
+  if (c_.client().serviceWorkerClient()) c_.serviceWorkers().startMessages();
 }
 
 void Scripts::sheetsLoaded() {

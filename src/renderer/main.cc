@@ -13,7 +13,9 @@
 #include "bindings/messages.h"
 #include "bindings/worker.h"
 #include "ipc/messages.h"
+#include "ipc/serialize.h"
 #include "js/heap.h"
+#include "renderer/data_url.h"
 #include "renderer/page.h"
 #include "renderer/remote_ports.h"
 #include "renderer/storage_copy.h"
@@ -58,15 +60,36 @@ class RendererProcess final : public renderer::PageHost {
   // on a thread. It has no GPU, as nothing of it is painted.
   void on(StartWorker m) {
     if (page_) return;
+    // The browser has checked these; a message that cannot be read is from a browser that is misbehaving.
+    const auto address = m.url.take(ipc::kMaxWorkerSource);
+    const auto encodedPolicies = m.policies.take(ipc::kMaxWorkerPolicyBytes);
+    const auto policies = encodedPolicies ? ipc::decode<std::vector<PolicyText>>({reinterpret_cast<const uint8_t*>(encodedPolicies->data()), encodedPolicies->size()}) : std::nullopt;
+    if (!address || !policies || m.mimeType.size() > ipc::kMaxWorkerMimeType) {
+      browser_.send(WorkerGone{.hasFailed = true});
+      return;
+    }
     connectChannels(std::move(m.network), std::move(m.decoder));
     viewport_ = Viewport{400, 300, 1};
     page_ = std::make_unique<renderer::Page>(*this, viewport_, renderer::PageOptions{.javascript = true});
     page_->setVisible(false);
-    page_->startAsHost(m.url);
-    const bindings::SharedRequest request{.url = m.url,
-                                          .name = m.name,
-                                          .isModule = m.isModule,
-                                          .credentials = static_cast<bindings::FetchRequest::Credentials>(m.credentials)};
+    page_->startAsHost(m.pageUrl);
+    bindings::SharedRequest request{.url = *address,
+                                    .name = m.name,
+                                    .isModule = m.isModule,
+                                    .credentials = static_cast<bindings::FetchRequest::Credentials>(m.credentials)};
+    for (const PolicyText& p : *policies) request.policies.emplace_back(p.text, p.isReportOnly);
+    const auto script = url::Url::parse(*address);
+    if (script && script->scheme() == "data") {
+      // A data: address holds its script itself, and is decoded here. A malformed one has no source: it fails.
+      if (const auto data = renderer::parseDataUrl(*script)) {
+        request.source = std::string(data->bytes.begin(), data->bytes.end());
+        request.mimeType = data->mimeType;
+      }
+    } else if (script && script->scheme() == "blob") {
+      // The bytes that the page had; none if they are too many, which fails the worker.
+      request.source = m.source.take(ipc::kMaxWorkerSource);
+      request.mimeType = m.mimeType;
+    }
     // Errors that the script does not take care of are only for the console.
     page_->runSharedWorker(request, bindings::WorkerHandler{.onFailed = [this] { browser_.send(WorkerGone{.hasFailed = true}); },
                                                             .onError = [this](const bindings::ScriptError& e) { console("error", e.message); },
@@ -166,6 +189,7 @@ class RendererProcess final : public renderer::PageHost {
   }
   void on(WorkerFailed m) { remotePorts_.onWorkerFailed(m); }
   void on(PortMessage m) { remotePorts_.onPortMessage(m); }
+  void on(ServiceWorkerNotice auto&&) {}  // service workers: not yet
   void on(PortClosed m) { remotePorts_.onPortClosed(m); }
   void on(UserAnswered) {}  // only as answers, see askUser()
   void on(ClipboardAnswer m) {

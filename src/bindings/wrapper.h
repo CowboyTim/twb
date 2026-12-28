@@ -27,12 +27,12 @@ struct Member {
   uint8_t flags;
   void (*pairs)(Context&, void* self, js::ValueList& keys, js::ValueList& values);
 };
-enum MemberFlags : uint8_t { kStatic = 1, kUnforgeable = 2, kOnlyIterator = 4, kSetlike = 8, kNotInWorker = 16 };
+enum MemberFlags : uint8_t { kStatic = 1, kUnforgeable = 2, kOnlyIterator = 4, kSetlike = 8, kNotInWorker = 16, kOnlyWithServiceWorkers = 32 };
 struct Constant {
   const char* name;
   double value;
 };
-enum InterfaceFlags : uint8_t { kGlobal = 1, kNoObject = 2, kNamespace = 4, kInWorker = 8, kOnlyInWorker = 16 };
+enum InterfaceFlags : uint8_t { kGlobal = 1, kNoObject = 2, kNamespace = 4, kInWorker = 8, kOnlyInWorker = 16, kWithServiceWorkers = 32, kOnlyInServiceWorker = 64 };
 struct Interface {
   const char* name;
   uint16_t id, last;  // those derived from it have the numbers between

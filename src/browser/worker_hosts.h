@@ -7,6 +7,7 @@
 #include <set>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include "browser/worker_ports.h"
 #include "ipc/messages.h"
@@ -46,9 +47,19 @@ class WorkerHosts {
  private:
   struct Host;
 
+  // What a host is started with. The script of a blob: or data: address is given by its page, or decoded
+  // by the host itself; `origin` is the key, which for an opaque host is that of the page.
+  struct Spec {
+    std::string origin, url, name, pageUrl;
+    bool isModule = false;
+    uint8_t credentials = 0;
+    bool isOpaque = false;
+    ipc::Bytes source;
+    std::string mimeType;
+    std::vector<ipc::PolicyText> policies;
+  };
   // Creates a host for the script, and returns its id, or zero if it cannot be started.
-  uint32_t launch(const std::string& origin, const std::string& url, const std::string& name, bool isModule,
-                  uint8_t credentials);
+  uint32_t launch(Spec spec);
   Host* findHost(uint32_t id);
   Host* findKnownHost(const std::string& origin, const std::string& url, const std::string& name);
   // Connects the page's port to the host, which gets a new number. False if there are too many ports.

@@ -3153,11 +3153,19 @@ TEST(remote_port_message_with_too_many_ports_is_broken) {
 
 namespace {
 
+// The address that a connection to a shared worker carries, as the browser reads it.
+std::string addressOf(const ipc::ConnectWorker& m) { return m.url.take(ipc::kMaxWorkerSource).value_or(""); }
+// The policies that a connection carries, decoded as the browser reads them.
+std::vector<ipc::PolicyText> policiesOf(const ipc::ConnectWorker& m) {
+  const std::string bytes = m.policies.take(ipc::kMaxWorkerPolicyBytes).value_or("");
+  return ipc::decode<std::vector<ipc::PolicyText>>({reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size()}).value_or(std::vector<ipc::PolicyText>{});
+}
+
 // The addresses that the page has asked the browser to connect shared workers to.
 std::vector<std::string> connectionUrls(const Host& h) {
   std::vector<std::string> urls;
   for (const auto& m : h.toBrowserMessages) {
-    if (const auto* c = std::get_if<ipc::ConnectWorker>(&m)) urls.push_back(c->url);
+    if (const auto* c = std::get_if<ipc::ConnectWorker>(&m)) urls.push_back(addressOf(*c));
   }
   return urls;
 }
@@ -3206,4 +3214,113 @@ TEST(message_posted_in_unload_to_a_child_frame_is_not_delivered_after_a_reload) 
   h.runPosted();
   h.settle();
   EXPECT(h.said().find("got late") == std::string::npos);
+}
+
+namespace {
+
+// The last connection to a shared worker that the page has asked the browser for.
+const ipc::ConnectWorker* lastConnection(const Host& h) {
+  const ipc::ConnectWorker* found = nullptr;
+  for (const auto& m : h.toBrowserMessages) {
+    if (const auto* c = std::get_if<ipc::ConnectWorker>(&m)) {
+      found = c;
+    }
+  }
+  return found;
+}
+
+}  // namespace
+
+TEST(shared_worker_from_blob_sends_the_bytes_and_type_of_the_blob) {
+  Host h({400, 300, 1}, true);
+  h.load("<script>new SharedWorker(URL.createObjectURL(new Blob(['postMessage(1)'], {type: 'text/javascript'})))</script>");
+  h.settle();
+  const ipc::ConnectWorker* m = lastConnection(h);
+  EXPECT(m != nullptr);
+  if (m == nullptr) return;
+  EXPECT(addressOf(*m).starts_with("blob:https://example.com/"));
+  EXPECT(m->source.small == "postMessage(1)");
+  EXPECT_EQ(m->mimeType, "text/javascript");
+}
+
+TEST(shared_worker_from_a_revoked_blob_sends_no_bytes) {
+  Host h({400, 300, 1}, true);
+  h.load("<script>const u = URL.createObjectURL(new Blob(['x'])); URL.revokeObjectURL(u); new SharedWorker(u)</script>");
+  h.settle();
+  const ipc::ConnectWorker* m = lastConnection(h);
+  EXPECT(m != nullptr);
+  if (m == nullptr) return;
+  EXPECT(m->source.small.empty() && m->source.large.empty());
+}
+
+TEST(shared_worker_from_data_sends_the_policies_of_the_page) {
+  Host h({400, 300, 1}, true);
+  h.load("<meta http-equiv=content-security-policy content=\"script-src 'self' 'unsafe-inline' data:\"><script>new SharedWorker('data:text/javascript,1')</script>");
+  h.settle();
+  const ipc::ConnectWorker* m = lastConnection(h);
+  EXPECT(m != nullptr);
+  if (m == nullptr) return;
+  EXPECT(addressOf(*m).starts_with("data:"));
+  EXPECT(m->source.small.empty() && m->source.large.empty());
+  const auto policies = policiesOf(*m);
+  EXPECT(!policies.empty());
+  if (!policies.empty()) {
+    EXPECT(policies[0].text.find("script-src") != std::string::npos);
+  }
+}
+
+TEST(shared_worker_host_runs_the_blob_it_was_given) {
+  Host h({400, 300, 1}, true);
+  h.page.startAsHost("https://example.com/");
+  bindings::SharedRequest request{.url = "blob:https://example.com/id", .name = "b", .source = std::string("onconnect = e => console.log('blob ' + e.ports.length)")};
+  int failed = 0;
+  h.page.runSharedWorker(request, bindings::WorkerHandler{.onFailed = [&] { ++failed; }, .onError = [](const bindings::ScriptError&) {}, .onEnd = [] {}});
+  auto [early, script] = makeChannel();
+  h.page.acceptConnection(script);
+  EXPECT_EQ(h.hear(1), "blob 1");
+  EXPECT_EQ(failed, 0);
+}
+
+TEST(shared_worker_host_runs_the_data_it_was_given) {
+  Host h({400, 300, 1}, true);
+  h.page.startAsHost("data:,");
+  bindings::SharedRequest request{.url = "data:text/javascript,onconnect = e => console.log('data ' + e.ports.length)", .name = "d",
+                                  .source = std::string("onconnect = e => console.log('data ' + e.ports.length)"), .mimeType = "text/javascript"};
+  h.page.runSharedWorker(request, bindings::WorkerHandler{.onFailed = [] {}, .onError = [](const bindings::ScriptError&) {}, .onEnd = [] {}});
+  auto [early, script] = makeChannel();
+  h.page.acceptConnection(script);
+  EXPECT_EQ(h.hear(1), "data 1");
+}
+
+TEST(shared_worker_host_of_a_revoked_blob_fails) {
+  Host h({400, 300, 1}, true);
+  h.page.startAsHost("https://example.com/");
+  int failed = 0;
+  bindings::SharedRequest request{.url = "blob:https://example.com/gone", .name = "g"};
+  h.page.runSharedWorker(request, bindings::WorkerHandler{.onFailed = [&] { ++failed; }, .onError = [](const bindings::ScriptError&) {}, .onEnd = [] {}});
+  h.runPosted();
+  h.settle();
+  EXPECT_EQ(failed, 1);
+}
+
+TEST(shared_worker_with_a_name_of_100_kb_is_an_error_and_the_page_lives) {
+  Host h({400, 300, 1}, true);
+  h.load("<script>const n = 'x'.repeat(100 * 1024); const s = new SharedWorker('w.js', n);"
+         " s.onerror = () => console.log('error'); console.log('after')</script>");
+  const std::string said = h.hear(2);
+  EXPECT(said.find("error") != std::string::npos);
+  EXPECT(said.find("after") != std::string::npos);
+  EXPECT_EQ(connectionsAsked(h), 0);
+}
+
+TEST(shared_worker_from_a_200_kb_data_address_sends_all_of_it) {
+  Host h({400, 300, 1}, true);
+  h.load("<meta http-equiv=content-security-policy content=\"script-src 'self' 'unsafe-inline' data:\">"
+         "<script>new SharedWorker('data:text/javascript,' + 'x'.repeat(200 * 1024))</script>");
+  h.settle();
+  const ipc::ConnectWorker* m = lastConnection(h);
+  EXPECT(m != nullptr);
+  if (m == nullptr) return;
+  EXPECT(addressOf(*m).size() > 200 * 1024);
+  EXPECT(!policiesOf(*m).empty());
 }

@@ -40,7 +40,7 @@ void Page::startScripts() {
   if (!options_.javascript || !url_) return;
   uint32_t limits = sandbox_;
   if (isOutermost()) {
-    if (kind_ != Kind::Html || !url_->isHttp()) return;
+    if (kind_ != Kind::Html || !(url_->isHttp() || isWorkerHost_)) return;
   } else if (kind_ != Kind::Html) {
     limits |= csp::kNoScripts;  // a page of our own, which others may still look at
   }

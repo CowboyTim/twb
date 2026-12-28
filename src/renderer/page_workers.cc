@@ -2,6 +2,8 @@
 
 #include "bindings/worker.h"
 #include "renderer/page.h"
+#include "renderer/data_url.h"
+#include "ipc/serialize.h"
 #include "renderer/remote_ports.h"
 
 namespace twb::renderer {
@@ -121,12 +123,36 @@ ipc::SocketId Page::openSocketForWorker(ipc::OpenSocket request, bindings::Socke
   return id;
 }
 
+namespace {
+
+// The essence of a MIME type, as the browser takes it: what is before any parameter, without spaces around it,
+// and cut to the most that the browser accepts.
+std::string mimeEssence(std::string_view type) {
+  std::string_view essence = type.substr(0, type.find(';'));
+  while (!essence.empty() && essence.front() == ' ') essence.remove_prefix(1);
+  while (!essence.empty() && essence.back() == ' ') essence.remove_suffix(1);
+  return std::string(essence.substr(0, ipc::kMaxWorkerMimeType));
+}
+
+}  // namespace
+
 bool Page::connectShared(const bindings::SharedRequest& request, std::shared_ptr<bindings::PortEnd> end, std::function<void()> onFailed) {
   if (!host_.poster()) return false;
+  const auto script = url::Url::parse(request.url);
+  if (!script || tab_->origin == "null") return false;
+  const bool isBlob = script->scheme() == "blob", isData = script->scheme() == "data";
   // The browser ends the whole tab for a script of another site than its top page, and frames of other sites
   // share this process. Such a frame gets an error. An opaque top page has no site, so it gets none either.
-  const auto script = url::Url::parse(request.url);
-  if (!script || tab_->origin == "null" || tab_->site.empty() || script->site() != tab_->site) return false;
+  // For a blob: address the origin inside it is the one that counts. A data: one has an origin of its own.
+  if (!isData) {
+    const auto inner = isBlob ? url::Url::parse(script->href(false).substr(std::string_view("blob:").size())) : script;
+    if (!inner || tab_->site.empty() || inner->site() != tab_->site) return false;
+  }
+  // A data: address is decoded by the worker host, so it has to be valid here, and is limited as a source is.
+  if (isData && (script->href().size() > ipc::kMaxWorkerSource || !parseDataUrl(*script))) return false;
+  if (request.source && request.source->size() > ipc::kMaxWorkerSource) return false;
+  // The name and the address are limited as the browser takes them: one too long is an error at the constructor.
+  if (request.name.size() > ipc::kMaxWorkerName) return false;
   // The page fetches nothing for it, so its policy is checked as that of any worker: as with load(), and
   // with the same report. A forbidden one is an error at the constructor.
   ipc::StartFetch check;
@@ -134,16 +160,35 @@ bool Page::connectShared(const bindings::SharedRequest& request, std::shared_ptr
   check.url = request.url;
   if (!policies_.isEmpty()) {
     if (check.url.starts_with("http:") && policies_.upgradesRequests()) check.url.insert(4, 1, 's');
-    if (!mayLoad(check)) return false;
   }
+  if (!isData && check.url.size() > ipc::kMaxWorkerAddress) return false;
+  if (!policies_.isEmpty() && !mayLoad(check)) return false;
+  ipc::ConnectWorker m{.port = 0,
+                       .url = ipc::Bytes::of(check.url),
+                       .name = request.name,
+                       .isModule = request.isModule,
+                       .credentials = static_cast<uint8_t>(static_cast<ipc::Credentials>(request.credentials))};
+  // A blob: script comes along if the page still has it; a revoked one connects to a worker that runs. The
+  // policies of the page are those that the worker of either inherits.
+  if (isBlob && request.source) {
+    m.source = ipc::Bytes::of(*request.source);
+    m.mimeType = mimeEssence(request.mimeType);
+  }
+  // The list is always sent, even when it is empty, as the browser reads it as one.
+  std::vector<ipc::PolicyText> list;
+  if (isBlob || isData) {
+    for (const csp::Policy& p : policies_.all()) list.push_back({.isReportOnly = p.isReportOnly(), .text = p.text()});
+  }
+  // Too many, or too large once encoded, is an error at the constructor, as a forbidden policy is.
+  if (list.size() > ipc::kMaxWorkerPolicies) return false;
+  const std::vector<uint8_t> encoded = ipc::encode(list);
+  if (encoded.size() > ipc::kMaxWorkerPolicyBytes) return false;
+  m.policies = ipc::Bytes::of(std::string(encoded.begin(), encoded.end()));
   RemotePorts& ports = host_.remotePorts();
-  const ipc::PortId number = ports.newNumber();
+  m.port = ports.newNumber();
+  const ipc::PortId number = m.port;
   // The browser learns of the port before anything can be sent to it.
-  host_.toBrowser(ipc::ConnectWorker{.port = number,
-                                     .url = check.url,
-                                     .name = request.name,
-                                     .isModule = request.isModule,
-                                     .credentials = static_cast<uint8_t>(static_cast<ipc::Credentials>(request.credentials))});
+  host_.toBrowser(std::move(m));
   ports.bridge(end, number, std::move(onFailed));
   return true;
 }
@@ -153,6 +198,7 @@ void Page::startAsHost(const std::string& address) {
   if (!target || parser_) return;  // once only: a second start would replace the context in use
   url_ = target;
   kind_ = Kind::Html;
+  isWorkerHost_ = true;  // its scripts run whatever its address, as an opaque one for data:
   startScripts();
   parser_ = std::make_unique<html::Parser>(document_, html::ParserOptions{.scripting = context_ && context_->runsScripts(), .hasShadows = true});
   parser_->finish();

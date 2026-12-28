@@ -11,6 +11,7 @@
 #include "ipc/bytes.h"
 #include "ipc/channel.h"
 #include "ipc/request_body.h"
+#include "ipc/service_worker_messages.h"
 #include "ipc/shared_blob.h"
 #include "url/url.h"
 
@@ -355,15 +356,36 @@ inline constexpr PortId kFirstGivenPort = 0x80000000;
 // Of one message to a port. The sender keeps to it, as more is misbehaviour.
 inline constexpr size_t kMaxPortMessage = size_t{128} << 20;  // bytes
 inline constexpr size_t kMaxPortsInMessage = 1000;
+// The script of a shared worker from a blob: address, and the address of a data: one.
+inline constexpr size_t kMaxWorkerSource = size_t{64} << 20;  // bytes
+inline constexpr size_t kMaxWorkerName = 1024;            // bytes
+inline constexpr size_t kMaxWorkerAddress = 16 * 1024;    // bytes, of an http: or blob: address (not data:)
+inline constexpr size_t kMaxWorkerMimeType = 256;         // bytes
+inline constexpr size_t kMaxWorkerPolicies = 64;          // entries
+inline constexpr size_t kMaxWorkerPolicyBytes = 1 << 20;  // bytes, encoded
 
+// A policy of the page that connects, which a worker from a blob: or data: address inherits.
+struct PolicyText {
+  bool isReportOnly = false;
+  std::string text;
+  template <typename V> void visit(V& v) { v(isReportOnly, text); }
+};
 // The first message to a worker host, instead of Start.
+// Size: the plain strings are at most 1 KiB (name), 16 KiB (pageUrl, which is an origin or a http/blob address) and
+// 256 bytes (mimeType). url, source and policies are Bytes: each is at most 8 KiB inline, and a longer one is a shared
+// blob. So the largest message is about 1 + 16 + 0.25 + 3 * 8 = 42.25 KiB, under kMaxMessageSize (64 KiB).
 struct StartWorker {
   UniqueFd network;
   UniqueFd decoder;
-  std::string url, name;
+  Bytes url;  // as in ConnectWorker
+  std::string name;
   bool isModule = false;
   uint8_t credentials = 0;  // as in ConnectWorker
-  template <typename V> void visit(V& v) { v(network, decoder, url, name, isModule, credentials); }
+  std::string pageUrl;      // the address of the empty page that runs the worker: that of its origin, or data:,
+  Bytes source;             // as in ConnectWorker
+  std::string mimeType;
+  Bytes policies;           // as in ConnectWorker
+  template <typename V> void visit(V& v) { v(network, decoder, url, name, isModule, credentials, pageUrl, source, mimeType, policies); }
 };
 // To a shared worker: another page has connected. May come while the script is still loading.
 struct WorkerConnected {
@@ -391,7 +413,9 @@ using BrowserToRenderer =
     std::variant<Start, Resize, ReplaceGpu, ReturnTo, FontFound, FontMissing, PointerEvent, WheelEvent, KeyPressed,
                  TextInput, PasteText, HistoryChanged, StorageContents, StorageChanged, StorageSynced,
                  StorageMissed, Broadcast, GiveFile, FilesGiven, AskToLeave, Unload, UserAnswered,
-                 VisibilityChanged, ClipboardAnswer, StartWorker, WorkerConnected, WorkerFailed, PortMessage, PortClosed>;
+                 VisibilityChanged, ClipboardAnswer, StartWorker, WorkerConnected, WorkerFailed, PortMessage, PortClosed,
+                 ClientAdded, ControllerChanged, ServiceWorkerAnswer, RegistrationChanged, MessageFromServiceWorker, StartServiceWorker,
+                 StoredImport, ServiceWorkerEvent, ClientsFound>;
 
 // The surface shows a frame for this viewport.
 struct Painted {
@@ -506,10 +530,17 @@ struct AskClipboard {
 // new SharedWorker(). The origin is the one that the browser knows for the page.
 struct ConnectWorker {
   PortId port = 0;  // a new one
-  std::string url, name;
+  // Address and policies are Bytes, so that a long one goes as a shared blob and not in the message.
+  Bytes url;
+  std::string name;  // at most kMaxWorkerName
   bool isModule = false;
   uint8_t credentials = 0;  // ipc::Credentials
-  template <typename V> void visit(V& v) { v(port, url, name, isModule, credentials); }
+  // Only for a blob: address, whose bytes are looked up when the page connects; empty if it has been revoked.
+  // A data: one is decoded by the worker host itself, from its address.
+  Bytes source;
+  std::string mimeType;              // the essence, at most kMaxWorkerMimeType
+  Bytes policies;                    // of the page, for those two: an encoded std::vector<PolicyText>
+  template <typename V> void visit(V& v) { v(port, url, name, isModule, credentials, source, mimeType, policies); }
 };
 struct SendToPort {
   PortId port = 0;
@@ -531,6 +562,9 @@ struct WorkerGone {
 using RendererToBrowser =
     std::variant<Painted, Loaded, TitleChanged, FollowLink, WentToPart, SetCursor, RequestFont, SetTextInput,
                  SetClipboard, GoInHistory, ConsoleMessage, GetStorage, ChangeStorage,
-                 SyncStorage, Broadcast, SaveBytes, AskForFiles, AskUser, MayLeave, Unloaded, AskClipboard, ConnectWorker, SendToPort, ClosePort, WorkerGone>;
+                 SyncStorage, Broadcast, SaveBytes, AskForFiles, AskUser, MayLeave, Unloaded, AskClipboard, ConnectWorker, SendToPort, ClosePort, WorkerGone,
+                 AddServiceClient, RemoveServiceClient, RegisterServiceWorker, UpdateRegistration, Unregister, GetRegistrations, WaitForReady,
+                 PostToServiceWorker, ServiceWorkerReady, ServiceWorkerEventDone, KeepImport, SkipWaiting, ClaimClients, FindClients,
+                 PostToClient>;
 
 }  // namespace twb::ipc

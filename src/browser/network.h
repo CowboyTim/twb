@@ -38,7 +38,7 @@ class Network {
   void save(ipc::NavigationId id, UniqueFd file, SaveHandler handler);
   void addClient(ipc::ClientId client, UniqueFd channel);
   // The client is a worker host: it gets an empty page at this address, instead of a navigation.
-  void hostPage(ipc::ClientId client, std::string url);
+  void hostPage(ipc::ClientId client, std::string url, bool isOpaque = false);
 
   void applySettings();
   void clear(bool cookies, bool cache);

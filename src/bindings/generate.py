@@ -21,6 +21,9 @@ Extended attributes beyond those of WebIDL:
                        are of, and [Part=1] or [Part=2] of an attribute with two numbers
   [Exposed=Worker]     on interfaces: workers have it too, and with OnlyWorker nobody else has it;
                        [Exposed=Window] on members that workers do not have
+  [Exposed=ServiceWorker] on interfaces and members: only where the page may have service workers
+                       (see ServiceWorkerClient); elsewhere they are not there at all
+  [Exposed=ServiceWorkerInWorker] on interfaces: the same, and in a service worker too
   [Fields]             on interfaces: attributes of the type `any` are what field() returns
 """
 
@@ -562,6 +565,8 @@ class Generator:
                     flags.append("kUnforgeable")
                 if m.ext.get("Exposed") == "Window":
                     flags.append("kNotInWorker")
+                if m.ext.get("Exposed") == "ServiceWorker":
+                    flags.append("kOnlyWithServiceWorkers")
                 shown = " | ".join(flags) or "0"
                 if m.kind == "constructor":
                     construct = self.constructor(m, i)
@@ -597,7 +602,9 @@ class Generator:
                 tables.append(f"constexpr Constant {consts}[] = {{" + ", ".join(constants) + "};")
             parent = self.all[i.parent].id if i.parent else 0
             flags = [f for e, f in (("Global", "kGlobal"), ("NoObject", "kNoObject"), ("Namespace", "kNamespace")) if e in i.ext]
-            flags += {"Worker": ["kInWorker"], "OnlyWorker": ["kOnlyInWorker"]}.get(i.ext.get("Exposed"), [])
+            flags += {"Worker": ["kInWorker"], "OnlyWorker": ["kOnlyInWorker"], "ServiceWorker": ["kWithServiceWorkers"],
+                      "OnlyServiceWorker": ["kOnlyInWorker", "kOnlyInServiceWorker"],
+                      "ServiceWorkerInWorker": ["kWithServiceWorkers", "kInWorker"]}.get(i.ext.get("Exposed"), [])
             i.row = (f"{{{quoted(i.name)}, {i.id}, {i.last}, {parent}, {table}, {len(rows)}, {consts}, {len(constants)}, "
                      f"{construct[0]}, {construct[1]}, {' | '.join(flags) or '0'}}}")
         header = ["// Generated from the IDL files by generate.py.", "#pragma once", "",
@@ -606,7 +613,7 @@ class Generator:
                   "class Context;", "class BodyObject;"] + [f"class {f};" for f in forward] + [
                   "", "enum class Id : uint16_t {", "  None,"] + [f"  {i.name}," for i in order] + ["  kCount", "};", ""]
         header += self.header + ["", "}  // namespace twb::bindings", ""]
-        code = ["// Generated from the IDL files by generate.py.", '#include "bindings/canvas.h"', '#include "bindings/custom_elements.h"', '#include "bindings/glue.h"', '#include "bindings/messages.h"', '#include "bindings/observers.h"', '#include "bindings/range.h"', '#include "bindings/streams.h"', '#include "bindings/svg.h"', '#include "bindings/transfer.h"', '#include "bindings/web_socket.h"', '#include "bindings/worker.h"', "",
+        code = ["// Generated from the IDL files by generate.py.", '#include "bindings/canvas.h"', '#include "bindings/custom_elements.h"', '#include "bindings/glue.h"', '#include "bindings/messages.h"', '#include "bindings/observers.h"', '#include "bindings/range.h"', '#include "bindings/streams.h"', '#include "bindings/svg.h"', '#include "bindings/transfer.h"', '#include "bindings/web_socket.h"', '#include "bindings/worker.h"', '#include "bindings/service_worker.h"', '#include "bindings/service_worker_clients.h"', "",
                 "namespace twb::bindings {", "namespace {", ""] + self.code + [""] + tables + ["", "}  // namespace", "",
                 "const Interface kInterfaces[] = {", '  {"", 0, 0, 0, nullptr, 0, nullptr, 0, nullptr, 0, kNoObject},',
                 "  " + ",\n  ".join(i.row for i in order) + "};", f"const size_t kInterfaceCount = {len(order) + 1};",

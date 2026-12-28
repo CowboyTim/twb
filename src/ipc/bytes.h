@@ -31,4 +31,10 @@ struct Bytes {
   }
 };
 
+// Whether the bytes are valid and not longer than `maxSize`. Nothing is copied, and the bytes stay where they are.
+inline bool fits(const Bytes& b, size_t maxSize) {
+  if (b.large.empty()) return b.small.size() <= maxSize;
+  return b.large.size() == 1 && b.large[0].map(maxSize).has_value();
+}
+
 }  // namespace twb::ipc

@@ -1,6 +1,7 @@
 #include "browser/worker_hosts.h"
 
 #include <chrono>
+#include <span>
 #include <utility>
 #include <vector>
 
@@ -12,6 +13,7 @@
 #include "browser/window.h"
 #include "browser/worker_script.h"
 #include "ipc/channel.h"
+#include "ipc/serialize.h"
 #include "url/url.h"
 
 namespace twb::browser {
@@ -28,8 +30,6 @@ constexpr size_t kMaxLargeWaiting = 200;
 constexpr size_t kMaxWaitingPorts = 10000;
 // Broadcasts are dropped for a host that is this busy, as for pages.
 constexpr size_t kMaxWaitingBroadcasts = 1000;
-constexpr size_t kMaxWorkerUrl = 16 * 1024;
-constexpr size_t kMaxWorkerName = 1024;
 // A host that has no page left waits this long, so that a reload finds it again.
 constexpr auto kEndDelay = std::chrono::milliseconds(1000);
 
@@ -40,10 +40,10 @@ std::string oneLine(std::string text) {
   return text;
 }
 
-// Whether the bytes are valid and not longer than `maxSize`. Nothing is copied.
-bool fits(const Bytes& b, size_t maxSize) {
-  if (b.large.empty()) return b.small.size() <= maxSize;
-  return b.large.size() == 1 && b.large[0].map(maxSize).has_value();
+// The policies that a worker host is started with, encoded as the page sent them.
+Bytes encodePolicies(const std::vector<PolicyText>& policies) {
+  const std::vector<uint8_t> encoded = encode(policies);
+  return Bytes::of(std::string(encoded.begin(), encoded.end()));
 }
 
 }  // namespace
@@ -53,6 +53,8 @@ struct WorkerHosts::Host {
   std::string origin, url, name;
   bool isModule = false;
   uint8_t credentials = 0;
+  // Of a data: address. Its origin is its own, so it has no storage, and its broadcasts reach only itself.
+  bool isOpaque = false;
   // The pages that connected, with their own ports, until they are gone or told that the host failed.
   std::set<std::pair<uint32_t, PortId>> pages;
   EventLoop::TimerId endTimer = 0;  // while it waits to end
@@ -72,24 +74,56 @@ WorkerHosts::~WorkerHosts() {
 
 bool WorkerHosts::connect(uint32_t page, const std::string& origin, ConnectWorker m) {
   if (!ports_.claim(page, m.port)) return false;
-  // Any script can ask for a name or address of any length, so the page only fails that worker.
-  if (m.name.size() > kMaxWorkerName || m.url.size() > kMaxWorkerUrl) {
+  // The bytes of a script are only ever the page's own, and are limited as a message is.
+  if (!fits(m.source, kMaxWorkerSource)) return false;
+  // A page that sends an address, policies or MIME type that is too long, or policies that are not valid, is misbehaving.
+  const auto address = m.url.take(kMaxWorkerSource);
+  const auto encodedPolicies = m.policies.take(kMaxWorkerPolicyBytes);
+  if (!address || !encodedPolicies || m.mimeType.size() > kMaxWorkerMimeType) return false;
+  auto policies = decode<std::vector<PolicyText>>({reinterpret_cast<const uint8_t*>(encodedPolicies->data()), encodedPolicies->size()});
+  if (!policies || policies->size() > kMaxWorkerPolicies) return false;
+  const bool isData = address->starts_with("data:");
+  // Any script can ask for a name or address of any length, so the page only fails that worker, unless it is too long to be.
+  if (address->size() > (isData ? kMaxWorkerSource : kMaxWorkerAddress)) {
+    if (isData) return false;
+    sendTo(page, WorkerFailed{m.port});
+    return true;
+  }
+  if (m.name.size() > kMaxWorkerName) {
     sendTo(page, WorkerFailed{m.port});
     return true;
   }
   if (m.credentials > static_cast<uint8_t>(Credentials::kLast)) return false;
-  auto url = url::Url::parse(m.url);
-  // A frame of another origin of the same site may start one, for the origin of its own script.
+  auto url = url::Url::parse(*address);
   const auto pageUrl = url::Url::parse(origin);
-  if (!url || !url->isHttp() || !pageUrl || !mayStartWorker(*pageUrl, *url)) return false;
-  const std::string scriptOrigin = url->origin();
+  if (!url || !pageUrl) return false;
+  Spec spec;
+  if (url->scheme() == "blob") {
+    // A blob: address is of the origin inside it, and a frame of another origin of the same site may start one.
+    const auto inner = url::Url::parse(url->href(false).substr(std::string_view("blob:").size()));
+    if (!inner || !inner->isHttp() || !mayStartWorker(*pageUrl, *inner)) return false;
+    spec.origin = inner->origin();
+    spec.pageUrl = inner->origin() + "/";
+    spec.source = std::move(m.source);
+  } else if (url->scheme() == "data") {
+    // Its origin is opaque: it is shared only between pages of the origin that started it.
+    spec.origin = origin;
+    spec.pageUrl = "data:,";
+    spec.isOpaque = true;
+  } else {
+    // A frame of another origin of the same site may start one, for the origin of its own script.
+    if (!url->isHttp() || !mayStartWorker(*pageUrl, *url)) return false;
+    spec.origin = url->origin();
+    spec.pageUrl = url->href();
+  }
   const std::string href = url->href();
   // A page may keep its scripts but not start a worker once they are switched off.
   if (!browser_.options().javascript || !browser_.profile().settings().runsScripts()) {
     sendTo(page, WorkerFailed{m.port});
     return true;
   }
-  if (Host* known = findKnownHost(scriptOrigin, href, m.name)) {
+  if (Host* known = findKnownHost(spec.origin, href, m.name)) {
+    // The script that comes along is not needed then.
     if (known->isModule != m.isModule || known->credentials != m.credentials) {
       sendTo(page, WorkerFailed{m.port});
     } else if (!attach(*known, page, m.port)) {
@@ -97,11 +131,22 @@ bool WorkerHosts::connect(uint32_t page, const std::string& origin, ConnectWorke
     }
     return true;
   }
+  // A blob: address that was revoked after the page connected has no script any more.
+  if (url->scheme() == "blob" && spec.source.small.empty() && spec.source.large.empty()) {
+    sendTo(page, WorkerFailed{m.port});
+    return true;
+  }
   if (hosts_.size() >= kMaxHosts) {
     sendTo(page, WorkerFailed{m.port});
     return true;
   }
-  const uint32_t id = launch(scriptOrigin, href, m.name, m.isModule, m.credentials);
+  spec.url = href;
+  spec.name = m.name;
+  spec.isModule = m.isModule;
+  spec.credentials = m.credentials;
+  spec.mimeType = std::move(m.mimeType);
+  spec.policies = std::move(*policies);
+  const uint32_t id = launch(std::move(spec));
   if (!id) return true;  // the browser is quitting
   Host* host = findHost(id);
   if (!attach(*host, page, m.port)) sendTo(page, WorkerFailed{m.port});
@@ -126,18 +171,18 @@ bool WorkerHosts::attach(Host& host, uint32_t page, PortId port) {
   return true;
 }
 
-uint32_t WorkerHosts::launch(const std::string& origin, const std::string& url, const std::string& name, bool isModule,
-                             uint8_t credentials) {
+uint32_t WorkerHosts::launch(Spec spec) {
   auto [ours, theirs] = createSocketPair();
   auto [networkEnd, rendererNetworkEnd] = createSocketPair();
   auto [decoderEnd, rendererDecoderEnd] = createSocketPair();
   auto host = std::make_shared<Host>();
   const uint32_t id = host->id = browser_.newId();
-  host->origin = origin;
-  host->url = url;
-  host->name = name;
-  host->isModule = isModule;
-  host->credentials = credentials;
+  host->origin = spec.origin;
+  host->url = spec.url;
+  host->name = spec.name;
+  host->isModule = spec.isModule;
+  host->credentials = spec.credentials;
+  host->isOpaque = spec.isOpaque;
   host->process = browser_.launch("twb-renderer", Browser::Isolation::Full, {}, std::move(theirs),
                                   [this, id](const std::string& how) {
                                     TWB_LOG(Error) << "a worker host ended with " << how;
@@ -161,13 +206,17 @@ uint32_t WorkerHosts::launch(const std::string& origin, const std::string& url, 
         endHost(id, true);
       });
   session_.network.addClient(id, std::move(networkEnd));
-  session_.network.hostPage(id, url);
+  session_.network.hostPage(id, spec.pageUrl, spec.isOpaque);
   host->channel->send(StartWorker{.network = std::move(rendererNetworkEnd),
                                   .decoder = std::move(rendererDecoderEnd),
-                                  .url = url,
-                                  .name = name,
-                                  .isModule = isModule,
-                                  .credentials = credentials});
+                                  .url = Bytes::of(spec.url),
+                                  .name = spec.name,
+                                  .isModule = spec.isModule,
+                                  .credentials = spec.credentials,
+                                  .pageUrl = spec.pageUrl,
+                                  .source = std::move(spec.source),
+                                  .mimeType = std::move(spec.mimeType),
+                                  .policies = encodePolicies(spec.policies)});
   hosts_.emplace(id, std::move(host));
   return id;
 }
@@ -227,6 +276,8 @@ void WorkerHosts::onHostMessage(uint32_t, ConsoleMessage m) {
 
 void WorkerHosts::onHostMessage(uint32_t id, Broadcast m) {
   const Host* host = findHost(id);
+  // The broadcasts of an opaque host reach only itself.
+  if (host->isOpaque) return;
   const std::string origin = host->origin;
   const auto name = m.name.take(kMaxBroadcast), message = m.message.take(kMaxBroadcast);
   if (!name || !message) return endHost(id, true);
@@ -313,7 +364,7 @@ void WorkerHosts::scheduleEnd(Host& host) {
 
 void WorkerHosts::onBroadcast(uint32_t from, const std::string& origin, const std::string& name, const std::string& message) {
   for (const auto& [id, host] : hosts_) {
-    if (id == from || host->origin != origin) continue;
+    if (id == from || host->origin != origin || host->isOpaque) continue;
     if (host->channel->queued() < kMaxWaitingBroadcasts) host->channel->send(Broadcast{Bytes::of(name), Bytes::of(message)});
   }
 }

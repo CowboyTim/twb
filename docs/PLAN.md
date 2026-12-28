@@ -390,8 +390,9 @@ it. Hosts belong to a session, so incognito has its own, and there is one for ea
   before the network process, and with a time limit: a broken worker must not make a site unreachable.
 - Order: worker hosts with ports and `SharedWorker`; registration, life cycle and messages of service workers;
   the Cache API; then `fetch` events.
-- Missing in `SharedWorker`: scripts from `blob:` and `data:` addresses, which exist in one process only, so their
-  text has to go along; and `extendedLifetime`.
+- `SharedWorker` scripts from `blob:` and `data:` addresses exist in one process only, so their text goes along with
+  the request, and the policies of the page with it. A `data:` one has an origin that nobody else has: no cookies,
+  no storage. Missing: `extendedLifetime`.
 - An incognito session ends with its last window. Pages that are still being left keep it for a moment, but a new
   window never gets it.
 

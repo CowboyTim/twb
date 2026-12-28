@@ -204,6 +204,7 @@ class Page final : private bindings::Client, private bindings::Frame::Owner, pri
   // The <iframe>s as they are now. Scripts may remove them, so look each one up with childOf() before using it.
   std::vector<const dom::Element*> frameElements() const;
   bool isUnloaded_ = false;  // its end has been fired, and nothing may go out any more
+  bool isWorkerHost_ = false;  // an empty page that runs a shared worker, at any address; see startAsHost()
   bool isHidden_ = false;    // as the document shows it
   uint32_t lastRequest_ = 0;  // of the questions that the page asks
 
