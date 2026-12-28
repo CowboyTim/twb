@@ -39,7 +39,11 @@ Browser::Browser(EventLoop& loop, Options options)
                      }}),
       downloads_(*this, files_),
       uploads_(*this, files_) {}
-Browser::~Browser() = default;
+Browser::~Browser() {
+  // The loop outlives the browser. Tasks still queued for it, such as the one that
+  // keeps the last window alive, must go now, while the members they reach still exist.
+  loop_.dropTasks();
+}
 
 std::unique_ptr<sandbox::Process> Browser::launch(const char* name, Isolation isolation,
                                                   std::vector<std::string> args, UniqueFd channel,

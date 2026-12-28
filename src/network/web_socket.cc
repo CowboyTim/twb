@@ -121,7 +121,7 @@ void WebSocket::onConnected() {
   add("Cache-Control", "no-cache");
   add("Upgrade", "websocket");
   text += "\r\n";
-  unsent_.push_back({text.size(), 0});
+  unsent_.push_back({.bytes = text.size(), .payload = 0, .isPong = false});
   waiting_ += text.size();
   stream_->write(std::move(text));
 }
@@ -169,8 +169,9 @@ void WebSocket::onMessage(bool isText, bool isLast, std::span<const uint8_t> pie
 }
 
 void WebSocket::onPing(std::span<const uint8_t> payload) {
-  // One that sends them without reading the answers gets no more of these.
-  if (!hasSentClose_ && waiting_ < kMaxHead) write(Opcode::Pong, payload);
+  // One that sends them without reading the answers gets no more of these. The limit counts the pongs that wait only: a large
+  // message of the page must not make the server's pings go unanswered.
+  if (!hasSentClose_ && waitingPongs_ < kMaxHead) write(Opcode::Pong, payload);
 }
 
 void WebSocket::onClose(uint16_t code, std::string reason) {
@@ -183,8 +184,10 @@ void WebSocket::onClose(uint16_t code, std::string reason) {
 
 void WebSocket::write(Opcode opcode, std::span<const uint8_t> payload) {
   std::string bytes = frame(opcode, true, payload, randomBytes<4>());
-  unsent_.push_back({bytes.size(), static_cast<uint8_t>(opcode) & 8 ? 0 : payload.size()});
+  const bool isPong = opcode == Opcode::Pong;
+  unsent_.push_back({.bytes = bytes.size(), .payload = static_cast<uint8_t>(opcode) & 8 ? 0 : payload.size(), .isPong = isPong});
   waiting_ += bytes.size();
+  if (isPong) waitingPongs_ += bytes.size();
   stream_->write(std::move(bytes));
 }
 
@@ -229,6 +232,7 @@ void WebSocket::onWritten(size_t bytes) {
     const size_t n = std::min(bytes, first.bytes);
     bytes -= n;
     first.bytes -= n;
+    if (first.isPong) waitingPongs_ -= std::min(waitingPongs_, n);
     // The payload is at the end of the frame.
     const size_t sent = first.payload - std::min(first.payload, first.bytes);
     first.payload -= sent;

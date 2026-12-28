@@ -39,6 +39,20 @@ void EventLoop::post(Task task) {
   wake();
 }
 
+void EventLoop::dropTasks() {
+  for (;;) {
+    // Swap under the lock, then destroy outside it: a destructor may call post(),
+    // which takes the same lock, and destroying tasks in posted_ would change it.
+    std::vector<Task> tasks;
+    {
+      std::lock_guard lock(mutex_);
+      tasks.swap(posted_);
+    }
+    if (tasks.empty()) return;
+    tasks.clear();  // a task posted by one of these is picked up by the next pass
+  }
+}
+
 void EventLoop::quit() {
   {
     std::lock_guard lock(mutex_);

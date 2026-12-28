@@ -134,8 +134,18 @@ void Page::startServiceClient() {
   });
 }
 
+bool Page::isHeldForClient() const {
+  if (waitingForClient_) return true;
+  return options_.holder && options_.holder->parent().isHeldForClient();
+}
+
 void Page::finishClientWait() {
   if (!std::exchange(waitingForClient_, false)) return;
+  resumeHeld();
+}
+
+void Page::resumeHeld() {
+  if (isHeldForClient()) return;
   const std::weak_ptr<int> alive = alive_;
   host_.scheduleFrame();  // the painting that was held back
   pump();                 // the scripts that were held back, and the rest of the parsing
@@ -145,6 +155,13 @@ void Page::finishClientWait() {
   // page must be laid out again, or its load event never fires.
   changed();
   afterTask();
+  // The frames inside, at any depth. A script may remove any of them, so each is looked up again; a frame that is still held
+  // is left to the page that holds it.
+  for (const dom::Element* e : frameElements()) {
+    if (alive.expired()) return;
+    ChildFrame* const child = childOf(e);
+    if (child && child->page()) child->page()->resumeHeld();
+  }
 }
 
 Page* Page::pageOfDocument(ipc::DocumentId document) {

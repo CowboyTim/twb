@@ -3987,6 +3987,116 @@ TEST(frames_of_other_kinds_have_a_service_worker_container) {
   }
 }
 
+namespace {
+
+// Runs the timers that start frames, but not the two seconds of a page's wait: that is the first timer, which the test ends
+// itself. A frame that is waiting for its own answer is started here, as its response is only sent in the test.
+void startFrames(ServiceHost& h) {
+  if (h.timers.empty()) return;
+  std::function<void()> wait = std::move(h.timers.front());
+  h.timers.pop_front();
+  while (!h.timers.empty()) {
+    std::function<void()> task = std::move(h.timers.front());
+    h.timers.pop_front();
+    task();
+  }
+  h.timers.push_front(std::move(wait));
+}
+
+}  // namespace
+
+// A sandboxed frame has no client, so it would run its scripts at once. Its message must still wait for the parent's own
+// scripts, which set the listener after the frame.
+TEST(sandboxed_frame_waits_for_the_scripts_of_a_page_that_waits) {
+  ServiceHost h;
+  h.start("https://example.com/app/");
+  h.send("<iframe sandbox=allow-scripts src=/app/child></iframe><script>onmessage = e => console.log('got ' + e.data)</script>");
+  h.end();
+  startFrames(h);
+  const FetchId child = frameFetch(h, "https://example.com/app/child");
+  EXPECT(child != 0);
+  if (child == 0) return;
+  h.respond(child, "text/html", "<script>console.log('child ran'); parent.postMessage('hi', '*')</script>");
+  // The message would be delivered now, before the parent has its listener, if the frame ran.
+  h.runPosted();
+  EXPECT_EQ(h.said(), "");
+  h.page.clientAdded(ipc::ClientAdded{.document = 0, .id = "parent"});
+  EXPECT_EQ(h.hear(2), "child ran|got hi");
+}
+
+// The same two levels deep: the frame inside a sandboxed frame posts to the page, two parents up.
+TEST(sandboxed_frame_two_levels_deep_waits_for_the_scripts_of_a_page_that_waits) {
+  ServiceHost h;
+  h.start("https://example.com/app/");
+  h.send("<iframe sandbox=allow-scripts src=/app/middle></iframe><script>onmessage = e => console.log('got ' + e.data)</script>");
+  h.end();
+  startFrames(h);
+  const FetchId middle = frameFetch(h, "https://example.com/app/middle");
+  EXPECT(middle != 0);
+  if (middle == 0) return;
+  h.respond(middle, "text/html", "<iframe sandbox=allow-scripts src=/app/deep></iframe>");
+  startFrames(h);
+  const FetchId deep = frameFetch(h, "https://example.com/app/deep");
+  EXPECT(deep != 0);
+  if (deep == 0) return;
+  h.respond(deep, "text/html", "<script>console.log('deep ran'); parent.parent.postMessage(7, String.fromCharCode(42))</script>");
+  h.runPosted();
+  EXPECT_EQ(h.said(), "");
+  h.page.clientAdded(ipc::ClientAdded{.document = 0, .id = "parent"});
+  EXPECT_EQ(h.hear(2), "deep ran|got 7");
+}
+
+// When the parent's two seconds end without an answer, the frame goes on, and its message reaches the listener.
+TEST(sandboxed_frame_goes_on_after_the_parent_gives_up_waiting) {
+  ServiceHost h;
+  h.start("https://example.com/app/");
+  h.send("<iframe sandbox=allow-scripts src=/app/child></iframe><script>onmessage = e => console.log('got ' + e.data)</script>");
+  h.end();
+  startFrames(h);
+  const FetchId child = frameFetch(h, "https://example.com/app/child");
+  EXPECT(child != 0);
+  if (child == 0) return;
+  h.respond(child, "text/html", "<script>console.log('late ran'); parent.postMessage('late', '*')</script>");
+  h.runPosted();
+  EXPECT_EQ(h.said(), "");
+  h.settle();  // the two seconds of the parent's wait
+  EXPECT_EQ(h.hear(2), "late ran|got late");
+}
+
+// A script of the parent, run when its wait ends, removes the frame that waits for the parent. Nothing of the frame runs.
+TEST(frame_removed_while_its_parent_waits_does_not_run) {
+  ServiceHost h;
+  h.start("https://example.com/app/");
+  h.send("<iframe id=f sandbox=allow-scripts src=/app/child></iframe>"
+         "<script>document.getElementById('f').remove(); onmessage = e => console.log('got ' + e.data)</script>");
+  h.end();
+  startFrames(h);
+  const FetchId child = frameFetch(h, "https://example.com/app/child");
+  EXPECT(child != 0);
+  if (child == 0) return;
+  h.respond(child, "text/html", "<script>console.log('child ran'); parent.postMessage('hi', '*')</script>");
+  EXPECT_EQ(h.said(), "");
+  h.page.clientAdded(ipc::ClientAdded{.document = 0, .id = "parent"});
+  h.settle();
+  h.runPosted();
+  EXPECT_EQ(h.said(), "");
+}
+
+// A frame whose page is not waiting, here one answered already, runs its scripts at once.
+TEST(sandboxed_frame_of_an_answered_page_runs_at_once) {
+  ServiceHost h;
+  h.start("https://example.com/app/");
+  h.send("<iframe sandbox=allow-scripts src=/app/child></iframe>");
+  h.end();
+  h.page.clientAdded(ipc::ClientAdded{.document = 0, .id = "parent"});
+  startFrames(h);
+  const FetchId child = frameFetch(h, "https://example.com/app/child");
+  EXPECT(child != 0);
+  if (child == 0) return;
+  h.respond(child, "text/html", "<script>console.log('at once')</script>");
+  EXPECT_EQ(h.said(), "at once");
+}
+
 // A transferred ArrayBuffer goes to the service worker as a copy, and the sender's buffer is detached.
 TEST(service_page_sends_a_transferred_buffer_to_its_controller) {
   ServiceHost h;

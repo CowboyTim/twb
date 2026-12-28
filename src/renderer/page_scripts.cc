@@ -65,7 +65,7 @@ void Page::pump() {
     documentDone_ = inputEnded_;
     return;
   }
-  if (waitingForClient_) return;  // the scripts wait for ClientAdded; see startServiceClient()
+  if (isHeldForClient()) return;  // the scripts wait for ClientAdded here or around; see startServiceClient()
   if (std::exchange(isPumping_, true)) return;
   bool goesOn = true;
   while (goesOn && parser_->isPaused()) {
@@ -146,8 +146,9 @@ void Page::afterTask() {
 }
 
 void Page::fireLoad() {
-  if (isLoadFired_ || !documentDone_ || !wasLaidOutWhole_ || !sheetFetches_.empty() || images_.isWaiting() || webFonts_.isWaiting() ||
-      eventsDue_ > 0 || !sheetEvents_.empty() || (context_ && (context_->isRunning() || context_->scripts().isWaiting()))) {
+  if (isHeldForClient() || isLoadFired_ || !documentDone_ || !wasLaidOutWhole_ || !sheetFetches_.empty() || images_.isWaiting() ||
+      webFonts_.isWaiting() || eventsDue_ > 0 || !sheetEvents_.empty() ||
+      (context_ && (context_->isRunning() || context_->scripts().isWaiting()))) {
     return;
   }
   for (const auto& [e, child] : frames_) {

@@ -1583,6 +1583,26 @@ std::string endOf(Fixture& f, Renderer& r, SocketId s) {
 }
 }  // namespace
 
+// The pong to a ping of the server waits behind a large message that the page has queued, and is still answered: only the
+// pongs that wait are limited.
+TEST(web_socket_answers_a_ping_while_a_large_message_waits) {
+  Fixture f;
+  const auto r = f.open(http("/hello"));
+  const SocketId s = r->connect(webSocket(http("/ws")));
+  auto& socket = r->sockets[s];
+  EXPECT(f.wait([&] { return socket.isOpen; }));
+  // The server answers "ping, then wait" with a ping of its own, whose pong it answers with "pong: are you there", and reads nothing
+  // for half a second: the large message waits meanwhile.
+  const std::string large(20u << 20, 'y');
+  r->say(s, std::string("ping, then wait"));
+  r->say(s, large);
+  EXPECT(f.wait([&] { return socket.messages.size() == 2; }));
+  EXPECT(std::count(socket.messages.begin(), socket.messages.end(), large) == 1);
+  EXPECT(std::count(socket.messages.begin(), socket.messages.end(), std::string("pong: are you there")) == 1);
+  r->channel.send(CloseSocket{s, 3001, "done"});
+  EXPECT_EQ(endOf(f, *r, s), "3001 done");
+}
+
 TEST(web_socket_talks) {
   Fixture f;
   const std::string kPicture = "/content?hex=89504e470d0a1a0a";

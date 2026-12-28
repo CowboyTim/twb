@@ -183,8 +183,10 @@ constexpr std::pair<std::string_view, std::string_view> kProductions[] = {
      "-webkit-linear-gradient( <old-linear> ) | -webkit-repeating-linear-gradient( <old-linear> ) | "
      "-webkit-radial-gradient( <old-radial> ) | -webkit-repeating-radial-gradient( <old-radial> )"},
     {"image-option", "[ <url> | <string> | <gradient> ] [ <resolution> || type( <string> ) ]?"},
-    {"image-basic", "none | <url> | <gradient> | image-set( <image-option># ) | -webkit-image-set( <image-option># )"},
-    {"image", "<image-basic> | light-dark( <image-basic> , <image-basic> )"},
+    // None is no image: a property that takes it names it itself, so that a registered <image> does not.
+    {"image-basic", "<url> | <gradient> | image-set( <image-option># ) | -webkit-image-set( <image-option># )"},
+    {"image-or-none", "none | <image-basic>"},
+    {"image", "<image-basic> | light-dark( <image-or-none> , <image-or-none> )"},
     {"amount", "<number+> | <percentage+>"},
     {"filter",
      "blur( <length+>? ) | brightness( <amount>? ) | contrast( <amount>? ) | grayscale( <amount>? ) | "

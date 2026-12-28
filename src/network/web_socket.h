@@ -81,12 +81,14 @@ class WebSocket final : private net::StreamClient, private FrameReader::Sink {
   FrameReader frames_{*this};
   bool hasSentClose_ = false;
   std::optional<std::pair<uint16_t, std::string>> closed_;  // by the server
-  // What was given to the stream and not written yet: all of a frame, and the payload in it.
+  // What was given to the stream and not written yet: all of a frame, the payload in it, and whether it is a pong.
   struct Written {
     size_t bytes, payload;
+    bool isPong;
   };
   std::deque<Written> unsent_;
-  size_t waiting_ = 0;  // bytes of all of them
+  size_t waiting_ = 0;      // bytes of all of them, the page's messages included
+  size_t waitingPongs_ = 0;  // bytes of the pongs among them: the only ones that onPing() limits
   EventLoop::TimerId timer_ = 0;
   std::unique_ptr<net::Stream> stream_;
   std::shared_ptr<int> alive_ = std::make_shared<int>(0);

@@ -247,6 +247,13 @@ async def serve_websocket(reader, writer, path, headers):
         if opcode in (1, 2):
             if data == b"ping":
                 writer.write(frame(9, b"are you there"))
+            elif data == b"ping, then wait":
+                # The page's next message reaches the browser before the ping is answered; then nothing is read for a while, so
+                # what the page sends meanwhile waits to be sent.
+                await asyncio.sleep(0.2)
+                writer.write(frame(9, b"are you there"))
+                await writer.drain()
+                await asyncio.sleep(0.5)
             elif data == b"parts":
                 writer.write(frame(1, b"one ", False) + frame(9, b"") + frame(0, b"two ", False) + frame(0, b"three"))
             elif data == b"close":

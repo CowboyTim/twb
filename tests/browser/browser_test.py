@@ -2964,10 +2964,12 @@ class CacheTest(unittest.TestCase):
             b.click(249, 892)
             b.expect("loaded twb:settings.ask=cookies")
             b.click(165, 154)
-            b.expect("loaded twb:settings")
+            # The page in the first tab may report the refused old cache before the settings page
+            # is loaded on a slow build, so both lines are awaited in any order.
+            b.expect_all("loaded twb:settings", "console log old .+")
             b.send(f"go {self.url}/cache/after")
+            # The old cache is refused, by whatever error name the browser gives; its line may come in any order.
             b.expect_all("loaded .*", "console log after keys 0", "console log reopened 0")
-            b.expect("console log old .+")  # the old cache is refused, by whatever error name the browser gives
             b.quit()
 
     def test_probing_makes_no_file_and_reading_an_existing_cache_changes_none(self):

@@ -43,6 +43,10 @@ class EventLoop {
 
   // Runs the task on a later iteration, in posting order. Thread-safe.
   void post(Task task);
+  // Destroys the posted tasks that have not run, without running them, for an
+  // owner that is going away. Destroying a task may post another, and that one
+  // is dropped too. Must be called on the thread that runs the loop.
+  void dropTasks();
 
   TimerId addTimer(std::chrono::milliseconds delay, Task task);
   void cancelTimer(TimerId id);  // unknown or fired ids are ignored

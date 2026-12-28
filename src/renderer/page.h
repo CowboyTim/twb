@@ -231,8 +231,10 @@ class Page final : private bindings::Client, private bindings::Frame::Owner, pri
   // Clients of documents that have gone: their contexts still release their caches through them, until they are replaced.
   std::vector<std::unique_ptr<CacheClientOf>> retiredCaches_;
   void retireCache();
-  // Documents of this page that have sent AddServiceClient and wait for ClientAdded, with the time of the wait's end.
+  // This document has sent AddServiceClient and waits for ClientAdded (or the two seconds after it).
   bool waitingForClient_ = false;
+  // Whether this document or a page around it waits for its client: then its scripts, painting and load event wait too.
+  bool isHeldForClient() const;
   // ---- Host of a service worker; see service_worker_host.cc ----
   void sendForService(ipc::RendererToBrowser message, std::vector<std::shared_ptr<bindings::PortEnd>> ends) override;
   bool mayLoadForService(const std::string& url) override;
@@ -257,6 +259,9 @@ class Page final : private bindings::Client, private bindings::Frame::Owner, pri
   void failServiceFetch(uint32_t event);
   // Ends the wait, if there is one: the scripts and the painting go on. Also after the 2 seconds without an answer.
   void finishClientWait();
+  // Goes on with what a wait held back: the scripts of this page, then its frames, at any depth. Nothing happens while a page
+  // around this one still waits; that page goes on with this one when its wait ends.
+  void resumeHeld();
   // Whether the address of this document and of each frame around it is a secure context.
   bool isSecureChain();
   // The page of the document with this number: this one, or one of its frames. Null if there is none.

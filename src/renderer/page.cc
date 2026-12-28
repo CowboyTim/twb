@@ -912,7 +912,7 @@ void Page::ensureLayout() {
 }
 
 std::optional<gfx::Frame> Page::paint() {
-  if (waitingForClient_ || !prepare() || !takeNeedsPaint()) return std::nullopt;  // see startServiceClient()
+  if (isHeldForClient() || !prepare() || !takeNeedsPaint()) return std::nullopt;  // see startServiceClient()
   if (auto next = textInputPlace(); true) {
     const gfx::Rect &a = next.second, &b = textInput_.second;
     if (next.first != textInput_.first || a.x != b.x || a.y != b.y || a.w != b.w || a.h != b.h) {

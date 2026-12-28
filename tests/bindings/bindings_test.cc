@@ -1019,6 +1019,9 @@ TEST(custom_properties_are_registered) {
   EXPECT_EQ(error("{name: '--d', syntax: '<length>', inherits: true}"), "SyntaxError");
   EXPECT_EQ(error("{name: '--d', syntax: '<length>', inherits: true, initialValue: 'red'}"), "SyntaxError");
   EXPECT_EQ(error("{name: '--d', syntax: '<nope>', inherits: true, initialValue: 'red'}"), "SyntaxError");
+  EXPECT_EQ(error("{name: '--e', syntax: '<image>', inherits: false, initialValue: 'none'}"), "SyntaxError");
+  EXPECT_EQ(error("{name: '--e', syntax: '<image>', inherits: false, initialValue: 'url(a.png)'}"), "fine");
+  EXPECT_EQ(error("{name: '--f', syntax: '<image>', inherits: false, initialValue: 'light-dark(none, none)'}"), "fine");
 }
 
 TEST(message_channels) {

@@ -137,6 +137,50 @@ TEST(loop_callback_replaces_its_own_watch) {
   EXPECT_EQ(log, "ab");
 }
 
+TEST(loop_drop_tasks_destroys_unrun_tasks) {
+  EventLoop loop;
+  int ran = 0;
+  int destroyed = 0;
+  // The deleter runs once, when the last copy of the token goes away.
+  auto token = std::shared_ptr<void>(nullptr, [&](void*) { ++destroyed; });
+  loop.post([&ran, token] { ++ran; });
+  loop.post([&ran, token] { ++ran; });
+  token.reset();
+  EXPECT_EQ(destroyed, 0);
+  loop.dropTasks();
+  EXPECT_EQ(ran, 0);
+  EXPECT_EQ(destroyed, 1);
+  // Nothing is left to run: the loop only stops because of the quit posted here.
+  loop.post([&] { loop.quit(); });
+  loop.run();
+  EXPECT_EQ(ran, 0);
+}
+
+TEST(loop_drop_tasks_drops_the_task_that_a_destroyed_task_posts) {
+  EventLoop loop;
+  int ran = 0;
+  int destroyed = 0;
+  auto token = std::shared_ptr<void>(nullptr, [&](void*) { ++destroyed; });
+  // Destroying this task posts a second one, which holds the token. Dropping
+  // the first task must go on and drop the second one as well.
+  auto poster = std::shared_ptr<void>(nullptr, [&loop, &ran, token](void*) {
+    loop.post([&ran, token] { ++ran; });
+  });
+  loop.post([&ran, poster = std::move(poster)] { ++ran; });
+  token.reset();
+  EXPECT_EQ(destroyed, 0);
+  loop.dropTasks();
+  EXPECT_EQ(ran, 0);
+  EXPECT_EQ(destroyed, 1);
+}
+
+TEST(loop_drop_tasks_with_nothing_posted) {
+  EventLoop loop;
+  loop.dropTasks();
+  loop.dropTasks();
+  EXPECT(true);
+}
+
 TEST(form_headers_have_safe_values) {
   EXPECT(isFormHeader("Accept", "text/html, */*"));
   EXPECT(!isFormHeader("accept", "\""));

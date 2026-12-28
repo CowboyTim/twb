@@ -22,7 +22,7 @@
 namespace twb::browser {
 
 class Browser;
-class Session;
+struct Session;
 class Tab;
 
 // The worker host processes of one session, for every kind of worker: a renderer with an empty page, and a decoder,

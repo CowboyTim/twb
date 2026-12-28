@@ -11,7 +11,7 @@
 namespace twb::browser {
 
 class Browser;
-class Session;
+struct Session;
 
 // The shared workers of one session. Each runs in a worker host: a renderer with an empty page at the address
 // of its script, which pages cannot see. Pages and hosts exchange messages through ports that this passes on

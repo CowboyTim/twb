@@ -980,6 +980,9 @@ TEST(backgrounds) {
   EXPECT_EQ(hex(styled("background:red;background:none").backgroundColor), 0u);
   EXPECT_EQ(valueOf(styled("background-image:url(a),url(b)"), Prop::BackgroundImage), "url(\"http://t/a\"), url(\"http://t/b\")");
   EXPECT(isInitial(styled("background-image:url(a);background-image:none"), Prop::BackgroundImage));
+  EXPECT_EQ(valueOf(styled("list-style-image:none"), Prop::ListStyleImage), "none");
+  EXPECT_EQ(valueOf(styled("background-image:none, url(a)"), Prop::BackgroundImage), "none, url(\"http://t/a\")");
+  EXPECT_EQ(valueOf(styled("mask-image:none"), Prop::MaskImage), "none");
   EXPECT_EQ(valueOf(styled("background-image:url( \"a\\62\" )"), Prop::BackgroundImage), "url(\"http://t/ab\")");
   EXPECT_EQ(valueOf(styled("background-repeat:repeat no-repeat"), Prop::BackgroundRepeat), "repeat-x");
 }
@@ -1523,6 +1526,12 @@ TEST(registered_properties) {
   EXPECT_EQ(value("@property --a{syntax:'<length>';inherits:false;initial-value:1em}"), "");
   EXPECT_EQ(value("@property --a{syntax:'*';inherits:false}#o{--a:x}"), "");
   EXPECT_EQ(value("@property --a{syntax:'<transform-list>';inherits:false;initial-value:translateX(calc(1px + 1px)) scale(2)}"), "translateX(2px) scale(2)");
+  // None is no image, though a light-dark() of two may be none each; a property that takes none names it itself.
+  EXPECT_EQ(value("@property --a{syntax:'<image>';inherits:false;initial-value:none}"), "");
+  EXPECT_EQ(value("@property --a{syntax:'<image>';inherits:false;initial-value:url(a.png) none}"), "");
+  EXPECT_EQ(value("@property --a{syntax:'<image>';inherits:false;initial-value:light-dark(none, none)}"), "none");
+  EXPECT_EQ(value("@property --a{syntax:'<image>';inherits:false;initial-value:light-dark(none, url(a.png))}"), "none");
+  EXPECT(value("@property --a{syntax:'<image>';inherits:false;initial-value:url(a.png)}").starts_with("url("));
 
   EXPECT(Syntax::parse(" * ") && Syntax::parse("<length>+ | a\\ b#") && Syntax::parse("<transform-list>"));
   for (const std::string_view s : {"", "|", "a b", "<length", "<Length>", "<length>++", "* | a", "initial", "<transform-list>+", "a,b", "<length> #"}) EXPECT(!Syntax::parse(s));

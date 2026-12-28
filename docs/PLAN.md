@@ -413,6 +413,8 @@ it. Hosts belong to a session, so incognito has its own, and there is one for ea
 - `SharedWorker` scripts from `blob:` and `data:` addresses exist in one process only, so their text goes along with
   the request, and the policies of the page with it. A `data:` one has an origin that nobody else has: no cookies,
   no storage. Missing: `extendedLifetime`.
+- A stream can be transferred between a page and its own workers only. A shared or service worker is in another process,
+  and sending one there throws a `DataCloneError`.
 - An incognito session ends with its last window. Pages that are still being left keep it for a moment, but a new
   window never gets it.
 
