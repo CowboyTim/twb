@@ -7,6 +7,7 @@
 
 #include "base/log.h"
 #include "base/strings.h"
+#include "ipc/serialize.h"
 #include "network/disposition.h"
 #include "network/mime.h"
 
@@ -66,7 +67,68 @@ bool isNoScript(const std::string& type, bool noSniff, bool isOwn) {
   return !isOwn && type != "text/plain" && isDocumentType(type);
 }
 
+// Whether a value could be sent as a header: no line breaks and no NUL.
+bool isPlainValue(std::string_view value) { return value.find_first_of(std::string_view("\r\n\0", 3)) == std::string_view::npos; }
+
+// Whether a service worker's answer has what no browser would make: a status that no server sends, or names and values
+// that cannot be headers. Scripts may make other things, such as long status texts or addresses of data: or blob:,
+// which are shown as far as they can be.
+bool isValidAnswer(const ipc::ServiceResponseHead& head) {
+  const bool isOpaque = head.type == ipc::ServiceResponseType::Opaque || head.type == ipc::ServiceResponseType::OpaqueRedirect;
+  if (head.status < 200 && !(isOpaque && head.status == 0)) return false;
+  if (head.status > 599) return false;
+  if (!isPlainValue(head.statusText)) return false;
+  if (head.location.size() > kMaxUrlLength || !isPlainValue(head.location)) return false;
+  for (const ipc::HttpHeader& h : head.headers) {
+    if (!isHttpToken(h.name) || !isPlainValue(h.value)) return false;
+  }
+  return true;
+}
+
 }  // namespace
+
+AnswerFeed::AnswerFeed(std::function<void()> acknowledge) : acknowledge_(std::move(acknowledge)) {}
+
+void AnswerFeed::push(std::vector<uint8_t> piece) {
+  if (isDetached_) return acknowledge_();
+  pieces_.push_back(std::move(piece));
+  if (wake_) wake_();
+}
+
+void AnswerFeed::end(bool isOk) {
+  if (isDetached_ || isEnded_) return;
+  isEnded_ = true;
+  isOk_ = isOk;
+  if (wake_) wake_();
+}
+
+void AnswerFeed::attach(std::function<void()> wake) { wake_ = std::move(wake); }
+
+void AnswerFeed::detach() {
+  wake_ = nullptr;
+  isDetached_ = true;
+  while (!pieces_.empty()) {
+    pieces_.pop_front();
+    acknowledge_();
+  }
+}
+
+std::optional<std::vector<uint8_t>> AnswerFeed::take() {
+  if (pieces_.empty()) return std::nullopt;
+  std::vector<uint8_t> piece = std::move(pieces_.front());
+  pieces_.pop_front();
+  acknowledge_();
+  return piece;
+}
+
+std::optional<ipc::ServiceResponseHead> readAnswer(const ipc::Bytes& bytes) {
+  const auto encoded = bytes.take(ipc::kMaxServiceFetchHead);
+  if (!encoded) return std::nullopt;
+  const auto head = ipc::decode<ipc::ServiceResponseHead>(
+      std::span(reinterpret_cast<const uint8_t*>(encoded->data()), encoded->size()));
+  if (!head || !isValidAnswer(*head)) return std::nullopt;
+  return head;
+}
 
 Loader::Loader(Session& session, LoadRequest request, Delegate* delegate)
     : session_(session),
@@ -86,34 +148,52 @@ Loader::Loader(Session& session, LoadRequest request, Delegate* delegate)
       redirectMode_(request.redirect),
       policies_(std::move(request.policies)),
       policyCredentials_(std::move(request.policyCredentials)),
-      delegate_(delegate) {
+      wantsOpaque_(request.wantsOpaque),
+      delegate_(delegate),
+      answerHead_(std::move(request.answerHead)),
+      answer_(std::move(request.answer)) {
   TWB_CHECK(url_.isHttp() && (kind_ == LoadKind::Navigation || page_) && (kind_ == LoadKind::Frame) == (frame_ != nullptr));
   std::erase_if(extraHeaders_, [](const net::Header& h) { return isForbiddenHeader(h.name); });
+  if (answer_) {
+    // The head is looked at once the constructor is done, as the delegate may not be called from here.
+    answer_->attach([this] { scheduleDrain(); });
+    session_.loop.post([this, alive = std::weak_ptr<int>(alive_)] {
+      if (!alive.expired()) startAnswer();
+    });
+    return;
+  }
   send();
 }
 
 Loader::~Loader() {
   session_.loop.cancelTimer(sniffTimer_);
   session_.http.cancel(request_);
+  discardAnswer();
+}
+
+// Returns why the address may not be loaded, if it may not.
+std::optional<std::string> Loader::checkAddress() {
+  // Images and stylesheets of secure pages are never fetched insecurely.
+  const bool isMixed = kind_ != LoadKind::Navigation && page_->scheme() == "https";
+  if (url_.scheme() == "http" && (isMixed || (!answer_ && session_.hsts.mustUpgrade(url_)))) url_ = upgradeToHttps(url_);
+  if (url::isBlockedPort(url_)) return "this port is for something else";
+  // Pages of other sites need a process of their own.
+  if (frame_ && url_.site() != frame_->site) return "a frame of another site";
+  if (page_ && (isOpaque_ || url_.origin() != page_->origin())) {
+    if (mode_ == ipc::RequestMode::SameOrigin) return "another origin";
+    distance_ = std::max(distance_, url_.site() == page_->site() ? Relation::SameSite : Relation::CrossSite);
+  }
+  return std::nullopt;
 }
 
 void Loader::send() {
-  const auto failLater = [this](const char* why) {
+  const auto failLater = [this](const std::string& why) {
     // The delegate expects nothing yet if this is the first request.
     session_.loop.post([this, why, alive = std::weak_ptr<int>(alive_)] {
       if (!alive.expired()) fail("blocked", why);
     });
   };
-  // Images and stylesheets of secure pages are never fetched insecurely.
-  const bool isMixed = kind_ != LoadKind::Navigation && page_->scheme() == "https";
-  if (url_.scheme() == "http" && (isMixed || session_.hsts.mustUpgrade(url_))) url_ = upgradeToHttps(url_);
-  if (url::isBlockedPort(url_)) return failLater("this port is for something else");
-  // Pages of other sites need a process of their own.
-  if (frame_ && url_.site() != frame_->site) return failLater("a frame of another site");
-  if (page_ && (isOpaque_ || url_.origin() != page_->origin())) {
-    if (mode_ == ipc::RequestMode::SameOrigin) return failLater("another origin");
-    distance_ = std::max(distance_, url_.site() == page_->site() ? Relation::SameSite : Relation::CrossSite);
-  }
+  if (const auto why = checkAddress()) return failLater(*why);
   if (kind_ == LoadKind::Fetch && mode_ == ipc::RequestMode::NoCors) {
     // Nothing that a form could not do as well.
     if (!isSafelistedMethod(method_)) return failLater("a method that needs CORS");
@@ -130,6 +210,110 @@ void Loader::send() {
     }
   }
   sendRequest();
+}
+
+// ---- Answers of service workers ----
+
+void Loader::startAnswer() {
+  scheduleDrain();
+  ipc::ServiceResponseHead answer = std::move(*answerHead_);
+  answerHead_.reset();
+  if (const auto why = checkAddress()) return fail("blocked", *why);
+  // The answer decides what is shown, and the request decides which answers may come. Not CORS: the answer is the
+  // service worker's own, and it has checked CORS already.
+  if (answer.type == ipc::ServiceResponseType::Cors && mode_ == ipc::RequestMode::SameOrigin) {
+    return fail("blocked", "a response of another origin to a request of the same origin");
+  }
+  // A page is navigated to, not loaded in no-cors mode, so an opaque response is never shown as one.
+  if (answer.type == ipc::ServiceResponseType::Opaque && (mode_ != ipc::RequestMode::NoCors || isDocument())) {
+    return fail("blocked", "an opaque response to a request with CORS or to a page");
+  }
+  // Documents count as redirect mode Manual: an opaque redirect leads on, and the answer may not say it was redirected.
+  const ipc::RedirectMode effective = isDocument() ? ipc::RedirectMode::Manual : redirectMode_;
+  if (answer.type == ipc::ServiceResponseType::OpaqueRedirect && effective != ipc::RedirectMode::Manual) {
+    return fail("blocked", "an opaque redirect that the request does not allow");
+  }
+  if (answer.isRedirected && effective != ipc::RedirectMode::Follow) {
+    return fail("blocked", "a redirected response that the request does not allow");
+  }
+  net::ResponseHead head;
+  head.status = answer.status;
+  head.reason = answer.statusText;
+  for (const ipc::HttpHeader& h : answer.headers) head.headers.push_back({h.name, h.value});
+  if (answer.type == ipc::ServiceResponseType::OpaqueRedirect) {
+    discardAnswer();
+    if (!isDocument()) return respondRedirect(answer.location);
+    // A document leads on, as the redirect is one of the origin's. Without a location, there is nowhere to lead.
+    if (answer.location.empty()) return fail("invalid redirect", "the answer has no location");
+    return followRedirect(answer.status, answer.location);
+  }
+  // Redirects are followed as those of a server are, and relative to the address that was asked for.
+  if (isRedirect(answer.status)) {
+    if (const std::string* location = head.find("Location")) return followRedirect(answer.status, *location);
+  }
+  // Documents keep the address they asked for. Another address of http(s) is checked as the request's own; any other
+  // one is shown, but the checks stay with the address that was asked for.
+  std::string shown = url_.href();
+  if (!isDocument() && !answer.url.empty()) {
+    auto target = url::Url::parse(answer.url);
+    if (target && target->isHttp() && target->href().size() <= kMaxUrlLength) {
+      if (target->href() != url_.href()) {
+        url_ = std::move(*target);
+        if (const auto why = checkAddress()) return fail("blocked", *why);
+        if (!isAllowedByPolicies()) return fail("blocked", "the policy of the page forbids this address");
+        shown = url_.href();
+      }
+    } else if (target && answer.url.size() <= kMaxUrlLength) {
+      shown = answer.url;
+    }
+  }
+  if (answer.type == ipc::ServiceResponseType::Opaque && !isForOthers(head, distance_)) {
+    return fail("blocked", "the server allows it only for its own pages");
+  }
+  ignoresBody_ = answer.status == 204 || answer.status == 205 || answer.status == 304 || method_ == "HEAD";
+  const bool isOpaque = answer.type == ipc::ServiceResponseType::Opaque;
+  Response base{.url = std::move(shown),
+                .isRedirected = answer.isRedirected,
+                .isOpaque = isOpaque,
+                .isCors = answer.type == ipc::ServiceResponseType::Cors,
+                .isDefault = answer.type == ipc::ServiceResponseType::Default};
+  respondTo(head, std::move(base), true);
+}
+
+// Takes the pieces of the answer as the loader can pass them on, and then the end.
+void Loader::drainAnswer() {
+  if (!answer_) return;
+  const std::weak_ptr<int> alive = alive_;
+  while (answer_ && !isPaused_ && (phase_ == Phase::Sniffing || phase_ == Phase::Body)) {
+    std::optional<std::vector<uint8_t>> piece = answer_->take();
+    if (!piece) break;
+    if (!ignoresBody_) {
+      onData(*piece);
+      if (alive.expired() || !answer_) return;
+    }
+  }
+  if (!answer_ || !answer_->isEnded() || answer_->pending() > 0 || isPaused_) return;
+  if (phase_ != Phase::Sniffing && phase_ != Phase::Body) return;
+  const bool isOk = answer_->isOk();
+  discardAnswer();
+  finishBody(isOk ? "" : "the service worker broke off", "");
+}
+
+void Loader::scheduleDrain() {
+  if (!answer_ || drainIsPosted_) return;
+  drainIsPosted_ = true;
+  session_.loop.post([this, alive = std::weak_ptr<int>(alive_)] {
+    if (alive.expired()) return;
+    drainIsPosted_ = false;
+    drainAnswer();
+  });
+}
+
+// What is left of the answer is acknowledged and dropped from here on.
+void Loader::discardAnswer() {
+  if (!answer_) return;
+  answer_->detach();
+  answer_.reset();
 }
 
 std::string Loader::permissionKey() const {
@@ -276,25 +460,36 @@ void Loader::addContext(std::vector<net::Header>& headers) const {
   }
 }
 
-void Loader::followRedirect(int status, std::string_view location) {
-  if (redirectMode_ == ipc::RedirectMode::Error) return fail("redirected", "which the page does not allow");
-  if (redirectMode_ == ipc::RedirectMode::Manual) {
-    // The page only gets to know that there is one.
-    response_ = {.url = url_.href()};
-    session_.http.cancel(std::exchange(request_, 0));
-    const std::weak_ptr<int> alive = alive_;
-    delegate_->onResponse(response_);
-    if (!alive.expired()) delegate_->onEnd("", "");
-    return;
+// The page only gets to know that there is a redirect, and where it leads if the request was for its own origin.
+void Loader::respondRedirect(std::string_view location) {
+  response_ = {.url = url_.href()};
+  if (distance_ == Relation::SameOrigin && !isOpaque_) {
+    if (auto target = redirectTarget(location); target && target->isHttp() && target->href().size() <= kMaxUrlLength) {
+      response_.location = target->href();
+    }
   }
-  if (++redirects_ > kMaxRedirects) return fail("too many redirects", "");
+  session_.http.cancel(std::exchange(request_, 0));
+  const std::weak_ptr<int> alive = alive_;
+  delegate_->onResponse(response_);
+  if (!alive.expired()) delegate_->onEnd("", "");
+}
+
+// Where a redirect to `location` leads: relative to the address, and with its fragment if it has none.
+std::optional<url::Url> Loader::redirectTarget(std::string_view location) const {
   auto target = url::Url::parse(location, &url_);
+  if (target && !target->fragment() && url_.fragment()) target = url::Url::parse(target->href() + "#" + *url_.fragment());
+  return target;
+}
+
+void Loader::followRedirect(int status, std::string_view location) {
+  discardAnswer();
+  if (redirectMode_ == ipc::RedirectMode::Error) return fail("redirected", "which the page does not allow");
+  if (redirectMode_ == ipc::RedirectMode::Manual) return respondRedirect(location);
+  if (!isRedirect(status)) status = 302;  // an opaque redirect of a service worker may have no status
+  if (++redirects_ > kMaxRedirects) return fail("too many redirects", "");
+  auto target = redirectTarget(location);
   if (!target) return fail("invalid redirect", "the target is not a valid URL");
   if (!target->isHttp()) return fail("invalid redirect", "to the scheme " + target->scheme());
-  if (!target->fragment() && url_.fragment()) {
-    target = url::Url::parse(target->href() + "#" + *url_.fragment());
-    TWB_CHECK(target);
-  }
   if (target->href().size() > kMaxUrlLength) return fail("invalid redirect", "the URL is too long");
   const bool isSameOrigin = target->origin() == url_.origin();
   if (mode_ == ipc::RequestMode::Cors && (isCors() || !isSameOrigin) && (!target->username().empty() || !target->password().empty())) {
@@ -363,18 +558,31 @@ void Loader::onHead(const net::ResponseHead& head) {
   if (const std::string* location = head.find("Location"); location && isRedirect(head.status)) {
     return followRedirect(head.status, *location);
   }
+  respondTo(head,
+            {.url = url_.href(),
+             .isRedirected = redirects_ > 0,
+             .isOpaque = mode_ == ipc::RequestMode::NoCors && distance_ != Relation::SameOrigin,
+             .isCors = isCors()},
+            false);
+}
+
+// The response of a server, or of a service worker's answer (`fromAnswer`), once its head is there. `base` has what the
+// caller knows of it already.
+void Loader::respondTo(const net::ResponseHead& head, Response base, bool fromAnswer) {
   ContentType type = contentType(head);
-  response_ = {.url = url_.href(),
-               .status = head.status,
-               .mimeType = std::move(type.mimeType),
-               .charset = std::move(type.charset),
-               .statusText = head.reason.substr(0, kMaxStatusText),
-               .isRedirected = redirects_ > 0,
-               .isOpaque = mode_ == ipc::RequestMode::NoCors && distance_ != Relation::SameOrigin,
-               .isCors = isCors()};
-  if ((kind_ == LoadKind::Fetch && response_.isOpaque) || kind_ == LoadKind::Report) {
-    // The page could not do anything with it, so its process does not get it.
+  base.status = head.status;
+  base.mimeType = std::move(type.mimeType);
+  base.charset = std::move(type.charset);
+  base.statusText = head.reason.substr(0, kMaxStatusText);
+  response_ = std::move(base);
+  const std::string* options = head.find("X-Content-Type-Options");
+  noSniff_ = options && equalsIgnoreAsciiCase(trimHttpSpace(*options), "nosniff");
+  if (kind_ == LoadKind::Report || (kind_ == LoadKind::Fetch && response_.isOpaque)) {
+    // The page could not do anything with it, so its process does not get it, unless a script asked for it as it is.
+    const bool isHidden = isDocumentType(response_.mimeType) && (response_.mimeType != "text/plain" || noSniff_);
+    if (kind_ == LoadKind::Fetch && wantsOpaque_ && !isHidden) return respondOpaque(head);
     response_ = {.isOpaque = true};
+    discardAnswer();
     session_.http.cancel(std::exchange(request_, 0));
     const std::weak_ptr<int> alive = alive_;
     delegate_->onResponse(response_);
@@ -386,7 +594,8 @@ void Loader::onHead(const net::ResponseHead& head) {
     const ExposedHeaders exposed(head, withCredentials());
     for (const net::Header& h : head.headers) {
       if (equalsIgnoreAsciiCase(h.name, "Set-Cookie") || equalsIgnoreAsciiCase(h.name, "Set-Cookie2")) continue;
-      if (response_.isCors && !exposed.contains(h.name)) continue;
+      // An answer's headers are those the service worker's response has, which it has filtered already.
+      if (!fromAnswer && response_.isCors && !exposed.contains(h.name)) continue;
       size += h.name.size() + h.value.size() + 8;
       if (size > kMaxHeaderBytes) break;
       response_.headers.push_back(h);
@@ -405,8 +614,6 @@ void Loader::onHead(const net::ResponseHead& head) {
     }
   }
   if (frame_ && !response_.isDownload && !mayBeFramed(head)) return fail("refused", "the page does not allow to be shown in this frame");
-  const std::string* options = head.find("X-Content-Type-Options");
-  noSniff_ = options && equalsIgnoreAsciiCase(trimHttpSpace(*options), "nosniff");
 
   switch (kind_) {
     case LoadKind::Navigation:
@@ -433,6 +640,17 @@ void Loader::onHead(const net::ResponseHead& head) {
       phase_ = Phase::Sniffing;
       return;
   }
+}
+
+// A script asked for the answer of another origin as it is: with its address, status and type, and the headers that
+// the page needs to use it. The type is needed for a stylesheet or a script, which is refused without one. The body is
+// that of the response, as the cache keeps it.
+void Loader::respondOpaque(const net::ResponseHead& head) {
+  response_ = {.url = url_.href(), .status = head.status, .mimeType = response_.mimeType, .charset = response_.charset, .isOpaque = true};
+  for (const char* name : {"Content-Type", "X-Content-Type-Options", "Cross-Origin-Resource-Policy"}) {
+    if (auto value = joinedHeader(head, name)) response_.headers.push_back({name, std::move(*value)});
+  }
+  respond();
 }
 
 // The renderer needs those that restrict the page or worker. It must not go without one.
@@ -480,17 +698,20 @@ void Loader::onData(std::span<const uint8_t> data) {
 
 void Loader::onDone(net::NetError error, std::string_view detail) {
   request_ = 0;
-  // A short body is known in full only now. If it broke off, what came may
-  // still be shown.
+  finishBody(error == net::NetError::Ok ? "" : net::toString(error), std::string(detail));
+}
+
+// The body is over, for better or worse. A short body is known in full only now. If it broke off, what came may still
+// be shown.
+void Loader::finishBody(const std::string& error, const std::string& detail) {
   if (phase_ == Phase::Sniffing) {
     if (!decideType()) return fail("blocked", "not an image");
     respond();
   }
-  const std::string text = error == net::NetError::Ok ? "" : net::toString(error);
   if (phase_ == Phase::Held) {
-    end_ = End{text, std::string(detail)};
+    end_ = End{error, detail};
   } else {
-    delegate_->onEnd(text, std::string(detail));
+    delegate_->onEnd(error, detail);
   }
 }
 
@@ -536,6 +757,7 @@ void Loader::respond() {
   phase_ = Phase::Body;
   delegate_->onResponse(response_);
   if (!buffer_.empty()) delegate_->onBody(std::exchange(buffer_, {}));
+  scheduleDrain();
 }
 
 namespace {
@@ -579,6 +801,7 @@ void Loader::release(Delegate* delegate) {
 
 void Loader::fail(const std::string& error, const std::string& detail) {
   session_.http.cancel(std::exchange(request_, 0));
+  discardAnswer();
   delegate_->onEnd(error, detail);
 }
 

@@ -11,6 +11,7 @@
 #include <utility>
 #include <vector>
 
+#include "base/content.h"
 #include "browser/address.h"
 #include "browser/browser.h"
 #include "browser/session.h"
@@ -31,8 +32,9 @@ class Tab : public std::enable_shared_from_this<Tab> {
   void close();
 
   // A form to send.
+  // The body of a form, kept as Content: each request makes its own RequestBody of it.
   struct Post {
-    ipc::RequestBody body;
+    Content body;
     std::string contentType;
   };
   struct Target {
@@ -49,6 +51,9 @@ class Tab : public std::enable_shared_from_this<Tab> {
     std::string state = {};  // what the page has said about the entry
     std::shared_ptr<Post> post = {};  // sent once; loading the page again does not
     bool mayDownload = true;
+    bool isReload = false;   // the page is loaded again, as reload() asks
+    bool isHistory = false;  // back or forward
+    std::string resultingClient;  // the id of the document this navigation makes (see startNavigationFetch)
   };
   void open(Target target);
   // Takes what a user would type.
@@ -199,6 +204,15 @@ class Tab : public std::enable_shared_from_this<Tab> {
   };
 
   void startOpen(Target target);
+  // Asks the service workers for the navigation first. False: the network loads it, and nothing was asked.
+  bool askServiceWorker();
+  // Navigates by the network, with the answer of a worker if there is one. Sets the id of the pending navigation.
+  // Starts loading pending_ by the network, with the head of a worker's answer if there is one. 0 if it cannot start.
+  ipc::NavigationId navigate(std::vector<ipc::Bytes> answer);
+  // Whether the scripts of pages run: the answers of the service workers are asked only then.
+  bool runsScripts() const;
+  // What the worker answers for the navigation of this generation.
+  void onWorkerAnswer(unsigned generation, ServiceFetches::ToAsker message);
   void openInternal(Target target);
   void onReady(ipc::NavigationReady m);
   void finishReady(const ipc::NavigationReady& ready);
@@ -243,6 +257,8 @@ class Tab : public std::enable_shared_from_this<Tab> {
   // The Cache API: the calls of the documents of the page.
   template <ipc::CacheRequest T> void on(Page& page, T&& m) { onCacheRequest(page, ipc::RendererToBrowser(std::forward<T>(m))); }
   void onCacheRequest(Page& page, ipc::RendererToBrowser m);
+  template <ipc::ServiceFetchRequest T> void on(Page& page, T&& m) { onFetchRequest(page, ipc::RendererToBrowser(std::forward<T>(m))); }
+  void onFetchRequest(Page& page, ipc::RendererToBrowser m);
   void onServiceRequest(Page& page, ipc::RendererToBrowser m);
   // The page is gone, or about to be replaced: its documents leave the service workers, too.
   void leftPage(uint32_t id);
@@ -287,6 +303,8 @@ class Tab : public std::enable_shared_from_this<Tab> {
   std::vector<Question> questions_;  // the first is shown
   // Counts what has been cancelled, so that what waits for a page does not go on after that.
   unsigned generation_ = 0;
+  // The number of the navigation's fetch asker in the service workers, while the worker may answer it; else zero.
+  uint32_t navigationFetch_ = 0;
   // Set while a navigation of a page is handled, so that its question to leave is marked as the page's.
   bool handlingPage_ = false;
 };

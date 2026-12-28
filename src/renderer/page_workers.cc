@@ -66,11 +66,21 @@ ipc::DocumentId Page::addWorkerDocument(std::optional<ipc::DocumentId> creator, 
   const ipc::DocumentId id = ++tab_->lastDocument, parent = creator.value_or(options_.document);
   host_.addDocument({id, parent, parent, isOpaque});
   workerDocuments_[id] = parent;
+  if (isOpaque) opaqueWorkerDocuments_.insert(id);
   return id;
+}
+
+bool Page::isInOpaqueWorker(ipc::DocumentId document) const {
+  // A document is made by one that is known before it, so the walk ends at the page.
+  for (auto it = workerDocuments_.find(document); it != workerDocuments_.end(); it = workerDocuments_.find(it->second)) {
+    if (opaqueWorkerDocuments_.contains(it->first)) return true;
+  }
+  return false;
 }
 
 void Page::removeWorkerDocument(ipc::DocumentId id) {
   if (!workerDocuments_.erase(id)) return;
+  opaqueWorkerDocuments_.erase(id);
   // What its own workers have left goes first.
   for (;;) {
     const auto child = std::find_if(workerDocuments_.begin(), workerDocuments_.end(), [&](const auto& d) { return d.second == id; });
@@ -105,7 +115,10 @@ ipc::FetchId Page::fetchForWorker(ipc::StartFetch request, WorkerServices::Fetch
     request.frame = made;
     workerDocuments_[made] = request.document;
   }
-  const ipc::FetchId id = host_.fetch(std::move(request));
+  // A worker's fetch is that of the page which owns it, whatever document the worker has. Not for a worker of an opaque
+  // origin: nothing of it is asked of a service worker, since no service worker serves that origin.
+  const ipc::FetchId id = isInOpaqueWorker(request.document) ? host_.fetch(std::move(request))
+                                                             : host_.fetchFor(options_.document, headMaker(), std::move(request));
   if (made != 0) madeByFetch_[id] = made;
   if (fetch.onEnd) workerFetches_[id] = std::make_shared<WorkerServices::Fetch>(std::move(fetch));
   return id;

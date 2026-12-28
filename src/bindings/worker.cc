@@ -224,7 +224,8 @@ void runWorker(Context& c, const WorkerSetup& setup) {
   c.scripts().runWorker(setup.source, setup.url.href(), setup.isModule, setup.credentials, [&c](bool isFine) {
     if (!isFine) return c.client().closeWorker(true);
     // A service worker's events come after this: its script has run to the end.
-    if (c.isServiceWorker()) c.serviceWorkerGlobal().send(ipc::ServiceWorkerReady{});
+    // Whether the script listens for fetch: a service worker without that is never asked for one.
+    if (c.isServiceWorker()) c.serviceWorkerGlobal().send(ipc::ServiceWorkerReady{.hasFetch = c.window().hasListeners(Atom("fetch"))});
     if (c.worker.port && !c.worker.isClosing) c.worker.port->start();
     c.worker.isRunning = true;
     // Those that came earlier are in order, as they came.

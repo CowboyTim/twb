@@ -93,6 +93,12 @@ class Fake final : public Client {
     std::string body, mimeType = "text/javascript";
     int status = 200;
     std::vector<HttpHeader> headers = {};
+    // Of another origin, answered to a request without CORS: the network tells the head and body only to a request that
+    // wants them (a service worker's), and otherwise gives an opaque answer with nothing in it.
+    bool isOpaque = false;
+    // A redirect that was not followed: the network gives its location, and nothing else of it.
+    bool isOpaqueRedirect = false;
+    std::string location;
   };
 
   explicit Fake(const std::string& html, std::map<std::string, Answer> files = {}, Context::Settings settings = {},
@@ -207,7 +213,9 @@ class Fake final : public Client {
     const auto it = answers.find(request.url);
     const Answer a = it == answers.end() ? Answer{"", "text/plain", 404} : it->second;
     const std::string url = request.url;
-    tasks.emplace(time + 10, [this, id, a, url, handler] {
+    // A script loaded without CORS gets its body, as a page's does, with only the head telling that it is opaque.
+    const bool wantsOpaque = request.wantsOpaque || request.kind == FetchRequest::Kind::Script;
+    tasks.emplace(time + 10, [this, id, a, url, handler, wantsOpaque] {
       if (!active.contains(id)) return;
       if (a.status == 0) return handler.onEnd("no connection");
       ResponseHead head;
@@ -217,9 +225,18 @@ class Fake final : public Client {
       head.mimeType = a.mimeType;
       head.headers = a.headers;
       head.headers.push_back({"Content-Type", a.mimeType});
+      head.isOpaque = a.isOpaque;
+      head.location = a.location;
+      const bool hides = a.isOpaqueRedirect || (a.isOpaque && !wantsOpaque);
+      if (hides) {
+        head.url.clear();
+        head.status = 0;
+        head.statusText.clear();
+        head.headers.clear();
+      }
       handler.onStart(head);
       if (!active.contains(id)) return;
-      handler.onData({reinterpret_cast<const uint8_t*>(a.body.data()), a.body.size()});
+      if (!hides) handler.onData({reinterpret_cast<const uint8_t*>(a.body.data()), a.body.size()});
       if (active.contains(id)) handler.onEnd("");
     });
     return id;
@@ -486,6 +503,30 @@ TEST(tasks) {
   EXPECT_EQ(result("addEventListener('unhandledrejection', e => { e.preventDefault(); console.log(e.reason) }); Promise.reject(3); undefined"), "3");
   EXPECT_EQ(result("window.onerror = (m, u, l, c, e) => { console.log(m, e.message); return true }; setTimeout(() => { throw new Error('x') }); undefined"),
             "Uncaught Error: x x");
+}
+
+TEST(errors_of_a_muted_script_are_hidden_wherever_they_come_from) {
+  // Loaded without CORS from another origin, so the page may not see what they throw. The later one is a function of
+  // the script, called from a timer; the other one is loaded with CORS and is not muted.
+  Fake::Answer top;
+  top.body = "throw new Error('top')";
+  top.isOpaque = true;
+  Fake::Answer muted;
+  muted.body = "window.later = () => { throw new Error('secret') }";
+  muted.isOpaque = true;
+  Fake::Answer loud;
+  loud.body = "window.loud = () => { throw new Error('loud') }";
+  const std::map<std::string, Fake::Answer> files = {
+      {"https://other.example/top.js", top}, {"https://other.example/lib.js", muted}, {"https://other.example/loud.js", loud}};
+  EXPECT_EQ(Fake("<script>window.onerror = (m, u, l, c, e) => {"
+                 " console.log([m, u.length > 0, l > 0, c > 0, e === null].join('|')); return true }</script>"
+                 "<script src='https://other.example/top.js'></script>"
+                 "<script src='https://other.example/lib.js'></script>"
+                 "<script src='https://other.example/loud.js'></script>"
+                 "<script>setTimeout(() => later()); setTimeout(() => loud())</script>",
+                 files)
+                .out,
+            "Script error.|false|false|false|true\nScript error.|false|false|false|true\nUncaught Error: loud|true|true|true|false");
 }
 
 TEST(scripts) {
@@ -2030,6 +2071,9 @@ TEST(cache_details_round_trip) {
   d.headers = {{"content-type", "text/plain"}, {"x-a", "1"}};
   d.mode = "no-cors";
   d.keepalive = true;
+  d.destination = "style";
+  d.isReload = true;
+  d.isHistory = true;
   const std::string bytes = encodeCacheDetails(d);
   EXPECT(!bytes.empty());
   const auto back = decodeCacheDetails(bytes);
@@ -2043,6 +2087,31 @@ TEST(cache_details_round_trip) {
   EXPECT_EQ(back->headers[1].value, std::string("1"));
   EXPECT_EQ(back->mode, std::string("no-cors"));
   EXPECT_EQ(back->keepalive, true);
+  EXPECT_EQ(back->destination, std::string("style"));
+  EXPECT_EQ(back->isReload, true);
+  EXPECT_EQ(back->isHistory, true);
+}
+
+TEST(cache_details_of_version_1_have_no_request_flags) {
+  // A record of version 1 is the fields of CacheDetails alone, as they were written before the request flags.
+  CacheDetails d;
+  d.status = 404;
+  d.url = "https://example.test/old";
+  ipc::Writer w;
+  uint8_t version = 1;
+  w(version, d);
+  const std::string bytes(w.bytes.begin(), w.bytes.end());
+  const auto back = decodeCacheDetails(bytes);
+  EXPECT(back.has_value());
+  if (!back) return;
+  EXPECT_EQ(back->status, uint32_t{404});
+  EXPECT_EQ(back->url, std::string("https://example.test/old"));
+  EXPECT_EQ(back->destination, std::string(""));
+  EXPECT_EQ(back->isReload, false);
+  EXPECT_EQ(back->isHistory, false);
+  EXPECT_EQ(back->hidden.isHeld, false);
+  // A version 1 record with bytes of version 2 after it is damaged.
+  EXPECT_EQ(decodeCacheDetails(bytes + std::string(1, '\0')).has_value(), false);
 }
 
 TEST(cache_details_rejects_damage) {
@@ -2051,7 +2120,7 @@ TEST(cache_details_rejects_damage) {
   EXPECT_EQ(decodeCacheDetails("").has_value(), false);
   // Another version, and every cut short, is nothing.
   std::string other = good;
-  other[0] = 2;
+  other[0] = 3;
   EXPECT_EQ(decodeCacheDetails(other).has_value(), false);
   for (size_t n = 0; n < good.size(); ++n) EXPECT_EQ(decodeCacheDetails(good.substr(0, n)).has_value(), false);
   // Bytes after the record are not allowed.
@@ -2410,4 +2479,703 @@ TEST(cache_aborted_requests_reject_with_the_reason) {
   for (int k = 0; k < 3; ++k) p.eval("0");
   EXPECT_EQ(p.cacheBrowser.waiting.size(), size_t{0});
   EXPECT_EQ(p.eval("out.join('|')"), "put AbortError|add AbortError|all AbortError");
+}
+
+namespace {
+
+// A fetch of a service worker, as the browser sends it: a GET of `url` with `head`, numbered `event`.
+ipc::ServiceWorkerFetch fetchOf(uint32_t event, const std::string& url, const ipc::ServiceFetchHead& head = {}) {
+  return {.event = event, .url = url, .head = encodedBytes(head), .client = "client-1", .resultingClient = "client-2", .replacedClient = "client-0"};
+}
+
+// The kinds of the messages that answer fetches, in the order they went: answer, data, end and done.
+std::string answerKinds(const FakeBrowser& browser) {
+  std::string out;
+  for (const auto& m : browser.sent) {
+    const char* kind = std::holds_alternative<ipc::ServiceFetchAnswer>(m)  ? "answer"
+                       : std::holds_alternative<ipc::ServiceFetchData>(m) ? "data"
+                       : std::holds_alternative<ipc::ServiceFetchEnd>(m)  ? "end"
+                       : std::holds_alternative<ipc::ServiceWorkerEventDone>(m) ? "done"
+                                                                              : nullptr;
+    if (!kind) continue;
+    if (!out.empty()) out += ',';
+    out += kind;
+  }
+  return out;
+}
+
+template <typename T>
+std::vector<const T*> sentOf(const FakeBrowser& browser) {
+  std::vector<const T*> out;
+  for (const auto& m : browser.sent) {
+    if (const auto* one = std::get_if<T>(&m)) out.push_back(one);
+  }
+  return out;
+}
+
+// The bytes of a piece, as text.
+std::string piecesText(const ipc::ServiceFetchData& d) {
+  const auto text = d.data.take(ipc::kMaxServiceFetchPiece);
+  return text ? *text : std::string("<too large>");
+}
+
+// The head that the answer carries, if it decodes.
+std::optional<ipc::ServiceResponseHead> answerHead(const ipc::ServiceFetchAnswer& a) {
+  const auto text = a.head.take(ipc::kMaxServiceFetchHead);
+  if (!text) return std::nullopt;
+  return ipc::decode<ipc::ServiceResponseHead>({reinterpret_cast<const uint8_t*>(text->data()), text->size()});
+}
+
+}  // namespace
+
+TEST(fetch_event_is_made_with_a_request_and_only_in_a_service_worker) {
+  Fake p = serviceWorkerContext();
+  EXPECT_EQ(p.eval("[typeof FetchEvent, typeof FetchEvent.prototype.respondWith, 'onfetch' in self].join()"), "function,function,true");
+  EXPECT_EQ(p.eval("new FetchEvent('fetch', {request: new Request('https://example.com/a')}).request.url"), "https://example.com/a");
+  EXPECT_EQ(p.eval("try { new FetchEvent('fetch', {}); 'no' } catch (e) { e.name }"), "TypeError");
+  EXPECT_EQ(p.eval("try { new FetchEvent('fetch'); 'no' } catch (e) { e.name }"), "TypeError");
+  EXPECT_EQ(p.eval("const f = new FetchEvent('fetch', {request: new Request('https://example.com/a'), clientId: 'c-3'});"
+                   " [f.clientId, f.resultingClientId, f.replacesClientId === '', f instanceof ExtendableEvent, f.cancelable].join()"),
+            "c-3,,true,true,false");
+  // Made by a script, it is not running, so it cannot respond.
+  EXPECT_EQ(p.eval("try { new FetchEvent('fetch', {request: new Request('https://example.com/a')}).respondWith(new Response('x')); 'no' }"
+                   " catch (e) { e.name }"),
+            "InvalidStateError");
+  Fake plain("<!DOCTYPE html><body>");
+  EXPECT_EQ(plain.eval("typeof FetchEvent"), "undefined");
+}
+
+TEST(fetch_event_answer_goes_head_data_end_then_done) {
+  Fake p = serviceWorkerContext();
+  p.eval(
+      "globalThis.seen = ''; self.onfetch = e => { seen = [e.request.url, e.request.mode, e.request.method, e.request.destination,"
+      " e.request.referrer, e.clientId, e.resultingClientId, e.replacesClientId].join('|');"
+      " e.respondWith(new Response('hi', {status: 201, statusText: 'Made', headers: {'x-a': '1'}})); }");
+  ipc::ServiceFetchHead head;
+  head.destination = "image";
+  head.referrer = "https://example.com/app/";
+  head.headers = {{"accept", "image/png"}};
+  p.context->serviceWorkerGlobal().fetch(fetchOf(1, "https://example.com/app/x.png", head));
+  p.run();
+  EXPECT_EQ(p.eval("seen"), "https://example.com/app/x.png|no-cors|GET|image|https://example.com/app/|client-1|client-2|client-0");
+  EXPECT_EQ(answerKinds(p.browser), "answer,data,end,done");
+  const auto answers = sentOf<ipc::ServiceFetchAnswer>(p.browser);
+  EXPECT_EQ(answers.size(), size_t{1});
+  if (answers.size() != 1) return;
+  EXPECT(answers[0]->result == ipc::ServiceFetchResult::Response);
+  const auto answered = answerHead(*answers[0]);
+  EXPECT(answered.has_value());
+  if (answered) {
+    EXPECT(answered->type == ipc::ServiceResponseType::Default);
+    EXPECT_EQ(answered->status, uint16_t{201});
+    EXPECT_EQ(answered->statusText, std::string("Made"));
+    EXPECT(std::any_of(answered->headers.begin(), answered->headers.end(), [](const ipc::HttpHeader& h) { return h.name == "x-a" && h.value == "1"; }));
+  }
+  const auto data = sentOf<ipc::ServiceFetchData>(p.browser);
+  EXPECT_EQ(data.size(), size_t{1});
+  if (!data.empty()) EXPECT_EQ(piecesText(*data[0]), std::string("hi"));
+  const auto ends = sentOf<ipc::ServiceFetchEnd>(p.browser);
+  EXPECT_EQ(ends.size(), size_t{1});
+  if (!ends.empty()) { EXPECT(ends[0]->isOk); }
+  const auto done = sentOf<ipc::ServiceWorkerEventDone>(p.browser);
+  EXPECT_EQ(done.size(), size_t{1});
+  if (!done.empty()) { EXPECT(done[0]->isOk && done[0]->event == 1); }
+}
+
+TEST(fetch_event_without_a_response_goes_to_the_network_or_fails_when_cancelled) {
+  Fake p = serviceWorkerContext();
+  p.eval(
+      "globalThis.log = []; self.onfetch = e => { e.handled.then(() => log.push('ok'), () => log.push('rejected'));"
+      " if (e.request.url.endsWith('/cancel')) e.preventDefault(); }");
+  p.context->serviceWorkerGlobal().fetch(fetchOf(1, "https://example.com/app/a"));
+  p.context->serviceWorkerGlobal().fetch(fetchOf(2, "https://example.com/app/cancel"));
+  p.run();
+  EXPECT_EQ(p.eval("log.join()"), "ok,rejected");
+  // The first goes to the network; the cancelled one fails, and its event is over with a failure.
+  const auto answers = sentOf<ipc::ServiceFetchAnswer>(p.browser);
+  EXPECT_EQ(answers.size(), size_t{2});
+  if (answers.size() == 2) {
+    EXPECT(answers[0]->result == ipc::ServiceFetchResult::Network);
+    EXPECT(answers[1]->result == ipc::ServiceFetchResult::Error);
+  }
+  EXPECT_EQ(answerKinds(p.browser), "answer,done,answer,done");
+  const auto done = sentOf<ipc::ServiceWorkerEventDone>(p.browser);
+  EXPECT_EQ(done.size(), size_t{2});
+  if (done.size() == 2) { EXPECT(done[0]->isOk && !done[1]->isOk); }
+}
+
+TEST(fetch_event_respond_with_runs_once_and_stops_the_other_listeners) {
+  Fake p = serviceWorkerContext();
+  p.eval(
+      "globalThis.log = []; self.addEventListener('fetch', e => { log.push('first');"
+      " try { e.respondWith(new Response('a')); e.respondWith(new Response('b')); } catch (x) { log.push(x.name); } });"
+      " self.addEventListener('fetch', e => { log.push('second'); e.respondWith(new Response('c')); });");
+  p.context->serviceWorkerGlobal().fetch(fetchOf(1, "https://example.com/app/a"));
+  p.run();
+  EXPECT_EQ(p.eval("log.join()"), "first,InvalidStateError");
+  EXPECT_EQ(answerKinds(p.browser), "answer,data,end,done");
+  const auto data = sentOf<ipc::ServiceFetchData>(p.browser);
+  if (data.size() == 1) EXPECT_EQ(piecesText(*data[0]), std::string("a"));
+}
+
+TEST(fetch_event_responses_that_cannot_be_given_are_errors) {
+  Fake p = serviceWorkerContext();
+  p.eval(
+      "globalThis.kept = null; globalThis.log = []; self.onfetch = e => {"
+      " const what = new URL(e.request.url).pathname; const name = what.slice(what.lastIndexOf('/') + 1);"
+      " e.handled.then(() => log.push(name + ' ok'), () => log.push(name + ' rejected'));"
+      " if (name === 'first') { kept = new Response('k'); e.respondWith(kept); }"
+      " else if (name === 'used') e.respondWith(kept);"
+      " else if (name === 'number') e.respondWith(5);"
+      " else if (name === 'error') e.respondWith(Response.error());"
+      " else if (name === 'rejected') e.respondWith(Promise.reject(1));"
+      " else if (name === 'locked') { const s = new Response(new ReadableStream({})); s.body.getReader(); e.respondWith(s); } }");
+  uint32_t event = 0;
+  for (const char* name : {"first", "used", "number", "error", "rejected", "locked"}) {
+    p.context->serviceWorkerGlobal().fetch(fetchOf(++event, std::string("https://example.com/app/") + name));
+  }
+  p.run();
+  EXPECT_EQ(p.eval("log.join()"), "first ok,used rejected,number rejected,error rejected,rejected rejected,locked rejected");
+  const auto answers = sentOf<ipc::ServiceFetchAnswer>(p.browser);
+  EXPECT_EQ(answers.size(), size_t{6});
+  if (answers.size() == 6) {
+    EXPECT(answers[0]->result == ipc::ServiceFetchResult::Response);
+    for (size_t i = 1; i < 6; ++i) EXPECT(answers[i]->result == ipc::ServiceFetchResult::Error);
+  }
+}
+
+TEST(fetch_event_body_streams_in_pieces_within_the_window) {
+  Fake p = serviceWorkerContext();
+  p.eval(
+      "self.onfetch = e => { e.respondWith(new Response(new ReadableStream({ start(c) {"
+      " for (let i = 0; i < 20; i++) c.enqueue(new Uint8Array(65536).fill(i)); c.close(); } }))); }");
+  p.context->serviceWorkerGlobal().fetch(fetchOf(1, "https://example.com/app/big"));
+  p.run();
+  // Without a piece used, the browser gets as many as the window allows.
+  EXPECT_EQ(sentOf<ipc::ServiceFetchData>(p.browser).size(), size_t{ipc::kServiceFetchWindow});
+  for (int i = 0; i < 20; ++i) {
+    p.context->serviceWorkerGlobal().pieceUsed(1);
+    p.run();
+  }
+  const auto data = sentOf<ipc::ServiceFetchData>(p.browser);
+  EXPECT_EQ(data.size(), size_t{20});
+  size_t total = 0;
+  bool sizesAreFine = true;
+  for (const auto* d : data) {
+    const auto text = d->data.take(ipc::kMaxServiceFetchPiece);
+    sizesAreFine = sizesAreFine && text && text->size() == 65536;
+    total += text ? text->size() : 0;
+  }
+  EXPECT(sizesAreFine);
+  EXPECT_EQ(total, size_t{20 * 65536});
+  std::string expected = "answer";
+  for (int i = 0; i < 20; ++i) expected += ",data";
+  EXPECT_EQ(answerKinds(p.browser), expected + ",end,done");
+  EXPECT(sentOf<ipc::ServiceFetchEnd>(p.browser).size() == 1 && sentOf<ipc::ServiceFetchEnd>(p.browser)[0]->isOk);
+}
+
+TEST(fetch_event_small_chunks_that_are_queued_together_go_out_as_one_piece) {
+  Fake p = serviceWorkerContext();
+  p.eval(
+      "self.onfetch = e => { e.respondWith(new Response(new ReadableStream({ start(c) {"
+      " c.enqueue(new Uint8Array([1, 2, 3])); c.enqueue(new Uint8Array([4, 5])); c.close(); } }))); }");
+  p.context->serviceWorkerGlobal().fetch(fetchOf(1, "https://example.com/app/small"));
+  p.run();
+  EXPECT_EQ(answerKinds(p.browser), "answer,data,end,done");
+  const auto data = sentOf<ipc::ServiceFetchData>(p.browser);
+  if (data.size() == 1) {
+    const auto text = data[0]->data.take(ipc::kMaxServiceFetchPiece);
+    EXPECT(text.has_value());
+    if (text) EXPECT_EQ(*text, std::string("\x01\x02\x03\x04\x05", 5));
+  }
+}
+
+TEST(fetch_event_body_with_a_chunk_that_is_no_bytes_ends_with_an_error) {
+  Fake p = serviceWorkerContext();
+  p.eval("self.onfetch = e => { e.respondWith(new Response(new ReadableStream({ start(c) { c.enqueue('text'); } }))); }");
+  p.context->serviceWorkerGlobal().fetch(fetchOf(1, "https://example.com/app/text"));
+  p.run();
+  EXPECT_EQ(answerKinds(p.browser), "answer,end,done");
+  const auto ends = sentOf<ipc::ServiceFetchEnd>(p.browser);
+  if (ends.size() == 1) { EXPECT(!ends[0]->isOk); }
+  const auto done = sentOf<ipc::ServiceWorkerEventDone>(p.browser);
+  if (done.size() == 1) { EXPECT(!done[0]->isOk); }
+}
+
+TEST(fetch_event_body_that_breaks_off_in_the_middle_ends_with_an_error) {
+  Fake p = serviceWorkerContext();
+  p.eval(
+      "self.onfetch = e => { e.respondWith(new Response(new ReadableStream({ start(c) {"
+      " c.enqueue(new Uint8Array(3)); c.error(new Error('broken')); } }))); }");
+  p.context->serviceWorkerGlobal().fetch(fetchOf(1, "https://example.com/app/broken"));
+  p.run();
+  // What was read but not yet sent is dropped, and the body ends as a failure.
+  EXPECT_EQ(answerKinds(p.browser), "answer,end,done");
+  const auto ends = sentOf<ipc::ServiceFetchEnd>(p.browser);
+  if (ends.size() == 1) { EXPECT(!ends[0]->isOk); }
+  const auto done = sentOf<ipc::ServiceWorkerEventDone>(p.browser);
+  if (done.size() == 1) { EXPECT(!done[0]->isOk); }
+}
+
+TEST(fetch_event_stop_ends_the_event_and_a_late_answer_is_dropped) {
+  Fake p = serviceWorkerContext();
+  p.eval(
+      "globalThis.resolveIt = null; globalThis.aborted = 'no'; self.onfetch = e => {"
+      " e.request.signal.addEventListener('abort', () => { aborted = 'yes'; });"
+      " e.respondWith(new Promise(r => { resolveIt = r; })); }");
+  p.context->serviceWorkerGlobal().fetch(fetchOf(1, "https://example.com/app/slow"));
+  p.run();
+  // Nothing is over while the promise of respondWith() is pending.
+  EXPECT_EQ(answerKinds(p.browser), "");
+  p.context->serviceWorkerGlobal().stopFetch(1);
+  p.run();
+  EXPECT_EQ(answerKinds(p.browser), "done");
+  EXPECT(sentOf<ipc::ServiceWorkerEventDone>(p.browser).size() == 1 && sentOf<ipc::ServiceWorkerEventDone>(p.browser)[0]->isOk);
+  EXPECT_EQ(p.eval("aborted"), "yes");
+  // What comes late is not sent, and nothing that the browser says about the stopped fetch matters.
+  p.eval("resolveIt(new Response('late'))");
+  p.run();
+  p.context->serviceWorkerGlobal().pieceUsed(1);
+  p.context->serviceWorkerGlobal().stopFetch(1);
+  p.run();
+  EXPECT_EQ(answerKinds(p.browser), "done");
+}
+
+TEST(fetch_event_stop_during_a_stream_cancels_the_body) {
+  Fake p = serviceWorkerContext();
+  p.eval(
+      "globalThis.cancelled = 'no'; self.onfetch = e => { e.respondWith(new Response(new ReadableStream({"
+      " start(c) { c.enqueue(new Uint8Array(10)); }, cancel() { cancelled = 'yes'; } }))); }");
+  p.context->serviceWorkerGlobal().fetch(fetchOf(1, "https://example.com/app/endless"));
+  p.run();
+  // The body never ends, so there is no end and no done yet.
+  EXPECT_EQ(answerKinds(p.browser), "answer,data");
+  p.context->serviceWorkerGlobal().stopFetch(1);
+  p.run();
+  EXPECT_EQ(answerKinds(p.browser), "answer,data,done");
+  EXPECT_EQ(p.eval("cancelled"), "yes");
+  p.context->serviceWorkerGlobal().pieceUsed(1);
+  p.run();
+  EXPECT_EQ(answerKinds(p.browser), "answer,data,done");
+}
+
+TEST(fetch_event_request_has_its_body_and_what_the_browser_says_of_it) {
+  ipc::ServiceFetchHead head;
+  head.method = "POST";
+  head.mode = ipc::ServiceFetchMode::Navigate;
+  head.redirect = ipc::RedirectMode::Manual;
+  head.credentials = ipc::Credentials::Include;
+  head.cacheMode = ipc::CacheMode::Bypass;
+  head.referrerPolicy = url::ReferrerPolicy::NoReferrer;
+  head.isReload = true;
+  head.headers = {{"content-type", "text/plain"}, {"x-a", "1"}};
+  Fake p = serviceWorkerContext();
+  p.eval(
+      "globalThis.info = ''; globalThis.body = ''; globalThis.immutable = ''; self.onfetch = e => { const r = e.request;"
+      " info = [r.method, r.mode, r.redirect, r.credentials, r.cache, r.referrerPolicy, r.isReloadNavigation, r.isHistoryNavigation,"
+      " r.keepalive, r.headers.get('x-a'), r.headers.get('content-type')].join('|');"
+      " try { r.headers.set('a', 'b'); } catch (x) { immutable = x.name; }"
+      " r.text().then(t => { body = t; }); e.respondWith(new Response(null)); };");
+  ipc::ServiceWorkerFetch event = fetchOf(1, "https://example.com/app/form", head);
+  event.body.push_back(*ipc::RequestBody::of(Content(std::string("hello body"))));
+  p.context->serviceWorkerGlobal().fetch(std::move(event));
+  p.run();
+  EXPECT_EQ(p.eval("info"), "POST|navigate|manual|include|reload|no-referrer|true|false|false|1|text/plain");
+  EXPECT_EQ(p.eval("body"), "hello body");
+  EXPECT_EQ(p.eval("immutable"), "TypeError");
+}
+
+TEST(wait_until_counts_the_pending_promise_until_a_job_after_its_reactions) {
+  // The handler waits for a promise, and the script calls waitUntil() again in a reaction of that promise: in the same
+  // reaction it is still counted, but in a microtask queued by the reaction it is over.
+  const auto outcome = [](const std::string& body) {
+    Fake p = serviceWorkerContext();
+    p.eval("globalThis.out = []; globalThis.resolveLater = null; self.onfetch = e => {"
+           "  const w = new Promise(r => { resolveLater = r; }); e.waitUntil(w);"
+           "  w.then(() => { " + body + " }); e.respondWith(new Response(null)); };");
+    p.context->serviceWorkerGlobal().fetch(fetchOf(1, "https://example.com/app/x"));
+    p.run();
+    p.eval("resolveLater()");
+    p.run();
+    return p.eval("out.join()");
+  };
+  const std::string attempt = "try { e.waitUntil(Promise.resolve()); out.push('ok'); } catch (x) { out.push(x.name); }";
+  EXPECT_EQ(outcome(attempt), "ok");
+  EXPECT_EQ(outcome("Promise.resolve().then(() => { " + attempt + " })"), "InvalidStateError");
+}
+
+TEST(fetch_event_request_names_the_policy_in_force_when_the_page_set_none) {
+  ipc::ServiceFetchHead head;  // the default policy
+  Fake p = serviceWorkerContext();
+  p.eval("globalThis.policy = '-'; self.onfetch = e => { policy = e.request.referrerPolicy; e.respondWith(new Response(null)); };");
+  p.context->serviceWorkerGlobal().fetch(fetchOf(1, "https://example.com/app/x", head));
+  p.run();
+  EXPECT_EQ(p.eval("policy"), "strict-origin-when-cross-origin");
+}
+
+TEST(fetch_event_navigation_requests_turn_into_same_origin_with_options_and_fetch_as_one) {
+  ipc::ServiceFetchHead head;
+  head.mode = ipc::ServiceFetchMode::Navigate;
+  head.redirect = ipc::RedirectMode::Manual;
+  head.credentials = ipc::Credentials::Include;
+  Fake p = serviceWorkerContext();
+  p.eval(
+      "globalThis.modes = ''; self.onfetch = e => { const r = e.request;"
+      " modes = [r.mode, new Request(r).mode, new Request(r, {}).mode, new Request(r, {headers: {}}).mode, new Request(r).destination,"
+      " (() => { try { new Request('https://example.com/x', {mode: 'navigate'}); return 'no'; } catch (x) { return x.name; } })()].join('|');"
+      " e.respondWith(fetch(r)); };");
+  p.context->serviceWorkerGlobal().fetch(fetchOf(1, "https://example.com/app/page", head));
+  p.run();
+  EXPECT_EQ(p.eval("modes"), "navigate|navigate|navigate|same-origin||TypeError");
+  // The request that the worker makes for it goes out as its own kind of request.
+  EXPECT(!p.requests.empty());
+  if (!p.requests.empty()) {
+    EXPECT(p.requests.back().mode == FetchRequest::Mode::SameOrigin);
+    EXPECT(p.requests.back().redirect == FetchRequest::Redirect::Manual);
+    EXPECT(p.requests.back().credentials == FetchRequest::Credentials::Include);
+  }
+  EXPECT_EQ(answerKinds(p.browser), "answer,end,done");
+}
+
+TEST(fetch_event_misbehaviour_of_the_browser_is_answered_with_an_error) {
+  Fake p = serviceWorkerContext();
+  p.eval("globalThis.ran = 0; self.onfetch = () => { ran++; };");
+  ipc::ServiceWorkerFetch broken{.event = 3, .url = "https://example.com/app/x", .head = ipc::Bytes::of("x")};
+  p.context->serviceWorkerGlobal().fetch(std::move(broken));
+  p.run();
+  EXPECT_EQ(p.eval("ran"), "0");
+  EXPECT_EQ(answerKinds(p.browser), "answer,done");
+  const auto answers = sentOf<ipc::ServiceFetchAnswer>(p.browser);
+  if (answers.size() == 1) { EXPECT(answers[0]->result == ipc::ServiceFetchResult::Error); }
+  // An event that is numbered twice is started once.
+  p.browser.sent.clear();
+  p.eval("globalThis.ran = 0; self.onfetch = e => { ran++; e.respondWith(new Promise(() => {})); };");
+  p.context->serviceWorkerGlobal().fetch(fetchOf(4, "https://example.com/app/y"));
+  p.context->serviceWorkerGlobal().fetch(fetchOf(4, "https://example.com/app/y"));
+  p.run();
+  EXPECT_EQ(p.eval("ran"), "1");
+  EXPECT_EQ(answerKinds(p.browser), "");
+  // A respondWith() after the event has been over throws.
+  EXPECT_EQ(p.eval("(() => { try { new FetchEvent('fetch', {request: new Request('https://example.com/')}).respondWith(1); return 'no'; }"
+                   " catch (e) { return e.name; } })()"),
+            "InvalidStateError");
+}
+
+TEST(fetch_event_with_a_handler_that_throws_still_goes_to_the_network) {
+  Fake p = serviceWorkerContext();
+  p.eval("self.onfetch = () => { throw new Error('handler failed'); };");
+  p.context->serviceWorkerGlobal().fetch(fetchOf(1, "https://example.com/app/x"));
+  p.run();
+  EXPECT_EQ(answerKinds(p.browser), "answer,done");
+  const auto answers = sentOf<ipc::ServiceFetchAnswer>(p.browser);
+  if (answers.size() == 1) { EXPECT(answers[0]->result == ipc::ServiceFetchResult::Network); }
+}
+
+TEST(service_worker_says_whether_it_listens_for_fetch) {
+  Fake p = serviceWorkerContext();
+  WorkerSetup setup;
+  setup.source = "self.onfetch = () => {};";
+  setup.url = *url::Url::parse("https://example.com/app/sw.js");
+  runWorker(*p.context, setup);
+  p.run();
+  const auto ready = sentOf<ipc::ServiceWorkerReady>(p.browser);
+  EXPECT_EQ(ready.size(), size_t{1});
+  if (ready.size() == 1) { EXPECT(ready[0]->hasFetch); }
+
+  Fake quiet = serviceWorkerContext();
+  WorkerSetup other;
+  other.source = "self.addEventListener('install', () => {});";
+  other.url = *url::Url::parse("https://example.com/app/sw.js");
+  runWorker(*quiet.context, other);
+  quiet.run();
+  const auto quietReady = sentOf<ipc::ServiceWorkerReady>(quiet.browser);
+  EXPECT_EQ(quietReady.size(), size_t{1});
+  if (quietReady.size() == 1) { EXPECT(!quietReady[0]->hasFetch); }
+}
+
+TEST(fetch_event_opaque_responses_hide_what_scripts_see_and_keep_it_for_the_browser) {
+  Fake p = serviceWorkerContext();
+  p.eval("");
+  Fake::Answer image;
+  image.body = "secret";
+  image.mimeType = "image/png";
+  image.headers = {{"x-secret", "1"}};
+  image.isOpaque = true;
+  p.answers["https://other.example/img.png"] = image;
+  p.eval("globalThis.seen = ''; fetch('https://other.example/img.png', {mode: 'no-cors'}).then(r => {"
+         " seen = [r.type, r.status, r.url === '', r.headers.get('x-secret'), r.body === null, r.bodyUsed, r.redirected, r.statusText === ''].join('|');"
+         " return r.clone().text().then(t => { seen += '|' + JSON.stringify(t) + '|' + r.clone().status + '|' + (r.clone().body === null); }); });");
+  p.run();
+  EXPECT_EQ(p.eval("seen"), "opaque|0|true||true|false|false|true|\"\"|0|true");
+  // Answered as it is, the browser gets the head and the body that the script does not see.
+  p.eval("self.onfetch = e => { e.respondWith(fetch('https://other.example/img.png', {mode: 'no-cors'})); }");
+  p.context->serviceWorkerGlobal().fetch(fetchOf(1, "https://example.com/app/proxy"));
+  p.run();
+  EXPECT_EQ(answerKinds(p.browser), "answer,data,end,done");
+  const auto answers = sentOf<ipc::ServiceFetchAnswer>(p.browser);
+  if (answers.size() == 1) {
+    const auto head = answerHead(*answers[0]);
+    EXPECT(head.has_value());
+    if (head) {
+      EXPECT(head->type == ipc::ServiceResponseType::Opaque);
+      EXPECT_EQ(head->status, uint16_t{200});
+      EXPECT_EQ(head->url, std::string("https://other.example/img.png"));
+      EXPECT(std::any_of(head->headers.begin(), head->headers.end(), [](const ipc::HttpHeader& h) { return h.name == "x-secret"; }));
+    }
+  }
+  const auto data = sentOf<ipc::ServiceFetchData>(p.browser);
+  if (data.size() == 1) EXPECT_EQ(piecesText(*data[0]), std::string("secret"));
+}
+
+TEST(cache_keeps_what_an_opaque_response_hides_for_the_browser) {
+  Context::Settings settings;
+  settings.isWorker = true;
+  settings.isServiceWorker = true;
+  Fake p("", {}, std::move(settings), "https://example.com/app/sw.js", true, false, true);
+  Fake::Answer image;
+  image.body = "secret";
+  image.mimeType = "image/png";
+  image.headers = {{"x-secret", "1"}};
+  image.isOpaque = true;
+  p.answers["https://other.example/img.png"] = image;
+  p.eval("globalThis.hold = null; globalThis.put = ''; fetch('https://other.example/img.png', {mode: 'no-cors'}).then(r => { hold = r;"
+         " return caches.open('x'); }).then(c => c.put('https://other.example/img.png', hold)).then(() => { put = 'ok'; }, e => { put = e.name; });");
+  p.run();
+  EXPECT_EQ(p.cacheBrowser.waiting.size(), size_t{1});
+  p.answerCache({.error = ipc::CacheError::None, .cache = 9});
+  EXPECT_EQ(p.cacheBrowser.waiting.size(), size_t{1});
+  if (p.cacheBrowser.waiting.size() != 1 || !p.cacheBrowser.waiting[0].isPut || p.cacheBrowser.waiting[0].put.size() != 1) return;
+  ipc::CachePut& entry = p.cacheBrowser.waiting[0].put[0];
+  const auto headBytes = entry.head.take(ipc::kMaxCacheHead);
+  EXPECT(headBytes.has_value());
+  if (!headBytes) return;
+  const auto cached = ipc::decode<ipc::CachedHead>({reinterpret_cast<const uint8_t*>(headBytes->data()), headBytes->size()});
+  EXPECT(cached.has_value());
+  if (!cached) return;
+  const auto details = decodeCacheDetails(cached->details);
+  EXPECT(details.has_value());
+  if (!details) return;
+  // What the script saw is what the entry says for the page; what was hidden is kept too.
+  EXPECT_EQ(details->type, std::string("opaque"));
+  EXPECT_EQ(details->status, uint32_t{0});
+  EXPECT(details->hidden.isHeld);
+  EXPECT_EQ(details->hidden.status, uint32_t{200});
+  EXPECT_EQ(details->hidden.url, std::string("https://other.example/img.png"));
+  EXPECT(std::any_of(details->hidden.headers.begin(), details->hidden.headers.end(), [](const ipc::CachedHeader& h) { return h.name == "x-secret"; }));
+  EXPECT_EQ(entry.body.size(), size_t{1});
+  if (entry.body.size() == 1) EXPECT_EQ(entry.body[0].take(ipc::kMaxCacheBody).value_or("<missing>"), std::string("secret"));
+  // A match gives the opaque response back, and a worker can answer with it as it was.
+  ipc::CacheFound found;
+  found.head = std::move(entry.head);
+  found.body = std::move(entry.body);
+  p.answerCache({.error = ipc::CacheError::None});
+  p.run();
+  EXPECT_EQ(p.eval("put"), "ok");
+  p.eval("self.onfetch = e => { e.respondWith(caches.match(e.request.url).then(r => r || new Response('none'))); }");
+  p.context->serviceWorkerGlobal().fetch(fetchOf(1, "https://other.example/img.png"));
+  p.run();
+  p.answerCache({.error = ipc::CacheError::None}, oneOf(std::move(found)));
+  p.run();
+  EXPECT_EQ(answerKinds(p.browser), "answer,data,end,done");
+  const auto answers = sentOf<ipc::ServiceFetchAnswer>(p.browser);
+  if (!answers.empty()) {
+    const auto head = answerHead(*answers.back());
+    EXPECT(head.has_value());
+    if (head) {
+      EXPECT(head->type == ipc::ServiceResponseType::Opaque);
+      EXPECT_EQ(head->status, uint16_t{200});
+      EXPECT(std::any_of(head->headers.begin(), head->headers.end(), [](const ipc::HttpHeader& h) { return h.name == "x-secret"; }));
+    }
+  }
+  const auto data = sentOf<ipc::ServiceFetchData>(p.browser);
+  if (!data.empty()) EXPECT_EQ(piecesText(*data.back()), std::string("secret"));
+}
+
+TEST(cache_details_of_version_one_are_read_with_nothing_hidden) {
+  ipc::Writer w;
+  uint8_t version = 1;
+  CacheDetails d;
+  d.type = "basic";
+  d.url = "https://example.test/";
+  d.status = 204;
+  w(version, d);
+  const std::string old(w.bytes.begin(), w.bytes.end());
+  const auto back = decodeCacheDetails(old);
+  EXPECT(back.has_value());
+  if (!back) return;
+  EXPECT(!back->hidden.isHeld);
+  EXPECT_EQ(back->type, std::string("basic"));
+  EXPECT_EQ(back->status, uint32_t{204});
+}
+
+TEST(fetch_event_request_copies_keep_destination_and_navigation_flags) {
+  ipc::ServiceFetchHead head;
+  head.destination = "image";
+  head.isReload = true;
+  head.isHistory = true;
+  Fake p = serviceWorkerContext();
+  p.eval("globalThis.flags = ''; self.onfetch = e => { const r = e.request; flags = [r.destination, r.clone().destination,"
+         " new Request(r).destination, r.clone().isReloadNavigation, new Request(r).isHistoryNavigation].join('|'); };");
+  p.context->serviceWorkerGlobal().fetch(fetchOf(1, "https://example.com/app/img", head));
+  p.run();
+  EXPECT_EQ(p.eval("flags"), "image|image|image|true|true");
+}
+
+TEST(fetch_event_opaqueredirect_has_the_request_url_and_no_location_for_scripts) {
+  Fake::Answer redirect;
+  redirect.isOpaqueRedirect = true;
+  redirect.location = "https://other.example/next";
+  Fake p = serviceWorkerContext();
+  p.answers["https://other.example/redir#frag"] = redirect;
+  p.eval("globalThis.seen = ''; fetch('https://other.example/redir#frag', {redirect: 'manual'}).then(r => {"
+         " seen = [r.type, r.url, r.status, r.statusText, r.headers.get('location'), r.redirected].join('|'); });");
+  p.run();
+  EXPECT_EQ(p.eval("seen"), "opaqueredirect|https://other.example/redir|0|||false");
+}
+
+TEST(fetch_event_opaqueredirect_goes_out_with_its_location) {
+  Fake::Answer redirect;
+  redirect.isOpaqueRedirect = true;
+  redirect.location = "https://other.example/next";
+  Fake p = serviceWorkerContext();
+  p.answers["https://other.example/redir"] = redirect;
+  p.eval("self.onfetch = e => { e.respondWith(fetch('https://other.example/redir', {redirect: 'manual'})); };");
+  p.context->serviceWorkerGlobal().fetch(fetchOf(1, "https://example.com/app/go"));
+  p.run();
+  EXPECT_EQ(answerKinds(p.browser), "answer,end,done");
+  const auto answers = sentOf<ipc::ServiceFetchAnswer>(p.browser);
+  if (answers.size() == 1) {
+    const auto head = answerHead(*answers[0]);
+    EXPECT(head.has_value());
+    if (head) {
+      EXPECT(head->type == ipc::ServiceResponseType::OpaqueRedirect);
+      EXPECT_EQ(head->location, std::string("https://other.example/next"));
+    }
+  }
+}
+
+TEST(fetch_event_response_redirect_goes_out_as_a_default_response_with_its_location) {
+  Fake p = serviceWorkerContext();
+  p.eval("self.onfetch = e => { e.respondWith(Response.redirect('https://example.com/next', 302)); };");
+  p.context->serviceWorkerGlobal().fetch(fetchOf(1, "https://example.com/app/go"));
+  p.run();
+  EXPECT_EQ(answerKinds(p.browser), "answer,end,done");
+  const auto answers = sentOf<ipc::ServiceFetchAnswer>(p.browser);
+  if (answers.size() == 1) {
+    const auto head = answerHead(*answers[0]);
+    EXPECT(head.has_value());
+    if (head) {
+      EXPECT(head->type == ipc::ServiceResponseType::Default);
+      EXPECT_EQ(head->status, uint16_t{302});
+      EXPECT(std::any_of(head->headers.begin(), head->headers.end(),
+                         [](const ipc::HttpHeader& h) { return h.name == "location" && h.value == "https://example.com/next"; }));
+    }
+  }
+}
+
+TEST(fetch_event_a_response_cannot_be_cloned_to_a_script_copy_or_a_worker_message) {
+  Fake p = serviceWorkerContext();
+  EXPECT_EQ(p.eval("try { structuredClone(new Response('x')); 'no' } catch (e) { e.name }"), "DataCloneError");
+}
+
+TEST(fetch_event_opaque_clone_goes_to_the_cache_and_to_the_browser_and_both_complete) {
+  Context::Settings settings;
+  settings.isWorker = true;
+  settings.isServiceWorker = true;
+  Fake p("", {}, std::move(settings), "https://example.com/app/sw.js", true, false, true);
+  Fake::Answer image;
+  image.body = "secret";
+  image.mimeType = "image/png";
+  image.isOpaque = true;
+  p.answers["https://other.example/img.png"] = image;
+  p.eval("globalThis.put = 'none'; self.onfetch = e => { e.respondWith(fetch('https://other.example/img.png', {mode: 'no-cors'}).then(r => {"
+         " const copy = r.clone(); caches.open('x').then(c => c.put('https://other.example/img.png', r)).then(() => { put = 'ok'; },"
+         " x => { put = x.name; }); return copy; })); };");
+  p.context->serviceWorkerGlobal().fetch(fetchOf(1, "https://example.com/app/img"));
+  p.run();
+  EXPECT_EQ(p.cacheBrowser.waiting.size(), size_t{1});
+  p.answerCache({.error = ipc::CacheError::None, .cache = 9});
+  p.run();
+  p.answerCache({.error = ipc::CacheError::None});
+  p.run();
+  EXPECT_EQ(p.eval("put"), "ok");
+  EXPECT_EQ(answerKinds(p.browser), "answer,data,end,done");
+  const auto answers = sentOf<ipc::ServiceFetchAnswer>(p.browser);
+  if (answers.size() == 1) {
+    const auto head = answerHead(*answers[0]);
+    EXPECT(head.has_value());
+    if (head) { EXPECT(head->type == ipc::ServiceResponseType::Opaque); }
+  }
+  const auto data = sentOf<ipc::ServiceFetchData>(p.browser);
+  if (data.size() == 1) EXPECT_EQ(piecesText(*data[0]), std::string("secret"));
+}
+
+TEST(fetch_event_stop_before_the_respond_with_promise_settles_drops_its_answer) {
+  Fake p = serviceWorkerContext();
+  p.eval("globalThis.log = []; self.onfetch = e => { e.handled.then(() => log.push('ok'), () => log.push('rejected'));"
+         " e.respondWith(new Promise(r => { globalThis.later = r; })); };");
+  p.context->serviceWorkerGlobal().fetch(fetchOf(1, "https://example.com/app/slow"));
+  p.run();
+  p.context->serviceWorkerGlobal().stopFetch(1);
+  p.run();
+  EXPECT_EQ(p.eval("log.join()"), "rejected");
+  EXPECT_EQ(answerKinds(p.browser), "done");
+  p.eval("later(new Response('late'))");
+  p.run();
+  EXPECT_EQ(answerKinds(p.browser), "done");
+  EXPECT_EQ(p.eval("log.join()"), "rejected");
+}
+
+TEST(fetch_event_stop_during_the_body_ends_the_event_and_sends_nothing_more) {
+  Fake p = serviceWorkerContext();
+  p.eval("globalThis.log = []; self.onfetch = e => { e.handled.then(() => log.push('ok'), () => log.push('rejected'));"
+         " e.respondWith(new Response(new ReadableStream({ start(c) { globalThis.ctl = c; c.enqueue(new Uint8Array(3)); } }))); };");
+  p.context->serviceWorkerGlobal().fetch(fetchOf(1, "https://example.com/app/body"));
+  p.run();
+  EXPECT_EQ(answerKinds(p.browser), "answer,data");
+  p.context->serviceWorkerGlobal().stopFetch(1);
+  p.run();
+  // The answer was given, so handled stays resolved; the stream is cancelled and the event is over.
+  EXPECT_EQ(p.eval("log.join()"), "ok");
+  p.eval("try { ctl.enqueue(new Uint8Array(2)); } catch (e) {}");
+  p.context->serviceWorkerGlobal().pieceUsed(1);
+  p.run();
+  EXPECT_EQ(answerKinds(p.browser), "answer,data,done");
+}
+
+TEST(fetch_event_stop_after_the_end_does_nothing) {
+  Fake p = serviceWorkerContext();
+  p.eval("globalThis.log = []; self.onfetch = e => { e.handled.then(() => log.push('ok'), () => log.push('rejected'));"
+         " e.respondWith(new Response('x')); };");
+  p.context->serviceWorkerGlobal().fetch(fetchOf(1, "https://example.com/app/done"));
+  p.run();
+  EXPECT_EQ(answerKinds(p.browser), "answer,data,end,done");
+  p.context->serviceWorkerGlobal().stopFetch(1);
+  p.run();
+  EXPECT_EQ(answerKinds(p.browser), "answer,data,end,done");
+  EXPECT_EQ(p.eval("log.join()"), "ok");
+}
+
+TEST(fetch_event_body_of_32_megabytes_goes_out_in_pieces_quickly) {
+  Fake p = serviceWorkerContext();
+  p.eval("self.onfetch = e => { e.respondWith(new Response(new ReadableStream({ start(c) {"
+         " c.enqueue(new Uint8Array(32 * 1024 * 1024).fill(7)); c.close(); } }))); };");
+  p.context->serviceWorkerGlobal().fetch(fetchOf(1, "https://example.com/app/big"));
+  p.run();
+  for (int i = 0; i < 1000 && answerKinds(p.browser).find("done") == std::string::npos; ++i) {
+    p.context->serviceWorkerGlobal().pieceUsed(1);
+    p.run();
+  }
+  EXPECT(answerKinds(p.browser).ends_with("end,done"));
+  size_t total = 0;
+  size_t pieces = 0;
+  for (const auto& m : p.browser.sent) {
+    if (const auto* d = std::get_if<ipc::ServiceFetchData>(&m)) {
+      const auto text = d->data.take(ipc::kMaxServiceFetchPiece);
+      if (text) total += text->size();
+      ++pieces;
+    }
+  }
+  EXPECT_EQ(total, size_t{32} * 1024 * 1024);
+  EXPECT_EQ(pieces, size_t{512});
 }

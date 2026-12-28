@@ -157,13 +157,14 @@ bool ServiceWorkers::addClient(uint32_t process, uint32_t document, const ipc::A
   d.document = document;
   d.page = ++nextPage_ == 0 ? ++nextPage_ : nextPage_;
   d.order = nextOrder_++;
-  d.client = randomUuid();
   d.isNested = m.isNested;
   d.url = m.url;
   const auto u = url::Url::parse(m.url);
   if (u) d.url = withoutFragment(*u);
   // A document that may not have workers is still answered, so that it does not wait; it has no client record.
   if (u && u->isHttp() && host_.mayHaveWorkers(process, document, m.url)) d.origin = u->origin();
+  // The id that its fetch reserved for it, if the document is where the fetch went; otherwise a new one.
+  d.client = takeReservation(key, d.origin).value_or(randomUuid());
   if (d.origin.empty()) {
     const ipc::ClientAdded added{document, d.client, {}};
     documents_[key] = std::move(d);
@@ -213,9 +214,46 @@ void ServiceWorkers::processGone(uint32_t process, Time now) {
   for (const auto& [key, d] : documents_) {
     if (key.first == process) keys.push_back(key);
   }
+  std::erase_if(reservations_, [process](const auto& entry) { return entry.first.first == process; });
   Actions out;
   for (const DocKey& key : keys) dropDocument(key, out, now);
+  fetches_.processGone(process);
+  flushAskers();
   carryOut(out, now);
+}
+
+namespace {
+constexpr size_t kMaxReservationsPerProcess = 1000;
+}
+
+void ServiceWorkers::reserveClient(uint32_t process, uint32_t document, const std::string& origin, const std::string& client) {
+  reservations_[DocKey{process, document}] = Reservation{origin, client, ++nextReservation_};
+  size_t count = 0;
+  for (const auto& [key, r] : reservations_) count += key.first == process;
+  // The oldest of the process go, so that a page cannot keep the reservations of a process without end.
+  while (count > kMaxReservationsPerProcess) {
+    auto oldest = reservations_.end();
+    for (auto it = reservations_.begin(); it != reservations_.end(); ++it) {
+      if (it->first.first == process && (oldest == reservations_.end() || it->second.order < oldest->second.order)) oldest = it;
+    }
+    reservations_.erase(oldest);
+    --count;
+  }
+}
+
+std::optional<std::string> ServiceWorkers::takeReservation(const DocKey& key, const std::string& origin) {
+  const auto it = reservations_.find(key);
+  if (it == reservations_.end()) return std::nullopt;
+  Reservation reserved = std::move(it->second);
+  reservations_.erase(it);
+  if (origin.empty() || reserved.origin != origin) return std::nullopt;
+  return reserved.client;
+}
+
+std::string ServiceWorkers::clientOf(uint32_t process, const std::string& origin) const {
+  const auto it = documents_.find(DocKey{process, 0});
+  if (it == documents_.end() || origin.empty() || it->second.origin != origin) return {};
+  return it->second.client;
 }
 
 bool ServiceWorkers::registerWorker(uint32_t process, uint32_t document, const ipc::RegisterServiceWorker& m, Time now) {
@@ -388,13 +426,22 @@ bool ServiceWorkers::postFrom(const Caller& c, ipc::PostToServiceWorker& m, Time
 
 // ---- Workers ----
 
-bool ServiceWorkers::serviceWorkerReady(VersionId version, Time now) { return carryOut(state_.workerReady(version, now), now); }
+bool ServiceWorkers::serviceWorkerReady(VersionId version, bool hasFetch, Time now) {
+  // Only the first run of a version, while it installs, tells whether it listens for fetch: the caller checks nothing more.
+  state_.setHasFetch(version, hasFetch);
+  return carryOut(state_.workerReady(version, now), now);
+}
 
 bool ServiceWorkers::serviceWorkerEventDone(VersionId version, const ipc::ServiceWorkerEventDone& m, Time now) {
   const auto it = events_.find(m.event);
   if (it == events_.end() || it->second.version != version || !it->second.sent) return false;
   const ipc::ServiceWorkerEventKind kind = it->second.kind;
   events_.erase(it);
+  // A fetch event is over with its answer and end; it is answered as a failure if it has neither.
+  if (fetches_.isOpen(m.event)) {
+    fetches_.eventDone(version, m.event);
+    flushAskers();
+  }
   switch (kind) {
     case ipc::ServiceWorkerEventKind::Install: return carryOut(state_.installFinished(version, m.isOk, now), now);
     case ipc::ServiceWorkerEventKind::Activate: return carryOut(state_.activateFinished(version, now), now);
@@ -504,7 +551,199 @@ bool ServiceWorkers::workerGone(VersionId version, Time now) {
   running_.erase(version);
   forgetLifecycle(version);
   forgetRequests([&](const Caller& c) { return c.isWorker && c.version == version; });
+  fetches_.versionGone(version);
+  flushAskers();
   return carryOut(failedToStart ? state_.workerFailedToStart(version, now) : state_.workerEnded(version, now), now);
+}
+
+// ---- Fetch events ----
+
+namespace {
+
+// The fetch event of a request, without its number: the head is passed on as it was encoded.
+bool headFits(const ipc::Bytes& head) { return ipc::fits(head, ipc::kMaxServiceFetchHead); }
+
+}  // namespace
+
+void ServiceWorkers::Askers::toAsker(FetchAsker asker, ServiceFetches::ToAsker message) {
+  owner_.outbox_.emplace_back(asker, std::move(message));
+}
+
+void ServiceWorkers::Askers::toWorker(VersionId version, ServiceFetches::ToWorker message) {
+  owner_.host_.toWorker(version, std::visit([](auto&& m) { return ipc::BrowserToRenderer(std::move(m)); }, std::move(message)));
+}
+
+void ServiceWorkers::flushAskers() {
+  if (flushing_) return;  // the outermost call goes on with what the receivers queue
+  flushing_ = true;
+  while (!outbox_.empty()) {
+    auto [asker, message] = std::move(outbox_.front());
+    outbox_.pop_front();
+    if (asker.process != 0) {
+      host_.toProcess(asker.process, std::visit([](auto&& m) { return ipc::BrowserToRenderer(std::move(m)); }, std::move(message)));
+    } else if (const auto it = tabAskers_.find(asker.request); it != tabAskers_.end()) {
+      // Copied: the receiver may remove itself.
+      const auto receive = it->second;
+      receive(std::move(message));
+    }
+  }
+  flushing_ = false;
+}
+
+// A page's request that no worker answers goes to the network, as an answer it can see.
+void ServiceWorkers::answerNetwork(uint32_t process, uint32_t request) {
+  ipc::ServiceFetchAnswer answer;
+  answer.number = request;
+  answer.result = ipc::ServiceFetchResult::Network;
+  host_.toProcess(process, std::move(answer));
+}
+
+bool ServiceWorkers::startFetch(uint32_t process, uint32_t document, ipc::StartServiceFetch m, Time now) {
+  const FetchAsker asker{process, m.request};
+  if (m.url.size() > ipc::kMaxServiceFetchUrl || m.body.size() > 1 || !fetches_.mayOpen(asker) || !headFits(m.head)) return false;
+  const auto u = url::Url::parse(m.url);
+  if (!u || !u->isHttp()) return false;
+  const auto key = DocKey{process, document};
+  const auto d = documents_.find(key);
+  // Only a client may ask, and a frame only where its tab may have workers. Anything else is the network's.
+  const bool isClient = d != documents_.end() && !d->second.origin.empty();
+  std::optional<VersionId> version;
+  if (m.frame == 0) {
+    if (isClient) version = state_.controller(d->second.page);
+  } else if (isClient && host_.mayHaveWorkers(process, document, m.url)) {
+    // A frame has no controller yet: its registration is the one that matches its address.
+    ensureRestored(u->origin());
+    if (const auto id = matchFor(u->origin(), m.url)) {
+      const Registration* r = state_.registration(*id);
+      if (r) version = r->active;
+    }
+  }
+  const Version* v = version ? state_.version(*version) : nullptr;
+  if (!v || !v->script.hasFetch || (v->state != WorkerState::Activating && v->state != WorkerState::Activated)) {
+    answerNetwork(process, m.request);
+    return true;
+  }
+  const uint32_t event = nextEvent();
+  ipc::ServiceWorkerFetch fetch;
+  fetch.event = event;
+  fetch.url = m.url;
+  fetch.head = std::move(m.head);
+  fetch.body = std::move(m.body);
+  // A subresource is for its document; a frame's document is new, and its id is reserved for it.
+  if (m.frame == 0) {
+    fetch.client = d->second.client;
+  } else {
+    fetch.resultingClient = randomUuid();
+    reserveClient(process, m.frame, u->origin(), fetch.resultingClient);
+  }
+  Pending p;
+  p.kind = ipc::ServiceWorkerEventKind::Message;
+  p.version = *version;
+  p.process = process;
+  p.size = sizeOf(fetch.head) + m.url.size();
+  p.fetch = std::move(fetch);
+  const bool hasBody = !p.fetch->body.empty();
+  const VersionId target = *version;
+  events_[event] = std::move(p);
+  fetches_.open(asker, target, event, false, hasBody);
+  addWaiting(target, events_[event].size);
+  const bool ok = carryOut(state_.post(target, event, false, now), now);
+  flushAskers();
+  return ok;
+}
+
+bool ServiceWorkers::cancelFetch(uint32_t process, uint32_t request) {
+  fetches_.cancel({process, request});
+  flushAskers();
+  return true;
+}
+
+bool ServiceWorkers::fetchPieceUsed(uint32_t process, const ipc::ServiceFetchUsed& m) {
+  const bool ok = fetches_.fromAsker({process, m.request}, m);
+  flushAskers();
+  return ok;
+}
+
+void ServiceWorkers::declineFetch(uint32_t process, uint32_t request) { answerNetwork(process, request); }
+
+bool ServiceWorkers::startNavigationFetch(uint32_t tab, const std::string& url, const ipc::ServiceFetchHead& head,
+                                          std::vector<ipc::RequestBody> body, std::optional<uint32_t> replacedProcess,
+                                          std::string& resultingClient, Time now) {
+  resultingClient = randomUuid();
+  const auto u = url::Url::parse(url);
+  if (!u || !serviceWorkersAllowed(url, url) || url.size() > ipc::kMaxServiceFetchUrl || body.size() > 1) return false;
+  const FetchAsker asker{0, tab};
+  if (!fetches_.mayOpen(asker) || !tabAskers_.count(tab)) return false;
+  ensureRestored(u->origin());
+  const auto id = matchFor(u->origin(), url);
+  const Registration* r = id ? state_.registration(*id) : nullptr;
+  const Version* v = r && r->active ? state_.version(*r->active) : nullptr;
+  if (!v || !v->script.hasFetch || (v->state != WorkerState::Activating && v->state != WorkerState::Activated)) return false;
+  const std::string encoded = [&] {
+    const auto bytes = ipc::encode(head);
+    return std::string(bytes.begin(), bytes.end());
+  }();
+  ipc::Bytes encodedHead = ipc::Bytes::of(encoded);
+  if (!headFits(encodedHead)) return false;
+  const VersionId version = *r->active;
+  const uint32_t event = nextEvent();
+  ipc::ServiceWorkerFetch fetch;
+  fetch.event = event;
+  fetch.url = url;
+  fetch.head = std::move(encodedHead);
+  fetch.body = std::move(body);
+  fetch.resultingClient = resultingClient;
+  fetch.replacedClient = replacedProcess ? clientOf(*replacedProcess, u->origin()) : std::string();
+  Pending p;
+  p.kind = ipc::ServiceWorkerEventKind::Message;
+  p.version = version;
+  p.size = sizeOf(fetch.head) + url.size();
+  const bool hasBody = !fetch.body.empty();
+  p.fetch = std::move(fetch);
+  events_[event] = std::move(p);
+  fetches_.open(asker, version, event, true, hasBody);
+  addWaiting(version, events_[event].size);
+  // The event is made whatever the state says: a receiver may already have been answered, and the tab must not load
+  // the navigation again.
+  carryOut(state_.post(version, event, false, now), now);
+  flushAskers();
+  return true;
+}
+
+void ServiceWorkers::addTabAsker(uint32_t tab, std::function<void(ServiceFetches::ToAsker)> receive) {
+  tabAskers_[tab] = std::move(receive);
+}
+
+void ServiceWorkers::removeTabAsker(uint32_t tab) {
+  fetches_.cancel({0, tab});
+  tabAskers_.erase(tab);
+  flushAskers();
+}
+
+void ServiceWorkers::endTabAsker(uint32_t tab) { tabAskers_.erase(tab); }
+
+bool ServiceWorkers::tabPieceUsed(uint32_t tab) {
+  const bool ok = fetches_.fromAsker({0, tab}, ipc::ServiceFetchUsed{tab});
+  flushAskers();
+  return ok;
+}
+
+bool ServiceWorkers::fetchAnswer(VersionId version, ipc::ServiceFetchAnswer m, Time) {
+  const bool ok = fetches_.fromWorker(version, std::move(m));
+  flushAskers();
+  return ok;
+}
+
+bool ServiceWorkers::fetchData(VersionId version, ipc::ServiceFetchData m, Time) {
+  const bool ok = fetches_.fromWorker(version, std::move(m));
+  flushAskers();
+  return ok;
+}
+
+bool ServiceWorkers::fetchEnd(VersionId version, const ipc::ServiceFetchEnd& m, Time) {
+  const bool ok = fetches_.fromWorker(version, m);
+  flushAskers();
+  return ok;
 }
 
 // ---- Host answers and timers ----
@@ -538,9 +777,18 @@ void ServiceWorkers::fetched(JobId job, const ScriptResponse& response, Time now
   carryOut(actions, now);
 }
 
-void ServiceWorkers::timePasses(Time now) { carryOut(state_.timePasses(now), now); }
+void ServiceWorkers::timePasses(Time now) {
+  fetches_.timePasses(now);
+  flushAskers();
+  carryOut(state_.timePasses(now), now);
+}
 
-std::optional<int64_t> ServiceWorkers::nextTimer() const { return state_.nextTimer(); }
+std::optional<int64_t> ServiceWorkers::nextTimer() const {
+  const auto state = state_.nextTimer();
+  const auto fetch = fetches_.nextTimer();
+  if (!fetch) return state;
+  return state ? std::min(*state, *fetch) : fetch;
+}
 
 void ServiceWorkers::clear(const std::string& origin, Time now) {
   carryOut(state_.clear(origin), now);
@@ -587,7 +835,7 @@ void ServiceWorkers::carry(const Action& action, Time now, bool& keepFiles) {
         } else if constexpr (std::is_same_v<T, StartWorker>) {
           startWorker(a, now);
         } else if constexpr (std::is_same_v<T, SendEvent>) {
-          sendEvent(a);
+          sendEvent(a, now);
         } else if constexpr (std::is_same_v<T, EndWorker>) {
           endWorker(a);
         } else if constexpr (std::is_same_v<T, EventFailed>) {
@@ -655,7 +903,7 @@ bool ServiceWorkers::startMessage(VersionId version, ipc::StartServiceWorker& me
   return true;
 }
 
-void ServiceWorkers::sendEvent(const SendEvent& s) {
+void ServiceWorkers::sendEvent(const SendEvent& s, Time now) {
   ipc::ServiceWorkerEvent event;
   if (s.kind == EventKind::Other) {
     // A message: its body was kept by postFrom. The host gets the event with its body and its ports as they are
@@ -665,6 +913,14 @@ void ServiceWorkers::sendEvent(const SendEvent& s) {
     Pending& p = it->second;
     p.sent = true;
     removeWaiting(s.version, p.size);
+    // A fetch event goes as it was made; the fetch waits for its answer from the sending of the event on.
+    if (p.fetch) {
+      host_.toWorker(s.version, ipc::BrowserToRenderer(std::move(*p.fetch)));
+      p.fetch.reset();
+      fetches_.sent(s.eventId, now);
+      flushAskers();
+      return;
+    }
     event.event = s.eventId;
     event.kind = ipc::ServiceWorkerEventKind::Message;
     event.message = std::move(p.message);
@@ -691,6 +947,9 @@ void ServiceWorkers::sendEvent(const SendEvent& s) {
 void ServiceWorkers::endWorker(const EndWorker& e) {
   running_.erase(e.version);
   forgetLifecycle(e.version);
+  // The worker is stopped: its fetches are answered, as no EventDone comes.
+  fetches_.versionGone(e.version);
+  flushAskers();
   host_.endWorker(e.version);
 }
 
@@ -703,6 +962,9 @@ void ServiceWorkers::eventFailed(const EventFailed& f) {
     host_.dropPorts(it->second.process, it->second.ports);
   }
   events_.erase(it);
+  // A fetch that will not run is answered as a failure of the worker.
+  fetches_.refused(f.eventId);
+  flushAskers();
 }
 
 // Once to each process that has a document of the origin, and once to each running worker of it. A registration
@@ -890,6 +1152,7 @@ std::optional<ipc::ServiceWorkerInfo> ServiceWorkers::versionInfo(VersionId vers
   info.registration = v->registration;
   info.stage = *stage;
   info.url = v->script.url;
+  info.hasFetch = v->script.hasFetch;
   return info;
 }
 
@@ -955,7 +1218,10 @@ uint32_t ServiceWorkers::nextRequest() {
 }
 
 uint32_t ServiceWorkers::nextEvent() {
-  if (++nextEvent_ == 0) ++nextEvent_;
+  // The numbers come back after 2^32 events; a number that is still in use is skipped, and 0 is never one.
+  do {
+    ++nextEvent_;
+  } while (nextEvent_ == 0 || events_.count(nextEvent_));
   return nextEvent_;
 }
 

@@ -55,9 +55,15 @@ NavigationId Network::navigate(Navigate request, Handler handler) {
   return id;
 }
 
+void Network::setAnswerObservers(std::function<void(NavigationId)> used, std::function<void(NavigationId)> ended) {
+  answerUsed_ = std::move(used);
+  answerEnded_ = std::move(ended);
+}
+
 void Network::cancel(NavigationId id) {
   navigations_.erase(id);
   saves_.erase(id);
+  if (answerEnded_) answerEnded_(id);
   if (channel_) channel_->send(CancelNavigation{id});
 }
 
@@ -67,6 +73,13 @@ void Network::save(NavigationId id, UniqueFd file, SaveHandler handler) {
 }
 
 void Network::deliver(NavigationId id, ClientId client) { send(Deliver{id, client}); }
+// Without a channel the navigation has failed already: nothing starts a process for it.
+void Network::answer(NavigationId id, Bytes data) {
+  if (channel_) channel_->send(NavigationAnswerData{id, std::move(data)});
+}
+void Network::answerEnd(NavigationId id, bool isOk) {
+  if (channel_) channel_->send(NavigationAnswerEnd{id, isOk});
+}
 void Network::addClient(ClientId client, UniqueFd channel, std::vector<std::string> page, bool isOpaque) {
   send(AddClient{client, std::move(channel), std::move(page), isOpaque});
 }
@@ -81,7 +94,9 @@ void Network::on(NavigationReady m) {
   if (auto n = navigations_.extract(m.navigation)) n.mapped().onReady(std::move(m));
 }
 void Network::on(NavigationFailed m) {
-  if (auto n = navigations_.extract(m.navigation)) n.mapped().onFailed(std::move(m));
+  const NavigationId id = m.navigation;
+  if (auto n = navigations_.extract(id)) n.mapped().onFailed(std::move(m));
+  if (answerEnded_) answerEnded_(id);
 }
 void Network::on(DownloadFound m) {
   if (!browser_.onDownloadFound(m.client, m.ready)) cancel(m.ready.navigation);
@@ -91,6 +106,9 @@ void Network::on(SaveProgress m) {
 }
 void Network::on(SaveEnded m) {
   if (auto s = saves_.extract(m.navigation)) s.mapped().onEnd(m.received, m.error);
+}
+void Network::on(NavigationAnswerUsed m) {
+  if (answerUsed_) answerUsed_(m.navigation);
 }
 void Network::on(ClientMisbehaved m) { browser_.onPageMisbehaved(m.client, "invalid request to the network process"); }
 

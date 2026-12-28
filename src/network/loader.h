@@ -1,5 +1,7 @@
 #pragma once
 
+#include <deque>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -7,6 +9,8 @@
 #include <vector>
 
 #include "csp/policy.h"
+#include "ipc/bytes.h"
+#include "ipc/service_fetch_messages.h"
 #include "net/transport.h"
 #include "network/cors.h"
 #include "network/http.h"
@@ -25,6 +29,36 @@ struct FrameTerms {
   url::Url parent;   // whose policies count
   std::vector<url::Url> ancestors;
 };
+
+// The body of a service worker's answer, as its pieces come in. The sender pushes pieces and then the end. The loader
+// takes pieces as it can pass them on, and each one is acknowledged when it is taken. Once detached, nothing waits for
+// the pieces: they are acknowledged and dropped.
+class AnswerFeed {
+ public:
+  explicit AnswerFeed(std::function<void()> acknowledge);
+  AnswerFeed(const AnswerFeed&) = delete;
+  AnswerFeed& operator=(const AnswerFeed&) = delete;
+
+  void push(std::vector<uint8_t> piece);
+  void end(bool isOk);
+  // Pieces that are not acknowledged yet.
+  size_t pending() const { return pieces_.size(); }
+  bool isEnded() const { return isEnded_; }
+  bool isOk() const { return isOk_; }
+
+  // The loader's side. `wake` is called when a piece or the end comes.
+  void attach(std::function<void()> wake);
+  void detach();
+  std::optional<std::vector<uint8_t>> take();
+
+ private:
+  std::function<void()> acknowledge_, wake_;
+  std::deque<std::vector<uint8_t>> pieces_;
+  bool isEnded_ = false, isOk_ = true, isDetached_ = false;
+};
+
+// Decodes the head of an answer; nothing if it is not one that a service worker could give.
+std::optional<ipc::ServiceResponseHead> readAnswer(const ipc::Bytes& bytes);
 
 struct LoadRequest {
   LoadKind kind = LoadKind::Navigation;
@@ -47,6 +81,11 @@ struct LoadRequest {
   std::shared_ptr<const csp::Policies> policies = nullptr;
   csp::Credentials policyCredentials = {};
   std::shared_ptr<const FrameTerms> frame = nullptr;  // for LoadKind::Frame, whose policies are those of the parent
+  // An answer of a service worker, with its body in `answer`. Then nothing is asked of a server, unless the
+  // answer is an opaque redirect that is to be followed.
+  std::optional<ipc::ServiceResponseHead> answerHead = std::nullopt;
+  std::shared_ptr<AnswerFeed> answer = nullptr;
+  bool wantsOpaque = false;  // see ipc::StartFetch
 };
 
 struct Response {
@@ -57,6 +96,9 @@ struct Response {
   std::string statusText = {};
   std::vector<net::Header> headers = {};
   bool isRedirected = false, isOpaque = false, isCors = false;
+  bool isDefault = false;  // made by a script
+  // For RedirectMode::Manual, where the redirect leads, if the request was for the origin of the client.
+  std::string location = {};
   // Of documents: it is to be saved, under this name, which may be empty or anything else.
   bool isDownload = false;
   std::string fileName = {};
@@ -100,8 +142,16 @@ class Loader final : private net::TransportClient {
   // A bit for each policy that forbids where a redirect leads.
   uint64_t forbiddenBy() const { return forbiddenBy_; }
 
-  void pause() { session_.http.pause(request_); }
-  void resume() { session_.http.resume(request_); }
+  // Holds back the body (of a service worker's answer, too) until resume().
+  void pause() {
+    isPaused_ = true;
+    session_.http.pause(request_);
+  }
+  void resume() {
+    isPaused_ = false;
+    session_.http.resume(request_);
+    scheduleDrain();
+  }
 
  private:
   enum class Phase {
@@ -118,6 +168,7 @@ class Loader final : private net::TransportClient {
   void onDone(net::NetError error, std::string_view detail) override;
 
   void send();
+  std::optional<std::string> checkAddress();
   void sendRequest();
   void sendPreflight(const std::vector<std::string>& headers);
   void onPermission(const net::ResponseHead& head);
@@ -126,6 +177,8 @@ class Loader final : private net::TransportClient {
   void takeCookies(const net::ResponseHead& head);
   std::vector<net::Header> requestHeaders() const;
   void followRedirect(int status, std::string_view location);
+  std::optional<url::Url> redirectTarget(std::string_view location) const;
+  void respondRedirect(std::string_view location);
   void addContext(std::vector<net::Header>& headers) const;  // who asks, and for what
   bool isForScripts() const { return kind_ == LoadKind::Module || kind_ == LoadKind::Worker || kind_ == LoadKind::Fetch; }
   // Whether another origin has a say in it.
@@ -142,7 +195,15 @@ class Loader final : private net::TransportClient {
   void sniff();
   bool decideType();
   void respond();
+  void respondTo(const net::ResponseHead& head, Response base, bool fromAnswer);
+  void respondOpaque(const net::ResponseHead& head);
   void fail(const std::string& error, const std::string& detail);
+  void finishBody(const std::string& error, const std::string& detail);
+
+  void startAnswer();
+  void drainAnswer();
+  void scheduleDrain();
+  void discardAnswer();
 
   Session& session_;
   const LoadKind kind_;
@@ -162,6 +223,7 @@ class Loader final : private net::TransportClient {
   const ipc::RedirectMode redirectMode_;
   const std::shared_ptr<const csp::Policies> policies_;
   const csp::Credentials policyCredentials_;
+  const bool wantsOpaque_;
   uint64_t forbiddenBy_ = 0;
   bool isTainted_ = false;  // another origin has sent it on, so ours must not be named
   Delegate* delegate_;
@@ -180,6 +242,14 @@ class Loader final : private net::TransportClient {
     std::string error, detail;
   };
   std::optional<End> end_;  // while held
+
+  // An answer of a service worker: its head until it is looked at, and its body until it is taken.
+  std::optional<ipc::ServiceResponseHead> answerHead_;
+  std::shared_ptr<AnswerFeed> answer_;
+  bool isPaused_ = false;      // pieces of the answer wait
+  bool ignoresBody_ = false;   // there is no body for this status or method
+  bool drainIsPosted_ = false;
+
   std::shared_ptr<int> alive_ = std::make_shared<int>(0);
 };
 

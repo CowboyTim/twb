@@ -68,6 +68,8 @@
   readonly attribute DOMString integrity;
   readonly attribute boolean keepalive;
   readonly attribute AbortSignal signal;
+  readonly attribute boolean isReloadNavigation;
+  readonly attribute boolean isHistoryNavigation;
   Request clone();
 };
 Request includes Body;

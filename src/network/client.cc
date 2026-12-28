@@ -27,6 +27,7 @@ constexpr size_t kMaxWaiting = 10000;
 
 constexpr size_t kMaxCookieText = 48 * 1024;
 constexpr size_t kMaxDocuments = 2000;
+constexpr size_t kMaxSkippedDocuments = 10000;
 constexpr size_t kMaxSockets = 255;
 
 // Workers count as documents, too: they have an address and policies of their own.
@@ -45,6 +46,7 @@ class Client::Fetch final : public Loader::Delegate {
   bool belongsTo(ipc::DocumentId d) const { return frame_ ? frame_->id == d || frame_->parent == d : document_ == d; }
 
   void start(LoadRequest request) {
+    answer_ = request.answer;
     loader_ = std::make_unique<Loader>(client_.session_, std::move(request), this);
   }
   void adopt(std::unique_ptr<Loader> navigation) {
@@ -61,10 +63,16 @@ class Client::Fetch final : public Loader::Delegate {
   }
 
   bool isRunning() const { return loader_ != nullptr; }
+  // The answer of a service worker that this fetch has, if any.
+  AnswerFeed* answer() const { return answer_.get(); }
+  // Whether it counts for the running fetches, which are limited.
+  bool isCounted() const { return isCounted_; }
+  void setCounted() { isCounted_ = true; }
   bool isStarted() const { return isStarted_; }  // and not stopped
   bool isSettled() const { return !loader_ && outstanding_ == 0; }
   void stop() {
     isStarted_ = false;
+    isCounted_ = false;
     loader_.reset();
     pending_.clear();
   }
@@ -92,6 +100,8 @@ class Client::Fetch final : public Loader::Delegate {
   void onResponse(const Response& r) override {
     if (r.isDownload && frame_) {
       if (mayDownload_) {
+        // The answer's pieces still come from the page, for the download, if they are not all there yet.
+        if (answer_ && !answer_->isEnded()) client_.handedOff_.emplace(id_, answer_);
         client_.onDownload_(std::move(loader_));
       } else {
         TWB_LOG(Info) << r.url << ": the sandbox of the frame forbids downloads";
@@ -111,7 +121,9 @@ class Client::Fetch final : public Loader::Delegate {
                          .statusText = r.statusText,
                          .isRedirected = r.isRedirected,
                          .isOpaque = r.isOpaque,
-                         .isCors = r.isCors};
+                         .isCors = r.isCors,
+                         .isDefault = r.isDefault,
+                         .location = r.location};
     for (const net::Header& h : r.headers) m.headers.push_back({h.name, h.value});
     client_.channel_.send(std::move(m));
   }
@@ -157,7 +169,8 @@ class Client::Fetch final : public Loader::Delegate {
     bool isOpaque;
   };
   std::optional<Frame> frame_;  // for a document or worker
-  bool isKeptAlive_ = false, isStarted_ = true, mayDownload_ = true;
+  bool isKeptAlive_ = false, isStarted_ = true, mayDownload_ = true, isCounted_ = false;
+  std::shared_ptr<AnswerFeed> answer_;  // of a service worker, if this fetch has one
   std::unique_ptr<Loader> loader_;  // null once it has ended
   size_t outstanding_ = 0;
   std::deque<size_t> messages_;  // the unacknowledged part of each
@@ -239,7 +252,10 @@ Client::Client(Session& session, UniqueFd channel, std::optional<url::Url> page,
 }
 
 Client::~Client() {
+  alive_.reset();
   for (const auto& [id, f] : fetches_) f->abandon();
+  // A download that waits for the rest of its answer ends with an error, as the rest will not come.
+  for (const auto& [id, feed] : handedOff_) feed->end(false);
 }
 
 Client::Document* Client::find(ipc::DocumentId id) {
@@ -265,6 +281,7 @@ void Client::deliver(std::unique_ptr<Loader> navigation) {
   if (navigation->cacheMode() != ipc::CacheMode::Validate) cacheMode_ = navigation->cacheMode();
   Fetch& fetch = *fetches_.emplace(0, std::make_unique<Fetch>(*this, ipc::StartFetch())).first->second;
   ++running_;
+  fetch.setCounted();
   fetch.adopt(std::move(navigation));
 }
 
@@ -279,6 +296,15 @@ void Client::on(ipc::StartFetch m) {
   if (m.body.size() > 1) return misbehave("a request with several bodies");
   if (m.kind == ipc::FetchKind::Worker) m.parent = m.document;
   if (makesDocument(m) && !takeNumber(m.frame)) return misbehave("a document id out of order");
+  if (m.answer.size() > 1) return misbehave("several answers");
+  if (!m.answer.empty()) {
+    // Reports are never asked, so nothing answers them.
+    if (m.kind == ipc::FetchKind::Report) return misbehave("an answer to a report");
+    auto answer = readAnswer(m.answer[0]);
+    if (!answer) return misbehave("an answer that is none");
+    // An answer needs no connection, so it does not wait.
+    return startFetch(std::move(m), std::move(answer));
+  }
   // Nothing can be shown before the stylesheets are there, and scripts hold up
   // the page.
   if (m.kind != ipc::FetchKind::Image) {
@@ -294,81 +320,93 @@ void Client::startWaiting() {
   while (!waiting_.empty() && (running_ < kMaxRunning || (waiting_.front().isKeptAlive && running_ < 2 * kMaxRunning))) {
     ipc::StartFetch m = std::move(waiting_.front());
     waiting_.pop_front();
-    auto url = m.url.size() <= kMaxUrlLength ? url::Url::parse(m.url) : std::nullopt;
-    if (!url || !url->isHttp() || url->href().size() > kMaxUrlLength) {
-      channel_.send(ipc::ResponseEnd{m.fetch, "invalid URL"});
-      continue;
-    }
-    const Document& document = *find(m.document);
-    LoadRequest request{.url = std::move(*url),
-                        .page = document.url,
-                        .isOpaque = document.isOpaque,
-                        .mode = m.kind == ipc::FetchKind::Module && m.mode == ipc::RequestMode::NoCors ? ipc::RequestMode::Cors : m.mode,
-                        .credentials = m.credentials,
-                        .referrerPolicy = m.referrerPolicy,
-                        .cacheMode = cacheMode_,
-                        .policies = document.policies,
-                        .policyCredentials = {std::move(m.nonce), std::move(m.integrity), m.isParserInserted}};
-    switch (m.kind) {
-      case ipc::FetchKind::Image: request.kind = LoadKind::Image; break;
-      case ipc::FetchKind::Stylesheet: request.kind = LoadKind::Stylesheet; break;
-      case ipc::FetchKind::Font:
-        request.kind = LoadKind::Font;
-        request.mode = ipc::RequestMode::Cors;
-        break;
-      case ipc::FetchKind::Script:
-        request.kind = LoadKind::Script;
-        if (m.cacheMode != ipc::CacheMode::Normal) request.cacheMode = m.cacheMode;
-        break;
-      case ipc::FetchKind::Module: request.kind = LoadKind::Module; break;
-      case ipc::FetchKind::Worker:
-        request.kind = LoadKind::Worker;
-        request.mode = ipc::RequestMode::SameOrigin;
-        break;
-      case ipc::FetchKind::Document:
-        prepareFrame(m, request);
-        if (!m.body.empty()) {
-          auto body = m.body[0].take();
-          if (!body) {
-            channel_.send(ipc::ResponseEnd{m.fetch, "what is to be sent cannot be read"});
-            continue;
-          }
-          request.method = "POST";
-          request.body = std::move(*body);
-          for (ipc::HttpHeader& h : m.headers) {
-            if (equalsIgnoreAsciiCase(h.name, "Content-Type")) request.headers.push_back({std::move(h.name), std::move(h.value)});
-          }
-        }
-        if (m.cacheMode != ipc::CacheMode::Normal) request.cacheMode = m.cacheMode;
-        break;
-      case ipc::FetchKind::Report:
-        // Not more than what any page can send to anyone.
-        request.mode = ipc::RequestMode::NoCors;
-        m.method = "POST";
-        m.headers = {{"Content-Type", "application/csp-report"}};
-        [[fallthrough]];
-      case ipc::FetchKind::Fetch: {
-        request.kind = m.kind == ipc::FetchKind::Report ? LoadKind::Report : LoadKind::Fetch;
-        request.method = m.method;
-        for (ipc::HttpHeader& h : m.headers) request.headers.push_back({std::move(h.name), std::move(h.value)});
-        if (!m.body.empty()) {
-          auto body = m.body[0].take();
-          if (!body) {
-            channel_.send(ipc::ResponseEnd{m.fetch, "what is to be sent cannot be read"});
-            continue;
-          }
-          request.body = std::move(*body);
-        }
-        request.wantsProgress = m.wantsProgress;
-        request.redirect = m.redirect;
-        if (m.cacheMode != ipc::CacheMode::Normal) request.cacheMode = m.cacheMode;
-        break;
-      }
-    }
-    Fetch& fetch = *fetches_.emplace(m.fetch, std::make_unique<Fetch>(*this, m)).first->second;
-    ++running_;
-    fetch.start(std::move(request));
+    startFetch(std::move(m), std::nullopt);
   }
+}
+
+void Client::startFetch(ipc::StartFetch m, std::optional<ipc::ServiceResponseHead> answer) {
+  auto url = m.url.size() <= kMaxUrlLength ? url::Url::parse(m.url) : std::nullopt;
+  if (!url || !url->isHttp() || url->href().size() > kMaxUrlLength) {
+    return channel_.send(ipc::ResponseEnd{m.fetch, "invalid URL"});
+  }
+  // What has an answer is not kept alive: its body comes from the page, which is gone then.
+  const bool hasAnswer = answer.has_value();
+  m.isKeptAlive = m.isKeptAlive && !hasAnswer;
+  const Document& document = *find(m.document);
+  LoadRequest request{.url = std::move(*url),
+                      .page = document.url,
+                      .isOpaque = document.isOpaque,
+                      .mode = m.kind == ipc::FetchKind::Module && m.mode == ipc::RequestMode::NoCors ? ipc::RequestMode::Cors : m.mode,
+                      .credentials = m.credentials,
+                      .referrerPolicy = m.referrerPolicy,
+                      .cacheMode = cacheMode_,
+                      .policies = document.policies,
+                      .policyCredentials = {std::move(m.nonce), std::move(m.integrity), m.isParserInserted}};
+  switch (m.kind) {
+    case ipc::FetchKind::Image: request.kind = LoadKind::Image; break;
+    case ipc::FetchKind::Stylesheet: request.kind = LoadKind::Stylesheet; break;
+    case ipc::FetchKind::Font:
+      request.kind = LoadKind::Font;
+      request.mode = ipc::RequestMode::Cors;
+      break;
+    case ipc::FetchKind::Script:
+      request.kind = LoadKind::Script;
+      if (m.cacheMode != ipc::CacheMode::Normal) request.cacheMode = m.cacheMode;
+      break;
+    case ipc::FetchKind::Module: request.kind = LoadKind::Module; break;
+    case ipc::FetchKind::Worker:
+      request.kind = LoadKind::Worker;
+      request.mode = ipc::RequestMode::SameOrigin;
+      break;
+    case ipc::FetchKind::Document:
+      prepareFrame(m, request);
+      // A body is taken with an answer too: a redirect that is followed sends it again.
+      if (!m.body.empty()) {
+        auto body = m.body[0].take();
+        if (!body) return channel_.send(ipc::ResponseEnd{m.fetch, "what is to be sent cannot be read"});
+        request.method = "POST";
+        request.body = std::move(*body);
+        for (ipc::HttpHeader& h : m.headers) {
+          if (equalsIgnoreAsciiCase(h.name, "Content-Type")) request.headers.push_back({std::move(h.name), std::move(h.value)});
+        }
+      }
+      if (m.cacheMode != ipc::CacheMode::Normal) request.cacheMode = m.cacheMode;
+      break;
+    case ipc::FetchKind::Report:
+      // Not more than what any page can send to anyone.
+      request.mode = ipc::RequestMode::NoCors;
+      m.method = "POST";
+      m.headers = {{"Content-Type", "application/csp-report"}};
+      [[fallthrough]];
+    case ipc::FetchKind::Fetch: {
+      request.kind = m.kind == ipc::FetchKind::Report ? LoadKind::Report : LoadKind::Fetch;
+      request.method = m.method;
+      for (ipc::HttpHeader& h : m.headers) request.headers.push_back({std::move(h.name), std::move(h.value)});
+      if (!m.body.empty()) {
+        auto body = m.body[0].take();
+        if (!body) return channel_.send(ipc::ResponseEnd{m.fetch, "what is to be sent cannot be read"});
+        request.body = std::move(*body);
+      }
+      request.wantsProgress = m.wantsProgress;
+      request.redirect = m.redirect;
+      request.wantsOpaque = m.wantsOpaque && m.mode == ipc::RequestMode::NoCors;
+      if (m.cacheMode != ipc::CacheMode::Normal) request.cacheMode = m.cacheMode;
+      break;
+    }
+  }
+  if (hasAnswer) {
+    request.answerHead = std::move(answer);
+    // The acknowledgement goes to the page of this client, which may be gone when the body is taken.
+    request.answer = std::make_shared<AnswerFeed>([alive = std::weak_ptr<int>(alive_), this, id = m.fetch] {
+      if (!alive.expired()) channel_.send(ipc::AnswerUsed{id});
+    });
+  }
+  Fetch& fetch = *fetches_.emplace(m.fetch, std::make_unique<Fetch>(*this, m)).first->second;
+  if (!hasAnswer) {
+    fetch.setCounted();
+    ++running_;
+  }
+  fetch.start(std::move(request));
 }
 
 void Client::fetchEnded(ipc::FetchId id, const std::string& error, uint64_t forbiddenBy) {
@@ -391,8 +429,15 @@ void Client::prepareFrame(const ipc::StartFetch& m, LoadRequest& request) {
   request.frame = std::make_shared<const FrameTerms>(std::move(terms));
 }
 
+// A page holds back some requests, so a number may come after a higher one. Each number comes once.
 bool Client::takeNumber(ipc::DocumentId id) {
-  if (id <= lastDocument_ || documents_.size() >= kMaxDocuments) return false;
+  if (id == 0 || documents_.size() >= kMaxDocuments) return false;
+  if (id <= lastDocument_) return skippedDocuments_.erase(id) == 1;
+  ipc::DocumentId first = lastDocument_ + 1;
+  if (id - first > kMaxSkippedDocuments) first = id - kMaxSkippedDocuments;
+  for (ipc::DocumentId skipped = first; skipped < id; ++skipped) skippedDocuments_.insert(skipped);
+  // Beyond the limit the lowest are given up, which counts as used.
+  while (skippedDocuments_.size() > kMaxSkippedDocuments) skippedDocuments_.erase(skippedDocuments_.begin());
   lastDocument_ = id;
   return true;
 }
@@ -410,6 +455,8 @@ void Client::on(ipc::AddDocument m) {
 void Client::on(ipc::RemoveDocument m) {
   // It may never have come.
   if (m.document == 0 || m.document > lastDocument_) return misbehave("the end of a document that never was");
+  // A number that was skipped is used up now, and no document has it.
+  if (skippedDocuments_.erase(m.document) == 1) return;
   if (!documents_.contains(m.document)) return;
   for (const auto& [id, d] : documents_) {
     if (d.parent == m.document && id != 0) return misbehave("the end of a document that still has frames");
@@ -449,9 +496,10 @@ void Client::on(ipc::CancelFetch m) {
   std::erase_if(waiting_, [&](const ipc::StartFetch& w) { return w.fetch == m.fetch; });
   const auto it = fetches_.find(m.fetch);
   if (it == fetches_.end() || !it->second->isStarted()) return;
+  const bool wasCounted = it->second->isCounted();
   it->second->stop();
   if (it->second->isSettled()) fetches_.erase(it);
-  --running_;
+  if (wasCounted) --running_;
   startWaiting();
 }
 
@@ -463,6 +511,45 @@ void Client::on(ipc::DataUsed m) {
   }
   if (!it->second->dataUsed(m.bytes)) return misbehave("use of data it does not have");
   if (it->second->isSettled()) fetches_.erase(it);
+}
+
+// ---- Answers of service workers ----
+
+void Client::on(ipc::AnswerData m) {
+  if (m.fetch == 0) return misbehave("answer data for the page");
+  if (const auto it = fetches_.find(m.fetch); it != fetches_.end()) {
+    if (!it->second->answer()) return misbehave("answer data for a fetch without an answer");
+    return addAnswerPiece(*it->second->answer(), std::move(m));
+  }
+  if (const auto it = handedOff_.find(m.fetch); it != handedOff_.end()) return addAnswerPiece(*it->second, std::move(m));
+  if (m.fetch > lastId_) return misbehave("answer data for a fetch that never was");
+  // The fetch has ended or was cancelled, and nothing waits for the piece.
+  channel_.send(ipc::AnswerUsed{m.fetch});
+}
+
+void Client::addAnswerPiece(AnswerFeed& feed, ipc::AnswerData m) {
+  if (feed.isEnded()) return misbehave("answer data after its end");
+  if (feed.pending() >= ipc::kServiceFetchWindow) return misbehave("more answer data than the window allows");
+  const auto data = m.data.take(ipc::kMaxServiceFetchPiece);
+  if (!data) return misbehave("an answer piece that is too long");
+  const auto* bytes = reinterpret_cast<const uint8_t*>(data->data());
+  feed.push(std::vector<uint8_t>(bytes, bytes + data->size()));
+}
+
+void Client::on(ipc::AnswerEnd m) {
+  if (m.fetch == 0) return misbehave("the end of the answer to the page");
+  if (const auto it = fetches_.find(m.fetch); it != fetches_.end()) {
+    AnswerFeed* feed = it->second->answer();
+    if (!feed) return misbehave("the end of an answer for a fetch without one");
+    if (feed->isEnded()) return misbehave("the end of an answer twice");
+    return feed->end(m.isOk);
+  }
+  if (const auto it = handedOff_.find(m.fetch); it != handedOff_.end()) {
+    if (it->second->isEnded()) return misbehave("the end of an answer twice");
+    it->second->end(m.isOk);
+    return void(handedOff_.erase(m.fetch));
+  }
+  if (m.fetch > lastId_) return misbehave("the end of an answer that never was");
 }
 
 // ---- WebSockets ----

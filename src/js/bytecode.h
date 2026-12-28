@@ -119,6 +119,9 @@ class Source final : public Cell {
   const std::u16string text;
   const std::string name;
   const std::string base;  // what import() is relative to; for eval() the script with it
+  // Of a script that the host does not let the page see the errors of, as one of another origin loaded without CORS. Code
+  // that eval() or Function() makes from it is muted too.
+  bool isMuted = false;
 
  private:
   std::vector<uint32_t> lines_;

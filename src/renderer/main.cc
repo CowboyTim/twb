@@ -16,6 +16,7 @@
 #include "ipc/serialize.h"
 #include "js/heap.h"
 #include "renderer/data_url.h"
+#include "renderer/fetch_router.h"
 #include "renderer/page.h"
 #include "renderer/remote_ports.h"
 #include "renderer/storage_copy.h"
@@ -104,9 +105,7 @@ class RendererProcess final : public renderer::PageHost {
         },
         [this](std::string_view reason) {
           TWB_LOG(Info) << "network channel: " << reason;
-          for (const FetchId id : std::exchange(openFetches_, {})) {
-            page_->onResponseEnd({id, "network process gone"});
-          }
+          fetches_.networkGone();
           for (const SocketId id : std::exchange(openSockets_, {})) page_->onSocket(SocketClosed{id, 1006, "", false, "network process gone"});
         });
     network_->waitWhenFull();
@@ -189,6 +188,23 @@ class RendererProcess final : public renderer::PageHost {
   }
   void on(WorkerFailed m) { remotePorts_.onWorkerFailed(m); }
   void on(PortMessage m) { remotePorts_.onPortMessage(m); }
+  // The fetches that a page asks of the browser, which asks the worker in charge.
+  void on(ServiceFetchAnswer m) { fetches_.onBrowser(std::move(m)); }
+  void on(ServiceFetchData m) { fetches_.onBrowser(std::move(m)); }
+  void on(ServiceFetchEnd m) { fetches_.onBrowser(std::move(m)); }
+  // The fetches that a worker of this process answers, from the browser.
+  // A process without a worker has none to ask: the event is over, as failed.
+  void on(ServiceWorkerFetch m) {
+    if (page_) return page_->serviceFetch(std::move(m));
+    toBrowser(ServiceFetchAnswer{.number = m.event, .result = ServiceFetchResult::Error, .head = {}});
+    toBrowser(ServiceWorkerEventDone{.event = m.event, .isOk = false});
+  }
+  void on(StopServiceFetch m) {
+    if (page_) page_->stopServiceFetch(m.event);
+  }
+  void on(ServicePieceUsed m) {
+    if (page_) page_->servicePieceUsed(m.event);
+  }
   void on(CacheFound m) { cacheRouter_.onFound(std::move(m)); }
   void on(CacheAnswer m) { cacheRouter_.onAnswer(std::move(m)); }
   // ---- Service workers: the page of a document, or the host of a service worker ----
@@ -264,12 +280,10 @@ class RendererProcess final : public renderer::PageHost {
 
   // ---- From the network process ----
 
-  void onResponse(ResponseStart m) { page_->onResponseStart(m); }
-  void onResponse(FetchProgress m) { page_->onFetchProgress(m); }
-  void onResponse(ResponseData m) {
-    page_->onResponseData(m);
-    network_->send(DataUsed{m.fetch, static_cast<uint32_t>(m.bytes.size())});
-  }
+  void onResponse(ResponseStart m) { fetches_.onNetwork(std::move(m)); }
+  void onResponse(FetchProgress m) { fetches_.onNetwork(m); }
+  void onResponse(ResponseData m) { fetches_.onNetwork(std::move(m)); }
+  void onResponse(AnswerUsed m) { fetches_.onNetwork(m); }
   void onResponse(Cookies) {}  // only as an answer
   void onResponse(SocketOpened m) { page_->onSocket(m); }
   void onResponse(SocketData m) {
@@ -281,31 +295,30 @@ class RendererProcess final : public renderer::PageHost {
     openSockets_.erase(m.socket);
     page_->onSocket(m);
   }
-  void onResponse(ResponseEnd m) {
-    openFetches_.erase(m.fetch);
-    page_->onResponseEnd(m);
-  }
+  void onResponse(ResponseEnd m) { fetches_.onNetwork(std::move(m)); }
 
   // ---- For the page ----
 
-  FetchId fetch(StartFetch request) override {
-    const FetchId id = request.fetch = nextFetch_++;
-    size_t size = request.url.size() + request.method.size() + request.nonce.size() + request.integrity.size();
-    for (const HttpHeader& h : request.headers) size += h.name.size() + h.value.size() + 8;
-    openFetches_.insert(id);
-    if ((request.kind == FetchKind::Document || request.kind == FetchKind::Worker) && size < kMaxMessageSize / 2) lastDocument_ = request.frame;
-    if (size < kMaxMessageSize / 2) {
-      network_->send(std::move(request));
-    } else {
-      loop_.post([this, id] {
-        if (openFetches_.erase(id)) page_->onResponseEnd({id, "the request is too long"});
-      });
-    }
-    return id;
+  // The page of the process gets what the router has for it; the page may be gone by then.
+  void deliverFetch(NetworkToRenderer m) {
+    if (!page_) return;
+    std::visit(
+        [this](auto&& message) {
+          using T = std::decay_t<decltype(message)>;
+          if constexpr (std::is_same_v<T, ResponseStart>) page_->onResponseStart(message);
+          if constexpr (std::is_same_v<T, ResponseData>) page_->onResponseData(message);
+          if constexpr (std::is_same_v<T, ResponseEnd>) page_->onResponseEnd(message);
+          if constexpr (std::is_same_v<T, FetchProgress>) page_->onFetchProgress(message);
+        },
+        m);
   }
-  void cancelFetch(FetchId id) override {
-    if (openFetches_.erase(id)) network_->send(CancelFetch{id});
+
+  FetchId fetch(StartFetch request) override { return fetches_.fetch(std::move(request)); }
+  void cancelFetch(FetchId id) override { fetches_.cancel(id); }
+  FetchId fetchFor(DocumentId client, std::function<ServiceFetchHead(const StartFetch&)> head, StartFetch request) override {
+    return fetches_.fetchFor(client, std::move(head), std::move(request));
   }
+  void setControlled(DocumentId client, Controlled how) override { fetches_.setControlled(client, how); }
   SocketId openSocket(OpenSocket request) override {
     const SocketId id = request.socket = nextSocket_++;
     openSockets_.insert(id);
@@ -329,13 +342,8 @@ class RendererProcess final : public renderer::PageHost {
   void addPolicy(const std::string& text, DocumentId document) override {
     if (text.size() < kMaxMessageSize / 2) network_->send(AddPolicy{text, document});
   }
-  void addDocument(const AddDocument& m) override {
-    lastDocument_ = m.document;
-    network_->send(m);
-  }
-  void removeDocument(DocumentId document) override {
-    if (document <= lastDocument_) network_->send(RemoveDocument{document});  // else it was never sent
-  }
+  void addDocument(const AddDocument& m) override { fetches_.addDocument(m); }
+  void removeDocument(DocumentId document) override { fetches_.removeDocument(document); }
   void decodeImage(uint32_t request, std::span<const uint8_t> file) override {
     decoder_->send(DecodeImage{request, SharedBlob::create(file)});
   }
@@ -487,6 +495,13 @@ class RendererProcess final : public renderer::PageHost {
   renderer::RemotePorts remotePorts_{[this](std::function<void()> task) { loop_.post(std::move(task)); },
                                      [this](RendererToBrowser m) { toBrowser(std::move(m)); }};
   renderer::CacheRouter cacheRouter_{[this](RendererToBrowser m) { toBrowser(std::move(m)); }};
+  // Every fetch of the process goes through here; see FetchRouter. The network channel is made when the page starts.
+  renderer::FetchRouter fetches_{{
+      .toNetwork = [this](RendererToNetwork m) { network_->send(std::move(m)); },
+      .toBrowser = [this](RendererToBrowser m) { toBrowser(std::move(m)); },
+      .toPage = [this](NetworkToRenderer m) { deliverFetch(std::move(m)); },
+      .post = [this](std::function<void()> task) { loop_.post(std::move(task)); },
+  }};
   std::unique_ptr<Channel<GpuToRenderer, RendererToGpu>> gpu_;
   std::unique_ptr<Channel<NetworkToRenderer, RendererToNetwork>> network_;
   std::unique_ptr<Channel<DecoderToRenderer, RendererToDecoder>> decoder_;
@@ -495,12 +510,9 @@ class RendererProcess final : public renderer::PageHost {
   std::unique_ptr<renderer::Page> page_;
   Viewport viewport_;
   Painted painted_;
-  FetchId nextFetch_ = 1;
   SocketId nextSocket_ = 1;
   std::set<SocketId> openSockets_;
-  DocumentId lastDocument_ = 0;
   uint32_t storageChanges_ = 0;
-  std::set<FetchId> openFetches_{0};  // 0 is the page itself
   bool frameScheduled_ = false;
   bool frameInFlight_ = false;
   bool wantsFrame_ = false;

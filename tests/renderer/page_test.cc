@@ -40,6 +40,21 @@ class Host : public renderer::PageHost {
     return fetches.back().fetch;
   }
   void cancelFetch(FetchId) override {}
+  // What the page asks of the router, and the states that it is given for its documents.
+  struct Routed {
+    DocumentId client = 0;
+    ServiceFetchHead head;
+    FetchKind kind = FetchKind::Image;
+    std::string url;
+    DocumentId frame = 0;
+  };
+  FetchId fetchFor(DocumentId client, std::function<ServiceFetchHead(const StartFetch&)> head, StartFetch request) override {
+    routed.push_back({client, head(request), request.kind, request.url, request.frame});
+    return fetch(std::move(request));
+  }
+  void setControlled(DocumentId client, Controlled how) override { controlled.emplace_back(client, how); }
+  std::vector<Routed> routed;
+  std::vector<std::pair<DocumentId, Controlled>> controlled;
   void addPolicy(const std::string& text, DocumentId) override { policies.push_back(text); }
   void addDocument(const AddDocument& m) override { documents.push_back(m); }
   void removeDocument(DocumentId d) override { removed.push_back(d); }
@@ -4480,4 +4495,205 @@ TEST(http_page_has_no_caches) {
   h.send("<script>console.log(typeof caches)</script>");
   h.end();
   EXPECT_EQ(h.hear(1), "undefined");
+}
+
+// ---- Fetches of documents, which the router sends on to a service worker ----
+
+namespace {
+
+// The first request of a kind that the page has routed.
+const Host::Routed* routedOf(const Host& h, FetchKind kind) {
+  for (const Host::Routed& r : h.routed) {
+    if (r.kind == kind) return &r;
+  }
+  return nullptr;
+}
+
+// The browser says that document 0 is controlled, or not, by a worker that has or has not a `fetch` listener.
+ClientAdded controlledBy(bool hasFetch) {
+  ClientAdded m{.document = 0, .id = "client-1"};
+  if (hasFetch) m.controller.push_back(ServiceWorkerInfo{.id = 1, .hasFetch = true});
+  return m;
+}
+
+}  // namespace
+
+TEST(page_without_service_workers_asks_nothing_and_sends_at_once) {
+  Host h;
+  h.start("https://example.com/app/");
+  h.send("<img src=/a.png>");
+  h.end();
+  h.settle();
+  EXPECT(h.controlled.empty());
+  const Host::Routed* image = routedOf(h, FetchKind::Image);
+  EXPECT(image != nullptr && image->client == 0 && image->url == "https://example.com/a.png");
+  EXPECT_EQ(h.fetches.size(), size_t{1});
+}
+
+TEST(document_is_waiting_for_its_controller_and_then_asks_for_its_subresources) {
+  ServiceHost h;
+  h.start("https://example.com/app/");
+  EXPECT(h.controlled.size() == 1 && h.controlled[0] == std::make_pair(DocumentId{0}, Host::Controlled::Waiting));
+  h.send("<img src=/a.png>");
+  h.page.clientAdded(controlledBy(true));
+  h.end();
+  h.settle();
+  EXPECT(h.controlled.back() == std::make_pair(DocumentId{0}, Host::Controlled::Yes));
+  const Host::Routed* image = routedOf(h, FetchKind::Image);
+  EXPECT(image != nullptr);
+  if (!image) return;
+  EXPECT_EQ(image->client, DocumentId{0});
+  EXPECT(image->head.destination == "image" && image->head.mode == ServiceFetchMode::NoCors);
+  EXPECT(image->head.referrer == "https://example.com/app/");
+  EXPECT(image->head.headers.size() == 1 && image->head.headers[0].name == "Accept");
+}
+
+TEST(document_without_a_controller_is_told_so) {
+  ServiceHost h;
+  h.start("https://example.com/app/");
+  h.page.clientAdded(controlledBy(false));
+  h.settle();
+  EXPECT(h.controlled.back() == std::make_pair(DocumentId{0}, Host::Controlled::No));
+}
+
+TEST(document_that_is_not_answered_is_not_controlled_after_the_wait) {
+  ServiceHost h;
+  h.start("https://example.com/app/");
+  h.settle();
+  EXPECT(h.controlled.back() == std::make_pair(DocumentId{0}, Host::Controlled::No));
+}
+
+TEST(frame_is_asked_as_a_navigation_of_the_document_that_has_it) {
+  ServiceHost h;
+  h.start("https://example.com/app/");
+  h.send("<iframe src=/app/child></iframe>");
+  h.page.clientAdded(controlledBy(true));
+  h.end();
+  h.settle();
+  const Host::Routed* frame = routedOf(h, FetchKind::Document);
+  EXPECT(frame != nullptr);
+  if (!frame) return;
+  EXPECT_EQ(frame->client, DocumentId{0});
+  EXPECT(frame->frame != 0);
+  EXPECT(frame->head.mode == ServiceFetchMode::Navigate && frame->head.destination == "iframe");
+  EXPECT(frame->head.redirect == RedirectMode::Manual);
+}
+
+TEST(worker_of_a_page_is_asked_as_the_page_owns_it) {
+  ServiceHost h;
+  h.start("https://example.com/app/");
+  h.send("<script>var w = new Worker('w.js');</script>");
+  h.page.clientAdded(controlledBy(true));
+  h.end();
+  h.settle();
+  const Host::Routed* worker = routedOf(h, FetchKind::Worker);
+  EXPECT(worker != nullptr);
+  if (!worker) return;
+  EXPECT_EQ(worker->client, DocumentId{0});
+  EXPECT(worker->head.destination == "worker");
+}
+
+TEST(worker_host_without_a_worker_answers_a_fetch_as_failed) {
+  Host h;
+  ServiceWorkerFetch event;
+  event.event = 5;
+  event.url = "https://example.com/a.png";
+  h.page.serviceFetch(std::move(event));
+  const auto* answer = firstSent<ipc::ServiceFetchAnswer>(h);
+  EXPECT(answer != nullptr && answer->number == 5 && answer->result == ServiceFetchResult::Error);
+  const auto* done = firstSent<ServiceWorkerEventDone>(h);
+  EXPECT(done != nullptr && done->event == 5 && !done->isOk);
+  const size_t before = h.toBrowserMessages.size();
+  h.page.stopServiceFetch(5);
+  h.page.servicePieceUsed(5);
+  EXPECT_EQ(h.toBrowserMessages.size(), before);
+}
+
+
+TEST(a_worker_of_a_data_address_is_not_asked_of_a_service_worker) {
+  ServiceHost h;
+  h.start("https://example.com/app/");
+  // The worker has an opaque origin, so its request is sent by the page without a service worker in the way.
+  h.send("<script>new Worker('data:text/javascript,fetch(\"https://example.com/from-data\").catch(() => {})')</script>");
+  const auto count = [](const auto& list, const std::string& url) {
+    return std::count_if(list.begin(), list.end(), [&](const auto& r) { return r.url == url; });
+  };
+  for (int i = 0; i < 2000 && count(h.fetches, "https://example.com/from-data") == 0; ++i) {
+    h.runPosted();
+    h.settle();
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  EXPECT_EQ(count(h.fetches, "https://example.com/from-data"), 1);
+  EXPECT_EQ(count(h.routed, "https://example.com/from-data"), 0);
+}
+
+TEST(service_worker_policies_go_to_the_network_before_the_worker_starts) {
+  ServiceHost h;
+  h.page.startAsHost("https://example.com/sw.js");
+  const ipc::ServiceWorkerInfo version{.id = 9, .registration = 1, .stage = ipc::ServiceWorkerStage::Installing, .url = "https://example.com/sw.js"};
+  const ipc::RegistrationInfo registration{.id = 1, .scope = "https://example.com/", .installing = {version}};
+  ipc::StartServiceWorker start;
+  start.url = "https://example.com/sw.js";
+  start.worker = 9;
+  start.registration = encodedInfo(registration);
+  start.source = ipc::Bytes::of(std::string("self.onfetch = () => {};"));
+  start.mimeType = "text/javascript";
+  start.policy = ipc::Bytes::of(std::string("connect-src 'self'\nscript-src 'self'"));
+  h.page.runServiceWorker(start, bindings::WorkerHandler{.onFailed = [] {}, .onError = [](const bindings::ScriptError&) {}, .onEnd = [] {}});
+  // The network has them at once, for the document of the worker: they are sent before anything of the worker can be fetched.
+  EXPECT_EQ(h.policies.size(), size_t{2});
+  if (h.policies.size() == 2) {
+    EXPECT_EQ(h.policies[0], std::string("connect-src 'self'"));
+    EXPECT_EQ(h.policies[1], std::string("script-src 'self'"));
+  }
+  EXPECT(h.fetches.empty());
+}
+
+TEST(service_worker_policies_forbid_its_fetches_as_before) {
+  ServiceHost h;
+  h.page.startAsHost("https://example.com/sw.js");
+  const ipc::ServiceWorkerInfo version{.id = 9, .registration = 1, .stage = ipc::ServiceWorkerStage::Installing, .url = "https://example.com/sw.js"};
+  const ipc::RegistrationInfo registration{.id = 1, .scope = "https://example.com/", .installing = {version}};
+  ipc::StartServiceWorker start;
+  start.url = "https://example.com/sw.js";
+  start.worker = 9;
+  start.registration = encodedInfo(registration);
+  start.source = ipc::Bytes::of(std::string(
+      "fetch('https://other.example/refused').catch(() => {}); fetch('https://example.com/allowed').catch(() => {});"));
+  start.mimeType = "text/javascript";
+  start.policy = ipc::Bytes::of(std::string("connect-src 'self'"));
+  h.page.runServiceWorker(start, bindings::WorkerHandler{.onFailed = [] {}, .onError = [](const bindings::ScriptError&) {}, .onEnd = [] {}});
+  const auto asked = [&h](const std::string& url) {
+    return std::count_if(h.routed.begin(), h.routed.end(), [&](const Host::Routed& r) { return r.url == url; });
+  };
+  for (int i = 0; i < 2000 && asked("https://example.com/allowed") == 0; ++i) {
+    h.runPosted();
+    h.settle();
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  EXPECT_EQ(asked("https://example.com/allowed"), 1);
+  EXPECT_EQ(asked("https://other.example/refused"), 0);
+}
+
+TEST(an_opaque_stylesheet_is_used_but_its_rules_are_not_read) {
+  ScriptHost h;
+  h.start("https://example.com/app/");
+  h.send("<link rel=stylesheet href='https://other.example/s.css'><p id=p>text<script>"
+         "try { document.styleSheets[0].cssRules; console.log('read') }"
+         " catch (e) { console.log(e.name + ' ' + getComputedStyle(p).color) }</script>");
+  h.end();
+  h.settle();
+  EXPECT_EQ(h.fetches.size(), size_t{1});
+  // Another origin's stylesheet, answered as an opaque response with its type: the page uses it, and scripts see none of it.
+  ipc::ResponseStart start;
+  start.fetch = 1;
+  start.url = "https://other.example/s.css";
+  start.status = 200;
+  start.mimeType = "text/css";
+  start.isOpaque = true;
+  h.page.onResponseStart(start);
+  h.send("p { color: rgb(0, 0, 255) }", 1);
+  h.end(1);
+  h.settle();
+  EXPECT_EQ(h.said(), "SecurityError rgb(0, 0, 255)");
 }

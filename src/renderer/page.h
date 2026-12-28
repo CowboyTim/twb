@@ -119,6 +119,11 @@ class Page final : private bindings::Client, private bindings::Frame::Owner, pri
   void storedImport(const ipc::StoredImport& m);
   void serviceWorkerEvent(const ipc::ServiceWorkerEvent& m);
   void clientsFound(const ipc::ClientsFound& m);
+  // Only for a host of a service worker: the `fetch` event of its worker, and what the browser says of it. A host with no
+  // worker answers an event that it cannot run as an error.
+  void serviceFetch(ipc::ServiceWorkerFetch m);
+  void stopServiceFetch(uint32_t event);
+  void servicePieceUsed(uint32_t event);
   // Shows a part of the page that was shown before.
   void returnTo(const std::string& url, float x, float y, const std::string& state = "");
   void onHistoryChanged(uint32_t length) { tab_->historyLength = length; }
@@ -249,6 +254,7 @@ class Page final : private bindings::Client, private bindings::Frame::Owner, pri
   CacheRouter& cacheRouter() override { return host_.cacheRouter(); }
   // Sends AddServiceClient for this document, if it may have service workers, and makes its scripts wait for the answer.
   void startServiceClient();
+  void failServiceFetch(uint32_t event);
   // Ends the wait, if there is one: the scripts and the painting go on. Also after the 2 seconds without an answer.
   void finishClientWait();
   // Whether the address of this document and of each frame around it is a secure context.
@@ -277,6 +283,12 @@ class Page final : private bindings::Client, private bindings::Frame::Owner, pri
   void addFrame(dom::Element& iframe);
   void removeFrame(const dom::Element& iframe);
   ipc::FetchId startFrame(ipc::StartFetch request);
+  // What a service worker is told of a request of this document: see renderer::serviceFetchHeadOf().
+  ipc::ServiceFetchHead serviceHeadOf(const ipc::StartFetch& request);
+  // The same for fetchFor(), which calls it at once if it needs it.
+  std::function<ipc::ServiceFetchHead(const ipc::StartFetch&)> headMaker() {
+    return [this](const ipc::StartFetch& r) { return serviceHeadOf(r); };
+  }
   bool takeImage(ipc::ImageDecoded& m);
   void fontsCame();
   void tellFonts();
@@ -498,6 +510,9 @@ class Page final : private bindings::Client, private bindings::Frame::Owner, pri
   WorkerDocumentPtr takeWorkerDocument(ipc::FetchId fetch);
   // The fetch has ended or is not wanted.
   void dropWorkerDocument(ipc::FetchId fetch);
+  // Whether the worker document is of an opaque origin, or was made by a worker of one. Such requests are not asked of
+  // a service worker: there is none for an origin that nothing else has.
+  bool isInOpaqueWorker(ipc::DocumentId document) const;
 
   void documentChanged() override { changed(); }
   void scheduleFrame() override { host_.scheduleFrame(); }
@@ -613,6 +628,7 @@ class Page final : private bindings::Client, private bindings::Frame::Owner, pri
   std::optional<uint32_t> sharedWorker_;  // of a host: empty until it is known whether it started; 0 if it did not
   std::vector<std::shared_ptr<bindings::PortEnd>> pendingConnections_;  // until then
   std::map<ipc::DocumentId, ipc::DocumentId> workerDocuments_;      // with who has made them
+  std::set<ipc::DocumentId> opaqueWorkerDocuments_;                // of a data: address and the like
   std::unordered_map<ipc::FetchId, ipc::DocumentId> madeByFetch_;  // until the response is there
   std::unordered_map<ipc::FetchId, std::shared_ptr<WorkerServices::Fetch>> workerFetches_;
   template <typename Message, typename Use>

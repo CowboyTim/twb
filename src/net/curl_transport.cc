@@ -212,8 +212,9 @@ class CurlTransport final : public Transport {
     setopt(e, CURLOPT_LOW_SPEED_LIMIT, 1L);
     setopt(e, CURLOPT_LOW_SPEED_TIME,
            static_cast<long>(std::chrono::ceil<std::chrono::seconds>(config_.idleTimeout).count()));
-    // Wait for a connection being set up if it might be shared.
-    setopt(e, CURLOPT_PIPEWAIT, 1L);
+    // Wait for a connection being set up if it might be shared. Only those of https can be, as HTTP/2 is agreed on with
+    // TLS: requests of plain http would wait for the first response of the server, which may never end.
+    setopt(e, CURLOPT_PIPEWAIT, t.origin.https ? 1L : 0L);
     // Proxies on plain HTTP have been known to damage newer encodings.
     setopt(e, CURLOPT_ACCEPT_ENCODING, t.origin.https ? "" : "gzip, deflate");
     setopt(e, CURLOPT_SUPPRESS_CONNECT_HEADERS, 1L);

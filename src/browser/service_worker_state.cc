@@ -767,6 +767,8 @@ Actions ServiceWorkerState::scriptFetched(JobId id, const ScriptResponse& respon
   v.script.csp = response.csp;
   v.script.referrerPolicy = response.referrerPolicy;
   v.script.bytes = response.bytes;
+  // Until its first run tells, a new version is not known to listen for fetch.
+  v.script.hasFetch = false;
   versions_[v.id] = v;
   r.installing = v.id;
   // The register() promise resolves first; pages then see the installing version (updatefound).
@@ -774,6 +776,14 @@ Actions ServiceWorkerState::scriptFetched(JobId id, const ScriptResponse& respon
   notify(r, out);
   queueEvent(v.id, Event{EventKind::Install, 0, false, 0}, now, out);
   return out;
+}
+
+bool ServiceWorkerState::setHasFetch(VersionId id, bool hasFetch) {
+  const auto it = versions_.find(id);
+  if (it == versions_.end() || it->second.state != WorkerState::Installing || it->second.hasFetchKnown) return false;
+  it->second.script.hasFetch = hasFetch;
+  it->second.hasFetchKnown = true;
+  return true;
 }
 
 bool ServiceWorkerState::importScripts(VersionId id, const std::string& url, const std::string& file, uint64_t bytes) {

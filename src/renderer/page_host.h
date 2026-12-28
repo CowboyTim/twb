@@ -27,6 +27,16 @@ class PageHost {
   // not matter.
   virtual ipc::FetchId fetch(ipc::StartFetch request) = 0;
   virtual void cancelFetch(ipc::FetchId id) = 0;
+  // The same as fetch(), but the service worker in charge of the document `client` is asked first, if there is one; or, if the
+  // request is for a frame, the one that the address belongs to. See FetchRouter. `head` makes what the worker is told of the
+  // request. It is called at once, within this call, and only if the request waits or is asked; the page may be gone after.
+  virtual ipc::FetchId fetchFor(ipc::DocumentId /*client*/, std::function<ipc::ServiceFetchHead(const ipc::StartFetch&)> /*head*/,
+                                ipc::StartFetch request) {
+    return fetch(std::move(request));
+  }
+  // Until this is called for a document, its fetchFor() goes to the network. While it waits, they are kept.
+  enum class Controlled : uint8_t { No, Waiting, Yes };
+  virtual void setControlled(ipc::DocumentId /*client*/, Controlled /*how*/) {}
   // For WebSockets, all of the document that is named. The number is chosen here, too.
   virtual ipc::SocketId openSocket(ipc::OpenSocket /*request*/) { return 0; }
   virtual void sendToSocket(ipc::SocketId /*id*/, bool /*isText*/, std::string /*message*/) {}

@@ -623,20 +623,39 @@ class Request final : public BodyObject {
   std::string method = "GET", url;
   std::string mode = "cors", credentials = "same-origin", cache = "default", redirect = "follow", integrity;
   std::string referrer = "about:client", referrerPolicy;
-  bool isKeptAlive = false;
+  // Only for the requests of fetch events: what the browser says of the navigation or the destination.
+  std::string destination;
+  bool isKeptAlive = false, isReload = false, isHistory = false;
   AbortSignal* signal = nullptr;
 };
+// What an opaque response of a no-cors fetch of a service worker holds back from its script: the real address, status,
+// headers and body, which respondWith() and the caches pass on, as the network gave them (see fetch.cc). Scripts see
+// the response as opaque, with none of it. The body is a stream, filled as it loads, like the one of a response.
+struct OpaqueHold {
+  std::string url, statusText, location;
+  uint32_t status = 0;
+  bool isRedirected = false;
+  std::vector<HttpHeader> headers;
+  ReadableStream* stream = nullptr;  // null without a body
+  ReadableStream* source = nullptr;  // what is filled while it loads; the stream is a branch of it after clone()
+};
+
 class Response final : public BodyObject {
  public:
   using BodyObject::BodyObject;
   void trace(js::Tracer& t) override {
     BodyObject::trace(t);
     for (const Response* r : copies) t.visit(r);
+    if (hidden) {
+      t.visit(hidden->stream);
+      t.visit(hidden->source);
+    }
   }
   std::vector<Response*> copies;  // that get what is still to come
   std::string type = "default", url, statusText;
   uint32_t status = 200;
   bool isRedirected = false;
+  std::shared_ptr<OpaqueHold> hidden;  // of an opaque or opaqueredirect response; see OpaqueHold
 };
 
 class XhrUpload final : public EventTarget {

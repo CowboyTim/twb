@@ -63,7 +63,8 @@ struct Navigate {
   std::vector<RequestBody> post = {};  // one if this is a POST with that body, else none
   std::string contentType = {};        // of the body
   url::ReferrerPolicy referrerPolicy = url::ReferrerPolicy::Default;
-  template <typename V> void visit(V& v) { v(navigation, url, initiator, cacheMode, post, contentType, referrerPolicy); }
+  std::vector<Bytes> answer = {};  // at most one; as in StartFetch, with NavigationAnswerData for the body
+  template <typename V> void visit(V& v) { v(navigation, url, initiator, cacheMode, post, contentType, referrerPolicy, answer); }
 };
 
 // Sends the response, held back until now, to this client. The client's
@@ -88,6 +89,18 @@ struct CancelNavigation {
   template <typename V> void visit(V& v) { v(navigation); }
 };
 
+// The body of the answer that a Navigate came with; as AnswerData and AnswerEnd.
+struct NavigationAnswerData {
+  NavigationId navigation = 0;
+  Bytes data;
+  template <typename V> void visit(V& v) { v(navigation, data); }
+};
+struct NavigationAnswerEnd {
+  NavigationId navigation = 0;
+  bool isOk = true;
+  template <typename V> void visit(V& v) { v(navigation, isOk); }
+};
+
 // Cookies of other sites than the page's, such as those of embedded images.
 // They are blocked until this says otherwise.
 struct SetCookiePolicy {
@@ -102,7 +115,8 @@ struct ClearData {
 };
 
 using BrowserToNetwork =
-    std::variant<AddClient, Navigate, Deliver, SaveNavigation, CancelNavigation, SetCookiePolicy, ClearData>;
+    std::variant<AddClient, Navigate, Deliver, SaveNavigation, CancelNavigation, SetCookiePolicy, ClearData,
+                                      NavigationAnswerData, NavigationAnswerEnd>;
 
 // ---- Network to browser ----
 
@@ -159,8 +173,14 @@ struct DataCleared {
   template <typename V> void visit(V&) {}
 };
 
-using NetworkToBrowser =
-    std::variant<NavigationReady, NavigationFailed, ClientMisbehaved, DataCleared, DownloadFound, SaveProgress, SaveEnded>;
+// One NavigationAnswerData has been used.
+struct NavigationAnswerUsed {
+  NavigationId navigation = 0;
+  template <typename V> void visit(V& v) { v(navigation); }
+};
+
+using NetworkToBrowser = std::variant<NavigationReady, NavigationFailed, ClientMisbehaved, DataCleared, DownloadFound, SaveProgress, SaveEnded,
+                                      NavigationAnswerUsed>;
 
 // ---- Renderer to network ----
 
@@ -210,9 +230,19 @@ struct StartFetch {
   bool isOpaque = false;
   bool mayDownload = true;  // what comes instead of a document
   bool wantsProgress = false;  // FetchProgress for the body, which other origins have to agree to
+  // For FetchKind::Fetch without CORS: a service worker, or a cache, keeps the answer of another origin, for a page to show
+  // as it could have done with one of its own. So it comes as a page gets images, with ResponseStart::isOpaque: with its
+  // address, status and type, and with no other headers than Content-Type, X-Content-Type-Options and
+  // Cross-Origin-Resource-Policy.
+  // The body is empty if it is of a type that no page gets either (HTML, XML, JSON).
+  bool wantsOpaque = false;
+  // At most one: an encoded ServiceResponseHead, which a service worker has answered with. Nothing is asked of any
+  // server then, unless the answer is an OpaqueRedirect that is to be followed. The answer goes through the same checks as
+  // one of a server, and leads to the same messages. Its body follows in AnswerData and AnswerEnd.
+  std::vector<Bytes> answer = {};
   template <typename V> void visit(V& v) {
     v(fetch, kind, url, document, mode, credentials, referrerPolicy, method, headers, body, redirect, cacheMode, isKeptAlive, nonce, integrity,
-      isParserInserted, parent, frame, isOpaque, mayDownload, wantsProgress);
+      isParserInserted, parent, frame, isOpaque, mayDownload, wantsProgress, wantsOpaque, answer);
   }
 };
 
@@ -244,6 +274,18 @@ struct DataUsed {
   FetchId fetch = 0;
   uint32_t bytes = 0;
   template <typename V> void visit(V& v) { v(fetch, bytes); }
+};
+
+// The body of the answer that a StartFetch came with. At most kServiceFetchWindow pieces may be without an AnswerUsed.
+struct AnswerData {
+  FetchId fetch = 0;
+  Bytes data;  // at most kMaxServiceFetchPiece
+  template <typename V> void visit(V& v) { v(fetch, data); }
+};
+struct AnswerEnd {
+  FetchId fetch = 0;
+  bool isOk = true;  // false: the body broke off
+  template <typename V> void visit(V& v) { v(fetch, isOk); }
 };
 
 // For document.cookie. The URL is that of the document, which may have changed its
@@ -297,7 +339,7 @@ struct SocketDataUsed {
 };
 
 using RendererToNetwork = std::variant<StartFetch, CancelFetch, DataUsed, GetCookies, SetCookie, AddPolicy, AddDocument, RemoveDocument,
-                                       OpenSocket, SendToSocket, CloseSocket, SocketDataUsed>;
+                                       OpenSocket, SendToSocket, CloseSocket, SocketDataUsed, AnswerData, AnswerEnd>;
 
 // ---- Network to renderer ----
 
@@ -305,7 +347,7 @@ using RendererToNetwork = std::variant<StartFetch, CancelFetch, DataUsed, GetCoo
 // early, only ResponseEnd.
 struct ResponseStart {
   FetchId fetch = 0;
-  std::string url;  // after redirects; empty if an opaque response to FetchKind::Fetch
+  std::string url;  // after redirects; empty if an opaque response to FetchKind::Fetch, unless with wantsOpaque
   int32_t status = 0;
   std::string mimeType;
   std::string charset;  // from Content-Type; may be empty
@@ -316,8 +358,12 @@ struct ResponseStart {
   bool isRedirected = false;
   bool isOpaque = false;  // another origin had a part in it, so scripts learn nothing about it
   bool isCors = false;    // another origin has allowed this
+  bool isDefault = false;  // a service worker has made it with new Response()
+  // For RedirectMode::Manual, if the request was for the origin of the client: where the redirect leads. For service
+  // workers, which may answer with it; scripts never see it.
+  std::string location = {};
   template <typename V> void visit(V& v) {
-    v(fetch, url, status, mimeType, charset, statusText, headers, isRedirected, isOpaque, isCors);
+    v(fetch, url, status, mimeType, charset, statusText, headers, isRedirected, isOpaque, isCors, isDefault, location);
   }
 };
 
@@ -339,6 +385,12 @@ struct FetchProgress {
   FetchId fetch = 0;
   uint64_t sent = 0;
   template <typename V> void visit(V& v) { v(fetch, sent); }
+};
+
+// One AnswerData has been used.
+struct AnswerUsed {
+  FetchId fetch = 0;
+  template <typename V> void visit(V& v) { v(fetch); }
 };
 
 struct Cookies {
@@ -373,6 +425,7 @@ struct SocketClosed {
   template <typename V> void visit(V& v) { v(socket, code, reason, isClean, problem); }
 };
 
-using NetworkToRenderer = std::variant<ResponseStart, ResponseData, ResponseEnd, Cookies, SocketOpened, SocketData, SocketSent, SocketClosed, FetchProgress>;
+using NetworkToRenderer = std::variant<ResponseStart, ResponseData, ResponseEnd, Cookies, SocketOpened, SocketData, SocketSent, SocketClosed, FetchProgress,
+                                       AnswerUsed>;
 
 }  // namespace twb::ipc

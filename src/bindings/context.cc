@@ -775,8 +775,18 @@ void Context::reportException() {
   report(vm_.takeException());
 }
 
+void Context::reportMuted() {
+  vm_.clearThrowSite();
+  const ScriptError e{.message = "Script error."};
+  if (vm_.hasException() || tell(e, Value::null())) return;
+  client_->scriptFailed(e);
+  client_->console("error", "Uncaught Script error.");
+}
+
 void Context::report(Value error, bool isRejection) {
   VM& vm = vm_;
+  // Where the error was thrown decides: a muted script's error is hidden, also when a function of it is called later.
+  if (!isRejection && vm.throwSite() && vm.throwSite()->isMuted) return reportMuted();
   const std::string message = inspect(*this, error);
   if (!isRejection) {
     // tell() leaves out what the listeners themselves throw.

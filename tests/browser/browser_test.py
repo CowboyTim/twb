@@ -3018,10 +3018,172 @@ class CacheTest(unittest.TestCase):
             b.quit()
 
 
+FETCH_WORKER = b"""
+const html = text => new Response(text, {headers: {'Content-Type': 'text/html'}})
+addEventListener('install', e => e.waitUntil((async () => {
+  const cache = await caches.open('site')
+  await cache.put('/fetch/offline', html("<title>Offline</title><link rel=stylesheet href=/fetch/kept.css><script src=/fetch/kept.js></script>"))
+  await cache.put('/fetch/kept.css', new Response('body { color: rgb(1, 2, 3) }', {headers: {'Content-Type': 'text/css'}}))
+  await cache.put('/fetch/kept.js', new Response("addEventListener('load', () => console.log('kept', getComputedStyle(document.body).color))",
+                                                 {headers: {'Content-Type': 'text/javascript'}}))
+  await skipWaiting()
+})()))
+addEventListener('activate', e => e.waitUntil(clients.claim()))
+addEventListener('fetch', e => {
+  const url = new URL(e.request.url), path = url.pathname
+  const say = text => new Response(text)
+  if (path == '/fetch/made') e.respondWith(html(`<title>Made</title><script>console.log('made', location.pathname, ${JSON.stringify(e.request.mode)}, ` +
+    `${JSON.stringify(e.request.destination)}, ${e.resultingClientId != ''}, ${e.clientId == ''}); parent != self && parent.postMessage('framed', '*')</script>`))
+  else if (path == '/fetch/id') e.respondWith(clients.get(e.clientId).then(c => say(c ? new URL(c.url).pathname : 'nobody')))
+  else if (path == '/fetch/post') e.respondWith(e.request.text().then(t => say(e.request.method + ' ' + t)))
+  else if (path == '/fetch/form') e.respondWith(e.request.text().then(t => html(`<title>Form</title><script>console.log('form ${t}')</script>`)))
+  else if (path == '/fetch/moved') e.respondWith(Response.redirect('/second'))
+  else if (path == '/fetch/broken') e.respondWith(Promise.reject(new Error('no')))
+  else if (path == '/fetch/hang') e.respondWith(new Promise(() => {}))
+  else if (path == '/fetch/other.png') e.respondWith(fetch(url.searchParams.get('at'), {mode: 'no-cors'}))
+  else if (path == '/fetch/wrong.js') e.respondWith(new Response('alert(1)', {headers: {'Content-Type': 'image/png'}}))
+  else if (path == '/fetch/big') {
+    let left = 128
+    e.respondWith(new Response(new ReadableStream({pull(c) {
+      if (left-- == 0) return c.close()
+      c.enqueue(new Uint8Array(65536).fill(left))
+    }})))
+  } else if (path == '/fetch/crash') e.respondWith(new Promise(() => {}))
+  else e.respondWith(caches.match(e.request).then(hit => hit || fetch(e.request)))
+})
+"""
+
+FETCH_FILES = {
+    "/fetch/sw.js": ("text/javascript", FETCH_WORKER),
+    # Registers the worker, and says so once it is in charge.
+    "/fetch/start": ("text/html", cache_page("Start", """
+(async () => {
+  const inCharge = new Promise(done => navigator.serviceWorker.oncontrollerchange = done)
+  await navigator.serviceWorker.register('/fetch/sw.js')
+  if (!navigator.serviceWorker.controller) await inCharge
+  console.log('in charge')
+})()""")),
+    "/fetch/network": ("text/plain", b"from the server"),
+    "/fetch/parts": ("text/html", cache_page("Parts", """
+(async () => {
+  const text = async (...a) => (await fetch(...a)).text()
+  console.log('id', await text('/fetch/id'))
+  console.log('server', await text('/fetch/network'))
+  console.log('post', await text('/fetch/post', {method: 'POST', body: 'some text'}))
+  console.log('broken', await fetch('/fetch/broken').catch(e => e.name))
+  const big = new Uint8Array(await (await fetch('/fetch/big')).arrayBuffer())
+  console.log('big', big.length, big[0], big[65536 * 127])
+  const type = (await fetch('/fetch/post', {method: 'POST', body: ''})).type
+  console.log('type', type)
+  const load = (tag, src) => new Promise(done => {
+    const e = document.createElement(tag)
+    e.onload = () => done('load ' + (e.naturalWidth ?? ''))
+    e.onerror = () => done('error')
+    e.src = src
+    document.documentElement.append(e)
+  })
+  console.log('wrong script', await load('script', '/fetch/wrong.js'))
+  console.log('opaque image', await load('img', '/fetch/other.png?at=' + encodeURIComponent(new URLSearchParams(location.search).get('other') + '/picture.png')))
+  onmessage = e => console.log('message', e.data)
+  document.body.append(Object.assign(document.createElement('iframe'), {src: '/fetch/made'}))
+})()""")),
+    "/fetch/formed": ("text/html", b"<title>Formed</title><form method=post action=/fetch/form><input name=a value=b></form>"
+                      b"<script>onload = () => document.forms[0].submit()</script>"),
+    "/fetch/waits": ("text/html", cache_page("Waits", """
+fetch('/fetch/crash').then(() => console.log('answered'), e => console.log('crash', e.name))
+console.log('asked')""")),
+}
+FILES.update(FETCH_FILES)
+
+
+class FetchEventTest(unittest.TestCase):
+    def setUp(self):
+        self.server = self.start_server()
+        self.url = f"http://127.0.0.1:{self.server.server_port}"
+        self.profile = tempfile.TemporaryDirectory()
+        self.addCleanup(self.profile.cleanup)
+
+    def start_server(self):
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return server
+
+    def browser(self):
+        """With a worker that is in charge of everything below /fetch/."""
+        b = Browser("--headless", "--profile", self.profile.name, self.url + "/fetch/start")
+        self.addCleanup(b.process.wait)
+        self.addCleanup(b.process.kill)
+        b.expect_all("loaded .*", "console log in charge")
+        return b
+
+    def test_a_page_that_a_service_worker_has_made(self):
+        b = self.browser()
+        b.send(f"go {self.url}/fetch/made")
+        b.expect_all("loaded .*", "console log made /fetch/made navigate document true true")
+        self.assertEqual(b.tab()["title"], "Made")
+        b.quit()
+
+    def test_what_a_page_loads_goes_through_its_service_worker(self):
+        other = self.start_server()
+        b = self.browser()
+        b.send(f"go {self.url}/fetch/parts?other=http://127.0.0.1:{other.server_port}")
+        ordered(b, "loaded .*", "console log id /fetch/parts", "console log server from the server", "console log post POST some text",
+                "console log broken TypeError", "console log big 8388608 127 0", "console log type default",
+                "console log wrong script error", "console log opaque image load 200",
+                "console log made /fetch/made navigate iframe true true", "console log message framed")
+        b.quit()
+
+    def test_a_site_works_without_its_server(self):
+        self.browser().quit()
+        self.server.shutdown()
+        self.server.server_close()
+        # A new browser, whose worker comes from the profile.
+        with Browser("--headless", "--profile", self.profile.name, self.url + "/fetch/offline") as b:
+            b.expect_all("loaded .*", r"console log kept rgb\(1, 2, 3\)")
+            self.assertEqual(b.tab()["title"], "Offline")
+            b.quit()
+
+    def test_a_redirect_and_a_form_through_a_service_worker(self):
+        b = self.browser()
+        b.go(self.url + "/fetch/moved")
+        self.assertEqual(b.tab()["url"], self.url + "/second")
+        b.send(f"go {self.url}/fetch/formed")
+        b.expect("console log form a=b")
+        b.quit()
+
+    def test_a_page_whose_service_worker_fails_or_never_answers(self):
+        b = self.browser()
+        b.send(f"go {self.url}/fetch/broken")
+        b.expect("failed .*/fetch/broken.*")
+        b.send(f"go {self.url}/fetch/hang")
+        time.sleep(0.5)
+        # Going elsewhere does not wait for it.
+        b.go(self.url + "/second")
+        self.assertEqual(b.tab()["url"], self.url + "/second")
+        b.quit()
+
+    def test_a_service_worker_that_dies_during_a_fetch(self):
+        b = self.browser()
+        b.send(f"go {self.url}/fetch/waits")
+        b.expect_all("loaded .*", "console log asked")
+        time.sleep(0.5)
+        page = b.renderer()
+        for p in renderers(b.process.pid):
+            if p != page:
+                os.kill(p, signal.SIGKILL)
+        b.expect("console log crash TypeError")
+        # It is started again for the next one.
+        b.send(f"go {self.url}/fetch/made")
+        b.expect_all("loaded .*", "console log made .*")
+        b.quit()
+
+
 if __name__ == "__main__":
     TWB = sys.argv[1]
     # The test may be in any of the classes below.
-    classes = [BrowserTest, WorkerTest, ServiceWorkerTest, CacheTest]
+    classes = [BrowserTest, WorkerTest, ServiceWorkerTest, CacheTest, FetchEventTest]
     names = [next(f"{c.__name__}.test_{n}" for c in classes if hasattr(c, f"test_{n}")) for n in sys.argv[2:]] or None
     program = unittest.main(argv=sys.argv[:1], defaultTest=names, exit=False)
     result = program.result

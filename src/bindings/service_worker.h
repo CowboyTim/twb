@@ -20,7 +20,9 @@ namespace twb::bindings {
 
 class Context;
 class Event;
+class FetchBodyChunks;
 struct PortEnd;
+struct ServiceFetch;
 class ServiceWorkers;
 struct ServiceWorkerTable;
 
@@ -185,6 +187,13 @@ class ServiceWorkerGlobal {
   void run(const ipc::ServiceWorkerEvent& event);
   void answered(const ipc::ServiceWorkerAnswer& m);
   void clientsFound(const ipc::ClientsFound& m);
+  // Runs a FetchEvent. Leads to one ServiceFetchAnswer, for a response any ServiceFetchData and one ServiceFetchEnd, and
+  // at the very end a ServiceWorkerEventDone.
+  void fetch(ipc::ServiceWorkerFetch event);
+  void stopFetch(uint32_t event);
+  void pieceUsed(uint32_t event);
+  // respondWith() of the FetchEvent `event`, which is being dispatched.
+  void respondWith(Event* event, js::Value response);
 
   // From the scripts. `expect` gives the number the answer carries. For the finds, `filter` is the type that matchAll() was
   // given: "window", "worker", "sharedworker", or nothing or "all" for every client.
@@ -197,6 +206,8 @@ class ServiceWorkerGlobal {
   void waitUntil(Event* event, js::Value promise);
   // Called as each promise that an event waits for settles.
   void settled(uint32_t event, bool isOk);
+  // Calls settled() in a job of its own, which runs after the reactions that were queued before it.
+  static void settleLater(js::VM& vm, uint32_t event, bool isOk);
 
   // The version and registration that this worker is; see start().
   ipc::ServiceWorkerId version = 0;
@@ -219,6 +230,19 @@ class ServiceWorkerGlobal {
   };
 
   void finishIfOver(uint32_t number);
+
+  // Fetch events (fetch_event.cc). The state of one stays until its answer has ended, or the browser stops it.
+  friend class FetchBodyChunks;
+  void answerWith(uint32_t number, js::Value response);
+  void answerFailed(uint32_t number);
+  void answerWithoutResponse(uint32_t number);
+  void answerWithError(uint32_t number, const std::string& message);
+  void pumpBody(uint32_t number);
+  void bodyChunk(uint32_t number, js::Value chunk);
+  void bodyEnded(uint32_t number);
+  void bodyFailed(uint32_t number);
+  void endAnswer(uint32_t number, bool isOk);
+  std::map<uint32_t, std::shared_ptr<ServiceFetch>> fetches_;
 
   Context& c_;
   ServiceWorkerClient& client_;

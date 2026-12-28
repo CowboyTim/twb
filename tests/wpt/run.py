@@ -201,7 +201,7 @@ def main():
         tests = [t for t in tests if expected.get(t, ()) is not None]
 
     from server import Servers  # needs the tests
-    servers = Servers(REPORT.replace("LIMIT", str(args.limit * 1000)))
+    servers = Servers(REPORT.replace("LIMIT", str(args.limit * 1000)), args.service_workers)
     local = threading.local()
     browsers = []
 

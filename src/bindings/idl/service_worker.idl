@@ -48,6 +48,7 @@ Navigator includes NavigatorServiceWorker;
   attribute EventHandler onactivate;
   attribute EventHandler onmessage;
   attribute EventHandler onmessageerror;
+  attribute EventHandler onfetch;
 };
 
 // Events of a service worker. Those that are its life cycle may wait for promises with waitUntil().
@@ -58,6 +59,18 @@ Navigator includes NavigatorServiceWorker;
 
 [Cpp=Event, Exposed=OnlyServiceWorker] interface InstallEvent : ExtendableEvent {
   constructor(DOMString type, optional any init);
+};
+
+// A request of the page, which the worker answers with respondWith() (see fetch_event.cc).
+[Cpp=Event, Exposed=OnlyServiceWorker] interface FetchEvent : ExtendableEvent {
+  constructor(DOMString type, optional any init);
+  readonly attribute Request request;
+  readonly attribute Promise<any> preloadResponse;
+  readonly attribute DOMString clientId;
+  readonly attribute DOMString resultingClientId;
+  readonly attribute DOMString replacesClientId;
+  readonly attribute Promise<undefined> handled;
+  undefined respondWith(any response);
 };
 
 [Cpp=Event, Fields, Exposed=OnlyServiceWorker] interface ExtendableMessageEvent : ExtendableEvent {

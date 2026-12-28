@@ -742,7 +742,7 @@ Value VM::resume(Generator* g, Value value, uint8_t mode) {
 void VM::noteThrowSite(CodeBlock* code, uint32_t at) {
   if (!code->source) return;
   const auto [line, column] = code->source->lineAndColumn(code->positionAt(at));
-  throwSite_ = ThrowSite{code->source->name, line, column};
+  throwSite_ = ThrowSite{code->source->name, line, column, code->source->isMuted};
 }
 
 std::string VM::stackTrace() const {

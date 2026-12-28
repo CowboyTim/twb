@@ -12,9 +12,12 @@
 #include <utility>
 #include <vector>
 
+#include "browser/service_fetches.h"
 #include "browser/service_worker_state.h"
 #include "browser/service_worker_store.h"
 #include "ipc/messages.h"
+#include "ipc/request_body.h"
+#include "ipc/service_fetch_messages.h"
 #include "ipc/service_worker_messages.h"
 
 namespace twb::browser {
@@ -89,9 +92,35 @@ class ServiceWorkers {
   bool postToServiceWorker(uint32_t process, uint32_t document, ipc::PostToServiceWorker m, Time now);
   // Every document of a process is gone, as its process ended.
   void processGone(uint32_t process, Time now);
+  // The id that the document (process, document) will have, when it is added with an origin: a frame's document is
+  // numbered by its page, a tab's page by the tab. It is used only if the origin is `origin`; the others get new ids.
+  // At most 1000 per process: the oldest are forgotten.
+  void reserveClient(uint32_t process, uint32_t document, const std::string& origin, const std::string& client);
+
+  // Fetch events of a page. `request` is numbered by the page, and is unused by its open fetches. The answer comes as a
+  // ServiceFetchAnswer to the page, which may be at once. False if the page broke the contract.
+  bool startFetch(uint32_t process, uint32_t document, ipc::StartServiceFetch m, Time now);
+  bool cancelFetch(uint32_t process, uint32_t request);
+  bool fetchPieceUsed(uint32_t process, const ipc::ServiceFetchUsed& m);
+  // A page's request that its scripts may not answer (they are off): the network answers it at once.
+  void declineFetch(uint32_t process, uint32_t request);
+  // Fetch events of a tab's navigation, asked by the tab with the number `tab` (unique in the session). True if the
+  // navigation was given to a worker, or refused by one: then the answers go to the receiver of addTabAsker, which may
+  // be called before this returns. False: the network loads it, and nothing was sent to the receiver.
+  // `resultingClient` is the id the document of the navigation will have, whatever answers it; the tab reserves it
+  // for that document. `replacedProcess` is the process of the tab's page, whose client is replaced if it has the origin
+  // of the URL: that client is named in the event.
+  bool startNavigationFetch(uint32_t tab, const std::string& url, const ipc::ServiceFetchHead& head, std::vector<ipc::RequestBody> body,
+                            std::optional<uint32_t> replacedProcess, std::string& resultingClient, Time now);
+  void addTabAsker(uint32_t tab, std::function<void(ServiceFetches::ToAsker)> receive);
+  // The tab is not waiting any more: its fetch is cancelled, and nothing more goes to its receiver.
+  void removeTabAsker(uint32_t tab);
+  // The tab has its whole answer: nothing more goes to its receiver, and its fetch is not cancelled.
+  void endTabAsker(uint32_t tab);
+  bool tabPieceUsed(uint32_t tab);
 
   // Worker calls. `version` is the version of the worker, whose process the Host knows.
-  bool serviceWorkerReady(VersionId version, Time now);
+  bool serviceWorkerReady(VersionId version, bool hasFetch, Time now);
   bool serviceWorkerEventDone(VersionId version, const ipc::ServiceWorkerEventDone& m, Time now);
   bool keepImport(VersionId version, ipc::KeepImport m, Time now);
   bool skipWaiting(VersionId version, const ipc::SkipWaiting& m, Time now);
@@ -105,6 +134,10 @@ class ServiceWorkers {
   bool postToServiceWorker(VersionId version, ipc::PostToServiceWorker m, Time now);
   // The process ended or failed; a version that was starting failed to start.
   bool workerGone(VersionId version, Time now);
+  // The answers of a worker to its fetch events. False if the worker broke the contract.
+  bool fetchAnswer(VersionId version, ipc::ServiceFetchAnswer m, Time now);
+  bool fetchData(VersionId version, ipc::ServiceFetchData m, Time now);
+  bool fetchEnd(VersionId version, const ipc::ServiceFetchEnd& m, Time now);
 
   // Keeps the body of a script that the Host fetched, for ScriptResponse::file. "" if it cannot be written.
   std::string storeBody(const std::string& origin, std::string_view body);
@@ -123,6 +156,17 @@ class ServiceWorkers {
 
  private:
   using DocKey = std::pair<uint32_t, uint32_t>;  // process, document
+  struct Reservation {
+    std::string origin;
+    std::string client;
+    uint64_t order = 0;  // of reservation, for the oldest
+  };
+  // The reserved id of a document that is added with `origin`, which is forgotten either way.
+  std::optional<std::string> takeReservation(const DocKey& key, const std::string& origin);
+  // The id of document 0 of a process, if its origin is `origin`; empty otherwise.
+  std::string clientOf(uint32_t process, const std::string& origin) const;
+  std::map<DocKey, Reservation> reservations_;
+  uint64_t nextReservation_ = 0;
   struct Document {
     uint32_t process = 0;
     uint32_t document = 0;
@@ -159,7 +203,21 @@ class ServiceWorkers {
     std::vector<uint32_t> ports;
     ipc::ClientInfo client;
     ipc::ServiceWorkerInfo worker;
+    std::optional<ipc::ServiceWorkerFetch> fetch;  // a fetch event: sent as it is, instead of a message
   };
+  // The worker side of the fetches of the pages and tabs: their messages are queued, and carried out by flushAskers()
+  // once the call that made them is over, so that a receiver may call back.
+  class Askers : public ServiceFetches::Host {
+   public:
+    explicit Askers(ServiceWorkers& owner) : owner_(owner) {}
+    void toAsker(FetchAsker asker, ServiceFetches::ToAsker message) override;
+    void toWorker(VersionId version, ServiceFetches::ToWorker message) override;
+
+   private:
+    ServiceWorkers& owner_;
+  };
+  void flushAskers();
+  void answerNetwork(uint32_t process, uint32_t request);
   struct Waiter {
     DocKey document;
     uint32_t request = 0;
@@ -180,7 +238,7 @@ class ServiceWorkers {
   void carry(const Action& action, Time now, bool& keepFiles);
   void fetchScript(const FetchScript& f);
   void startWorker(const StartWorker& s, Time now);
-  void sendEvent(const SendEvent& s);
+  void sendEvent(const SendEvent& s, Time now);
   void endWorker(const EndWorker& e);
   void eventFailed(const EventFailed& f);
   void registrationChanged(const RegistrationChanged& c);
@@ -215,6 +273,11 @@ class ServiceWorkers {
   Host& host_;
   ServiceWorkerState state_;
   ServiceWorkerStore store_;
+  Askers askers_{*this};
+  ServiceFetches fetches_{askers_};
+  std::deque<std::pair<FetchAsker, ServiceFetches::ToAsker>> outbox_;  // to the askers, not yet carried out
+  bool flushing_ = false;
+  std::map<uint32_t, std::function<void(ServiceFetches::ToAsker)>> tabAskers_;
   std::map<DocKey, Document> documents_;
   std::map<PageId, DocKey> pages_;
   std::set<std::string> restored_;

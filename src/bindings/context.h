@@ -62,6 +62,7 @@ struct FetchRequest {
   Content body;
   bool hasBody = false;
   bool wantsProgress = false;  // of sending it
+  bool wantsOpaque = false;    // see ipc::StartFetch
   enum class Mode : uint8_t { NoCors, Cors, SameOrigin } mode = Mode::Cors;
   enum class Credentials : uint8_t { Omit, SameOrigin, Include } credentials = Credentials::SameOrigin;
   url::ReferrerPolicy referrerPolicy = url::ReferrerPolicy::Default;  // that of the page
@@ -80,6 +81,8 @@ struct ResponseHead {
   // Of another origin, which must not learn anything about it.
   bool isOpaque = false;
   bool isCors = false;  // of another origin, which has allowed this
+  bool isDefault = false;     // made by a service worker, with new Response()
+  std::string location = {};  // where a redirect leads that was not followed; scripts must not see it
   std::shared_ptr<const void> document = nullptr;  // for WorkerSetup
 };
 struct FetchHandler {
@@ -590,6 +593,8 @@ class Context final : private dom::Observer {
   bool isRunning() const { return world_.depth_ > 0; }
   void reportException();  // the one that the VM has, if any
   void report(js::Value error, bool isRejection = false);
+  // An error of a muted script: told as "Script error." with no place and no error object, as the HTML standard says.
+  void reportMuted();
   // Tells the listeners of the window or worker. Returns whether one of them has taken care of it.
   bool tell(const ScriptError& e, js::Value error);
   ScriptError describe(js::Value error);

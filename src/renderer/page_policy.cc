@@ -3,6 +3,7 @@
 
 #include "bindings/objects.h"
 #include "csp/sandbox.h"
+#include "renderer/fetch_router.h"
 #include "renderer/page.h"
 #include "renderer/violations.h"
 
@@ -38,6 +39,13 @@ bool Page::mayLoad(const ipc::StartFetch& request) {
   return isAllowed;
 }
 
+ipc::ServiceFetchHead Page::serviceHeadOf(const ipc::StartFetch& request) {
+  // The referrer is the one that the request sends; the address of an opaque document is not given to anyone.
+  const auto target = url::Url::parse(request.url);
+  const bool isShown = target && url_ && !isOpaque();
+  return serviceFetchHeadOf(request, isShown ? url::referrerFor(selfUrl(), *target, request.referrerPolicy) : std::string());
+}
+
 ipc::FetchId Page::load(ipc::StartFetch request) {
   request.referrerPolicy = effective(request.referrerPolicy);
   request.document = options_.document;
@@ -50,7 +58,7 @@ ipc::FetchId Page::load(ipc::StartFetch request) {
       workerDocuments_[request.frame] = request.parent;
     }
     const ipc::DocumentId made = request.frame;
-    const ipc::FetchId id = host_.fetch(std::move(request));
+    const ipc::FetchId id = host_.fetchFor(options_.document, headMaker(), std::move(request));
     if (isWorker) madeByFetch_[id] = made;
     return id;
   };

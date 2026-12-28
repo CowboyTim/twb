@@ -5,6 +5,7 @@
 #include "base/event_loop.h"
 #include "browser/cache_hosts.h"
 #include "browser/cache_storage.h"
+#include "browser/navigation_answers.h"
 #include "browser/network.h"
 #include "browser/service_worker_fetcher.h"
 #include "browser/service_worker_hosts.h"
@@ -15,6 +16,21 @@
 #include "browser/worker_processes.h"
 
 namespace twb::browser {
+
+// The bodies of answers to navigations: the network gets them, and the service workers are told what the network used.
+class NavigationAnswerHost : public NavigationAnswers::Host {
+ public:
+  NavigationAnswerHost(Network& network, ServiceWorkers& workers) : network_(network), workers_(workers) {}
+  void answerData(ipc::NavigationId navigation, ipc::Bytes data) override { network_.answer(navigation, std::move(data)); }
+  void answerEnd(ipc::NavigationId navigation, bool isOk) override { network_.answerEnd(navigation, isOk); }
+  void pieceUsed(uint32_t asker) override { workers_.tabPieceUsed(asker); }
+  void stopAsker(uint32_t asker) override { workers_.removeTabAsker(asker); }
+  void endAsker(uint32_t asker) override { workers_.endTabAsker(asker); }
+
+ private:
+  Network& network_;
+  ServiceWorkers& workers_;
+};
 
 // What sites can recognise the user by: one for all normal windows and, while
 // there are any, another for all incognito ones.
@@ -46,6 +62,8 @@ struct Session {
   ServiceWorkerHosts serviceHosts;
   ServiceWorkers serviceWorkers;
   ServiceWorkerFetcher serviceFetcher;
+  NavigationAnswerHost answerHost;
+  NavigationAnswers navigationAnswers;
   CacheHosts cacheHosts;
   CacheStorage caches;
 

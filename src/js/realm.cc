@@ -70,15 +70,21 @@ std::string baseOfCaller(VM& vm) {
   return f && f->code ? f->code->source->base : "";
 }
 
+bool isMutedCaller(VM& vm) {
+  const Frame* const f = vm.topFrame();
+  return f && f->code && f->code->source->isMuted;
+}
+
 }  // namespace
 
-Value VM::runScript(std::u16string text, const std::string& name) {
-  Cell* const code = compileScript(std::move(text), name);
+Value VM::runScript(std::u16string text, const std::string& name, bool isMuted) {
+  Cell* const code = compileScript(std::move(text), name, isMuted);
   return code ? runCompiled(code) : Value();
 }
 
-Cell* VM::compileScript(std::u16string text, const std::string& name) {
+Cell* VM::compileScript(std::u16string text, const std::string& name, bool isMuted) {
   auto* source = heap_.make<Source>(std::move(text), name);
+  source->isMuted = isMuted;
   ParseError error;
   const auto program = parseProgram(*this, source->text, ProgramKind::Script, {}, error);
   if (!program) return throwSyntaxErrorAt(error.message, name, error.line, error.column), nullptr;
@@ -122,6 +128,7 @@ Value evaluate(VM& vm, Value text, bool isDirect, bool isStrictCaller, Environme
     }
   }
   auto* const all = vm.heap().make<Source>(std::move(source), "eval", baseOfCaller(vm));
+  all->isMuted = isMutedCaller(vm);
   ParseError error;
   const auto program = parseProgram(vm, all->text, ProgramKind::Eval, context, error);
   if (!program) return syntaxError(vm, error, "eval");
@@ -154,6 +161,7 @@ Value functionFromText(VM& vm, Args& args, bool isAsync, bool isGenerator) {
   text += u" anonymous(" + parameterText + u"\n) {" + bodyText + u"}";
   if (!vm.host().allowsCode(vm, {text, true, isTrusted})) return {};
   auto* source = vm.heap().make<Source>(std::move(text), "anonymous", baseOfCaller(vm));
+  source->isMuted = isMutedCaller(vm);
   ParseError error;
   const auto program = parseFunction(vm, source->text, parameterText, bodyText, isAsync, isGenerator, error);
   if (!program) return syntaxError(vm, error, "anonymous");

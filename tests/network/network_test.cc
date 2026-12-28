@@ -17,9 +17,13 @@
 
 #include "base/event_loop.h"
 #include "base/log.h"
+#include "base/strings.h"
 #include "base/user_agent.h"
 #include "ipc/channel.h"
 #include "ipc/network_messages.h"
+#include "ipc/serialize.h"
+#include "ipc/service_fetch_messages.h"
+#include "network/loader.h"
 #include "sandbox/process.h"
 #include "test.h"
 
@@ -145,6 +149,7 @@ struct Renderer {
     if (acknowledge) channel.send(SocketDataUsed{m.socket, static_cast<uint32_t>(m.bytes.size())});
   }
   void on(SocketSent m) { sockets[m.socket].sent += m.bytes; }
+  void on(AnswerUsed m) { ++answersUsed[m.fetch]; }
   void on(SocketClosed m) {
     EXPECT(!sockets[m.socket].end);
     sockets[m.socket].end = std::move(m);
@@ -172,6 +177,7 @@ struct Renderer {
   FetchId last = 0;
   SocketId lastSocket = 0;
   bool acknowledge = true;
+  std::map<FetchId, size_t> answersUsed;  // acknowledged pieces of each answer
   bool closed = false;
 };
 
@@ -210,6 +216,8 @@ struct Fixture {
   void on(NavigationReady m) { ready[m.navigation] = std::move(m); }
   void on(NavigationFailed m) { failed[m.navigation] = std::move(m); }
   void on(DataCleared) { cleared = true; }
+  void on(NavigationAnswerUsed m) { ++answersUsed[m.navigation]; }
+  std::map<NavigationId, size_t> answersUsed;
   std::vector<DownloadFound> found;
   std::map<NavigationId, SaveEnded> saved;
   void on(DownloadFound m) { found.push_back(std::move(m)); }
@@ -1800,4 +1808,754 @@ TEST(same_address_from_a_page_and_an_opaque_host_both_answer) {
   EXPECT_EQ(*f.finish(*page, ip).error, "");
   EXPECT_EQ(*f.finish(*host, ih).error, "");
   EXPECT(f.misbehaved.empty());
+}
+
+// ---- Answers of service workers ----
+
+namespace {
+
+// The head, as the browser passes it on.
+Bytes encodedHead(const ServiceResponseHead& head) {
+  const auto bytes = ipc::encode(head);
+  return Bytes::of(std::string(bytes.begin(), bytes.end()));
+}
+ServiceResponseHead answerWith(ServiceResponseType type, uint16_t status, std::vector<HttpHeader> headers = {},
+                               const std::string& url = "") {
+  ServiceResponseHead head;
+  head.type = type;
+  head.status = status;
+  head.headers = std::move(headers);
+  head.url = url;
+  return head;
+}
+ServiceResponseHead basic(std::vector<HttpHeader> headers = {}, uint16_t status = 200) {
+  return answerWith(ServiceResponseType::Basic, status, std::move(headers));
+}
+// A piece of the body that is not too long for a message.
+constexpr size_t kPiece = 16 * 1024;
+
+// Sends the body in pieces, as a page does: no more than a window's worth unacknowledged. `send` gets the bytes and
+// `acknowledged` says how many pieces were used so far; `from` is the first piece that is not sent yet.
+void streamPieces(Fixture& f, const std::function<void(Bytes)>& send, const std::function<size_t()>& acknowledged,
+                  const std::string& body, size_t& from) {
+  for (size_t at = from * kPiece; at < body.size(); at += kPiece, ++from) {
+    EXPECT(f.wait([&] { return from - acknowledged() < kServiceFetchWindow; }));
+    send(Bytes::of(body.substr(at, kPiece)));
+  }
+}
+
+// Answers a fetch or frame with a head and body, and returns its response once it has ended.
+Renderer::Result answered(Fixture& f, Renderer& r, StartFetch m, const ServiceResponseHead& head, const std::string& body) {
+  m.answer.push_back(encodedHead(head));
+  const FetchId id = r.start(std::move(m));
+  size_t from = 0;
+  streamPieces(
+      f, [&](Bytes b) { r.channel.send(AnswerData{id, std::move(b)}); }, [&] { return r.answersUsed[id]; }, body, from);
+  r.channel.send(AnswerEnd{id});
+  return f.finish(r, id);
+}
+StartFetch fetchOf(const std::string& url, FetchKind kind = FetchKind::Fetch) {
+  StartFetch m;
+  m.kind = kind;
+  m.url = url;
+  return m;
+}
+
+// An opaque redirect to this address, with the status the worker gives.
+ServiceResponseHead redirectTo(uint16_t status, const std::string& location) {
+  ServiceResponseHead head = answerWith(ServiceResponseType::OpaqueRedirect, status);
+  head.location = location;
+  return head;
+}
+
+// A navigation answered with this head. Waits until it is ready or has failed.
+NavigationId answeredNavigation(Fixture& f, const std::string& url, const ServiceResponseHead& head) {
+  const NavigationId id = ++f.lastNavigation;
+  Navigate m{.navigation = id, .url = url};
+  m.answer.push_back(encodedHead(head));
+  f.channel->send(std::move(m));
+  EXPECT(f.wait([&] { return f.ready.contains(id) || f.failed.contains(id); }));
+  return id;
+}
+
+}  // namespace
+
+TEST(answers_replace_the_request) {
+  Fixture f;
+  const auto r = f.open(https("/hello"));
+  // Nothing listens at this address, so the answer is all there is.
+  const auto& res = answered(f, *r, fetchOf(https("/silent")), basic({{"content-type", "text/plain"}}), "answer");
+  EXPECT_EQ(res.body, "answer");
+  EXPECT_EQ(*res.error, "");
+  EXPECT_EQ(res.start->status, 200);
+  EXPECT_EQ(res.start->mimeType, "text/plain");
+  EXPECT_EQ(res.start->url, https("/silent"));
+  EXPECT(f.misbehaved.empty());
+}
+
+TEST(answers_of_a_head_that_names_another_address_keep_it) {
+  Fixture f;
+  const auto r = f.open(https("/hello"));
+  const auto& res = answered(f, *r, fetchOf(https("/silent")), basic({{"content-type", "text/plain"}}, 200), "x");
+  EXPECT_EQ(res.start->url, https("/silent"));
+  auto head = basic({{"content-type", "text/plain"}});
+  head.url = https("/hello");
+  const auto& moved = answered(f, *r, fetchOf(https("/silent")), head, "moved");
+  EXPECT_EQ(moved.start->url, https("/hello"));
+  EXPECT_EQ(moved.body, "moved");
+  EXPECT_EQ(*moved.error, "");
+}
+
+TEST(answers_of_every_kind_get_the_checks_of_their_kind) {
+  Fixture f;
+  const auto r = f.open(https("/hello"));
+  const std::string png(kPng);
+  const auto image = answered(f, *r, fetchOf(https("/silent"), FetchKind::Image), basic(), png);
+  EXPECT_EQ(image.start->mimeType, "image/png");
+  EXPECT_EQ(*answered(f, *r, fetchOf(https("/silent"), FetchKind::Image), basic(), "<p>no</p>").error, "blocked");
+  EXPECT_EQ(*answered(f, *r, fetchOf(https("/silent"), FetchKind::Stylesheet), basic({{"content-type", "text/plain"}}), "a{}").error,
+            "blocked");
+  EXPECT_EQ(*answered(f, *r, fetchOf(https("/silent"), FetchKind::Stylesheet), basic({{"content-type", "text/css"}}), "a{}").error, "");
+  EXPECT_EQ(*answered(f, *r, fetchOf(https("/silent"), FetchKind::Script), basic({{"content-type", "image/png"}}), png).error, "blocked");
+  EXPECT_EQ(*answered(f, *r, fetchOf(https("/silent"), FetchKind::Script), basic({{"content-type", "text/javascript"}}), "1").error, "");
+  // Another origin's HTML is blocked for scripts, but this origin's is not.
+  EXPECT_EQ(*answered(f, *r, fetchOf(https("/silent"), FetchKind::Script), basic({{"content-type", "text/html"}}), "1").error, "");
+  EXPECT_EQ(*answered(f, *r, fetchOf(elsewhere(https("/silent")), FetchKind::Script),
+                      answerWith(ServiceResponseType::Opaque, 0, {{"content-type", "text/html"}}), "1")
+                 .error,
+            "blocked");
+  EXPECT(f.misbehaved.empty());
+}
+
+TEST(answer_types_are_checked_against_the_request) {
+  Fixture f;
+  const auto r = f.open(https("/hello"));
+  // The error of an answer to a fetch in this mode and with this redirect handling, or "" if it is fine.
+  const auto outcome = [&](RequestMode mode, RedirectMode redirect, const ServiceResponseHead& head) {
+    StartFetch m = fetchOf(https("/silent"));
+    m.mode = mode;
+    m.redirect = redirect;
+    return *answered(f, *r, std::move(m), head, "x").error;
+  };
+  // A response of another origin cannot answer a request for the same origin.
+  EXPECT_EQ(outcome(RequestMode::SameOrigin, RedirectMode::Follow, answerWith(ServiceResponseType::Cors, 200)), "blocked");
+  EXPECT_EQ(outcome(RequestMode::SameOrigin, RedirectMode::Follow, basic()), "");
+  // An opaque response only answers requests without CORS.
+  EXPECT_EQ(outcome(RequestMode::Cors, RedirectMode::Follow, answerWith(ServiceResponseType::Opaque, 0)), "blocked");
+  EXPECT_EQ(outcome(RequestMode::Cors, RedirectMode::Follow, answerWith(ServiceResponseType::Cors, 200)), "");
+  // An opaque redirect is only for requests that are not followed, and a redirect only for those that are.
+  EXPECT_EQ(outcome(RequestMode::NoCors, RedirectMode::Follow, redirectTo(0, https("/hello"))), "blocked");
+  EXPECT_EQ(outcome(RequestMode::NoCors, RedirectMode::Manual, redirectTo(0, https("/hello"))), "");
+  auto redirected = basic();
+  redirected.isRedirected = true;
+  EXPECT_EQ(outcome(RequestMode::NoCors, RedirectMode::Follow, redirected), "");
+  EXPECT_EQ(outcome(RequestMode::NoCors, RedirectMode::Manual, redirected), "blocked");
+  EXPECT(f.misbehaved.empty());
+}
+
+TEST(answers_are_sniffed_like_responses) {
+  Fixture f;
+  const auto r = f.open(https("/hello"));
+  StartFetch frame = fetchOf(https("/silent"), FetchKind::Document);
+  frame.frame = 1;
+  const auto& page = answered(f, *r, std::move(frame), basic(), "<!doctype html><p>hi</p>");
+  EXPECT_EQ(page.start->mimeType, "text/html");
+  EXPECT_EQ(*page.error, "");
+  StartFetch image = fetchOf(https("/silent"), FetchKind::Image);
+  EXPECT_EQ(answered(f, *r, std::move(image), basic(), std::string(kPng)).start->mimeType, "image/png");
+  EXPECT(f.misbehaved.empty());
+}
+
+TEST(answers_stream_over_many_windows) {
+  Fixture f;
+  const auto r = f.open(https("/hello"));
+  std::string body;
+  for (int i = 0; body.size() < 2 * 1024 * 1024; ++i) body += static_cast<char>('a' + i % 26) + std::string(1000, 'x');
+  const auto& res = answered(f, *r, fetchOf(https("/silent")), basic({{"content-type", "text/plain"}}), body);
+  EXPECT(res.body == body);
+  EXPECT_EQ(*res.error, "");
+  EXPECT(res.largest <= 32 * 1024);
+  EXPECT(f.misbehaved.empty());
+}
+
+TEST(answers_wait_for_a_slow_reader) {
+  Fixture f;
+  const auto r = f.open(https("/hello"));
+  r->acknowledge = false;
+  StartFetch m = fetchOf(https("/silent"));
+  m.answer.push_back(encodedHead(basic({{"content-type", "application/octet-stream"}})));
+  const FetchId id = r->start(std::move(m));
+  const std::string piece(64 * 1024, 'p');
+  size_t sent = 0;
+  // Sends what the window allows: the page takes nothing yet.
+  const auto fill = [&] {
+    while (sent < 32 && sent - r->answersUsed[id] < kServiceFetchWindow) {
+      r->channel.send(AnswerData{id, Bytes::of(piece)});
+      ++sent;
+    }
+  };
+  fill();
+  pass(f.loop, 300ms);
+  EXPECT(r->answersUsed[id] < 32);
+  // The page reads what it has, and the answer goes on.
+  r->channel.send(DataUsed{id, static_cast<uint32_t>(r->results[id].body.size())});
+  r->acknowledge = true;
+  EXPECT(f.wait([&] {
+    fill();
+    return r->answersUsed[id] == 32;
+  }));
+  r->channel.send(AnswerEnd{id});
+  EXPECT_EQ(f.finish(*r, id).body.size(), 32 * piece.size());
+  EXPECT(f.misbehaved.empty());
+}
+
+TEST(answers_of_frames_have_their_policies_and_frame_options) {
+  Frames f;
+  const auto r = f.open(https("/hello"));
+  StartFetch frame = fetchOf(https("/silent"), FetchKind::Document);
+  frame.frame = ++f.last;
+  const auto& policy = answered(f, *r, std::move(frame),
+                                basic({{"content-type", "text/html"}, {"content-security-policy", "img-src 'none'"}}), "<p>");
+  EXPECT_EQ(*policy.error, "");
+  bool hasPolicy = false;
+  for (const HttpHeader& h : policy.start->headers) hasPolicy |= h.name == "Content-Security-Policy";
+  EXPECT(hasPolicy);
+  StartFetch denied = fetchOf(https("/silent"), FetchKind::Document);
+  denied.frame = ++f.last;
+  EXPECT_EQ(*answered(f, *r, std::move(denied), basic({{"content-type", "text/html"}, {"x-frame-options", "DENY"}}),
+                      "<p>")
+                 .error,
+            "refused");
+  StartFetch elsewhere_ = fetchOf(elsewhere(https("/silent")), FetchKind::Document);
+  elsewhere_.frame = ++f.last;
+  EXPECT_EQ(*answered(f, *r, std::move(elsewhere_), basic({{"content-type", "text/html"}}), "<p>").error, "blocked");
+  EXPECT(f.misbehaved.empty());
+}
+
+TEST(answers_redirect_to_where_they_lead) {
+  Frames f;
+  const auto r = f.open(https("/hello"));
+  // A document is followed to where the redirect leads, and a status that is no redirect counts as 302.
+  for (const uint16_t status : {302, 0}) {
+    StartFetch frame = fetchOf(https("/silent"), FetchKind::Document);
+    frame.frame = ++f.last;
+    const auto& res = answered(f, *r, std::move(frame), redirectTo(status, https("/hello")), "");
+    EXPECT_EQ(*res.error, "");
+    EXPECT_EQ(res.start->url, https("/hello"));
+    EXPECT_EQ(res.body, "hello\n");
+  }
+  // A page is followed the same way.
+  const NavigationId id = answeredNavigation(f, https("/silent"), redirectTo(301, https("/hello")));
+  EXPECT_EQ(f.ready[id].url, https("/hello"));
+  // A fetch with a manual redirect gets where it leads, if the request is for the origin of the page.
+  auto manual = fetchOf(https("/x#frag"));
+  manual.redirect = RedirectMode::Manual;
+  const auto& fetched = answered(f, *r, std::move(manual), redirectTo(302, "/hello?x"), "");
+  EXPECT_EQ(*fetched.error, "");
+  EXPECT_EQ(fetched.start->status, 0);
+  EXPECT_EQ(fetched.start->location, https("/hello?x#frag"));
+  // A fetch that follows redirects may not be told of one it cannot see.
+  EXPECT_EQ(*answered(f, *r, fetchOf(https("/silent")), redirectTo(302, https("/hello")), "").error, "blocked");
+  EXPECT(f.misbehaved.empty());
+}
+
+TEST(answers_without_a_body_have_none) {
+  Fixture f;
+  const auto r = f.open(https("/hello"));
+  const auto& empty = answered(f, *r, fetchOf(https("/silent")), basic({{"content-type", "text/plain"}}, 204), "not sent");
+  EXPECT_EQ(empty.body, "");
+  EXPECT_EQ(*empty.error, "");
+  StartFetch head = fetchOf(https("/silent"));
+  head.method = "HEAD";
+  const auto& headed = answered(f, *r, std::move(head), basic({{"content-type", "text/plain"}}), "not sent either");
+  EXPECT_EQ(headed.body, "");
+  EXPECT_EQ(*headed.error, "");
+  EXPECT(f.misbehaved.empty());
+}
+
+TEST(answers_that_are_opaque_keep_what_scripts_may_not_see) {
+  Fixture f;
+  const auto r = f.open(https("/hello"));
+  const std::string other = elsewhere(https("/silent"));
+  const auto opaque = [](std::vector<HttpHeader> headers) { return answerWith(ServiceResponseType::Opaque, 200, std::move(headers)); };
+  // Without wantsOpaque, nothing of it reaches the page.
+  const auto& hidden = answered(f, *r, fetchOf(other), opaque({{"content-type", "image/png"}, {"x-secret", "1"}}), std::string(kPng));
+  EXPECT_EQ(hidden.start->url, "");
+  EXPECT(hidden.start->headers.empty());
+  EXPECT_EQ(hidden.body, "");
+  // With it, the address, status and type are there, with the two headers of other origins, and the body.
+  StartFetch wanted = fetchOf(other);
+  wanted.wantsOpaque = true;
+  const auto& shown = answered(f, *r, std::move(wanted),
+                               opaque({{"content-type", "image/png"}, {"x-secret", "1"}, {"x-content-type-options", "nosniff"}}),
+                               std::string(kPng));
+  EXPECT_EQ(shown.start->url, other);
+  EXPECT(shown.start->isOpaque);
+  EXPECT_EQ(shown.start->mimeType, "image/png");
+  EXPECT_EQ(shown.body, std::string(kPng));
+  EXPECT_EQ(shown.start->headers.size(), 2u);
+  EXPECT_EQ(shown.start->headers[0].name, "Content-Type");
+  EXPECT_EQ(shown.start->headers[0].value, "image/png");
+  EXPECT_EQ(shown.start->headers[1].name, "X-Content-Type-Options");
+  // A type that no page gets either is not shown at all, not even by a script's wish.
+  StartFetch json = fetchOf(other);
+  json.wantsOpaque = true;
+  const auto& blocked = answered(f, *r, std::move(json), opaque({{"content-type", "application/json"}}), "{}");
+  EXPECT_EQ(blocked.start->url, "");
+  EXPECT_EQ(blocked.body, "");
+  EXPECT_EQ(*blocked.error, "");
+  EXPECT(f.misbehaved.empty());
+}
+
+TEST(document_numbers_may_come_out_of_order) {
+  Frames f;
+  const auto r = f.open(https("/hello"));
+  const auto startAt = [&](DocumentId number) {
+    StartFetch m = fetchOf(https("/hello"), FetchKind::Document);
+    m.frame = number;
+    return f.finish(*r, r->start(std::move(m)));
+  };
+  EXPECT_EQ(*startAt(3).error, "");
+  EXPECT_EQ(*startAt(2).error, "");
+  EXPECT_EQ(*startAt(5).error, "");
+  EXPECT_EQ(*startAt(4).error, "");
+  r->channel.send(RemoveDocument{2});
+  EXPECT(f.misbehaved.empty());
+}
+
+TEST(document_numbers_come_once) {
+  const auto misbehaves = [](const std::function<void(Renderer&, Fixture&)>& act) {
+    Frames f;
+    const auto r = f.open(https("/hello"));
+    act(*r, f);
+    r->channel.send(GetCookies{https("/hello")});
+    f.wait([&] { return !f.misbehaved.empty() || !r->cookies.empty(); });
+    return !f.misbehaved.empty();
+  };
+  const auto start = [](Renderer& r, DocumentId number) {
+    StartFetch m = fetchOf(https("/hello"), FetchKind::Document);
+    m.frame = number;
+    r.start(std::move(m));
+  };
+  EXPECT(!misbehaves([&](Renderer& r, Fixture&) { start(r, 3); start(r, 2); }));
+  EXPECT(misbehaves([&](Renderer& r, Fixture&) { start(r, 3); start(r, 2); start(r, 2); }));
+  EXPECT(misbehaves([&](Renderer& r, Fixture&) { start(r, 3); start(r, 3); }));
+  EXPECT(misbehaves([&](Renderer& r, Fixture&) { start(r, 0); }));
+  // A number that was used up by RemoveDocument does not come back.
+  EXPECT(misbehaves([&](Renderer& r, Fixture&) {
+    start(r, 3);
+    start(r, 1);
+    r.channel.send(RemoveDocument{1});
+    start(r, 1);
+  }));
+}
+
+// The bad answers, which the renderer may not send: each makes the renderer misbehave.
+TEST(bad_answers_make_renderers_misbehave) {
+  const auto misbehaves = [](const std::function<void(Renderer&, Fixture&)>& act) {
+    Fixture f;
+    const auto r = f.open(https("/hello"));
+    act(*r, f);
+    f.wait([&] { return !f.misbehaved.empty(); });
+    return !f.misbehaved.empty();
+  };
+  // Starts a fetch with these answers, each an encoded head or other bytes.
+  const auto answer = [](Renderer& r, FetchKind kind, auto... heads) {
+    StartFetch m = fetchOf(https("/silent"), kind);
+    (m.answer.push_back(std::move(heads)), ...);
+    return r.start(std::move(m));
+  };
+  EXPECT(misbehaves([&](Renderer& r, Fixture&) { r.channel.send(AnswerData{r.start(fetchOf(https("/silent"))), Bytes::of("x")}); }));
+  EXPECT(misbehaves([&](Renderer& r, Fixture&) { r.channel.send(AnswerEnd{r.start(fetchOf(https("/silent")))}); }));
+  EXPECT(misbehaves([&](Renderer& r, Fixture&) { r.channel.send(AnswerData{0, Bytes::of("x")}); }));
+  EXPECT(misbehaves([&](Renderer& r, Fixture&) { r.channel.send(AnswerEnd{0}); }));
+  EXPECT(misbehaves([&](Renderer& r, Fixture&) {
+    answer(r, FetchKind::Fetch, encodedHead(basic()), encodedHead(basic()));
+  }));
+  EXPECT(misbehaves([&](Renderer& r, Fixture&) { answer(r, FetchKind::Fetch, Bytes::of("garbage")); }));
+  EXPECT(misbehaves([&](Renderer& r, Fixture&) { answer(r, FetchKind::Fetch, encodedHead(basic({}, 700))); }));
+  EXPECT(misbehaves([&](Renderer& r, Fixture&) { answer(r, FetchKind::Fetch, encodedHead(basic({}, 99))); }));
+  EXPECT(misbehaves([&](Renderer& r, Fixture&) {
+    answer(r, FetchKind::Fetch, encodedHead(basic({{"x-bad", "one\r\ntwo"}})));
+  }));
+  EXPECT(misbehaves([&](Renderer& r, Fixture&) { answer(r, FetchKind::Report, encodedHead(basic())); }));
+  EXPECT(misbehaves([&](Renderer& r, Fixture&) {
+    const FetchId id = answer(r, FetchKind::Fetch, encodedHead(basic()));
+    r.channel.send(AnswerData{id, Bytes::of(std::string(kMaxServiceFetchPiece + 1, 'x'))});
+  }));
+  // Pieces after the end, and a second end, while the fetch still waits for its data to be read.
+  EXPECT(misbehaves([&](Renderer& r, Fixture&) {
+    r.acknowledge = false;
+    const FetchId id = answer(r, FetchKind::Fetch, encodedHead(basic()));
+    r.channel.send(AnswerData{id, Bytes::of("one")});
+    r.channel.send(AnswerEnd{id});
+    r.channel.send(AnswerData{id, Bytes::of("two")});
+  }));
+  EXPECT(misbehaves([&](Renderer& r, Fixture&) {
+    r.acknowledge = false;
+    const FetchId id = answer(r, FetchKind::Fetch, encodedHead(basic()));
+    r.channel.send(AnswerData{id, Bytes::of("one")});
+    r.channel.send(AnswerEnd{id});
+    r.channel.send(AnswerEnd{id});
+  }));
+  // Without a reader, the page's frame is a download that waits; the window is then full at 16 pieces.
+  EXPECT(misbehaves([&](Renderer& r, Fixture&) {
+    StartFetch m = fetchOf(https("/silent"), FetchKind::Document);
+    m.frame = 1;
+    m.answer.push_back(encodedHead(basic({{"content-disposition", "attachment"}, {"content-type", "text/plain"}})));
+    const FetchId id = r.start(std::move(m));
+    for (int i = 0; i <= static_cast<int>(kServiceFetchWindow); ++i) r.channel.send(AnswerData{id, Bytes::of("p")});
+  }));
+}
+
+TEST(answers_are_acknowledged_after_a_cancel) {
+  Fixture f;
+  const auto r = f.open(https("/hello"));
+  r->acknowledge = false;
+  StartFetch m = fetchOf(https("/silent"));
+  m.answer.push_back(encodedHead(basic({{"content-type", "text/plain"}})));
+  const FetchId id = r->start(std::move(m));
+  r->channel.send(AnswerData{id, Bytes::of("one")});
+  r->channel.send(AnswerData{id, Bytes::of("two")});
+  r->channel.send(CancelFetch{id});
+  for (int i = 0; i < 4; ++i) r->channel.send(AnswerData{id, Bytes::of("late")});
+  r->channel.send(AnswerEnd{id});
+  EXPECT(f.wait([&] { return r->answersUsed[id] == 6; }));
+  EXPECT(f.misbehaved.empty());
+}
+
+TEST(downloads_of_answers_are_saved_with_their_pieces) {
+  Fixture f;
+  const auto r = f.open(https("/hello"));
+  // The frame is a download, which waits; its pieces come with it and are saved after.
+  StartFetch m = fetchOf(https("/silent"), FetchKind::Document);
+  m.frame = 1;
+  m.answer.push_back(encodedHead(basic({{"content-disposition", "attachment; filename=a.txt"}, {"content-type", "text/plain"}})));
+  const FetchId id = r->start(std::move(m));
+  r->channel.send(AnswerData{id, Bytes::of("first ")});
+  r->channel.send(AnswerData{id, Bytes::of("second")});
+  r->channel.send(AnswerEnd{id});
+  const auto& res = f.finish(*r, id);
+  EXPECT_EQ(res.start->status, 204);
+  EXPECT(f.wait([&] { return !f.found.empty(); }));
+  EXPECT_EQ(f.save(f.found[0].ready.navigation), "first second");
+  EXPECT(f.misbehaved.empty());
+}
+
+TEST(navigation_answers_wait_for_delivery_and_go_on_after_it) {
+  Fixture f;
+  const NavigationId id = answeredNavigation(f, https("/silent"), basic({{"content-type", "text/html"}}));
+  EXPECT_EQ(f.ready[id].mimeType, "text/html");
+  // Before delivery the pieces are kept, up to the window; the rest come after it.
+  const std::string body = "<p>a long body";
+  f.channel->send(NavigationAnswerData{id, Bytes::of(body.substr(0, 5))});
+  f.channel->send(NavigationAnswerData{id, Bytes::of(body.substr(5))});
+  pass(f.loop, 100ms);
+  EXPECT_EQ(f.answersUsed[id], 0u);
+  auto r = f.addRenderer();
+  f.channel->send(Deliver{id, f.lastClient});
+  f.channel->send(NavigationAnswerEnd{id});
+  EXPECT_EQ(f.finish(*r, 0).body, body);
+  EXPECT_EQ(f.answersUsed[id], 2u);
+  EXPECT(f.misbehaved.empty());
+}
+
+TEST(navigation_answers_are_saved_with_their_pieces) {
+  Fixture f;
+  const NavigationId id =
+      answeredNavigation(f, https("/silent"), basic({{"content-disposition", "attachment"}, {"content-type", "text/plain"}}));
+  EXPECT(f.ready[id].isDownload);
+  f.channel->send(NavigationAnswerData{id, Bytes::of("saved ")});
+  char path[] = "/tmp/twb-answer-XXXXXX";
+  const int fd = ::mkstemp(path);
+  ::unlink(path);
+  f.channel->send(SaveNavigation{id, UniqueFd(::fcntl(fd, F_DUPFD_CLOEXEC, 0))});
+  f.channel->send(NavigationAnswerData{id, Bytes::of("later")});
+  f.channel->send(NavigationAnswerEnd{id});
+  EXPECT(f.wait([&] { return f.saved.contains(id); }));
+  std::string out(static_cast<size_t>(::lseek(fd, 0, SEEK_END)), '\0');
+  EXPECT_EQ(::pread(fd, out.data(), out.size(), 0), static_cast<ssize_t>(out.size()));
+  ::close(fd);
+  EXPECT_EQ(out, "saved later");
+  EXPECT(f.misbehaved.empty());
+}
+
+TEST(cancelled_navigation_answers_are_ignored) {
+  Fixture f;
+  const NavigationId id = answeredNavigation(f, https("/silent"), basic({{"content-type", "text/html"}}));
+  f.channel->send(NavigationAnswerData{id, Bytes::of("one")});
+  f.channel->send(CancelNavigation{id});
+  f.channel->send(NavigationAnswerData{id, Bytes::of("two")});
+  f.channel->send(NavigationAnswerEnd{id});
+  pass(f.loop, 100ms);
+  EXPECT(f.misbehaved.empty());
+  EXPECT(f.failed.empty());
+}
+
+TEST(navigation_answers_that_are_wrong_fail_the_navigation) {
+  Fixture f;
+  const NavigationId bad = ++f.lastNavigation;
+  Navigate m{.navigation = bad, .url = https("/silent")};
+  m.answer.push_back(Bytes::of("garbage"));
+  f.channel->send(std::move(m));
+  EXPECT(f.wait([&] { return f.failed.contains(bad); }));
+  // Too many pieces before the page is delivered: the answer is wrong, so the navigation fails.
+  const NavigationId id = answeredNavigation(f, https("/silent"), basic({{"content-type", "text/html"}}));
+  for (int i = 0; i <= static_cast<int>(kServiceFetchWindow); ++i) f.channel->send(NavigationAnswerData{id, Bytes::of("p")});
+  EXPECT(f.wait([&] { return f.failed.contains(id); }));
+  EXPECT(f.misbehaved.empty());
+}
+
+TEST(answers_store_no_cookies) {
+  Fixture f;
+  const auto r = f.open(https("/hello"));
+  const auto& res = answered(f, *r, fetchOf(https("/silent")), basic({{"content-type", "text/plain"}, {"set-cookie", "a=1"}}), "x");
+  EXPECT_EQ(*res.error, "");
+  for (const HttpHeader& h : res.start->headers) EXPECT(!equalsIgnoreAsciiCase(h.name, "set-cookie"));
+  r->channel.send(GetCookies{https("/silent")});
+  EXPECT(f.wait([&] { return !r->cookies.empty(); }));
+  EXPECT_EQ(r->cookies.back(), "");
+  EXPECT(f.misbehaved.empty());
+}
+
+TEST(opaque_answers_are_no_pages) {
+  Frames f;
+  const auto r = f.open(https("/hello"));
+  // A page of another origin is not shown as a page of this one, whatever the answer says.
+  StartFetch frame = fetchOf(https("/silent"), FetchKind::Document);
+  frame.frame = ++f.last;
+  EXPECT_EQ(*answered(f, *r, std::move(frame), answerWith(ServiceResponseType::Opaque, 0, {{"content-type", "text/html"}}), "<p>").error,
+            "blocked");
+  const NavigationId id =
+      answeredNavigation(f, https("/silent"), answerWith(ServiceResponseType::Opaque, 0, {{"content-type", "text/html"}}));
+  EXPECT(f.failed.contains(id));
+  EXPECT_EQ(f.failed[id].error, "blocked");
+  EXPECT(f.misbehaved.empty());
+}
+
+TEST(redirects_of_answers_are_followed_as_those_of_servers) {
+  Frames f;
+  const auto r = f.open(https("/hello"));
+  // A script's Response.redirect is a redirect like any other, relative to the address that was asked for.
+  const auto redirected = basic({{"location", "/hello"}}, 302);
+  const auto& fetched = answered(f, *r, fetchOf(https("/silent")), redirected, "not sent");
+  EXPECT_EQ(*fetched.error, "");
+  EXPECT_EQ(fetched.start->url, https("/hello"));
+  EXPECT_EQ(fetched.body, "hello\n");
+  StartFetch frame = fetchOf(https("/silent"), FetchKind::Document);
+  frame.frame = ++f.last;
+  const auto& page = answered(f, *r, std::move(frame), redirected, "");
+  EXPECT_EQ(*page.error, "");
+  EXPECT_EQ(page.start->url, https("/hello"));
+  EXPECT_EQ(page.body, "hello\n");
+  StartFetch manual = fetchOf(https("/silent"));
+  manual.redirect = RedirectMode::Manual;
+  const auto& told = answered(f, *r, std::move(manual), redirected, "");
+  EXPECT_EQ(*told.error, "");
+  EXPECT_EQ(told.start->location, https("/hello"));
+  StartFetch refused = fetchOf(https("/silent"));
+  refused.redirect = RedirectMode::Error;
+  EXPECT_EQ(*answered(f, *r, std::move(refused), redirected, "").error, "redirected");
+  EXPECT(f.misbehaved.empty());
+}
+
+TEST(redirected_answers_send_the_method_and_body_again) {
+  Frames f;
+  const auto r = f.open(https("/hello"));
+  // A 307 repeats the POST with its body, and the answer's own body is not sent.
+  const auto redirected = basic({{"location", "/echo"}}, 307);
+  StartFetch m = fetchOf(https("/silent"));
+  m.method = "POST";
+  m.mode = RequestMode::SameOrigin;
+  m.body.push_back(*RequestBody::of(std::string("payload")));
+  const auto& res = answered(f, *r, std::move(m), redirected, "answer");
+  EXPECT_EQ(*res.error, "");
+  EXPECT(res.body.find("\"method\": \"POST\"") != std::string::npos);
+  EXPECT(res.body.find("\"body\": \"payload\"") != std::string::npos);
+  StartFetch frame = fetchOf(https("/silent"), FetchKind::Document);
+  frame.frame = ++f.last;
+  frame.method = "POST";
+  frame.body.push_back(*RequestBody::of(std::string("form")));
+  const auto& page = answered(f, *r, std::move(frame), redirected, "");
+  EXPECT_EQ(*page.error, "");
+  EXPECT(page.body.find("\"body\": \"form\"") != std::string::npos);
+  EXPECT(f.misbehaved.empty());
+}
+
+TEST(answers_keep_long_status_texts_and_addresses_that_are_no_http) {
+  Fixture f;
+  const auto r = f.open(https("/hello"));
+  auto long_status = basic({{"content-type", "text/plain"}});
+  long_status.statusText = std::string(300, 's');
+  const auto& status = answered(f, *r, fetchOf(https("/silent")), long_status, "x");
+  EXPECT_EQ(*status.error, "");
+  EXPECT_EQ(status.start->statusText.size(), 200u);
+  // A data: address is shown as it is, while the checks stay with the address that was asked for.
+  auto data = basic({{"content-type", "text/plain"}});
+  data.url = "data:text/plain,hi";
+  const auto& shown = answered(f, *r, fetchOf(https("/silent")), data, "x");
+  EXPECT_EQ(*shown.error, "");
+  EXPECT_EQ(shown.start->url, "data:text/plain,hi");
+  EXPECT_EQ(shown.body, "x");
+  // An address that does not parse, or that is too long, is replaced by the one that was asked for.
+  auto unparsed = basic({{"content-type", "text/plain"}});
+  unparsed.url = "not a url";
+  EXPECT_EQ(answered(f, *r, fetchOf(https("/silent")), unparsed, "x").start->url, https("/silent"));
+  auto too_long = basic({{"content-type", "text/plain"}});
+  too_long.url = "data:" + std::string(network::kMaxUrlLength, 'a');
+  EXPECT_EQ(answered(f, *r, fetchOf(https("/silent")), too_long, "x").start->url, https("/silent"));
+  EXPECT(f.misbehaved.empty());
+}
+
+TEST(opaque_redirects_without_a_location) {
+  Frames f;
+  const auto r = f.open(https("/hello"));
+  // A page has nowhere to go without a location.
+  StartFetch frame = fetchOf(https("/silent"), FetchKind::Document);
+  frame.frame = ++f.last;
+  EXPECT_EQ(*answered(f, *r, std::move(frame), redirectTo(302, ""), "").error, "invalid redirect");
+  // A fetch that is not followed is told of the redirect as before, without a failure.
+  StartFetch manual = fetchOf(https("/silent"));
+  manual.redirect = RedirectMode::Manual;
+  EXPECT_EQ(*answered(f, *r, std::move(manual), redirectTo(0, ""), "").error, "");
+  EXPECT(f.misbehaved.empty());
+}
+
+TEST(downloads_of_answers_end_when_the_renderer_goes_away) {
+  Fixture f;
+  auto r = f.open(https("/hello"));
+  // The frame is a download that waits for the rest of its answer.
+  StartFetch m = fetchOf(https("/silent"), FetchKind::Document);
+  m.frame = 1;
+  m.answer.push_back(encodedHead(basic({{"content-disposition", "attachment; filename=a.txt"}, {"content-type", "text/plain"}})));
+  const FetchId id = r->start(std::move(m));
+  r->channel.send(AnswerData{id, Bytes::of("first ")});
+  EXPECT(f.wait([&] { return !f.found.empty(); }));
+  r->channel.send(AnswerData{id, Bytes::of("second")});
+  r.reset();  // no end comes from the renderer
+  const NavigationId saved = f.found[0].ready.navigation;
+  f.channel->send(SaveNavigation{saved, UniqueFd(::open("/dev/null", O_WRONLY | O_CLOEXEC))});
+  EXPECT(f.wait([&] { return f.saved.contains(saved); }));
+  EXPECT(!f.saved[saved].error.empty());
+}
+
+TEST(answer_pieces_of_a_download_that_may_not_happen_are_acknowledged) {
+  Fixture f;
+  const auto r = f.open(https("/hello"));
+  // The sandbox forbids the download, so the pieces that come after it are used up as they come.
+  StartFetch m = fetchOf(https("/silent"), FetchKind::Document);
+  m.frame = 1;
+  m.mayDownload = false;
+  m.answer.push_back(encodedHead(basic({{"content-disposition", "attachment"}, {"content-type", "text/plain"}})));
+  const FetchId id = r->start(std::move(m));
+  r->channel.send(AnswerData{id, Bytes::of("one")});
+  const auto& res = f.finish(*r, id);
+  EXPECT_EQ(*res.error, "");
+  EXPECT_EQ(res.start->status, 204);
+  r->channel.send(AnswerData{id, Bytes::of("two")});
+  r->channel.send(AnswerData{id, Bytes::of("three")});
+  r->channel.send(AnswerEnd{id});
+  EXPECT(f.wait([&] { return r->answersUsed[id] == 3; }));
+  EXPECT(f.misbehaved.empty());
+}
+
+TEST(answer_pieces_after_a_failed_fetch_are_acknowledged) {
+  Fixture f;
+  const auto r = f.open(https("/hello"));
+  // A response of another origin fails the fetch at its head; what comes after is used up.
+  StartFetch m = fetchOf(https("/silent"));
+  m.mode = RequestMode::SameOrigin;
+  m.answer.push_back(encodedHead(answerWith(ServiceResponseType::Cors, 200)));
+  const FetchId id = r->start(std::move(m));
+  EXPECT(f.wait([&] { return r->results[id].error.has_value(); }));
+  EXPECT_EQ(*r->results[id].error, "blocked");
+  r->channel.send(AnswerData{id, Bytes::of("one")});
+  r->channel.send(AnswerData{id, Bytes::of("two")});
+  r->channel.send(AnswerEnd{id});
+  EXPECT(f.wait([&] { return r->answersUsed[id] == 2; }));
+  EXPECT(f.misbehaved.empty());
+}
+
+TEST(navigation_answer_pieces_after_a_failed_navigation_are_ignored) {
+  Fixture f;
+  const NavigationId id =
+      answeredNavigation(f, https("/silent"), answerWith(ServiceResponseType::Opaque, 0, {{"content-type", "text/html"}}));
+  EXPECT(f.failed.contains(id));
+  f.channel->send(NavigationAnswerData{id, Bytes::of("<p>")});
+  f.channel->send(NavigationAnswerData{id, Bytes::of("<p>")});
+  f.channel->send(NavigationAnswerEnd{id});
+  pass(f.loop, 100ms);
+  EXPECT_EQ(f.answersUsed[id], 0u);
+  EXPECT(f.misbehaved.empty());
+}
+
+TEST(wanted_opaque_bodies_follow_their_types) {
+  Frames f;
+  const auto r = f.open(https("/hello"));
+  const std::string other = elsewhere(https("/silent"));
+  // The body that a script gets of another origin's response, as it is asked for with wantsOpaque.
+  const auto wanted = [&](std::vector<HttpHeader> headers, const std::string& body) -> Renderer::Result {
+    StartFetch m = fetchOf(other);
+    m.wantsOpaque = true;
+    return answered(f, *r, std::move(m), answerWith(ServiceResponseType::Opaque, 200, std::move(headers)), body);
+  };
+  // Those that a page would show as a document are never there.
+  for (const char* type : {"application/json", "text/json", "application/vnd.api+json", "text/html", "text/xml", "application/xml"}) {
+    EXPECT_EQ(wanted({{"content-type", type}}, "{}").body, "");
+  }
+  EXPECT_EQ(wanted({{"content-type", "text/plain"}, {"x-content-type-options", "nosniff"}}, "text").body, "");
+  // Images, scripts and stylesheets are complete, and so is plain text without nosniff.
+  EXPECT_EQ(wanted({{"content-type", "image/png"}}, std::string(kPng)).body, std::string(kPng));
+  EXPECT_EQ(wanted({{"content-type", "text/javascript"}}, "1").body, "1");
+  EXPECT_EQ(wanted({{"content-type", "text/css"}}, "a{}").body, "a{}");
+  EXPECT_EQ(wanted({{"content-type", "text/plain"}}, "text").body, "text");
+  EXPECT(f.misbehaved.empty());
+}
+
+TEST(opaque_answers_keep_the_type_that_a_page_needs) {
+  Fixture f;
+  const auto r = f.open(https("/hello"));
+  const std::string other = elsewhere(https("/silent"));
+  // What the worker gets of another origin, as it is asked for with wantsOpaque: its Content-Type is kept.
+  StartFetch wanted = fetchOf(other);
+  wanted.wantsOpaque = true;
+  const auto& shown =
+      answered(f, *r, std::move(wanted), answerWith(ServiceResponseType::Opaque, 200, {{"content-type", "text/css"}}), "a{}");
+  EXPECT_EQ(shown.start->mimeType, "text/css");
+  EXPECT(shown.start->isOpaque);
+  EXPECT_EQ(shown.start->headers.size(), 1u);
+  EXPECT_EQ(shown.start->headers[0].name, "Content-Type");
+  EXPECT_EQ(shown.start->headers[0].value, "text/css");
+  // The worker answers with what it has, and the page uses the stylesheet: it is of the type, though opaque.
+  const auto answerSheet = [&](std::vector<HttpHeader> headers) {
+    StartFetch m = fetchOf(other, FetchKind::Stylesheet);
+    m.mode = ipc::RequestMode::NoCors;
+    return answered(f, *r, std::move(m), answerWith(ServiceResponseType::Opaque, 200, std::move(headers)), "a{}");
+  };
+  const auto& sheet = answerSheet(shown.start->headers);
+  EXPECT_EQ(*sheet.error, "");
+  EXPECT(sheet.start && sheet.start->isOpaque);
+  EXPECT_EQ(sheet.start->mimeType, "text/css");
+  // Without a type it is refused, as the page would refuse it.
+  EXPECT_EQ(*answerSheet({}).error, "blocked");
+  // A script with nosniff needs its type too.
+  const auto answerScript = [&](std::vector<HttpHeader> headers) {
+    StartFetch m = fetchOf(other, FetchKind::Script);
+    m.mode = ipc::RequestMode::NoCors;
+    return answered(f, *r, std::move(m), answerWith(ServiceResponseType::Opaque, 200, std::move(headers)), "1");
+  };
+  EXPECT_EQ(*answerScript({{"x-content-type-options", "nosniff"}}).error, "blocked");
+  EXPECT_EQ(*answerScript({{"content-type", "text/javascript"}, {"x-content-type-options", "nosniff"}}).error, "");
+  EXPECT(f.misbehaved.empty());
+}
+
+TEST(navigation_answers_let_go_after_the_browser_is_gone) {
+  Fixture f;
+  // The page waits for delivery with a piece that is not used up yet, when the browser goes.
+  const NavigationId id = answeredNavigation(f, https("/silent"), basic({{"content-type", "text/html"}}));
+  f.channel->send(NavigationAnswerData{id, Bytes::of("<p>")});
+  f.channel.reset();
+  EXPECT(f.wait([&] { return !f.exited.empty(); }));
+  EXPECT_EQ(f.exited, "exit status 0");
+  f.exited.clear();
 }

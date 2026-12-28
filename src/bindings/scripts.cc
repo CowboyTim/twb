@@ -412,10 +412,11 @@ void Scripts::execute(const ScriptPtr& s) {
   } else if (s->isModule) {
     runModule(s->module);
   } else {
-    vm.runScript(fromUtf8(s->source), s->url);
+    vm.runScript(fromUtf8(s->source), s->url, s->isMuted);
+    // What the script threw while it was compiled has no place in it, so it is muted here.
     if (s->isMuted && vm.hasException() && !vm.isTerminating()) {
       vm.takeException();
-      c_.report(vm.string(Chars("Script error.")));
+      c_.reportMuted();
     }
     c_.reportException();
   }

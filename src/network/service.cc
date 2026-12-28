@@ -33,6 +33,7 @@ class Service::Navigation final : public Loader::Delegate {
   void onBody(std::span<const uint8_t>) override { TWB_CHECK(false) << "not released"; }
   void onEnd(const std::string& error, const std::string& detail) override {
     service_.browser_.send(ipc::NavigationFailed{id_, loader_->url().href(), error, detail});
+    service_.answers_.erase(id_);
     service_.navigations_.erase(id_);  // destroys this
   }
 
@@ -51,7 +52,8 @@ Service::Service(Session& session, UniqueFd browser, std::function<void()> onBro
           },
           [gone = std::move(onBrowserGone)](std::string_view) { gone(); }) {}
 
-Service::~Service() = default;
+// The loaders of the navigations let go of their answers when they are destroyed, after the browser is gone.
+Service::~Service() { alive_.reset(); }
 
 void Service::on(ipc::AddClient m) {
   const ipc::ClientId id = m.client;
@@ -84,6 +86,8 @@ void Service::on(ipc::Navigate m) {
                       .page = url::Url::parse(m.initiator),
                       .referrerPolicy = m.referrerPolicy,
                       .cacheMode = m.cacheMode};
+  if (m.answer.size() > 1) return browser_.send(ipc::NavigationFailed{m.navigation, std::move(m.url), "invalid answer", ""});
+  // The form is taken with an answer too: a redirect that is followed sends it again.
   if (!m.post.empty()) {
     auto body = m.post[0].take();
     if (!body) {
@@ -92,6 +96,16 @@ void Service::on(ipc::Navigate m) {
     request.method = "POST";
     request.body = std::move(*body);
     if (!m.contentType.empty()) request.headers.push_back({"Content-Type", std::move(m.contentType)});
+  }
+  if (!m.answer.empty()) {
+    // An answer replaces the request: the page is the answer, and nothing is posted unless it is redirected.
+    request.answerHead = readAnswer(m.answer[0]);
+    if (!request.answerHead) return browser_.send(ipc::NavigationFailed{m.navigation, std::move(m.url), "invalid answer", ""});
+    const ipc::NavigationId id = m.navigation;
+    request.answer = std::make_shared<AnswerFeed>([alive = std::weak_ptr<int>(alive_), this, id] {
+      if (!alive.expired()) browser_.send(ipc::NavigationAnswerUsed{id});
+    });
+    answers_.insert_or_assign(id, request.answer);
   }
   navigations_.insert_or_assign(m.navigation, std::make_unique<Navigation>(*this, m.navigation, std::move(request)));
 }
@@ -125,8 +139,43 @@ void Service::on(ipc::SaveNavigation m) {
 }
 
 void Service::on(ipc::CancelNavigation m) {
+  answers_.erase(m.navigation);
   navigations_.erase(m.navigation);
   downloads_.erase(m.navigation);
+}
+
+void Service::on(ipc::NavigationAnswerData m) {
+  const auto it = answers_.find(m.navigation);
+  // Nothing waits for it if the navigation was cancelled.
+  if (it == answers_.end()) return;
+  const std::shared_ptr<AnswerFeed> feed = it->second;
+  auto data = m.data.take(ipc::kMaxServiceFetchPiece);
+  if (!data || feed->isEnded() || feed->pending() >= ipc::kServiceFetchWindow) {
+    return abortAnswer(m.navigation, "the answer is wrong");
+  }
+  const auto* bytes = reinterpret_cast<const uint8_t*>(data->data());
+  feed->push(std::vector<uint8_t>(bytes, bytes + data->size()));
+}
+
+void Service::on(ipc::NavigationAnswerEnd m) {
+  const auto it = answers_.find(m.navigation);
+  if (it == answers_.end()) return;
+  const std::shared_ptr<AnswerFeed> feed = it->second;
+  answers_.erase(it);  // no more pieces come after the end
+  feed->end(m.isOk);
+}
+
+void Service::abortAnswer(ipc::NavigationId id, const std::string& why) {
+  const auto it = answers_.find(id);
+  if (it == answers_.end()) return;
+  const std::shared_ptr<AnswerFeed> feed = it->second;
+  answers_.erase(it);
+  // Before the page is delivered, the navigation fails; afterwards, the page's response ends with an error.
+  if (navigations_.contains(id)) {
+    browser_.send(ipc::NavigationFailed{id, "", why, ""});
+    navigations_.erase(id);  // destroys the loader, which lets go of the feed
+  }
+  feed->end(false);
 }
 
 void Service::on(ipc::SetCookiePolicy m) { session_.cookies.setThirdPartyAllowed(m.allowThirdParty); }

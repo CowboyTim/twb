@@ -27,10 +27,16 @@ class Network {
     std::function<void(ipc::NavigationReady)> onReady;
     std::function<void(ipc::NavigationFailed)> onFailed;
   };
+  // Told about the answers of navigations (those a service worker gives): a piece of one has been used, or the
+  // navigation is cancelled or failed, so that its body ends.
+  void setAnswerObservers(std::function<void(ipc::NavigationId)> used, std::function<void(ipc::NavigationId)> ended);
   // Calls one of the handlers later, unless the navigation is cancelled.
   ipc::NavigationId navigate(ipc::Navigate request, Handler handler);
   void cancel(ipc::NavigationId id);
   void deliver(ipc::NavigationId id, ipc::ClientId client);
+  // The body of the answer that the request came with: at most kServiceFetchWindow pieces may wait for a used.
+  void answer(ipc::NavigationId id, ipc::Bytes data);
+  void answerEnd(ipc::NavigationId id, bool isOk);
   struct SaveHandler {
     std::function<void(uint64_t received)> onProgress;
     std::function<void(uint64_t received, const std::string& error)> onEnd;  // unless it is cancelled
@@ -54,12 +60,14 @@ class Network {
   void on(ipc::DownloadFound m);
   void on(ipc::SaveProgress m);
   void on(ipc::SaveEnded m);
+  void on(ipc::NavigationAnswerUsed m);
 
   Browser& browser_;
   const std::string dataDirectory_, cacheDirectory_;
   const std::function<void()> onProcessGone_;
   std::unordered_map<ipc::NavigationId, Handler> navigations_;
   std::unordered_map<ipc::NavigationId, SaveHandler> saves_;
+  std::function<void(ipc::NavigationId)> answerUsed_, answerEnded_;
   std::unique_ptr<sandbox::Process> process_;
   std::unique_ptr<ipc::Channel<ipc::NetworkToBrowser, ipc::BrowserToNetwork>> channel_;
 };

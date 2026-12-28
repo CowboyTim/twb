@@ -1747,3 +1747,53 @@ TEST(a_body_that_no_record_names_is_removed_at_the_first_use_of_its_origin) {
   EXPECT_EQ(again.load(kOrigin).size(), size_t{1});
   EXPECT(std::filesystem::exists(sub + "/" + later));  // swept once per origin, not again
 }
+
+TEST(has_fetch_is_told_once_while_the_version_installs) {
+  ServiceWorkerState s;
+  openPage(s, 1, "https://a.test/index.html");
+  const Actions a = s.registerWorker(1, 10, kScript, std::nullopt, ScriptType::Classic, UpdateViaCache::Imports, at(0));
+  const Actions b = s.scriptFetched(jobOf(a), fetched("f1"), at(0));
+  const RegistrationId rid = first<Resolve>(b)->registration;
+  const VersionId v = installingOf(s, rid);
+  // Nothing is known before the first run: the version is not asked for fetch events.
+  EXPECT(!s.version(v)->script.hasFetch);
+  EXPECT(s.setHasFetch(v, true));
+  EXPECT(s.version(v)->script.hasFetch);
+  // A later run, or a run of another version, changes nothing.
+  EXPECT(!s.setHasFetch(v, false));
+  EXPECT(s.version(v)->script.hasFetch);
+  EXPECT(!s.setHasFetch(v + 100, true));
+  s.workerReady(v, at(0));
+  s.installFinished(v, true, at(0));
+  s.activateFinished(v, at(0));
+  EXPECT(s.version(v)->state == WorkerState::Activated);
+  EXPECT(!s.setHasFetch(v, false));  // activated: the first run was the one that counts
+  EXPECT(s.version(v)->script.hasFetch);
+}
+
+TEST(a_first_run_without_a_fetch_listener_is_kept_as_false) {
+  ServiceWorkerState s;
+  openPage(s, 1, "https://a.test/index.html");
+  const Actions a = s.registerWorker(1, 10, kScript, std::nullopt, ScriptType::Classic, UpdateViaCache::Imports, at(0));
+  const RegistrationId rid = first<Resolve>(s.scriptFetched(jobOf(a), fetched("f1"), at(0)))->registration;
+  const VersionId v = installingOf(s, rid);
+  EXPECT(s.setHasFetch(v, false));
+  EXPECT(!s.version(v)->script.hasFetch);
+}
+
+TEST(a_record_keeps_has_fetch_and_one_from_before_reads_it_as_true) {
+  PersistedRegistration p = record(7, "https://a.test/sw/", "x", 3);
+  p.active->hasFetch = false;
+  const std::string text = ServiceWorkerStore::encode(p);
+  const auto back = ServiceWorkerStore::decode(text);
+  EXPECT(back.has_value() && back->active.has_value() && !back->active->hasFetch);
+  // Format 2 has no hasFetch byte at the end of a script: such a record reads as true.
+  std::string before = text.substr(0, text.size() - 1);
+  before[0] = 2;
+  const auto old = ServiceWorkerStore::decode(before);
+  EXPECT(old.has_value() && old->active.has_value() && old->active->hasFetch);
+  // A byte that is neither 0 nor 1 is damage.
+  std::string damaged = text;
+  damaged[damaged.size() - 1] = 7;
+  EXPECT(!ServiceWorkerStore::decode(damaged).has_value());
+}

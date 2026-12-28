@@ -113,11 +113,15 @@ void Page::startServiceScript() {
   setup.ofOwner = policies();
   setup.policies.self = s->url;
   setup.policies.referrerPolicy = url::referrerPolicyFromHeader(s->referrerPolicy).value_or(url::ReferrerPolicy::Default);
-  // Each line is one policy, which is enforced.
+  // Each line is one policy, which is enforced. The network process applies them to the redirects of the worker's fetches,
+  // as it does for a page, so it has them before the worker can fetch anything: they go before the worker starts.
   for (std::string_view rest = s->policy; !rest.empty();) {
     const size_t end = rest.find('\n');
     const std::string_view line = rest.substr(0, end);
-    if (!line.empty()) setup.policies.policies.addHeader(line, false);
+    if (!line.empty()) {
+      setup.policies.policies.addHeader(line, false);
+      host_.addPolicy(std::string(line), options_.document);
+    }
     if (end == std::string_view::npos) break;
     rest.remove_prefix(end + 1);
   }
@@ -170,6 +174,31 @@ void Page::serviceWorkerEvent(const ipc::ServiceWorkerEvent& m) {
   });
   // No thread is left to run it (the worker has stopped), so its ports are closed here.
   if (!isDelivered) host_.remotePorts().closeNumbers(m.ports);
+}
+
+// The browser asks the worker for a fetch: its event goes to the thread of the worker, in order with the other events. If there
+// is no worker, the event is answered as failed and is over.
+void Page::serviceFetch(ipc::ServiceWorkerFetch m) {
+  const uint32_t event = m.event;
+  if (serviceWorker_ == 0 || !workers_) return failServiceFetch(event);
+  auto copy = std::make_shared<ipc::ServiceWorkerFetch>(std::move(m));
+  const bool isDelivered = workers_->onService(serviceWorker_, [copy](Context& c, ServiceSide&) { c.serviceWorkerGlobal().fetch(std::move(*copy)); });
+  if (!isDelivered) failServiceFetch(event);
+}
+
+void Page::stopServiceFetch(uint32_t event) {
+  if (serviceWorker_ == 0 || !workers_) return;
+  workers_->onService(serviceWorker_, [event](Context& c, ServiceSide&) { c.serviceWorkerGlobal().stopFetch(event); });
+}
+
+void Page::servicePieceUsed(uint32_t event) {
+  if (serviceWorker_ == 0 || !workers_) return;
+  workers_->onService(serviceWorker_, [event](Context& c, ServiceSide&) { c.serviceWorkerGlobal().pieceUsed(event); });
+}
+
+void Page::failServiceFetch(uint32_t event) {
+  sendForService(ipc::ServiceFetchAnswer{.number = event, .result = ipc::ServiceFetchResult::Error, .head = {}}, {});
+  sendForService(ipc::ServiceWorkerEventDone{.event = event, .isOk = false}, {});
 }
 
 void Page::clientsFound(const ipc::ClientsFound& m) {

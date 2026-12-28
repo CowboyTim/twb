@@ -79,7 +79,7 @@ class FakeHost : public ServiceWorkers::Host {
     started.push_back(std::move(s));
     if (callBackInStart && calls) {
       inStart = true;
-      calls->serviceWorkerReady(version, now);
+      calls->serviceWorkerReady(version, true, now);
       inStart = false;
     }
   }
@@ -209,7 +209,7 @@ struct Installed {
   VersionId version = 0;
 };
 Installed installWorker(ServiceWorkers& sw, FakeHost& h, uint32_t process, uint32_t document, uint32_t request, Time now,
-                        const char* script = kScript) {
+                        const char* script = kScript, bool hasFetch = true) {
   ipc::RegisterServiceWorker m;
   m.document = document;
   m.request = request;
@@ -217,7 +217,7 @@ Installed installWorker(ServiceWorkers& sw, FakeHost& h, uint32_t process, uint3
   sw.registerWorker(process, document, m, now);
   sw.fetched(h.fetches.back().job, fetchedBody(sw, "body" + std::to_string(request)), now);
   const VersionId version = h.started.back().version;
-  sw.serviceWorkerReady(version, now);
+  sw.serviceWorkerReady(version, hasFetch, now);
   sw.serviceWorkerEventDone(version, ipc::ServiceWorkerEventDone{*eventOf(h, version, ipc::ServiceWorkerEventKind::Install), true}, now);
   sw.serviceWorkerEventDone(version, ipc::ServiceWorkerEventDone{*eventOf(h, version, ipc::ServiceWorkerEventKind::Activate), true}, now);
   Installed out;
@@ -804,7 +804,7 @@ TEST(keep_import_of_a_known_url_is_ignored) {
   sw.registerWorker(1, 1, m, at(0));
   sw.fetched(h.fetches.back().job, fetchedBody(sw, "body"), at(0));
   const VersionId version = h.started.back().version;
-  sw.serviceWorkerReady(version, at(0));
+  sw.serviceWorkerReady(version, true, at(0));
   ipc::KeepImport first;
   first.url = "https://a.test/sw/imported.js";
   first.source = ipc::Bytes::of("one");
@@ -826,7 +826,7 @@ TEST(a_201st_import_fails_the_install) {
   sw.registerWorker(1, 1, m, at(0));
   sw.fetched(h.fetches.back().job, fetchedBody(sw, "body"), at(0));
   const VersionId version = h.started.back().version;
-  sw.serviceWorkerReady(version, at(0));
+  sw.serviceWorkerReady(version, true, at(0));
   for (int i = 0; i < 200; ++i) {
     ipc::KeepImport k;
     k.url = "https://a.test/sw/i" + std::to_string(i) + ".js";
@@ -953,4 +953,499 @@ TEST(a_worker_posting_to_a_gone_client_drops_the_ports_of_the_message) {
   EXPECT(sw.postToClient(in.version, std::move(reply), at(0)));
   EXPECT_EQ(h.dropped.size(), size_t{1});
   EXPECT(h.dropped.front().second == std::vector<uint32_t>{5});
+}
+
+// ---- Fetch events ----
+
+namespace {
+
+constexpr const char* kSitePage = "https://a.test/sw/index.html";  // in the scope of kScript
+constexpr const char* kSiteImage = "https://a.test/sw/img.png";
+
+ipc::Bytes encodedHead() {
+  const auto bytes = ipc::encode(ipc::ServiceFetchHead{});
+  return ipc::Bytes::of(std::string(bytes.begin(), bytes.end()));
+}
+
+ipc::StartServiceFetch startRequest(uint32_t document, uint32_t request, const std::string& url, uint32_t frame = 0) {
+  ipc::StartServiceFetch m;
+  m.document = document;
+  m.request = request;
+  m.frame = frame;
+  m.url = url;
+  m.head = encodedHead();
+  return m;
+}
+
+// The first message of a type that a worker was sent.
+template <typename T> const T* workerMessage(const FakeHost& h, VersionId version) {
+  for (const auto& [v, m] : h.toWorkers) {
+    if (v == version && std::holds_alternative<T>(m)) return &std::get<T>(m);
+  }
+  return nullptr;
+}
+
+// The answer of a page's request, if it came.
+const ipc::ServiceFetchAnswer* fetchAnswerTo(const FakeHost& h, uint32_t process, uint32_t request) {
+  for (const DocMessage& d : h.toProcs) {
+    const auto* a = std::get_if<ipc::ServiceFetchAnswer>(&d.message);
+    if (d.process == process && a && a->number == request) return a;
+  }
+  return nullptr;
+}
+
+// Everything that a page of a process was given for one request, in order.
+size_t countPageFetchMessages(const FakeHost& h, uint32_t process, uint32_t request) {
+  size_t n = 0;
+  for (const DocMessage& d : h.toProcs) {
+    if (d.process != process) continue;
+    if (const auto* a = std::get_if<ipc::ServiceFetchAnswer>(&d.message)) n += a->number == request;
+    if (const auto* x = std::get_if<ipc::ServiceFetchData>(&d.message)) n += x->number == request;
+    if (const auto* e = std::get_if<ipc::ServiceFetchEnd>(&d.message)) n += e->number == request;
+  }
+  return n;
+}
+
+// A page of the scope of kScript, controlled by its active worker, in process 2.
+struct Controlled {
+  VersionId version = 0;
+  std::string client;
+};
+Controlled controlledPage(ServiceWorkers& sw, FakeHost& h, uint32_t document, Time now) {
+  sw.addClient(1, 1, ipc::AddServiceClient{1, kPage, false}, now);
+  const Installed in = installWorker(sw, h, 1, 1, 1, now);
+  sw.addClient(2, document, ipc::AddServiceClient{document, kSitePage, false}, now);
+  Controlled out;
+  out.version = in.version;
+  if (const auto added = addedTo(h, 2, document)) out.client = added->id;
+  return out;
+}
+
+// A navigation of tab 9 asked of the workers, whose client ids these tests do not look at.
+bool askNavigation(ServiceWorkers& sw, const std::string& url, Time now) {
+  std::string resulting;
+  return sw.startNavigationFetch(9, url, ipc::ServiceFetchHead{}, {}, std::nullopt, resulting, now);
+}
+
+}  // namespace
+
+TEST(a_subresource_goes_to_the_controller_and_its_answer_comes_back_to_the_page) {
+  FakeHost h;
+  ServiceWorkers sw(h, "");
+  const Controlled c = controlledPage(sw, h, 1, at(0));
+  EXPECT(!c.client.empty());
+  EXPECT(sw.startFetch(2, 1, startRequest(1, 5, kSiteImage), at(1)));
+  const auto* fetch = workerMessage<ipc::ServiceWorkerFetch>(h, c.version);
+  EXPECT(fetch != nullptr);
+  if (!fetch) return;
+  const uint32_t event = fetch->event;
+  EXPECT(fetch->url == kSiteImage);
+  EXPECT(fetch->client == c.client);
+  EXPECT(fetch->resultingClient.empty() && fetch->replacedClient.empty());
+
+  ipc::ServiceFetchAnswer answer;
+  answer.number = event;
+  answer.result = ipc::ServiceFetchResult::Response;
+  answer.head = encodedHead();
+  EXPECT(sw.fetchAnswer(c.version, std::move(answer), at(2)));
+  const auto* got = fetchAnswerTo(h, 2, 5);
+  EXPECT(got && got->result == ipc::ServiceFetchResult::Response && got->number == uint32_t{5});
+
+  ipc::ServiceFetchData piece;
+  piece.number = event;
+  piece.data = ipc::Bytes::of("pixels");
+  EXPECT(sw.fetchData(c.version, std::move(piece), at(3)));
+  // The page uses its piece before the end: the worker is told, and the end frees the page's request.
+  EXPECT(sw.fetchPieceUsed(2, ipc::ServiceFetchUsed{5}));
+  EXPECT(workerMessage<ipc::ServicePieceUsed>(h, c.version) != nullptr);
+  ipc::ServiceFetchEnd end;
+  end.number = event;
+  EXPECT(sw.fetchEnd(c.version, end, at(4)));
+  EXPECT_EQ(countPageFetchMessages(h, 2, 5), size_t{3});
+  EXPECT(sw.serviceWorkerEventDone(c.version, ipc::ServiceWorkerEventDone{event, true}, at(5)));
+  EXPECT_EQ(countPageFetchMessages(h, 2, 5), size_t{3});
+}
+
+TEST(a_page_without_a_controller_is_answered_with_the_network) {
+  FakeHost h;
+  ServiceWorkers sw(h, "");
+  EXPECT(sw.addClient(2, 1, ipc::AddServiceClient{1, kSitePage, false}, at(0)));
+  EXPECT(sw.startFetch(2, 1, startRequest(1, 5, kSiteImage), at(1)));
+  const auto* a = fetchAnswerTo(h, 2, 5);
+  EXPECT(a && a->result == ipc::ServiceFetchResult::Network);
+  EXPECT(workerMessage<ipc::ServiceWorkerFetch>(h, 1) == nullptr);
+}
+
+TEST(a_worker_without_a_fetch_listener_is_never_asked) {
+  FakeHost h;
+  ServiceWorkers sw(h, "");
+  sw.addClient(1, 1, ipc::AddServiceClient{1, kPage, false}, at(0));
+  const Installed in = installWorker(sw, h, 1, 1, 1, at(0), kScript, false);
+  sw.addClient(2, 1, ipc::AddServiceClient{1, kSitePage, false}, at(0));
+  EXPECT(sw.startFetch(2, 1, startRequest(1, 5, kSiteImage), at(1)));
+  const auto* a = fetchAnswerTo(h, 2, 5);
+  EXPECT(a && a->result == ipc::ServiceFetchResult::Network);
+  EXPECT(workerMessage<ipc::ServiceWorkerFetch>(h, in.version) == nullptr);
+}
+
+TEST(a_frame_is_asked_by_its_address_and_has_no_client_id_yet) {
+  FakeHost h;
+  ServiceWorkers sw(h, "");
+  const Controlled c = controlledPage(sw, h, 1, at(0));
+  const std::string frame = "https://a.test/sw/frame.html";
+  EXPECT(sw.startFetch(2, 1, startRequest(1, 6, frame, 7), at(1)));
+  const auto* fetch = workerMessage<ipc::ServiceWorkerFetch>(h, c.version);
+  EXPECT(fetch != nullptr);
+  if (!fetch) return;
+  EXPECT(fetch->url == frame && fetch->client.empty());
+  EXPECT(sw.fetchAnswer(c.version, [&] {
+    ipc::ServiceFetchAnswer a;
+    a.number = fetch->event;
+    a.result = ipc::ServiceFetchResult::Network;
+    return a;
+  }(), at(2)));
+  EXPECT(fetchAnswerTo(h, 2, 6) != nullptr);
+}
+
+TEST(a_frame_outside_every_scope_goes_to_the_network) {
+  FakeHost h;
+  ServiceWorkers sw(h, "");
+  controlledPage(sw, h, 1, at(0));
+  EXPECT(sw.startFetch(2, 1, startRequest(1, 6, "https://a.test/other/frame.html", 7), at(1)));
+  const auto* a = fetchAnswerTo(h, 2, 6);
+  EXPECT(a && a->result == ipc::ServiceFetchResult::Network);
+}
+
+TEST(a_frame_where_the_tab_may_not_have_workers_goes_to_the_network) {
+  FakeHost h;
+  ServiceWorkers sw(h, "");
+  controlledPage(sw, h, 1, at(0));
+  h.mayHave = false;
+  EXPECT(sw.startFetch(2, 1, startRequest(1, 6, "https://a.test/sw/frame.html", 7), at(1)));
+  const auto* a = fetchAnswerTo(h, 2, 6);
+  EXPECT(a && a->result == ipc::ServiceFetchResult::Network);
+}
+
+TEST(a_page_that_breaks_the_fetch_contract_is_refused) {
+  FakeHost h;
+  ServiceWorkers sw(h, "");
+  const Controlled c = controlledPage(sw, h, 1, at(0));
+  EXPECT(sw.startFetch(2, 1, startRequest(1, 5, kSiteImage), at(1)));
+  EXPECT(!sw.startFetch(2, 1, startRequest(1, 5, kSiteImage), at(1)));  // the number is in use
+  EXPECT(!sw.startFetch(2, 2, startRequest(1, 6, "ftp://a.test/sw/x"), at(1)));
+  EXPECT(!sw.startFetch(2, 3, startRequest(1, 7, std::string(ipc::kMaxServiceFetchUrl + 1, 'a')), at(1)));
+  ipc::StartServiceFetch twoBodies = startRequest(1, 8, kSiteImage);
+  twoBodies.body.resize(2);
+  EXPECT(!sw.startFetch(2, 8, std::move(twoBodies), at(1)));
+  EXPECT(!sw.fetchPieceUsed(2, ipc::ServiceFetchUsed{5}));  // nothing was sent to use
+  EXPECT(!sw.fetchAnswer(c.version, ipc::ServiceFetchAnswer{}, at(2)));  // a number that is not open
+}
+
+TEST(a_page_of_another_document_is_not_asked_for) {
+  FakeHost h;
+  ServiceWorkers sw(h, "");
+  controlledPage(sw, h, 1, at(0));
+  // Document 9 is no client of the process: the network loads it.
+  EXPECT(sw.startFetch(2, 9, startRequest(9, 5, kSiteImage), at(1)));
+  const auto* a = fetchAnswerTo(h, 2, 5);
+  EXPECT(a && a->result == ipc::ServiceFetchResult::Network);
+}
+
+TEST(a_cancelled_fetch_stops_the_worker_and_the_page_hears_nothing_more) {
+  FakeHost h;
+  ServiceWorkers sw(h, "");
+  const Controlled c = controlledPage(sw, h, 1, at(0));
+  EXPECT(sw.startFetch(2, 1, startRequest(1, 5, kSiteImage), at(1)));
+  const auto* fetch = workerMessage<ipc::ServiceWorkerFetch>(h, c.version);
+  EXPECT(fetch != nullptr);
+  if (!fetch) return;
+  const uint32_t event = fetch->event;
+  EXPECT(sw.cancelFetch(2, 5));
+  EXPECT(workerMessage<ipc::StopServiceFetch>(h, c.version) != nullptr);
+  EXPECT(sw.fetchAnswer(c.version, [&] {
+    ipc::ServiceFetchAnswer a;
+    a.number = event;
+    a.result = ipc::ServiceFetchResult::Network;
+    return a;
+  }(), at(2)));
+  EXPECT_EQ(countPageFetchMessages(h, 2, 5), size_t{0});
+  EXPECT(sw.serviceWorkerEventDone(c.version, ipc::ServiceWorkerEventDone{event, true}, at(3)));
+}
+
+TEST(a_worker_that_goes_fails_its_sent_fetch_as_an_error) {
+  FakeHost h;
+  ServiceWorkers sw(h, "");
+  const Controlled c = controlledPage(sw, h, 1, at(0));
+  EXPECT(sw.startFetch(2, 1, startRequest(1, 5, kSiteImage), at(1)));
+  EXPECT(sw.workerGone(c.version, at(2)));
+  const auto* a = fetchAnswerTo(h, 2, 5);
+  EXPECT(a && a->result == ipc::ServiceFetchResult::Error);
+  EXPECT_EQ(countPageFetchMessages(h, 2, 5), size_t{1});
+}
+
+TEST(a_process_that_is_gone_cancels_its_fetches) {
+  FakeHost h;
+  ServiceWorkers sw(h, "");
+  const Controlled c = controlledPage(sw, h, 1, at(0));
+  EXPECT(sw.startFetch(2, 1, startRequest(1, 5, kSiteImage), at(1)));
+  sw.processGone(2, at(2));
+  EXPECT(workerMessage<ipc::StopServiceFetch>(h, c.version) != nullptr);
+  EXPECT_EQ(countPageFetchMessages(h, 2, 5), size_t{0});
+}
+
+TEST(a_navigation_is_asked_of_the_worker_and_goes_to_the_network_after_thirty_seconds) {
+  FakeHost h;
+  ServiceWorkers sw(h, "");
+  sw.addClient(1, 1, ipc::AddServiceClient{1, kPage, false}, at(0));
+  const Installed in = installWorker(sw, h, 1, 1, 1, at(0));
+  std::vector<ServiceFetches::ToAsker> got;
+  sw.addTabAsker(9, [&](ServiceFetches::ToAsker m) { got.push_back(std::move(m)); });
+  const std::string nav = "https://a.test/sw/nav.html";
+  EXPECT(askNavigation(sw, nav, at(1)));
+  const auto* fetch = workerMessage<ipc::ServiceWorkerFetch>(h, in.version);
+  EXPECT(fetch != nullptr && fetch->url == nav && fetch->client.empty());
+  EXPECT(got.empty());
+  sw.timePasses(at(1 + kNavigationFetchTimeoutMs - 1));
+  EXPECT(got.empty());
+  sw.timePasses(at(1 + kNavigationFetchTimeoutMs));
+  EXPECT_EQ(got.size(), size_t{1});
+  const auto* answer = got.empty() ? nullptr : std::get_if<ipc::ServiceFetchAnswer>(&got[0]);
+  EXPECT(answer && answer->result == ipc::ServiceFetchResult::Network);
+  EXPECT(workerMessage<ipc::StopServiceFetch>(h, in.version) != nullptr);
+  sw.removeTabAsker(9);
+}
+
+TEST(a_navigation_answered_by_the_worker_passes_its_body_to_the_tab) {
+  FakeHost h;
+  ServiceWorkers sw(h, "");
+  sw.addClient(1, 1, ipc::AddServiceClient{1, kPage, false}, at(0));
+  const Installed in = installWorker(sw, h, 1, 1, 1, at(0));
+  std::vector<ServiceFetches::ToAsker> got;
+  sw.addTabAsker(9, [&](ServiceFetches::ToAsker m) { got.push_back(std::move(m)); });
+  EXPECT(askNavigation(sw, "https://a.test/sw/nav.html", at(1)));
+  const uint32_t event = workerMessage<ipc::ServiceWorkerFetch>(h, in.version)->event;
+  ipc::ServiceFetchAnswer answer;
+  answer.number = event;
+  answer.result = ipc::ServiceFetchResult::Response;
+  answer.head = encodedHead();
+  EXPECT(sw.fetchAnswer(in.version, std::move(answer), at(2)));
+  ipc::ServiceFetchData piece;
+  piece.number = event;
+  piece.data = ipc::Bytes::of("<p>");
+  EXPECT(sw.fetchData(in.version, std::move(piece), at(3)));
+  EXPECT_EQ(got.size(), size_t{2});
+  EXPECT(got.size() == 2 && std::holds_alternative<ipc::ServiceFetchAnswer>(got[0]));
+  EXPECT(got.size() == 2 && std::holds_alternative<ipc::ServiceFetchData>(got[1]));
+  EXPECT(sw.tabPieceUsed(9));
+  EXPECT(workerMessage<ipc::ServicePieceUsed>(h, in.version) != nullptr);
+  // The tab has its whole answer: its receiver is gone, but the fetch is not cancelled.
+  sw.endTabAsker(9);
+  ipc::ServiceFetchEnd end;
+  end.number = event;
+  EXPECT(sw.fetchEnd(in.version, end, at(4)));
+  EXPECT_EQ(got.size(), size_t{2});
+  EXPECT(sw.serviceWorkerEventDone(in.version, ipc::ServiceWorkerEventDone{event, true}, at(5)));
+}
+
+TEST(a_navigation_is_not_asked_without_a_matching_registration) {
+  FakeHost h;
+  ServiceWorkers sw(h, "");
+  sw.addTabAsker(9, [](ServiceFetches::ToAsker) {});
+  EXPECT(!askNavigation(sw, "https://a.test/sw/nav.html", at(1)));
+  EXPECT(h.toWorkers.empty());
+  sw.removeTabAsker(9);
+}
+
+TEST(clearing_the_site_data_answers_the_open_fetches) {
+  FakeHost h;
+  ServiceWorkers sw(h, "");
+  const Controlled c = controlledPage(sw, h, 1, at(0));
+  EXPECT(sw.startFetch(2, 1, startRequest(1, 5, kSiteImage), at(1)));
+  sw.clear(kOrigin, at(2));
+  const auto* a = fetchAnswerTo(h, 2, 5);
+  EXPECT(a && a->result == ipc::ServiceFetchResult::Error);
+  EXPECT_EQ(countPageFetchMessages(h, 2, 5), size_t{1});
+  (void)c;
+}
+
+TEST(clearing_all_of_an_incognito_session_answers_the_open_fetches) {
+  FakeHost h;
+  ServiceWorkers sw(h, "");
+  controlledPage(sw, h, 1, at(0));
+  // The fetch is with the worker, which is stopped with the site data: the fetch is answered as a failure.
+  EXPECT(sw.startFetch(2, 1, startRequest(1, 5, kSiteImage), at(1)));
+  sw.clearAll(at(2));
+  EXPECT(fetchAnswerTo(h, 2, 5) != nullptr);
+  EXPECT_EQ(countPageFetchMessages(h, 2, 5), size_t{1});
+}
+
+TEST(a_subresource_is_not_stopped_by_the_navigation_timeout) {
+  FakeHost h;
+  ServiceWorkers sw(h, "");
+  const Controlled c = controlledPage(sw, h, 1, at(0));
+  EXPECT(sw.startFetch(2, 1, startRequest(1, 5, kSiteImage), at(1)));
+  // A subresource waits as long as the event may: a timeout of 30 s does not answer it.
+  sw.timePasses(at(1 + kNavigationFetchTimeoutMs + 1));
+  EXPECT(fetchAnswerTo(h, 2, 5) == nullptr);
+  EXPECT(workerMessage<ipc::StopServiceFetch>(h, c.version) == nullptr);
+}
+
+TEST(an_event_done_for_an_event_that_is_not_open_is_misbehaviour) {
+  FakeHost h;
+  ServiceWorkers sw(h, "");
+  const Controlled c = controlledPage(sw, h, 1, at(0));
+  EXPECT(sw.startFetch(2, 1, startRequest(1, 5, kSiteImage), at(1)));
+  EXPECT(!sw.serviceWorkerEventDone(c.version, ipc::ServiceWorkerEventDone{99, true}, at(2)));
+  EXPECT(fetchAnswerTo(h, 2, 5) == nullptr);
+}
+
+TEST(a_worker_has_one_say_on_fetch_listeners_once_it_ran) {
+  FakeHost h;
+  ServiceWorkers sw(h, "");
+  sw.addClient(1, 1, ipc::AddServiceClient{1, kPage, false}, at(0));
+  const Installed in = installWorker(sw, h, 1, 1, 1, at(0), kScript, false);
+  // A later run does not change what the first one said.
+  EXPECT(sw.serviceWorkerReady(in.version, true, at(1)));
+  ipc::GetRegistrations m;
+  m.document = 1;
+  m.request = 7;
+  EXPECT(sw.getRegistrations(1, 1, m, at(2)));
+  const auto* answer = answerIn(h.toDocs, 1, 1, 7);
+  EXPECT(answer != nullptr);
+  if (!answer) return;
+  const auto list = decodeList(answer->registrations);
+  EXPECT_EQ(list.size(), size_t{1});
+  if (list.empty()) return;
+  EXPECT(list[0].active.size() == 1 && !list[0].active[0].hasFetch);
+}
+
+TEST(a_navigation_names_its_document_and_the_page_whose_client_it_replaces) {
+  FakeHost h;
+  ServiceWorkers sw(h, "");
+  const Controlled c = controlledPage(sw, h, 1, at(0));
+  sw.addClient(5, 0, ipc::AddServiceClient{1, kSitePage, false}, at(0));
+  const auto page = addedTo(h, 5, 0);
+  EXPECT(page.has_value() && !page->id.empty());
+  if (!page) return;
+  sw.addTabAsker(9, [](ServiceFetches::ToAsker) {});
+  std::string resulting;
+  EXPECT(sw.startNavigationFetch(9, kSitePage, ipc::ServiceFetchHead{}, {}, std::optional<uint32_t>(5), resulting, at(1)));
+  const auto* fetch = workerMessage<ipc::ServiceWorkerFetch>(h, c.version);
+  EXPECT(fetch != nullptr && !resulting.empty());
+  EXPECT(fetch && fetch->resultingClient == resulting && fetch->client.empty());
+  EXPECT(fetch && fetch->replacedClient == page->id);
+  // The document that the navigation makes gets the id, and only it does.
+  sw.reserveClient(6, 0, kOrigin, resulting);
+  sw.addClient(6, 0, ipc::AddServiceClient{1, kSitePage, false}, at(2));
+  const auto next = addedTo(h, 6, 0);
+  EXPECT(next.has_value() && next->id == resulting);
+  sw.removeTabAsker(9);
+}
+
+TEST(a_navigation_replaces_no_client_of_another_origin) {
+  FakeHost h;
+  ServiceWorkers sw(h, "");
+  const Controlled c = controlledPage(sw, h, 1, at(0));
+  sw.addClient(5, 0, ipc::AddServiceClient{1, "https://b.test/index.html", false}, at(0));
+  sw.addTabAsker(9, [](ServiceFetches::ToAsker) {});
+  std::string resulting;
+  EXPECT(sw.startNavigationFetch(9, kSitePage, ipc::ServiceFetchHead{}, {}, std::optional<uint32_t>(5), resulting, at(1)));
+  const auto* fetch = workerMessage<ipc::ServiceWorkerFetch>(h, c.version);
+  EXPECT(fetch && fetch->replacedClient.empty());
+  sw.removeTabAsker(9);
+}
+
+TEST(a_reserved_id_is_used_once_and_only_by_a_document_of_its_origin) {
+  FakeHost h;
+  ServiceWorkers sw(h, "");
+  sw.reserveClient(3, 4, "https://b.test", "other-origin");
+  sw.addClient(3, 4, ipc::AddServiceClient{4, kSitePage, false}, at(0));
+  const auto other = addedTo(h, 3, 4);
+  EXPECT(other.has_value() && other->id != "other-origin" && !other->id.empty());
+  sw.reserveClient(3, 5, kOrigin, "reserved");
+  sw.addClient(3, 5, ipc::AddServiceClient{5, kSitePage, false}, at(0));
+  const auto used = addedTo(h, 3, 5);
+  EXPECT(used.has_value() && used->id == "reserved");
+  sw.removeClient(3, 5, at(1));
+  h.toDocs.clear();  // addedTo finds the first message: only the new one is wanted
+  sw.addClient(3, 5, ipc::AddServiceClient{5, kSitePage, false}, at(2));
+  const auto again = addedTo(h, 3, 5);
+  EXPECT(again.has_value() && again->id != "reserved");
+}
+
+TEST(a_reservation_is_gone_with_its_process) {
+  FakeHost h;
+  ServiceWorkers sw(h, "");
+  sw.reserveClient(3, 4, kOrigin, "reserved");
+  sw.processGone(3, at(0));
+  sw.addClient(3, 4, ipc::AddServiceClient{4, kSitePage, false}, at(1));
+  const auto added = addedTo(h, 3, 4);
+  EXPECT(added.has_value() && added->id != "reserved");
+}
+
+TEST(a_process_keeps_at_most_a_thousand_reservations_and_forgets_the_oldest) {
+  FakeHost h;
+  ServiceWorkers sw(h, "");
+  sw.reserveClient(3, 1, kOrigin, "oldest");
+  for (uint32_t document = 2; document <= 1001; ++document) {
+    sw.reserveClient(3, document, kOrigin, "id" + std::to_string(document));
+  }
+  sw.addClient(3, 1, ipc::AddServiceClient{1, kSitePage, false}, at(0));
+  const auto oldest = addedTo(h, 3, 1);
+  EXPECT(oldest.has_value() && oldest->id != "oldest");
+  sw.addClient(3, 1001, ipc::AddServiceClient{1001, kSitePage, false}, at(0));
+  const auto newest = addedTo(h, 3, 1001);
+  EXPECT(newest.has_value() && newest->id == "id1001");
+}
+
+TEST(a_tab_that_removes_its_asker_inside_the_receiver_hears_nothing_more) {
+  FakeHost h;
+  ServiceWorkers sw(h, "");
+  sw.addClient(1, 1, ipc::AddServiceClient{1, kPage, false}, at(0));
+  const Installed in = installWorker(sw, h, 1, 1, 1, at(0));
+  std::vector<ServiceFetches::ToAsker> got;
+  sw.addTabAsker(9, [&](ServiceFetches::ToAsker m) {
+    got.push_back(std::move(m));
+    sw.removeTabAsker(9);  // the receiver is running: its copy stays alive, and nothing more is delivered
+  });
+  EXPECT(askNavigation(sw, kSitePage, at(1)));
+  const auto* fetch = workerMessage<ipc::ServiceWorkerFetch>(h, in.version);
+  if (!fetch) return;
+  ipc::ServiceFetchAnswer answer;
+  answer.number = fetch->event;
+  answer.result = ipc::ServiceFetchResult::Response;
+  answer.head = encodedHead();
+  EXPECT(sw.fetchAnswer(in.version, std::move(answer), at(2)));
+  EXPECT_EQ(got.size(), size_t{1});
+  ipc::ServiceFetchData piece;
+  piece.number = fetch->event;
+  piece.data = ipc::Bytes::of("late");
+  sw.fetchData(in.version, std::move(piece), at(3));
+  EXPECT_EQ(got.size(), size_t{1});
+  EXPECT(workerMessage<ipc::StopServiceFetch>(h, in.version) != nullptr);
+}
+
+TEST(clearing_the_site_data_while_a_navigation_waits_answers_it_with_the_network) {
+  FakeHost h;
+  ServiceWorkers sw(h, "");
+  sw.addClient(1, 1, ipc::AddServiceClient{1, kPage, false}, at(0));
+  const Installed in = installWorker(sw, h, 1, 1, 1, at(0));
+  std::vector<ServiceFetches::ToAsker> got;
+  sw.addTabAsker(9, [&](ServiceFetches::ToAsker m) { got.push_back(std::move(m)); });
+  EXPECT(askNavigation(sw, kSitePage, at(1)));
+  EXPECT(workerMessage<ipc::ServiceWorkerFetch>(h, in.version) != nullptr);
+  sw.clear(kOrigin, at(2));
+  EXPECT_EQ(got.size(), size_t{1});
+  const auto* answer = got.empty() ? nullptr : std::get_if<ipc::ServiceFetchAnswer>(&got[0]);
+  EXPECT(answer && answer->result == ipc::ServiceFetchResult::Network);
+}
+
+TEST(a_page_whose_scripts_are_off_is_declined_to_the_network) {
+  FakeHost h;
+  ServiceWorkers sw(h, "");
+  const Controlled c = controlledPage(sw, h, 1, at(0));
+  sw.declineFetch(2, 5);
+  const auto* answer = fetchAnswerTo(h, 2, 5);
+  EXPECT(answer && answer->result == ipc::ServiceFetchResult::Network);
+  EXPECT(workerMessage<ipc::ServiceWorkerFetch>(h, c.version) == nullptr);
 }

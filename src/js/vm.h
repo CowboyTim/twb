@@ -184,9 +184,9 @@ class VM {
   // ---- Running code ----
 
   // Runs a script in the current realm. After an exception, returns undefined.
-  Value runScript(std::u16string source, const std::string& name);
+  Value runScript(std::u16string source, const std::string& name, bool isMuted = false);
   // The same in two steps. The first returns null if it is no script.
-  Cell* compileScript(std::u16string source, const std::string& name);
+  Cell* compileScript(std::u16string source, const std::string& name, bool isMuted = false);
   Value runCompiled(Cell* script);
   // Its stack begins where the error is.
   Thrown throwSyntaxErrorAt(const std::string& message, const std::string& name, uint32_t line, uint32_t column);
@@ -227,6 +227,7 @@ class VM {
   struct ThrowSite {
     std::string file;
     uint32_t line = 0, column = 0;
+    bool isMuted = false;  // the script is one whose errors the page does not see; see Source::isMuted
   };
   const ThrowSite* throwSite() const { return throwSite_ ? &*throwSite_ : nullptr; }
   void clearThrowSite() { throwSite_.reset(); }

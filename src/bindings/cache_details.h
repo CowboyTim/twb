@@ -14,7 +14,25 @@
 // with a version. Decoding reads it as hostile input: anything wrong gives nothing.
 namespace twb::bindings {
 
-inline constexpr uint8_t kCacheDetailsVersion = 1;
+// Version 1 has the fields of CacheDetails; version 2 adds those of HiddenDetails, and then the destination and the
+// navigation flags of the Request, after them.
+inline constexpr uint8_t kCacheDetailsVersion = 2;
+
+// What an opaque response hides from its script, and what a cached one must keep for the page that matches it: its real
+// address, status, headers and redirect target, which the script never sees (see OpaqueHold in objects.h). Only there
+// if `isHeld`; a record of version 1 has none.
+struct HiddenDetails {
+  bool isHeld = false;
+  std::string url, statusText, location;
+  uint32_t status = 0;
+  bool redirected = false;
+  std::vector<ipc::CachedHeader> headers;
+
+  template <typename V>
+  void visit(V& v) {
+    v(isHeld, url, statusText, location, status, redirected, headers);
+  }
+};
 
 struct CacheDetails {
   // The Response:
@@ -26,10 +44,17 @@ struct CacheDetails {
   std::string mode = "cors", credentials = "same-origin", cache = "default", redirect = "follow";
   std::string referrer = "about:client", referrerPolicy, integrity;
   bool keepalive = false;
+  // Only with version 2; see HiddenDetails. Not visited with the rest.
+  HiddenDetails hidden;
+  // Only with version 2: what the Request had as a fetch event's request, which a script sees again in cache.keys(). A
+  // record of version 1 has the defaults.
+  std::string destination;
+  bool isReload = false, isHistory = false;
 
   template <typename V>
   void visit(V& v) {
-    v(type, url, statusText, status, redirected, headers, mode, credentials, cache, redirect, referrer, referrerPolicy, integrity, keepalive);
+    v(type, url, statusText, status, redirected, headers, mode, credentials, cache, redirect, referrer, referrerPolicy, integrity,
+      keepalive);
   }
 };
 

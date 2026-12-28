@@ -40,7 +40,7 @@ PromiseObject* after(Context& c, PromiseObject* p, NativeCode onFulfilled, Nativ
 }
 
 void inMicrotask(Context& c, NativeCode code, Value x, Value y) {
-  c.vm().enqueue({VM::JobKind::Native, c.vm().realm(), x, y, Value(), Value(), code});
+  c.vm().enqueue({VM::JobKind::Native, c.realm(), x, y, Value(), Value(), code});
 }
 
 PromiseObject* Algorithm::run(Context& c, std::initializer_list<Value> args) const {

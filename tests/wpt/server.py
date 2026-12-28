@@ -18,6 +18,9 @@ from pywebsocket3 import standalone  # noqa: E402
 from wptserve import config, handlers, server, stash  # noqa: E402
 
 HOST, OTHER_HOST = "wpt.localhost", "not-wpt.localhost"
+# Addresses of this server in the files of the tests of service workers, and where they are put together.
+OWN_HTTPS = re.compile(rb"https://(?=(foo:bar@)?(['\"`]|[a-z0-9.-]*wpt\.localhost\b))")
+OWN_HTTPS_IN = re.compile(r"^/(common/get-host-info\.sub\.js$|service-workers/)")
 
 
 def wrapper(source, script):
@@ -56,8 +59,11 @@ def on_free_port(make):
 
 
 class Servers:
-    def __init__(self, report):
-        """`report` is what testharnessreport.js has to be."""
+    def __init__(self, report, http_for_https=False):
+        """`report` is what testharnessreport.js has to be.
+
+        The tests of service workers want https, which is not spoken here. As names below localhost are secure
+        over http, too, the addresses of this server are made http ones with `http_for_https`."""
         logging.getLogger("wptserve").setLevel(logging.CRITICAL)  # tests ask for much that is missing
         self.stash = stash.StashServer(None, authkey=os.urandom(16).hex())
         self.stash.__enter__()
@@ -84,6 +90,15 @@ class Servers:
             with open(file, encoding="utf-8") as f:
                 return [("Content-Type", "text/javascript"), *headers], worker_wrapper(f.read(), os.path.basename(file))
 
+        def send_file(request, response):
+            result = handlers.file_handler(request, response)
+            if http_for_https and OWN_HTTPS_IN.match(request.url_parts.path) and request.url_parts.path.endswith((".js", ".html")):
+                response.content = OWN_HTTPS.sub(b"http://", b"".join(response.iter_content(read_file=True)))
+                for name, value in list(response.headers):
+                    if OWN_HTTPS.search(value):
+                        response.headers.set(name, OWN_HTTPS.sub(b"http://", value))
+            return result
+
         routes = [("GET", "/resources/testharnessreport.js", handlers.handler(send_report)),
                   ("GET", "*.any.html", handlers.handler(send_wrapper)),
                   ("GET", "*.window.html", handlers.handler(send_wrapper)),
@@ -92,7 +107,7 @@ class Servers:
                   ("*", "/tools/*", handlers.ErrorHandler(404)),
                   ("*", "*.py", handlers.python_script_handler),
                   ("GET", "*.asis", handlers.as_is_handler),
-                  ("GET", "*", handlers.file_handler)]
+                  ("GET", "*", send_file)]
         ports = {"http": [0, 0], "ws": [0]}  # until the servers have theirs
         self.config = config.ConfigBuilder(logging.getLogger("wptserve"), subdomains={"www", "www1", "www2"}, not_subdomains={"nonexistent"},
                                            browser_host=HOST, alternate_hosts={"alt": OTHER_HOST}, doc_root=WPT, ports=ports,
@@ -108,6 +123,8 @@ class Servers:
         self.servers = [on_free_port(lambda port: server.WebTestHttpd(host="127.0.0.1", port=port, doc_root=WPT, routes=routes, config=self.config,
                                                                       bind_address=False)) for _ in range(2)]
         self.config["ports"]["http"] = [s.port for s in self.servers]
+        if http_for_https:
+            self.config["ports"]["https"] = self.config["ports"]["http"]
         for s in self.servers:
             s.start()
 

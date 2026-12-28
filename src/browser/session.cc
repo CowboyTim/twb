@@ -12,7 +12,11 @@ Session::Session(Browser& browser, const std::string& networkDirectory, const st
                  const std::string& storageDirectory, const std::string& serviceWorkersDirectory,
                  const std::string& cachesDirectory)
     : browser_(browser),
-      network(browser, networkDirectory, cacheDirectory, [this] { workers.endAll(); }),
+      network(browser, networkDirectory, cacheDirectory,
+              [this] {
+                navigationAnswers.networkGone();
+                workers.endAll();
+              }),
       storage(storageDirectory),
       processes(browser, *this, ports),
       workers(browser, *this),
@@ -24,13 +28,18 @@ Session::Session(Browser& browser, const std::string& networkDirectory, const st
             network.addClient(client, std::move(socket), {origin});
           },
           serviceWorkers),
+      answerHost(network, serviceWorkers),
+      navigationAnswers(answerHost),
       cacheHosts(processes),
       caches(cacheHosts, cachesDirectory) {
   serviceHosts.bind(serviceWorkers, serviceFetcher, [this] { scheduleServiceWorkers(); });
   serviceFetcher.onChange([this] { scheduleServiceWorkers(); });
+  network.setAnswerObservers([this](ipc::NavigationId id) { navigationAnswers.used(id); },
+                             [this](ipc::NavigationId id) { navigationAnswers.ended(id); });
 }
 
 Session::~Session() {
+  network.setAnswerObservers({}, {});  // nothing of the answers is called after this
   if (serviceTimer_) browser_.loop().cancelTimer(serviceTimer_);
 }
 

@@ -119,6 +119,9 @@ Page::Page(PageHost& host, const ipc::Viewport& viewport, PageOptions options)
 
 Page::~Page() {
   if (serviceClient_) {
+    // A frame's document is no longer controlled when the frame removes it: the router forgets it then, after this. The page
+    // of the tab is never removed, so its state is set here.
+    if (isOutermost()) host_.setControlled(options_.document, PageHost::Controlled::No);
     host_.toBrowser(ipc::RemoveServiceClient{.document = options_.document});
     // A context that is retired may still use the client, through the copy of the service workers that it has, so the
     // context takes it over; it lives as long as the context does.
@@ -1082,7 +1085,7 @@ bindings::Frame* Page::frameOf(const dom::Element& iframe) {
 
 ipc::FetchId Page::startFrame(ipc::StartFetch request) {
   const std::string address = request.url;
-  const ipc::FetchId id = host_.fetch(std::move(request));
+  const ipc::FetchId id = host_.fetchFor(options_.document, headMaker(), std::move(request));
   if (!policies_.isEmpty()) policyFetches_[id] = {csp::Load::Frame, address};
   return id;
 }

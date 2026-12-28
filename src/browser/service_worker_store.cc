@@ -15,7 +15,8 @@
 namespace twb::browser {
 namespace {
 
-constexpr uint8_t kFormat = 2;  // 2: the script type is in each version, the URL and type are not in the registration
+constexpr uint8_t kFormat = 3;  // 3: each script has its hasFetch. 2: the script type is in each version, the URL and type are not in the registration
+constexpr uint8_t kFormatWithoutFetch = 2;  // as 3, but a script has no hasFetch: it is read as true
 constexpr size_t kHexDigits = 32;
 constexpr size_t kMaxImports = 200;
 constexpr uint64_t kMaxBytes = uint64_t{16} << 20;
@@ -130,9 +131,10 @@ void writeScript(Writer& w, const Script& s) {
     w.str(i.file);
     w.u64(i.bytes);
   }
+  w.u8(s.hasFetch ? 1 : 0);
 }
 
-bool readScript(Reader& r, Script& s) {
+bool readScript(Reader& r, Script& s, bool withFetch) {
   uint32_t imports = 0;
   uint8_t type = 0;
   if (!r.str(s.url) || !r.u8(type) || type > 1 || !r.str(s.file) || !r.str(s.mimeType) || !r.str(s.csp) || !r.str(s.referrerPolicy) ||
@@ -146,6 +148,9 @@ bool readScript(Reader& r, Script& s) {
     if (!r.str(i.url) || !r.str(i.file) || !r.u64(i.bytes)) return false;
     total += i.bytes;
   }
+  uint8_t hasFetch = 1;
+  if (withFetch && (!r.u8(hasFetch) || hasFetch > 1)) return false;
+  s.hasFetch = hasFetch == 1;
   return total <= kMaxBytes;
 }
 
@@ -171,7 +176,7 @@ std::optional<PersistedRegistration> ServiceWorkerStore::decode(std::string_view
   uint8_t format = 0;
   uint8_t ucv = 0;
   uint64_t lastCheck = 0;
-  if (!r.u8(format) || format != kFormat || !r.u64(p.key) || p.key == 0 || !r.str(p.scope) || !r.u8(ucv) ||
+  if (!r.u8(format) || (format != kFormat && format != kFormatWithoutFetch) || !r.u64(p.key) || p.key == 0 || !r.str(p.scope) || !r.u8(ucv) ||
       ucv > 2 || !r.u64(lastCheck)) {
     return std::nullopt;
   }
@@ -182,7 +187,7 @@ std::optional<PersistedRegistration> ServiceWorkerStore::decode(std::string_view
     if (!r.u8(present) || present > 1) return std::nullopt;
     if (present) {
       Script s;
-      if (!readScript(r, s)) return std::nullopt;
+      if (!readScript(r, s, format == kFormat)) return std::nullopt;
       *slot = std::move(s);
     }
   }

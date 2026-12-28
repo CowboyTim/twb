@@ -73,6 +73,8 @@ struct Script {
   std::string referrerPolicy;
   uint64_t bytes = 0;
   std::vector<Import> imports;
+  // Whether the script had a listener for `fetch` when it first ran. Records from before this was kept read as true.
+  bool hasFetch = true;
 };
 
 // An event of a version: queued until it can be sent, then in flight until it is finished.
@@ -96,6 +98,7 @@ struct Version {
   int64_t usedAt = 0;  // steady time the last event was finished, or the worker became ready
   uint32_t failedStarts = 0;  // in a row
   bool skipWaiting = false;
+  bool hasFetchKnown = false;  // setHasFetch() has been called: the first run has told
 };
 
 // The script URL and type of a registration are those of its newest version (waiting, else active).
@@ -268,6 +271,9 @@ class ServiceWorkerState {
   // A refused file is the caller's to remove.
   bool importScripts(VersionId version, const std::string& url, const std::string& file, uint64_t bytes);
 
+  // The first run of a version, while it installs, tells whether its script listens for `fetch`. Later calls, and calls
+  // for a version that is not installing, change nothing. False if nothing was changed.
+  bool setHasFetch(VersionId version, bool hasFetch);
   // The worker of a version runs. Its queued events are sent now.
   Actions workerReady(VersionId version, Time now);
   // The worker did not start. Three times in a row, it is not started again before the next navigation.

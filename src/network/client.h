@@ -4,6 +4,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string_view>
 #include <unordered_map>
 
@@ -51,6 +52,8 @@ class Client {
   void on(ipc::SendToSocket m);
   void on(ipc::CloseSocket m);
   void on(ipc::SocketDataUsed m);
+  void on(ipc::AnswerData m);
+  void on(ipc::AnswerEnd m);
 
   // The page, or what is in a frame of it. All are of the same site.
   struct Document {
@@ -67,8 +70,11 @@ class Client {
   // Whether this can be the number of a new document.
   bool takeNumber(ipc::DocumentId id);
   void prepareFrame(const ipc::StartFetch& m, LoadRequest& request);
+  void addAnswerPiece(AnswerFeed& feed, ipc::AnswerData m);
 
   void startWaiting();
+  // Starts a fetch that may wait for a connection, unless it has an answer, which needs none.
+  void startFetch(ipc::StartFetch m, std::optional<ipc::ServiceResponseHead> answer);
   void fetchEnded(ipc::FetchId id, const std::string& error, uint64_t forbiddenBy);
   void misbehave(std::string_view what);
 
@@ -83,6 +89,12 @@ class Client {
   std::deque<ipc::StartFetch> waiting_;
   size_t running_ = 0;
   ipc::FetchId lastId_ = 0;
+  // Bodies of answers whose page has become a download: the answers go on, as their fetch is gone.
+  std::unordered_map<ipc::FetchId, std::shared_ptr<AnswerFeed>> handedOff_;
+  // Numbers of documents below lastDocument_ that may still come, as a page holds back some requests.
+  std::set<ipc::DocumentId> skippedDocuments_;
+  // Acknowledgements are not sent once this client is gone.
+  std::shared_ptr<int> alive_ = std::make_shared<int>(0);
   // Those that are there or have data that was not acknowledged yet.
   std::unordered_map<ipc::SocketId, std::unique_ptr<Socket>> sockets_;
   ipc::SocketId lastSocket_ = 0;

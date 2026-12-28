@@ -3,6 +3,7 @@
 // Each step of the input is a byte for what to do and one for the length of its
 // argument, followed by that.
 
+#include <iterator>
 #include <map>
 #include <string_view>
 
@@ -73,7 +74,9 @@ class Input {
     return b;
   }
   std::span<const uint8_t> bytes() {
-    const auto out = left_.first(std::min<size_t>(byteLength(), left_.size()));
+    // The length is read first, as the size of what is left must be the one after it.
+    const size_t length = byteLength();
+    const auto out = left_.first(std::min(length, left_.size()));
     left_ = left_.subspan(out.size());
     return out;
   }
@@ -146,6 +149,21 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
   ipc::FetchId lastFetch = 0;
   ipc::DocumentId lastDocument = 0;
   ipc::SocketId lastSocket = 0;
+  ipc::NavigationId lastNavigation = 1;  // the navigation above
+  // A head that a service worker may answer with: the bits choose its type, status and parts, and the text is
+  // some of its headers and its location, which may be anything.
+  const auto makeHead = [](unsigned what, const std::string& text) {
+    constexpr uint16_t kStatuses[] = {0, 200, 302, 404, 99, 599, 700};
+    ipc::ServiceResponseHead head;
+    head.type = static_cast<ipc::ServiceResponseType>((what >> 4) % 6);  // the last value is none
+    head.status = kStatuses[(what >> 2) % std::size(kStatuses)];
+    head.url = what & 64 ? "" : "https://www.example.com/" + text.substr(0, 8);
+    head.location = what & 32 ? text : "https://www.example.com/elsewhere";
+    head.isRedirected = (what & 128) != 0;
+    head.headers = {{"Content-Type", text}, {"X-Fuzz", what & 1 ? text : "x"}};
+    const auto bytes = ipc::encode(head);
+    return ipc::Bytes::of(std::string(bytes.begin(), bytes.end()));
+  };
   while (!in.empty()) {
     const unsigned what = in.byte();
     const auto argument = in.bytes();
@@ -156,7 +174,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
       std::advance(request, (what >> 3) % transport.running.size());
     }
     const bool hasRequest = request != transport.running.end();
-    switch (what & 7) {
+    switch (what & 15) {
       case 0:
         // An empty message looks like the end of the connection.
         if (!argument.empty()) renderer.send({argument.begin(), argument.end()}, {});
@@ -237,6 +255,49 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
         } else if (!transport.streams.empty()) {
           transport.streams[(what >> 3) % transport.streams.size()]->client->onClosed(net::NetError::Ok, "");
         }
+        break;
+      case 8: {
+        // A fetch that a service worker answers, of any kind, with a head that may be wrong.
+        ipc::StartFetch m;
+        m.fetch = ++lastFetch;
+        m.kind = static_cast<ipc::FetchKind>((what >> 3) % (static_cast<unsigned>(ipc::FetchKind::kLast) + 1));
+        m.url = text.starts_with("/") ? "https://www.example.com" + text : text;
+        m.mode = static_cast<ipc::RequestMode>((what >> 6) % (static_cast<unsigned>(ipc::RequestMode::kLast) + 1));
+        m.redirect = static_cast<ipc::RedirectMode>((what >> 5) % (static_cast<unsigned>(ipc::RedirectMode::kLast) + 1));
+        m.wantsOpaque = (what & 128) != 0;
+        if (m.kind == ipc::FetchKind::Document) m.frame = ++lastDocument;
+        m.answer.push_back(makeHead(what, text));
+        renderer.send(ipc::encode(ipc::RendererToNetwork(std::move(m))), {});
+        break;
+      }
+      case 9:
+        renderer.send(ipc::encode(ipc::RendererToNetwork(ipc::AnswerData{what >> 3, ipc::Bytes::of(text)})), {});
+        break;
+      case 10:
+        renderer.send(ipc::encode(ipc::RendererToNetwork(ipc::AnswerEnd{what >> 3, (what & 64) == 0})), {});
+        break;
+      case 11: {
+        // A navigation that a browser answers.
+        ipc::Navigate m{.navigation = ++lastNavigation, .url = "https://www.example.com/n"};
+        m.answer.push_back(makeHead(what, text));
+        browser.send(std::move(m));
+        break;
+      }
+      case 12:
+        browser.send(ipc::NavigationAnswerData{(what >> 3) % (lastNavigation + 1), ipc::Bytes::of(text)});
+        break;
+      case 13:
+        browser.send(ipc::NavigationAnswerEnd{(what >> 3) % (lastNavigation + 1), (what & 64) == 0});
+        break;
+      case 14:
+        if (what & 8) {
+          browser.send(ipc::CancelNavigation{(what >> 4) % (lastNavigation + 1)});
+        } else {
+          browser.send(ipc::Deliver{(what >> 4) % (lastNavigation + 1), 1});
+        }
+        break;
+      case 15:
+        renderer.send(ipc::encode(ipc::RendererToNetwork(ipc::AnswerData{lastFetch, ipc::Bytes::of(text)})), {});
         break;
     }
     settle();

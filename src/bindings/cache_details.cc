@@ -18,7 +18,7 @@ std::string encodeCacheDetails(const CacheDetails& details) {
   ipc::Writer w;
   uint8_t version = kCacheDetailsVersion;
   CacheDetails copy = details;
-  w(version, copy);
+  w(version, copy, copy.hidden, copy.destination, copy.isReload, copy.isHistory);
   if (w.bytes.size() > ipc::kMaxCacheHead) return {};
   return bytesOf(w.bytes);
 }
@@ -29,10 +29,18 @@ std::optional<CacheDetails> decodeCacheDetails(std::string_view bytes) {
   ipc::Reader r(std::span<const uint8_t>(data, bytes.size()));
   uint8_t version = 0;
   CacheDetails details;
-  r(version, details);
-  if (version != kCacheDetailsVersion || !r.finished()) return std::nullopt;
+  r(version);
+  // Records of version 1 are read as they were written, with nothing hidden.
+  if (version == 1) {
+    r(details);
+  } else if (version == kCacheDetailsVersion) {
+    r(details, details.hidden, details.destination, details.isReload, details.isHistory);
+  } else {
+    return std::nullopt;
+  }
+  if (!r.finished()) return std::nullopt;
   // A status is between 0 and 999 in what the page can make; anything else is damage.
-  if (details.status > 999) return std::nullopt;
+  if (details.status > 999 || details.hidden.status > 999) return std::nullopt;
   return details;
 }
 

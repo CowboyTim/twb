@@ -3,6 +3,7 @@
 
 #include "base/form_header.h"
 #include "base/strings.h"
+#include "bindings/fetch.h"
 #include "bindings/glue.h"
 #include "dom/forms.h"
 #include "html/encoding.h"
@@ -442,6 +443,13 @@ bool takeWord(Context& c, Value init, const char* name, std::initializer_list<st
 }  // namespace
 
 namespace {
+// Whether a dictionary has any member at all, as the Fetch standard asks for `init`.
+bool hasMembers(VM& vm, Value init) {
+  if (!init.isObject()) return false;
+  ValueList keys(vm);
+  init.asObject()->ownKeys(vm, keys);
+  return keys.size() > 0;
+}
 // A signal that is aborted with the other one, if there is any.
 AbortSignal* following(Context& c, AbortSignal* other) {
   auto* s = c.make<AbortSignal>(Id::AbortSignal);
@@ -468,6 +476,9 @@ Request* Request_new(Context& c, Value input, Value init) {
     r->referrer = from->referrer;
     r->referrerPolicy = from->referrerPolicy;
     r->isKeptAlive = from->isKeptAlive;
+    r->destination = from->destination;
+    r->isReload = from->isReload;
+    r->isHistory = from->isHistory;
     r->signal = from->signal;
   } else {
     TRY(const std::string text, toText(vm, input));
@@ -499,6 +510,8 @@ Request* Request_new(Context& c, Value input, Value init) {
   if (r->mode == "no-cors" && r->method != "GET" && r->method != "HEAD" && r->method != "POST") {
     return vm.throwTypeError("'" + r->method + "' needs CORS");
   }
+  // A navigation request that is made into another one with anything in init is not a navigation any more.
+  if (from && r->mode == "navigate" && hasMembers(vm, init)) r->mode = "same-origin";
   TRY(const Value referrer, member(vm, init, "referrer"));
   if (!referrer.isUndefined()) {
     TRY(const std::string text, toText(vm, referrer));
@@ -558,7 +571,9 @@ Request* Request_new(Context& c, Value input, Value init) {
 std::string Request_method(Context&, Request& self) { return self.method; }
 std::string Request_url(Context&, Request& self) { return self.url; }
 Headers* Request_headers(Context&, Request& self) { return self.headers; }
-std::string Request_destination(Context&, Request&) { return ""; }
+std::string Request_destination(Context&, Request& self) { return self.destination; }
+bool Request_isReloadNavigation(Context&, Request& self) { return self.isReload; }
+bool Request_isHistoryNavigation(Context&, Request& self) { return self.isHistory; }
 std::string Request_duplex(Context&, Request&) { return "half"; }
 std::string Request_referrer(Context&, Request& self) { return self.referrer; }
 std::string Request_referrerPolicy(Context&, Request& self) { return self.referrerPolicy; }
@@ -583,6 +598,9 @@ Request* Request_clone(Context& c, Request& self) {
   r->referrer = self.referrer;
   r->referrerPolicy = self.referrerPolicy;
   r->isKeptAlive = self.isKeptAlive;
+  r->destination = self.destination;
+  r->isReload = self.isReload;
+  r->isHistory = self.isHistory;
   r->signal = following(c, self.signal);
   r->blob = self.blob;
   return r;
@@ -590,9 +608,9 @@ Request* Request_clone(Context& c, Request& self) {
 
 // ---- Response ----
 
-namespace {
-bool hasNoBody(uint32_t status) { return status == 101 || status == 103 || status == 204 || status == 205 || status == 304; }
+bool hasNoBodyStatus(uint32_t status) { return status == 101 || status == 103 || status == 204 || status == 205 || status == 304; }
 
+namespace {
 Response* makeResponse(Context& c, const Body* body, Value init) {
   VM& vm = c.vm();
   auto* r = c.make<Response>(Id::Response);
@@ -610,7 +628,7 @@ Response* makeResponse(Context& c, const Body* body, Value init) {
   TRY(const Value headers, member(vm, init, "headers"));
   TRY_VOID((fillHeaders(c, *r->headers, headers), 0));
   if (body) {
-    if (hasNoBody(r->status)) return vm.throwTypeError("a response with this status cannot have a body");
+    if (hasNoBodyStatus(r->status)) return vm.throwTypeError("a response with this status cannot have a body");
     takeStream(*r, *body);
     if (!body->type.empty() && !headerValue(r->headers->list, "content-type")) r->headers->list.push_back({"content-type", body->type});
   }
@@ -662,7 +680,15 @@ Response* Response_clone(Context& c, Response& self) {
   r->statusText = self.statusText;
   r->status = self.status;
   r->isRedirected = self.isRedirected;
+  if (self.hidden) {
+    // The copy holds the same hidden data, and its body is a branch of the one that is still filled.
+    r->hidden = std::make_shared<OpaqueHold>(*self.hidden);
+    r->hidden->source = nullptr;
+    r->hidden->stream = nullptr;
+    if (self.hidden->stream) std::tie(self.hidden->stream, r->hidden->stream) = teeReadable(c, *self.hidden->stream, true);
+  }
   if (self.stream) return r;
+  if (self.hidden) return r;
   r->isLoading = self.isLoading;
   if (!self.isLoading) return r;
   self.copies.push_back(r);
@@ -702,6 +728,7 @@ void finishBody(Context& c, Response& r, Value error) {
   ValueList kept(c.vm());
   for (const auto& w : r.waiting) kept.push(w.promise);
   if (r.source) error.isUndefined() ? finishBytes(c, *r.source) : r.source->controller->error(c, error);
+  if (r.hidden && r.hidden->source) error.isUndefined() ? finishBytes(c, *r.hidden->source) : r.hidden->source->controller->error(c, error);
   for (const auto& w : std::exchange(r.waiting, {})) settle(c, r, r.body, w);
   if (r.isUsed) r.body = {};
 }
@@ -748,16 +775,17 @@ FetchHandler checked(const std::string& integrity, FetchHandler then) {
   return h;
 }
 
-FetchRequest toFetch(const Request& r) {
+FetchRequest toFetch(const Request& r, bool wantsOpaque) {
   FetchRequest f;
   f.method = r.method;
   f.url = r.url;
   f.headers = r.headers->list;
   f.body = r.body;
   f.hasBody = r.hasBody;
-  f.mode = r.mode == "no-cors"       ? FetchRequest::Mode::NoCors
-           : r.mode == "same-origin" ? FetchRequest::Mode::SameOrigin
-                                     : FetchRequest::Mode::Cors;
+  f.wantsOpaque = wantsOpaque;
+  f.mode = r.mode == "no-cors"                             ? FetchRequest::Mode::NoCors
+           : r.mode == "same-origin" || r.mode == "navigate" ? FetchRequest::Mode::SameOrigin
+                                                             : FetchRequest::Mode::Cors;
   f.credentials = r.credentials == "omit"      ? FetchRequest::Credentials::Omit
                   : r.credentials == "include" ? FetchRequest::Credentials::Include
                                                : FetchRequest::Credentials::SameOrigin;
@@ -781,18 +809,19 @@ namespace {
 // Holds the functions for a promise.
 class Sending final : public Cell {
  public:
-  Sending(Request* r, std::function<void(const FetchRequest&)> go, std::function<void(Value)> no)
-      : Cell(CellKind::Other), request(r), send(std::move(go)), fail(std::move(no)) {}
+  Sending(Request* r, bool isOpaque, std::function<void(const FetchRequest&)> go, std::function<void(Value)> no)
+      : Cell(CellKind::Other), request(r), wantsOpaque(isOpaque), send(std::move(go)), fail(std::move(no)) {}
   void trace(Tracer& t) override { t.visit(request); }
   Request* const request;
+  const bool wantsOpaque;
   const std::function<void(const FetchRequest&)> send;
   const std::function<void(Value)> fail;
 };
-void thenAll(Context& c, Request& r, std::function<void(const FetchRequest&)> send, std::function<void(Value)> fail) {
-  const Value sending = Value::cell(c.vm().heap().make<Sending>(&r, std::move(send), std::move(fail)));
+void thenAll(Context& c, Request& r, bool wantsOpaque, std::function<void(const FetchRequest&)> send, std::function<void(Value)> fail) {
+  const Value sending = Value::cell(c.vm().heap().make<Sending>(&r, wantsOpaque, std::move(send), std::move(fail)));
   thenNative(c.vm(), readAllBytes(c, *r.stream), [](VM&, Args& args) -> Value {
     auto* s = static_cast<Sending*>(captured(args, 0).asCell());
-    FetchRequest f = toFetch(*s->request);
+    FetchRequest f = toFetch(*s->request, s->wantsOpaque);
     std::span<uint8_t> bytes;
     js::bytesOf(args[0], bytes);
     f.body = bytesText(bytes);
@@ -805,9 +834,13 @@ void thenAll(Context& c, Request& r, std::function<void(const FetchRequest&)> se
 }
 }  // namespace
 
-Value WindowOrWorker_fetch(Context& c, EventTarget&, Value input, Value init) {
+Value WindowOrWorker_fetch(Context& c, EventTarget&, Value input, Value init) { return fetchRequest(c, input, init, false); }
+
+Value fetchRequest(Context& c, Value input, Value init, bool isForCache) {
   VM& vm = c.vm();
   TRY(Request* request, Request_new(c, input, init));
+  // A service worker learns of the no-cors answers of other origins as an opaque response, which it keeps as it is.
+  const bool wantsOpaque = isForCache || (c.isServiceWorker() && request->mode == "no-cors");
   PromiseObject* p = newPromise(vm);
   // What is still to be sent is not needed then.
   const auto drop = [&c, request] {
@@ -846,30 +879,58 @@ Value WindowOrWorker_fetch(Context& c, EventTarget&, Value input, Value init) {
   }
   FetchHandler h;
   const bool isHead = request->method == "HEAD";
-  h.onStart = [&c, l, isHead](const ResponseHead& head) {
+  // The URL of an opaqueredirect response is that of the request, without its fragment.
+  const std::string requestUrl = request->url.substr(0, request->url.find('#'));
+  h.onStart = [&c, l, isHead, requestUrl](const ResponseHead& head) {
+    // An opaque response, and one that is an opaqueredirect, hide everything from the script.
+    const std::string type = head.isDefault ? "default" : head.isOpaque ? "opaque" : head.status == 0 ? "opaqueredirect" : head.isCors ? "cors" : "basic";
+    const bool isHidden = type == "opaque" || type == "opaqueredirect";
     Response* r = makeResponse(c, nullptr, {});
-    r->type = head.isOpaque ? "opaque" : head.status == 0 ? "opaqueredirect" : head.isCors ? "cors" : "basic";
-    r->url = head.isOpaque ? "" : head.url;
-    r->status = static_cast<uint32_t>(head.status);
-    r->statusText = head.statusText;
-    r->isRedirected = head.isRedirected;
-    for (const HttpHeader& one : head.headers) r->headers->list.push_back({toAsciiLower(one.name), one.value});
+    r->type = type;
+    r->url = type == "opaqueredirect" ? requestUrl : isHidden ? "" : head.url;
+    r->status = isHidden ? 0 : static_cast<uint32_t>(head.status);
+    r->statusText = isHidden ? "" : head.statusText;
+    r->isRedirected = !isHidden && head.isRedirected;
+    if (isHidden) {
+      auto held = std::make_shared<OpaqueHold>();
+      held->url = head.url;
+      held->status = static_cast<uint32_t>(head.status);
+      held->statusText = head.statusText;
+      held->isRedirected = head.isRedirected;
+      held->location = head.location;
+      for (const HttpHeader& one : head.headers) held->headers.push_back({toAsciiLower(one.name), one.value});
+      if (!isHead && !hasNoBodyStatus(held->status) && held->status != 0) {
+        // Its body is a stream, as any other, but none of it is seen by the script.
+        held->stream = held->source = makeByteStream(c, {}, {});
+      }
+      r->hidden = held;
+    } else {
+      for (const HttpHeader& one : head.headers) r->headers->list.push_back({toAsciiLower(one.name), one.value});
+    }
     r->headers->guard = Headers::Guard::Immutable;
     r->isLoading = true;
     r->fetch = l->fetch;
-    r->hasBody = !isHead && !hasNoBody(r->status) && r->status != 0;
+    r->hasBody = !isHidden && !isHead && !hasNoBodyStatus(r->status) && r->status != 0;
     l->response.reset(r);
     resolvePromise(c.vm(), l->promise.get(), r);
   };
   h.onData = [&c, l](std::span<const uint8_t> data) {
     Response& r = *l->response.get();
-    if (!r.hasBody) return;
-    const auto* const bytes = r.source ? static_cast<ByteController*>(r.source->controller) : nullptr;
+    const ReadableStream* const held = r.hidden ? r.hidden->source : nullptr;
+    if (r.hidden && !held) return;
+    if (!held && !r.hasBody) return;
+    const auto* const bytes = held ? static_cast<ByteController*>(held->controller) : r.source ? static_cast<ByteController*>(r.source->controller) : nullptr;
     if ((bytes ? bytes->queued : r.body.size()) + data.size() > kMaxBody) {
       c.cancelFetch(l->fetch);
       return fail(c, *l, failed(c, "the response is too large"));
     }
     const std::string_view piece(reinterpret_cast<const char*>(data.data()), data.size());
+    if (held) {
+      ReadableStreamController* const k = held->controller;
+      static_cast<ByteController*>(k)->enqueueBytes(c, piece);
+      if (c.vm().hasException()) k->error(c, c.vm().takeException());
+      return;
+    }
     const Content more{std::string(piece)};
     withCopies(r, [&](Response& one) {
       if (!one.source) return one.body.append(more);
@@ -886,11 +947,11 @@ Value WindowOrWorker_fetch(Context& c, EventTarget&, Value input, Value init) {
   if (request->stream) {
     // All of it is needed before anything can be sent.
     const auto shared = std::make_shared<FetchHandler>(std::move(h));
-    thenAll(c, *request, [&c, l, shared](const FetchRequest& f) {
+    thenAll(c, *request, wantsOpaque, [&c, l, shared](const FetchRequest& f) {
       if (!l->hasFailed) l->fetch = c.fetch(f, *shared);
     }, [&c, l](Value error) { fail(c, *l, error); });
   } else {
-    l->fetch = c.fetch(toFetch(*request), std::move(h));
+    l->fetch = c.fetch(toFetch(*request, wantsOpaque), std::move(h));
   }
   request->signal->algorithms.push_back({request, [&c, drop, weak = std::weak_ptr<Loading>(l), signal = request->signal] {
     const auto still = weak.lock();

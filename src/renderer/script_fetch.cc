@@ -63,7 +63,8 @@ std::optional<ipc::StartFetch> messageFor(FetchRequest request, const url::Url& 
                     .nonce = request.policy.nonce,
                     .integrity = request.policy.integrity,
                     .isParserInserted = request.policy.isParserInserted,
-                    .wantsProgress = request.wantsProgress};
+                    .wantsProgress = request.wantsProgress,
+                    .wantsOpaque = request.wantsOpaque};
   for (bindings::HttpHeader& h : request.headers) m.headers.push_back({std::move(h.name), std::move(h.value)});
   if (request.hasBody) {
     auto body = ipc::RequestBody::of(request.body);
@@ -81,7 +82,9 @@ bindings::ResponseHead headFrom(const ipc::ResponseStart& m) {
                               .charset = m.charset,
                               .isRedirected = m.isRedirected,
                               .isOpaque = m.isOpaque,
-                              .isCors = m.isCors};
+                              .isCors = m.isCors,
+                              .isDefault = m.isDefault,
+                              .location = m.location};
   for (const ipc::HttpHeader& h : m.headers) head.headers.push_back({h.name, h.value});
   return head;
 }

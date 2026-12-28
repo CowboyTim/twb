@@ -8,6 +8,7 @@
 #include "bindings/messages.h"
 #include "bindings/objects.h"
 #include "csp/sandbox.h"
+#include "js/builtins/builtins.h"
 
 namespace twb::bindings {
 
@@ -666,20 +667,30 @@ void ServiceWorkerGlobal::waitUntil(Event* event, Value promise) {
     if (running.event->get() == event) number = n;
   }
   if (number == 0) return domError(c_, "InvalidStateError", "the event is over");
-  // Counted before the promise is resolved: that can run getters of the script, which may do anything to the event.
+  // The promise is waited for as it is, without one of TWB's own around it, so its reactions come in the order of the script.
+  // The count goes down in a job that the first reaction queues: a reaction of the script that was made after it still sees
+  // the count positive, but a microtask that it queues does not (as the standard has it).
+  Object* const awaited = promiseResolve(vm_, Value(vm_.intrinsic(Intrinsic::Promise)), promise);
+  if (!awaited) return;
   ++running_[number].pending;
-  PromiseObject* const p = newPromise(vm_);
-  thenNative(vm_, p,
+  thenNative(vm_, static_cast<PromiseObject*>(awaited),
              [](VM& vm, Args& args) -> Value {
-               Context::of(vm).serviceWorkerGlobal().settled(static_cast<uint32_t>(captured(args, 0).asNumber()), true);
+               settleLater(vm, static_cast<uint32_t>(captured(args, 0).asNumber()), true);
                return {};
              },
              [](VM& vm, Args& args) -> Value {
-               Context::of(vm).serviceWorkerGlobal().settled(static_cast<uint32_t>(captured(args, 0).asNumber()), false);
+               settleLater(vm, static_cast<uint32_t>(captured(args, 0).asNumber()), false);
                return {};
              },
              {Value::number(number)});
-  resolvePromise(vm_, p, promise);
+}
+
+void ServiceWorkerGlobal::settleLater(VM& vm, uint32_t number, bool isOk) {
+  const NativeCode settle = [](VM& v, Args& args) -> Value {
+    Context::of(v).serviceWorkerGlobal().settled(static_cast<uint32_t>(args[0].asNumber()), args[1].asBool());
+    return {};
+  };
+  vm.enqueue({VM::JobKind::Native, vm.realm(), Value::number(number), Value(isOk), Value(), Value(), settle});
 }
 
 void ServiceWorkerGlobal::start(ipc::ServiceWorkerId worker, const ipc::RegistrationInfo& info) {

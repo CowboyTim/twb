@@ -7,6 +7,7 @@
 
 #include "csp/sandbox.h"
 #include "renderer/child_frame.h"
+#include "renderer/fetch_router.h"
 #include "renderer/page.h"
 #include "renderer/remote_ports.h"
 #include "renderer/secure_url.h"
@@ -18,6 +19,11 @@ using namespace std::chrono_literals;
 
 // How long a document waits for the browser to add it as a client, before it goes on without.
 constexpr auto kMaxClientWait = 2s;
+
+// Whether the browser says that a document is controlled: by a worker that has a `fetch` listener, which is then asked.
+FetchRouter::Controlled controlledBy(const std::vector<ipc::ServiceWorkerInfo>& controller) {
+  return !controller.empty() && controller[0].hasFetch ? FetchRouter::Controlled::Yes : FetchRouter::Controlled::No;
+}
 
 }  // namespace
 
@@ -115,11 +121,16 @@ void Page::startServiceClient() {
   if (tab_->site.empty() || url_->site() != tab_->site || !isSecureChain()) return;
   serviceClient_ = std::make_unique<PageServiceWorkers>(*this, options_.document);
   waitingForClient_ = true;
+  // Requests of the document wait until the browser has said whether it is controlled; see FetchRouter.
+  host_.setControlled(options_.document, PageHost::Controlled::Waiting);
   host_.toBrowser(ipc::AddServiceClient{.document = options_.document, .url = url_->href(false), .isNested = !isOutermost()});
-  // The timer ends only the wait that it was made for: a document that has started since has its own.
+  // The timer ends only the wait that it was made for, and only if the browser has not answered: a document that has started
+  // since has its own. Then the document is not controlled, unless the browser adds it after all.
   const void* wait = serviceClient_.get();
   host_.runAfter(kMaxClientWait, [this, wait, alive = std::weak_ptr<int>(alive_)] {
-    if (!alive.expired() && serviceClient_.get() == wait) finishClientWait();
+    if (alive.expired() || serviceClient_.get() != wait || !waitingForClient_) return;
+    host_.setControlled(options_.document, PageHost::Controlled::No);
+    finishClientWait();
   });
 }
 
@@ -156,6 +167,7 @@ void Page::afterTaskOf(ipc::DocumentId document) {
 void Page::clientAdded(const ipc::ClientAdded& m) {
   Page* page = pageOfDocument(m.document);
   if (!page) return;
+  host_.setControlled(m.document, controlledBy(m.controller));
   bindings::Context* c = page->context_.get();
   if (c && c->client().serviceWorkerClient()) c->serviceWorkers().clientAdded(m);
   if (Page* again = pageOfDocument(m.document)) again->finishClientWait();
@@ -163,6 +175,7 @@ void Page::clientAdded(const ipc::ClientAdded& m) {
 
 void Page::controllerChanged(const ipc::ControllerChanged& m) {
   Page* page = pageOfDocument(m.document);
+  if (page) host_.setControlled(m.document, controlledBy(m.controller));
   bindings::Context* c = page ? page->context_.get() : nullptr;
   if (!c || !c->client().serviceWorkerClient()) return;
   c->serviceWorkers().controllerChanged(m);

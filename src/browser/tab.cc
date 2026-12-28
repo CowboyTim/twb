@@ -124,7 +124,8 @@ void Tab::close() {
 
 void Tab::cancelPending() {
   ++generation_;
-  if (pending_) window_.session().network.cancel(pending_->id);
+  if (pending_ && pending_->id) window_.session().network.cancel(pending_->id);
+  if (navigationFetch_) window_.session().serviceWorkers.removeTabAsker(std::exchange(navigationFetch_, 0));
   pending_.reset();
   if (nextPage_) {
     dropQuestions(nextPage_->id);
@@ -165,16 +166,108 @@ void Tab::startOpen(Target target) {
     return failAfterUnload(target, {"This address cannot be opened", shown, "", ""},
                            "failed " + shown + ": unsupported address");
   }
+  pending_ = Pending{0, std::move(target), {}};
+  // A service worker of the address answers first; otherwise, or if it cannot, the network loads it.
+  if (!askServiceWorker()) navigate({});
+  window_.onTabChanged(*this);
+}
+
+// The head of the document request, as the loader sends it to a document (network/loader.cc).
+bool Tab::askServiceWorker() {
+  const Target& target = pending_->target;
+  const auto parsed = url::Url::parse(target.url);
+  if (!parsed || target.cacheMode == ipc::CacheMode::Bypass || !runsScripts()) return false;
+  ipc::ServiceFetchHead head;
+  head.method = target.post ? "POST" : "GET";
+  head.headers = {{"Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"}, {"Upgrade-Insecure-Requests", "1"}};
+  if (target.post && !target.post->contentType.empty()) head.headers.push_back({"Content-Type", target.post->contentType});
+  head.mode = ipc::ServiceFetchMode::Navigate;
+  head.credentials = ipc::Credentials::Include;
+  head.redirect = ipc::RedirectMode::Manual;
+  head.cacheMode = target.cacheMode;
+  head.referrerPolicy = target.referrerPolicy;
+  if (const auto from = url::Url::parse(target.initiator)) head.referrer = url::referrerFor(*from, *parsed, target.referrerPolicy);
+  head.destination = "document";
+  head.isReload = target.isReload;
+  head.isHistory = target.isHistory;
+  std::vector<ipc::RequestBody> body;
+  if (target.post) {
+    auto made = ipc::RequestBody::of(target.post->body);
+    if (!made) return false;  // too large: the network says so
+    body.push_back(std::move(*made));
+  }
+  ServiceWorkers& workers = window_.session().serviceWorkers;
+  const uint32_t asker = browser_.newId();
+  workers.addTabAsker(asker, [weak = weak_from_this(), generation = generation_](ServiceFetches::ToAsker message) {
+    if (const auto tab = weak.lock()) tab->onWorkerAnswer(generation, std::move(message));
+  });
+  // Set before the call: the answer may come during it, and it must find the asker of this navigation.
+  navigationFetch_ = asker;
+  const unsigned generation = generation_;
+  const std::string url = target.url;  // the call may end the pending navigation
+  const std::optional<uint32_t> replaced = page_ ? std::optional<uint32_t>(page_->id) : std::nullopt;
+  std::string resultingClient;
+  const bool isGiven = workers.startNavigationFetch(asker, url, head, std::move(body), replaced, resultingClient, currentTime());
+  if (generation == generation_ && pending_) pending_->target.resultingClient = std::move(resultingClient);
+  if (!isGiven) {
+    navigationFetch_ = 0;
+    workers.removeTabAsker(asker);
+    return false;
+  }
+  window_.session().scheduleServiceWorkers();  // the answer may time out
+  return true;
+}
+
+// Loads the navigation of pending_ by the network. The answer of a worker, if there is one, is its response.
+ipc::NavigationId Tab::navigate(std::vector<ipc::Bytes> answer) {
+  Target& target = pending_->target;
   Navigate request{.url = target.url, .initiator = target.initiator, .cacheMode = target.cacheMode, .referrerPolicy = target.referrerPolicy};
   if (const auto post = std::exchange(target.post, nullptr)) {
-    request.post.push_back(std::move(post->body));
-    request.contentType = std::move(post->contentType);
+    // A new body of the form: the network takes its own, as a worker has its own.
+    auto made = ipc::RequestBody::of(post->body);
+    if (!made) {
+      onFailed({0, target.url, "the form is too large", ""});
+      return 0;
+    }
+    request.post.push_back(std::move(*made));
+    request.contentType = post->contentType;
   }
-  pending_ = Pending{0, std::move(target), {}};
+  request.answer = std::move(answer);
   pending_->id = window_.session().network.navigate(
       std::move(request), {[this](NavigationReady m) { onReady(std::move(m)); },
                            [this](NavigationFailed m) { onFailed(std::move(m)); }});
-  window_.onTabChanged(*this);
+  return pending_->id;
+}
+
+// The answer of a worker to the navigation of one generation. A navigation that has moved on gets none of it. Only the
+// head comes here: the body goes to the session's NavigationAnswers, which outlives the pending navigation.
+void Tab::onWorkerAnswer(unsigned generation, ServiceFetches::ToAsker message) {
+  if (generation != generation_ || !pending_) return;
+  auto* answer = std::get_if<ipc::ServiceFetchAnswer>(&message);
+  if (!answer) return;
+  Session& session = window_.session();
+  ServiceWorkers& workers = session.serviceWorkers;
+  const uint32_t asker = navigationFetch_;
+  navigationFetch_ = 0;
+  if (answer->result == ipc::ServiceFetchResult::Response) {
+    // Moved, not copied: an initializer list would copy the head.
+    std::vector<ipc::Bytes> head;
+    head.push_back(std::move(answer->head));
+    const ipc::NavigationId navigation = navigate(std::move(head));
+    if (!navigation) return workers.removeTabAsker(asker);
+    // The body is relayed from here on, whatever the tab does next: the network's answer is its navigation's.
+    session.navigationAnswers.start(navigation, asker);
+    workers.addTabAsker(asker, session.navigationAnswers.receiver(asker));
+    return;
+  }
+  // Nothing follows a network answer or a failure, so the worker is not needed any more.
+  workers.endTabAsker(asker);
+  if (answer->result == ipc::ServiceFetchResult::Network) return (void)navigate({});
+  onFailed({0, pending_->target.url, "the service worker of the site failed", ""});
+}
+
+bool Tab::runsScripts() const {
+  return browser_.options().javascript && browser_.profile().settings().runsScripts();
 }
 
 void Tab::openInternal(Target target) {
@@ -216,7 +309,10 @@ void Tab::finishReady(const NavigationReady& ready) {
   pending_.reset();
   target.url = ready.url;
   createPage(std::move(target), ready.status, {});
-  if (nextPage_) window_.session().network.deliver(ready.navigation, nextPage_->id);
+  if (nextPage_) {
+    window_.session().network.deliver(ready.navigation, nextPage_->id);
+    window_.session().navigationAnswers.delivered(ready.navigation, nextPage_->id);
+  }
 }
 
 // The page stays, or if there is none, the tab goes.
@@ -331,7 +427,8 @@ void Tab::reload(bool bypassCache) {
         .entry = index_,
         .scrollX = e.scrollX,
         .scrollY = e.scrollY,
-        .state = e.state});
+        .state = e.state,
+        .isReload = true});
 }
 
 void Tab::stop() {
@@ -365,7 +462,8 @@ void Tab::go(int offset) {
         .entry = to,
         .scrollX = e.scrollX,
         .scrollY = e.scrollY,
-        .state = e.state});
+        .state = e.state,
+        .isHistory = true});
 }
 
 std::string Tab::shownUrl() const {
@@ -393,6 +491,12 @@ void Tab::createPage(Target target, int32_t status, std::optional<std::string> h
   const uint32_t id = p->id = browser_.newId();
   p->target = std::move(target);
   p->status = status;
+  // The document of the navigation has the id that its fetch named, if the URL is still the one it was asked for.
+  if (!p->target.resultingClient.empty()) {
+    if (const auto u = url::Url::parse(p->target.url); u && u->isHttp()) {
+      window_.session().serviceWorkers.reserveClient(id, 0, u->origin(), p->target.resultingClient);
+    }
+  }
   p->process = browser_.launch("twb-renderer", Browser::Isolation::Full, {}, std::move(theirs),
                                [this, id](const std::string& how) { onPageGone(id, how); });
   // Without its decoder a page still works, only without images.
@@ -555,7 +659,11 @@ void Tab::on(Page& page, FollowLink m) {
     return browser_.downloads().load(window_.sharedSession(), window_.isIncognito(),
                                      {.url = target.url, .initiator = target.initiator, .referrerPolicy = target.referrerPolicy}, m.fileName);
   }
-  if (!m.post.empty()) target.post = std::make_shared<Post>(Post{std::move(m.post[0]), std::move(m.contentType)});
+  if (!m.post.empty()) {
+    auto body = m.post[0].take();
+    if (!body) return onPageGone(page.id, "forbidden form");
+    target.post = std::make_shared<Post>(Post{std::move(*body), std::move(m.contentType)});
+  }
   if (m.target == LinkTarget::Current) {
     if (isLeftToUser(page) || !mayNavigate(page)) return;
     if (isNext) {
@@ -857,6 +965,7 @@ void Tab::leftPage(uint32_t id) {
   Session& session = window_.session();
   session.workers.onPageGone(id);
   session.serviceWorkers.processGone(id, currentTime());
+  session.navigationAnswers.clientGone(id);
   session.caches.processGone(id);
   session.scheduleServiceWorkers();
 }
@@ -873,6 +982,36 @@ void Tab::onCacheRequest(Page& page, ipc::RendererToBrowser m) {
   if (!page.hasScripts || page.isInternal()) return onPageGone(page.id, "no caches here");
   // The page's id is its process as the caches see it. A call that breaks the contract ends the page.
   if (!window_.session().caches.receive(page.id, std::move(m))) onPageGone(page.id, "broke the Cache API");
+}
+
+// The fetch calls of a page: a request, its cancel, and the use of a piece. A page never answers a worker's fetch.
+void Tab::onFetchRequest(Page& page, ipc::RendererToBrowser m) {
+  if (page.isInternal()) return onPageGone(page.id, "no fetch events here");
+  ServiceWorkers& workers = window_.session().serviceWorkers;
+  const Time now = currentTime();
+  const uint32_t process = page.id;
+  const bool isOk = std::visit(
+      [&](auto&& message) -> bool {
+        using T = std::decay_t<decltype(message)>;
+        if constexpr (std::is_same_v<T, ipc::StartServiceFetch>) {
+          // With the scripts off, the page's request goes to the network at once: no worker answers for it.
+          if (!runsScripts()) {
+            workers.declineFetch(process, message.request);
+            return true;
+          }
+          const uint32_t document = message.document;
+          return workers.startFetch(process, document, std::move(message), now);
+        } else if constexpr (std::is_same_v<T, ipc::CancelServiceFetch>) {
+          return workers.cancelFetch(process, message.request);
+        } else if constexpr (std::is_same_v<T, ipc::ServiceFetchUsed>) {
+          return workers.fetchPieceUsed(process, message);
+        } else {
+          return false;
+        }
+      },
+      std::move(m));
+  if (!isOk) return onPageGone(page.id, "invalid fetch call");
+  window_.session().scheduleServiceWorkers();
 }
 
 void Tab::onServiceRequest(Page& page, ipc::RendererToBrowser m) {

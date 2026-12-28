@@ -157,9 +157,15 @@ bool ServiceWorkerHosts::handle(uint32_t process, VersionId version, RendererToB
         using T = std::decay_t<decltype(message)>;
         // A worker sends document 0 for itself; the other document numbers belong to pages and are refused here.
         if constexpr (std::is_same_v<T, ServiceWorkerReady>) {
-          return workers.serviceWorkerReady(version, now);
+          return workers.serviceWorkerReady(version, message.hasFetch, now);
         } else if constexpr (std::is_same_v<T, ServiceWorkerEventDone>) {
           return workers.serviceWorkerEventDone(version, message, now);
+        } else if constexpr (std::is_same_v<T, ServiceFetchAnswer>) {
+          return workers.fetchAnswer(version, std::move(message), now);
+        } else if constexpr (std::is_same_v<T, ServiceFetchData>) {
+          return workers.fetchData(version, std::move(message), now);
+        } else if constexpr (std::is_same_v<T, ServiceFetchEnd>) {
+          return workers.fetchEnd(version, message, now);
         } else if constexpr (std::is_same_v<T, KeepImport>) {
           return workers.keepImport(version, std::move(message), now);
         } else if constexpr (std::is_same_v<T, SkipWaiting>) {

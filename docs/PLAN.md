@@ -372,8 +372,8 @@ document, with the address and the policies that its script came with. A worker 
 is ended from outside, as the engine looks for that in every loop; a page that goes waits for its workers.
 Threads give no protection from each other, which does not matter here: a worker is always of the same site as its page.
 
-**Shared and service workers** (both work, but service workers cannot answer the requests of pages yet) belong to several tabs, and tabs never share a process. So each
-gets a process of its own, a *worker host*: the renderer program with an empty page that is never shown, whose
+**Shared and service workers** belong to several tabs, and tabs never share a process. So each gets
+a process of its own, a *worker host*: the renderer program with an empty page that is never shown, whose
 address is that of the script. The worker runs there on a thread as others do, and the empty page loads for
 it. Hosts belong to a session, so incognito has its own, and there is one for each origin, address and name.
 
@@ -390,17 +390,26 @@ it. Hosts belong to a session, so incognito has its own, and there is one for ea
   not even a time of last use; a put writes its bodies and one record. An origin may have 1 GiB, or 256 MiB in incognito,
   where all of it stays in memory until the session ends. Missing: a limit for all origins together, and removing what
   was not used for long.
-- Fetches of a page with a service worker go from its renderer through a port to the host, and to the network process
-  only if the worker leaves them alone. For a navigation the browser process asks the worker
-  before the network process, and with a time limit: a broken worker must not make a site unreachable.
-- Order: worker hosts with ports and `SharedWorker`; registration, life cycle and messages of service workers;
-  the Cache API; then `fetch` events, which are what is left to do.
+- A request of a page with a service worker goes to the browser process, which passes it to the host as a `fetch` event.
+  If the worker leaves it alone, the page's process sends it to the network process as usual. An answer of the worker
+  goes to the network process as well, with the request: that one checks it as it checks what a server sends (redirects,
+  frames, policies, types), so a page's process never gets more through a worker than it would without. Bodies come in
+  pieces, at most a few at a time. Pages without a service worker do not take this way at all.
+- For a navigation the browser process asks the worker before the network process, and waits 30 seconds at most: a broken
+  worker must not make a site unreachable. Shift and reload goes past the worker.
+- What a worker fetches from another site without its permission stays hidden from its scripts, but can be given to the
+  page or put into a cache as it is.
 - A document that may have service workers tells the browser process its address before any of its scripts run, and
   waits for the answer, which names the worker that controls it: at most two seconds, and normally too short to measure.
 - Messages and ports to a service worker that still starts wait in the browser process and go on in order.
 - Nothing is written to the profile for pages without service workers, nor when a page with one is merely visited again.
 - Missing in service workers: the current address of a page after `pushState()` or a fragment, the order of clients by
-  focus, workers as clients, `openWindow()` and `navigate()`, the header `Clear-Site-Data`, and `blob:` addresses made by a page.
+  focus, workers as clients (a dedicated worker counts as its page, a shared one is not controlled), `openWindow()` and
+  `navigate()`, the header `Clear-Site-Data`, `blob:` addresses made by a page, and refusing a script that throws when it is
+  registered. Missing in `fetch` events: a redirect is followed without asking a worker again; `about:srcdoc` and `blob:` frames do not
+  inherit the worker of their page; a worker that passes on a download faster than it can be saved is stopped at 512 MiB
+  waiting; navigation preload and static routing. A `keepalive` request that still waits in the network process is lost
+  when its page goes.
 - `SharedWorker` scripts from `blob:` and `data:` addresses exist in one process only, so their text goes along with
   the request, and the policies of the page with it. A `data:` one has an origin that nobody else has: no cookies,
   no storage. Missing: `extendedLifetime`.
@@ -417,11 +426,11 @@ whether it minds, not counting the time that the user takes, and half a second f
 after that it is left anyway, so no page can hold on to its tab.
 
 **What scripts cannot use yet** (each is simply not there, so that pages can
-tell): `fetch` events of service workers, IndexedDB, synchronous
-`XMLHttpRequest` in pages. Workers can draw text only with fonts that they have loaded. `Intl.DurationFormat`
+tell): IndexedDB and synchronous `XMLHttpRequest` in pages. Workers can draw text only with fonts that they have loaded. `Intl.DurationFormat`
 takes objects, but no texts such as "PT1H" yet. `window.open()` opens a tab after the user has clicked, but
 the page gets no handle to it. A stream that is uploaded is read to its end first, and
-`CompressionStream` does not know Brotli. A `Range` cannot be in an attribute, and moving
+`CompressionStream` does not know Brotli. `unhandledrejection` still tells the reason of
+a rejection in a script of another site. A `Range` cannot be in an attribute, and moving
 a selection to the left or right goes by the order of the text, also in Arabic and Hebrew.
 Writing to the clipboard works only within five seconds of a click or a key, and `navigator.clipboard` carries
 text only. Reading it needs a click on "Paste" in a question of the browser, each time. Pasting into an
@@ -473,8 +482,7 @@ is tested in an emulator, but the measurements on a Raspberry Pi 5 are on hold. 
 - Done: shadow DOM, custom elements, import maps, `Range`, selection and editing, streams,
   `MessageChannel`, WebSocket, workers on threads of their own, downloads and uploads,
   `alert()`, `confirm()` and `prompt()`, the events for leaving a page, `navigator.clipboard`, fonts in workers, the
-  registration, life cycle and messages of service workers, and the Cache API.
-- Next: `fetch` events of service workers.
+  service workers with their `fetch` events, and the Cache API.
 - On hold: IndexedDB, in a file format of its own and without SQLite.
 
 Each milestone ends with something that runs.

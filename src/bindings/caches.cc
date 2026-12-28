@@ -10,8 +10,10 @@
 
 #include "bindings/cache_details.h"
 #include "bindings/context.h"
+#include "bindings/fetch.h"
 #include "bindings/glue.h"
 #include "bindings/objects.h"
+#include "bindings/streams.h"
 #include "ipc/serialize.h"
 
 namespace twb::bindings {
@@ -31,7 +33,6 @@ struct AddAll {
 
 // In fetch.cc: what fetch() and new Request() make of their arguments, and the body read as a Blob.
 Request* Request_new(Context& c, Value input, Value init);
-Value WindowOrWorker_fetch(Context& c, EventTarget& self, Value input, Value init);
 Value consume(Context& c, BodyObject& b, BodyObject::Form form);
 
 namespace {
@@ -106,11 +107,20 @@ Headers* makeHeaders(Context& c, const std::vector<ipc::CachedHeader>& list, Hea
   return headers;
 }
 
-// The Vary of a response: all the values of the header, with commas between them. Empty if there is none.
+// The headers of a response as the cache keeps them: those that an opaque response hides are kept too.
+std::vector<ipc::CachedHeader> cachedHeadersOf(const std::vector<HttpHeader>& list) {
+  std::vector<ipc::CachedHeader> out;
+  for (const HttpHeader& h : list) out.push_back({h.name, h.value});
+  return out;
+}
+
+// The Vary of a response: all the values of the header, with commas between them. Empty if there is none. Of an
+// opaque response, the Vary is the one it hides, as the entry keeps it.
 std::string varyOf(const Response* r) {
   std::string vary;
-  if (!r->headers) return vary;
-  for (const HttpHeader& h : r->headers->list) {
+  const std::vector<HttpHeader> none;
+  const std::vector<HttpHeader>& list = r->hidden ? r->hidden->headers : r->headers ? r->headers->list : none;
+  for (const HttpHeader& h : list) {
     if (h.name != "vary") continue;
     vary += vary.empty() ? h.value : ", " + h.value;
   }
@@ -164,7 +174,7 @@ std::optional<Refusal> headOf(const Request* request, Response* response, ipc::C
   if (!request->url.starts_with("http://") && !request->url.starts_with("https://")) {
     return Refusal{"TypeError", "only http and https requests can be put in a cache"};
   }
-  if (response->status == 206) return Refusal{"TypeError", "a partial response cannot be put in a cache"};
+  if ((response->hidden ? response->hidden->status : response->status) == 206) return Refusal{"TypeError", "a partial response cannot be put in a cache"};
   const std::string vary = varyOf(response);
   if (varyAll(vary)) return Refusal{"TypeError", "a response with Vary: * cannot be put in a cache"};
 
@@ -183,6 +193,18 @@ std::optional<Refusal> headOf(const Request* request, Response* response, ipc::C
   details.referrerPolicy = request->referrerPolicy;
   details.integrity = request->integrity;
   details.keepalive = request->isKeptAlive;
+  details.destination = request->destination;
+  details.isReload = request->isReload;
+  details.isHistory = request->isHistory;
+  if (const OpaqueHold* held = response->hidden.get()) {
+    details.hidden = {.isHeld = true,
+                      .url = held->url,
+                      .statusText = held->statusText,
+                      .location = held->location,
+                      .status = held->status,
+                      .redirected = held->isRedirected,
+                      .headers = cachedHeadersOf(held->headers)};
+  }
 
   ipc::CachedHead head;
   head.url = request->url;  // with the fragment: the browser leaves it out when it compares, and keys() gives it back
@@ -245,6 +267,24 @@ Response* responseOf(Context& c, Found& f) {
   r->status = f.details.status;
   r->isRedirected = f.details.redirected;
   r->headers = makeHeaders(c, f.details.headers, Headers::Guard::Immutable);
+  if (f.details.hidden.isHeld) {
+    // What the opaque response hides comes back as a stream, which holds the body as it was put.
+    const HiddenDetails& h = f.details.hidden;
+    auto held = std::make_shared<OpaqueHold>();
+    held->url = h.url;
+    held->statusText = h.statusText;
+    held->location = h.location;
+    held->status = h.status;
+    held->isRedirected = h.redirected;
+    for (const ipc::CachedHeader& one : h.headers) held->headers.push_back({one.name, one.value});
+    if (f.hasBody) {
+      held->stream = makeByteStream(c, {}, {});
+      static_cast<ByteController*>(held->stream->controller)->enqueueBytes(c, f.body);
+      finishBytes(c, *held->stream);
+    }
+    r->hidden = held;
+    return r;
+  }
   if (f.hasBody) {
     r->body = Content(std::move(f.body));
     r->hasBody = true;
@@ -264,6 +304,9 @@ Request* requestOfKey(Context& c, const Found& f) {
   r->referrerPolicy = f.details.referrerPolicy;
   r->integrity = f.details.integrity;
   r->isKeptAlive = f.details.keepalive;
+  r->destination = f.details.destination;
+  r->isReload = f.details.isReload;
+  r->isHistory = f.details.isHistory;
   r->headers = makeHeaders(c, f.head.headers, Headers::Guard::Request);
   r->signal = c.make<AbortSignal>(Id::AbortSignal);
   return r;
@@ -464,6 +507,25 @@ Value onBlob(VM& vm, Args& args) {
   return {};
 }
 
+// Captured: the add, the index and the pair of the request and the response, as for onBlob. The bytes are those that an
+// opaque response hides; they are read as a Uint8Array.
+Value onHeldBytes(VM& vm, Args& args) {
+  Context& c = Context::of(vm);
+  const auto id = static_cast<uint32_t>(captured(args, 0).asNumber());
+  const auto index = static_cast<uint32_t>(captured(args, 1).asNumber());
+  auto* pair = static_cast<js::Array*>(captured(args, 2).asObject());
+  auto* request = static_cast<Request*>(pair->elements()[0].asObject());
+  auto* response = static_cast<Response*>(pair->elements()[1].asObject());
+  std::span<uint8_t> bytes;
+  if (!js::bytesOf(args[0], bytes)) return failAdd(c, id, toJs(c, vm.makeError(ErrorType::TypeError, "the body cannot be read"))), Value();
+  ipc::CachePut entry;
+  if (auto refusal = headOf(request, response, entry)) return failAdd(c, id, refusalValue(c, *refusal)), Value();
+  if (bytes.size() > ipc::kMaxCacheBody) return failAdd(c, id, exceptionOf(c, "QuotaExceededError", "the response is too large")), Value();
+  if (!bytes.empty()) entry.body.push_back(ipc::Bytes::of(std::string(reinterpret_cast<const char*>(bytes.data()), bytes.size())));
+  store(c, id, index, std::move(entry));
+  return {};
+}
+
 // The reason of the body, or of the fetch, is the reason of the batch: it is passed on as it is.
 Value onFailed(VM& vm, Args& args) {
   failAdd(Context::of(vm), static_cast<uint32_t>(captured(args, 0).asNumber()), args[0]);
@@ -477,10 +539,17 @@ void readEntry(Context& c, uint32_t id, uint32_t index, Request* request, Respon
   if (!c.caches().adds().count(id)) return;  // failed already, for example by an abort
   ipc::CachePut entry;
   if (auto refusal = headOf(request, response, entry)) return failAdd(c, id, refusalValue(c, *refusal));
-  if (!response->hasBody) return store(c, id, index, std::move(entry));
+  // What an opaque response hides is read from its stream, as the body of a response that is still loading would be.
+  const bool isHeld = response->hidden && response->hidden->stream;
+  if (!response->hasBody && !isHeld) return store(c, id, index, std::move(entry));
   js::Array* pair = vm.array();
   pair->push(toJs(c, static_cast<const js::Object*>(request)));
   pair->push(toJs(c, static_cast<const js::Object*>(response)));
+  if (isHeld) {
+    auto* held = static_cast<PromiseObject*>(readAllBytes(c, *response->hidden->stream));
+    thenNative(vm, held, onHeldBytes, onFailed, {Value::number(id), Value::number(index), toJs(c, static_cast<const js::Object*>(pair))});
+    return;
+  }
   auto* read = static_cast<PromiseObject*>(consume(c, *response, BodyObject::Form::Blob).asObject());
   thenNative(vm, read, onBlob, onFailed, {Value::number(id), Value::number(index), toJs(c, static_cast<const js::Object*>(pair))});
 }
@@ -555,8 +624,7 @@ Value addAll(Context& c, Cache& owner, const std::vector<Value>& requests) {
       return {};
     }
   }
-  auto* target = static_cast<EventTarget*>(native(c, toJs(c, c.global()), Id::EventTarget));
-  if (!target) {
+  if (!native(c, toJs(c, c.global()), Id::EventTarget)) {
     typeError(c, "there is no window or worker to fetch with");
     return {};
   }
@@ -566,7 +634,7 @@ Value addAll(Context& c, Cache& owner, const std::vector<Value>& requests) {
     if (!c.caches().adds().count(id)) break;  // one failed already
     js::Array* pair = vm.array();
     pair->push(requests[i]);
-    const Value fetched = WindowOrWorker_fetch(c, *target, requests[i], Value());
+    const Value fetched = fetchRequest(c, requests[i], Value(), true);
     if (vm.hasException()) {
       failAdd(c, id, vm.takeException());
       break;

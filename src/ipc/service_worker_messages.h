@@ -34,7 +34,8 @@ struct ServiceWorkerInfo {
   RegistrationId registration = 0;
   ServiceWorkerStage stage = ServiceWorkerStage::Installing;
   std::string url;
-  template <typename V> void visit(V& v) { v(id, registration, stage, url); }
+  bool hasFetch = false;  // its script had a listener for `fetch` when it first ran; without one it is never asked
+  template <typename V> void visit(V& v) { v(id, registration, stage, url, hasFetch); }
 };
 // A version that was in a registration and is no longer in it has become redundant.
 struct RegistrationInfo {
@@ -117,7 +118,8 @@ struct PostToServiceWorker {
 
 // Its script has run to the end, and events may come. If it failed: WorkerGone.
 struct ServiceWorkerReady {
-  template <typename V> void visit(V&) {}
+  bool hasFetch = false;  // it has a listener for `fetch`
+  template <typename V> void visit(V& v) { v(hasFetch); }
 };
 // The event, and all that it was told to wait for, is over. isOk: nothing of that was rejected.
 struct ServiceWorkerEventDone {
