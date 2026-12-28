@@ -38,6 +38,8 @@ if(TWB_ALL_MODULES)
   add_test(NAME browser_model COMMAND browser_model_test)
   twb_test(worker_ports_test twb_browser browser/worker_ports_test.cc)
   add_test(NAME worker_ports COMMAND worker_ports_test)
+  twb_test(service_worker_test twb_browser browser/service_worker_test.cc)
+  add_test(NAME service_worker COMMAND service_worker_test)
   twb_test(files_test twb_files files/files_test.cc)
   add_test(NAME files COMMAND files_test)
 

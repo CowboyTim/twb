@@ -38,6 +38,8 @@ class RecordLog {
   void erase(std::string_view key);
   // Writes the file again now, so that nothing erased is left in it.
   void compact();
+  // Writes the appended records to the disk now (they are only written, not synced, by put() and erase()).
+  void sync();
 
  private:
   RecordLog(std::string path, Snapshot snapshot) : path_(std::move(path)), snapshot_(std::move(snapshot)) {}

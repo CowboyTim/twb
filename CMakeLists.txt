@@ -148,7 +148,8 @@ if(TWB_ALL_MODULES)
   add_library(twb_browser STATIC src/browser/address.cc src/browser/bookmarks.cc src/browser/display.cc
     src/browser/history.cc
     src/browser/icons.cc src/browser/internal_pages.cc src/browser/profile.cc src/browser/settings.cc
-    src/browser/site_storage.cc src/browser/text_field.cc src/browser/ui_text.cc src/browser/worker_ports.cc src/browser/worker_script.cc)
+    src/browser/site_storage.cc src/browser/text_field.cc src/browser/ui_text.cc src/browser/worker_ports.cc src/browser/worker_script.cc
+    src/browser/service_worker_state.cc src/browser/service_worker_store.cc)
   target_link_libraries(twb_browser PUBLIC twb_sandbox twb_font_matcher twb_gfx twb_storage twb_url)
   add_library(twb_files STATIC src/files/desktop.cc src/files/folder.cc src/files/names.cc src/files/user_dirs.cc)
   target_link_libraries(twb_files PUBLIC twb_storage twb_url ${CMAKE_DL_LIBS})

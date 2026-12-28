@@ -124,6 +124,10 @@ void RecordLog::append(const std::string& record) {
   if (::ftruncate(file_.get(), static_cast<off_t>(size_)) != 0) file_.reset();
 }
 
+void RecordLog::sync() {
+  if (file_) ::fdatasync(file_.get());
+}
+
 void RecordLog::compact() {
   std::string all(kMagic);
   snapshot_([&](std::string_view key, std::string_view value) { all += encodeRecord(kPut, key, value); });
