@@ -9,7 +9,8 @@
 namespace twb::browser {
 
 Session::Session(Browser& browser, const std::string& networkDirectory, const std::string& cacheDirectory,
-                 const std::string& storageDirectory, const std::string& serviceWorkersDirectory)
+                 const std::string& storageDirectory, const std::string& serviceWorkersDirectory,
+                 const std::string& cachesDirectory)
     : browser_(browser),
       network(browser, networkDirectory, cacheDirectory, [this] { workers.endAll(); }),
       storage(storageDirectory),
@@ -22,7 +23,9 @@ Session::Session(Browser& browser, const std::string& networkDirectory, const st
           [this](ipc::ClientId client, UniqueFd socket, const std::string& origin) {
             network.addClient(client, std::move(socket), {origin});
           },
-          serviceWorkers) {
+          serviceWorkers),
+      cacheHosts(processes),
+      caches(cacheHosts, cachesDirectory) {
   serviceHosts.bind(serviceWorkers, serviceFetcher, [this] { scheduleServiceWorkers(); });
   serviceFetcher.onChange([this] { scheduleServiceWorkers(); });
 }

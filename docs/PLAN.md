@@ -384,12 +384,17 @@ it. Hosts belong to a session, so incognito has its own, and there is one for ea
   together, passes the messages on without reading them, and closes the other end when a process goes. A port
   that is sent along gets new numbers. There are limits to the ports of a page and to what may wait.
 - Registrations of service workers, and their scripts, are kept in the profile: a record log per origin,
-  as localStorage has, and files for the bodies as in the HTTP cache. The same store carries the Cache API.
+  as localStorage has, and files for the bodies as in the HTTP cache.
+- The Cache API (`caches`) is kept in the same way, in `caches` in the profile. The browser process has the caches of
+  each origin and decides what matches; the page or worker gets the results in small batches. Looking writes nothing,
+  not even a time of last use; a put writes its bodies and one record. An origin may have 1 GiB, or 256 MiB in incognito,
+  where all of it stays in memory until the session ends. Missing: a limit for all origins together, and removing what
+  was not used for long.
 - Fetches of a page with a service worker go from its renderer through a port to the host, and to the network process
   only if the worker leaves them alone. For a navigation the browser process asks the worker
   before the network process, and with a time limit: a broken worker must not make a site unreachable.
 - Order: worker hosts with ports and `SharedWorker`; registration, life cycle and messages of service workers;
-  the Cache API; then `fetch` events. The first three are done, except for the Cache API.
+  the Cache API; then `fetch` events, which are what is left to do.
 - A document that may have service workers tells the browser process its address before any of its scripts run, and
   waits for the answer, which names the worker that controls it: at most two seconds, and normally too short to measure.
 - Messages and ports to a service worker that still starts wait in the browser process and go on in order.
@@ -412,7 +417,7 @@ whether it minds, not counting the time that the user takes, and half a second f
 after that it is left anyway, so no page can hold on to its tab.
 
 **What scripts cannot use yet** (each is simply not there, so that pages can
-tell): `fetch` events of service workers and the Cache API, IndexedDB, synchronous
+tell): `fetch` events of service workers, IndexedDB, synchronous
 `XMLHttpRequest` in pages. Workers can draw text only with fonts that they have loaded. `Intl.DurationFormat`
 takes objects, but no texts such as "PT1H" yet. `window.open()` opens a tab after the user has clicked, but
 the page gets no handle to it. A stream that is uploaded is read to its end first, and
@@ -467,9 +472,9 @@ is tested in an emulator, but the measurements on a Raspberry Pi 5 are on hold. 
 
 - Done: shadow DOM, custom elements, import maps, `Range`, selection and editing, streams,
   `MessageChannel`, WebSocket, workers on threads of their own, downloads and uploads,
-  `alert()`, `confirm()` and `prompt()`, the events for leaving a page, `navigator.clipboard`, fonts in workers, and the
-  registration, life cycle and messages of service workers.
-- Next: the Cache API, then `fetch` events of service workers.
+  `alert()`, `confirm()` and `prompt()`, the events for leaving a page, `navigator.clipboard`, fonts in workers, the
+  registration, life cycle and messages of service workers, and the Cache API.
+- Next: `fetch` events of service workers.
 - On hold: IndexedDB, in a file format of its own and without SQLite.
 
 Each milestone ends with something that runs.

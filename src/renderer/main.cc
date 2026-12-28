@@ -189,6 +189,8 @@ class RendererProcess final : public renderer::PageHost {
   }
   void on(WorkerFailed m) { remotePorts_.onWorkerFailed(m); }
   void on(PortMessage m) { remotePorts_.onPortMessage(m); }
+  void on(CacheFound m) { cacheRouter_.onFound(std::move(m)); }
+  void on(CacheAnswer m) { cacheRouter_.onAnswer(std::move(m)); }
   // ---- Service workers: the page of a document, or the host of a service worker ----
 
   void on(ClientAdded m) {
@@ -400,6 +402,7 @@ class RendererProcess final : public renderer::PageHost {
     return [this](std::function<void()> task) { loop_.post(std::move(task)); };
   }
   renderer::RemotePorts& remotePorts() override { return remotePorts_; }
+  renderer::CacheRouter& cacheRouter() override { return cacheRouter_; }
   void toBrowser(RendererToBrowser m) override {
     std::visit([this](auto&& message) { browser_.send(std::move(message)); }, std::move(m));
   }
@@ -483,6 +486,7 @@ class RendererProcess final : public renderer::PageHost {
   // post what they release, and before browser_ and loop_, which those posts need.
   renderer::RemotePorts remotePorts_{[this](std::function<void()> task) { loop_.post(std::move(task)); },
                                      [this](RendererToBrowser m) { toBrowser(std::move(m)); }};
+  renderer::CacheRouter cacheRouter_{[this](RendererToBrowser m) { toBrowser(std::move(m)); }};
   std::unique_ptr<Channel<GpuToRenderer, RendererToGpu>> gpu_;
   std::unique_ptr<Channel<NetworkToRenderer, RendererToNetwork>> network_;
   std::unique_ptr<Channel<DecoderToRenderer, RendererToDecoder>> decoder_;

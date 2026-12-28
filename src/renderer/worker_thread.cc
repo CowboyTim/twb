@@ -10,7 +10,9 @@
 #include "bindings/scripts.h"
 #include "bindings/worker.h"
 #include "layout/layout.h"
+#include "renderer/cache_router.h"
 #include "renderer/script_fetch.h"
+#include "renderer/secure_url.h"
 #include "renderer/service_worker_host.h"
 #include "renderer/violations.h"
 #include "renderer/web_fonts.h"
@@ -111,6 +113,9 @@ class WorkerClient final : public bindings::NullClient {
   }
 
   ~WorkerClient() override {
+    // The handlers go first, while the js values in them are alive. The context then releases its open caches through the
+    // client, which ends the owner after that: what is still open is released exactly once.
+    if (cache_) cache_->dropHandlers();
     control_->accept = nullptr;
     control_->runService = nullptr;
     if (hub_) hub_->remove(this);
@@ -121,6 +126,7 @@ class WorkerClient final : public bindings::NullClient {
     for (const auto& [id, r] : fontFetches_) link_->ask([r](WorkerServices& page) { page.cancelForWorker(r->id); });
     context_ = nullptr;
     workers_ = nullptr;
+    cache_.reset();
   }
 
   js::VM& vm() { return context_->vm(); }
@@ -186,6 +192,7 @@ class WorkerClient final : public bindings::NullClient {
 
   uint32_t startWorker(bindings::WorkerSetup setup, bindings::WorkerHandler handler) override {
     if (!workers_) workers_ = std::make_unique<WorkerSet>(poster(), link_, hub_, [this](const std::vector<csp::Violation>& v) { report(v); });
+    setup.creatorHasCaches = hasCaches();
     return workers_->start(std::move(setup), std::move(handler), own_);
   }
   void stopWorker(uint32_t id) override {
@@ -196,6 +203,29 @@ class WorkerClient final : public bindings::NullClient {
 
   bindings::PolicySet policies() override { return policies_; }
   bindings::ServiceWorkerClient* serviceWorkerClient() override { return serviceSide_.get(); }
+
+  // ---- Caches ----
+
+  // An opaque worker (data: or a sandbox) has caches whose calls fail. Otherwise they are there in a secure context only.
+  bool isOpaqueWorker() const { return setup_.origin == "null"; }
+  // A dedicated or nested worker has them if its creator has them. A shared or service worker has them by its own origin,
+  // which is that of its page for a blob: script.
+  bool hasCaches() override {
+    if (!setup_.isShared && !service_) return setup_.creatorHasCaches;
+    if (isOpaqueWorker()) return true;
+    const auto origin = url::Url::parse(setup_.origin);
+    return origin && origin->isHttp() && isSecureUrl(*origin);
+  }
+  bindings::CacheClient* cacheClient() override {
+    if (!hasCaches() || isOpaqueWorker()) return nullptr;
+    if (!cache_) {
+      // The calls go to the page thread through the link, which does not wait; the router answers on this thread.
+      cache_ = std::make_unique<CacheClientOf>([link = link_](std::function<void(CacheRouter&)> task) {
+        link->ask([task = std::move(task)](WorkerServices& page) { task(page.cacheRouter()); });
+      }, setup_.origin, poster());
+    }
+    return cache_.get();
+  }
 
   void report(const std::vector<csp::Violation>& violations) {
     if (violations.empty()) return;
@@ -654,6 +684,7 @@ class WorkerClient final : public bindings::NullClient {
   dom::Document document_;  // empty
   // Before the context, which uses it for as long as it is there.
   std::unique_ptr<ServiceSide> serviceSide_;
+  std::unique_ptr<CacheClientOf> cache_;  // made when the worker has caches that are not opaque
   std::unique_ptr<Context> context_;
   std::unique_ptr<WorkerSet> workers_;
   WebFonts webFonts_;

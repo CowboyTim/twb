@@ -3,6 +3,8 @@
 #include <string>
 
 #include "base/event_loop.h"
+#include "browser/cache_hosts.h"
+#include "browser/cache_storage.h"
 #include "browser/network.h"
 #include "browser/service_worker_fetcher.h"
 #include "browser/service_worker_hosts.h"
@@ -22,7 +24,8 @@ namespace twb::browser {
 struct Session {
   // Without directories it keeps everything in memory.
   Session(Browser& browser, const std::string& networkDirectory, const std::string& cacheDirectory,
-          const std::string& storageDirectory, const std::string& serviceWorkersDirectory);
+          const std::string& storageDirectory, const std::string& serviceWorkersDirectory,
+          const std::string& cachesDirectory);
   // Cancels the timer of the service workers: nothing of them is called after the session is gone.
   ~Session();
   Session(const Session&) = delete;
@@ -43,6 +46,8 @@ struct Session {
   ServiceWorkerHosts serviceHosts;
   ServiceWorkers serviceWorkers;
   ServiceWorkerFetcher serviceFetcher;
+  CacheHosts cacheHosts;
+  CacheStorage caches;
 
  private:
   EventLoop::TimerId serviceTimer_ = 0;

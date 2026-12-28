@@ -112,6 +112,7 @@ void WorkerProcesses::endProcess(uint32_t id, bool failed) {
       sendTo(page, PortClosed{port});
     }
   }
+  session_.caches.processGone(id);
   process->owner->onEnded(id, failed);
   // The caller may be one of the process's own callbacks, so its processes end later.
   browser_.loop().post([keep = std::move(process)] {});
@@ -134,6 +135,11 @@ std::optional<size_t> WorkerProcesses::queued(uint32_t process) {
   if (Process* p = find(process)) return p->channel->queued();
   Tab* tab = tabOf(process);
   return tab ? tab->queuedFor(process) : std::nullopt;
+}
+
+bool WorkerProcesses::ownsOrigin(uint32_t id, const std::string& origin) {
+  const Process* process = find(id);
+  return process && !process->isOpaque && process->origin == origin;
 }
 
 Tab* WorkerProcesses::tabOf(uint32_t process) {
@@ -166,6 +172,8 @@ void WorkerProcesses::receive(uint32_t id, RendererToBrowser m) {
           const auto name = message.name.take(kMaxBroadcast), text = message.message.take(kMaxBroadcast);
           if (!name || !text) return endProcess(id, true);
           browser_.onBroadcast(session_, id, origin, *name, *text);
+        } else if constexpr (ipc::CacheRequest<T>) {
+          if (!session_.caches.receive(id, RendererToBrowser(std::move(message)))) endProcess(id, true);
         } else {
           // Anything else is the owner's: it may end the process.
           Process* process = find(id);

@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "bindings/context.h"
+#include "renderer/cache_router.h"
 #include "ipc/messages.h"
 #include "ipc/network_messages.h"
 #include "ipc/service_worker_messages.h"
@@ -63,6 +64,8 @@ class WorkerServices {
   // `ends` are the ports that the message carries: they are numbered here, and sent with it in the same task; see ServiceSide.
   virtual void sendForService(ipc::RendererToBrowser message, std::vector<std::shared_ptr<bindings::PortEnd>> ends) = 0;
   virtual bool mayLoadForService(const std::string& url) = 0;
+  // The Cache API of the process; see CacheRouter.
+  virtual CacheRouter& cacheRouter() = 0;
   // The install of the worker has failed (a script that it keeps is too large): the browser hears of it, once.
   virtual void failInstallForService() = 0;
 };

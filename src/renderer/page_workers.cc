@@ -15,6 +15,8 @@ bindings::Poster Page::poster() {
     post([this, alive, task = std::move(task)] {
       if (alive.expired()) return;
       task();
+      // The task may have removed this page, by a script that removes the frame it is in.
+      if (alive.expired()) return;
       afterTask();
     });
   };
@@ -35,6 +37,7 @@ uint32_t Page::startWorker(bindings::WorkerSetup setup, bindings::WorkerHandler 
     workers_ = std::make_unique<WorkerSet>(poster(), workerLink(), std::static_pointer_cast<BroadcastHub>(context_->world().ofClient),
                                            [this](const std::vector<csp::Violation>& v) { report(v, nullptr); });
   }
+  setup.creatorHasCaches = hasCaches();
   return workers_->start(std::move(setup), std::move(handler), nullptr);
 }
 

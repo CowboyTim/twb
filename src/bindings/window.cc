@@ -215,6 +215,9 @@ Plain* WindowOrWorker_crypto(Context& c, EventTarget&) {
 }
 std::string WindowOrWorker_origin(Context& c, EventTarget&) { return c.origin(); }
 bool isSecureContext(Context& c) {
+  if (!c.isWorker()) {
+    if (const std::optional<bool> secure = c.client().secureContext()) return *secure;
+  }
   // A worker may come from a blob: or data: URL, which says nothing by itself.
   const auto own = c.isWorker() ? url::Url::parse(c.origin()) : std::optional(c.url());
   if (!own) return false;

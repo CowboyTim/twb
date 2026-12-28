@@ -857,6 +857,7 @@ void Tab::leftPage(uint32_t id) {
   Session& session = window_.session();
   session.workers.onPageGone(id);
   session.serviceWorkers.processGone(id, currentTime());
+  session.caches.processGone(id);
   session.scheduleServiceWorkers();
 }
 
@@ -866,6 +867,12 @@ bool Tab::mayHaveServiceWorkers(uint32_t id, const std::string& url) {
   if (!browser_.options().javascript || !browser_.profile().settings().runsScripts()) return false;
   // The top page is the one that the browser knows, which may be a page that is still loading.
   return serviceWorkersAllowed(url, page->target.url);
+}
+
+void Tab::onCacheRequest(Page& page, ipc::RendererToBrowser m) {
+  if (!page.hasScripts || page.isInternal()) return onPageGone(page.id, "no caches here");
+  // The page's id is its process as the caches see it. A call that breaks the contract ends the page.
+  if (!window_.session().caches.receive(page.id, std::move(m))) onPageGone(page.id, "broke the Cache API");
 }
 
 void Tab::onServiceRequest(Page& page, ipc::RendererToBrowser m) {

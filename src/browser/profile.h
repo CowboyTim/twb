@@ -31,6 +31,8 @@ class Profile {
   const std::string& storageDirectory() const { return storageDirectory_; }
   // The registrations of service workers, with the files of their scripts. Empty if in memory.
   const std::string& serviceWorkersDirectory() const { return serviceWorkersDirectory_; }
+  // The Cache API: one record log and a file for each body, per origin.
+  const std::string& cachesDirectory() const { return cachesDirectory_; }
   // For the network process alone. Empty if in memory.
   const std::string& networkDirectory() const { return networkDirectory_; }
   const std::string& cacheDirectory() const { return cacheDirectory_; }
@@ -39,7 +41,7 @@ class Profile {
   Profile(const std::string& directory, std::string cacheDirectory, UniqueFd lock);
 
   const UniqueFd lock_;
-  const std::string networkDirectory_, storageDirectory_, serviceWorkersDirectory_, cacheDirectory_;
+  const std::string networkDirectory_, storageDirectory_, serviceWorkersDirectory_, cachesDirectory_, cacheDirectory_;
   History history_;
   Bookmarks bookmarks_;
   Settings settings_;

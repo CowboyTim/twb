@@ -9,6 +9,7 @@
 #include "renderer/child_frame.h"
 #include "renderer/page.h"
 #include "renderer/remote_ports.h"
+#include "renderer/secure_url.h"
 
 namespace twb::renderer {
 namespace {
@@ -17,13 +18,6 @@ using namespace std::chrono_literals;
 
 // How long a document waits for the browser to add it as a client, before it goes on without.
 constexpr auto kMaxClientWait = 2s;
-
-// As bindings::isSecureContext() says it for a context: https, or a local host.
-bool isSecureUrl(const url::Url& url) {
-  const std::string host = url.host();
-  return url.scheme() == "https" || host == "localhost" || host.ends_with(".localhost") || host == "[::1]" ||
-         (host.starts_with("127.") && host.find_first_not_of("0123456789.") == std::string::npos);
-}
 
 }  // namespace
 
@@ -63,12 +57,48 @@ std::vector<std::shared_ptr<bindings::PortEnd>> PageServiceWorkers::endsOf(const
 
 bool Page::isSecureChain() {
   for (Page* p = this; p; p = p->options_.holder ? &p->options_.holder->parent() : nullptr) {
-    if (!p->url_ || !isSecureUrl(*p->url_)) return false;
+    if (!p->url_) return false;
+    // A document of about: (srcdoc, blank) is a secure context if its ancestors are: its holder is checked next.
+    if (p->url_->scheme() == "about") {
+      if (!p->options_.holder) return false;
+      continue;
+    }
+    // A blob: document is secure by the origin that it has.
+    const auto own = p->url_->scheme() == "blob" ? url::Url::parse(p->url_->origin()) : std::optional(*p->url_);
+    if (!own || !isSecureUrl(*own)) return false;
   }
   return true;
 }
 
+// The caches of a document: there in a secure context of http(s) that has scripts. An opaque origin has no client; its calls fail.
+bool Page::hasCaches() {
+  if (!url_ || !options_.javascript || !isSecureChain()) return false;
+  // A document of about: has the address of its parent, and inherits the origin; see isSecureChain().
+  return url_->isHttp() || url_->scheme() == "about" || url_->scheme() == "blob";
+}
+
+bindings::CacheClient* Page::cacheClient() {
+  if (!hasCaches() || isOpaque()) return nullptr;
+  // As for service workers: the browser takes only documents of the site of the tab, and ends the process otherwise.
+  const auto own = url::Url::parse(origin());
+  if (tab_->site.empty() || !own || own->site() != tab_->site) return nullptr;
+  if (!cache_) {
+    // The page's own poster: it runs the jobs of the script after each task, as a reaction of a promise needs.
+    cache_ = std::make_unique<CacheClientOf>([this](std::function<void(CacheRouter&)> task) { task(host_.cacheRouter()); }, origin(), poster());
+  }
+  return cache_.get();
+}
+
+// A document that starts here has no caches of the one before. Its client goes with the context it was made for, which
+// releases the caches when it is replaced; the handlers go now, while their js values are alive.
+void Page::retireCache() {
+  if (!cache_) return;
+  cache_->dropHandlers();
+  retiredCaches_.push_back(std::move(cache_));
+}
+
 void Page::startServiceClient() {
+  retireCache();
   // The document that starts here has no client of the one before. That one goes with the context it was made for, as the
   // copy of the service workers of that context still refers to it; a wait of the one before is over.
   if (serviceClient_ && context_) context_->keepServiceClient(std::move(serviceClient_));

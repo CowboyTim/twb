@@ -240,6 +240,9 @@ class Tab : public std::enable_shared_from_this<Tab> {
   void on(Page& page, ipc::WorkerGone m);
   // Service workers: the calls of the documents of the page.
   template <ipc::ServiceWorkerRequest T> void on(Page& page, T&& m) { onServiceRequest(page, ipc::RendererToBrowser(std::forward<T>(m))); }
+  // The Cache API: the calls of the documents of the page.
+  template <ipc::CacheRequest T> void on(Page& page, T&& m) { onCacheRequest(page, ipc::RendererToBrowser(std::forward<T>(m))); }
+  void onCacheRequest(Page& page, ipc::RendererToBrowser m);
   void onServiceRequest(Page& page, ipc::RendererToBrowser m);
   // The page is gone, or about to be replaced: its documents leave the service workers, too.
   void leftPage(uint32_t id);

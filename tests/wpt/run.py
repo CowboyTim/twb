@@ -46,7 +46,7 @@ NEEDS = re.compile(r"testdriver\.js|serviceWorker\.")
 # With --service-workers, the tests of these directories run too. Their names may say https and service
 # worker, which is what they are for; the others of LEFT_OUT still do not run. They run over http, as
 # names below localhost are secure, too.
-SERVICE_WORKERS = ["service-workers/service-worker"]
+SERVICE_WORKERS = ["service-workers/service-worker", "service-workers/cache-storage"]
 SERVICE_WORKERS_LEFT_OUT = re.compile(r"/(resources|support|tools|crashtests)/|-manual\.|/tentative/")
 GLOBAL = re.compile(r"^//\s*META:\s*global=(.*)$", re.M)
 REPORT = """

@@ -66,7 +66,7 @@ otherwise. Frames work if they are of the same site as the page; others need pro
 their own (milestone M9). Text of a page can be selected with the mouse or the keyboard and copied
 with Ctrl+C. What a page makes editable can be edited, with Ctrl+B, Ctrl+I, Ctrl+U and Ctrl+Z as usual.
 Workers run on threads of their own. Shared workers have a process of their own. Service workers can be registered, get messages and
-survive a restart, but they cannot answer the requests of pages yet. There is no IndexedDB, among others.
+survive a restart, but they cannot answer the requests of pages yet. Pages and workers can keep responses in `caches`. There is no IndexedDB, among others.
 
 The profile is in `~/.local/share/twb` and the cache in `~/.cache/twb`, or where the
 XDG variables say. `--profile DIR` keeps both in another directory, and `--incognito`

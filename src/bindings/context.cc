@@ -6,6 +6,7 @@
 
 #include "base/log.h"
 #include "base/strings.h"
+#include "bindings/caches.h"
 #include "bindings/custom_elements.h"
 #include "bindings/editor.h"
 #include "bindings/glue.h"
@@ -249,6 +250,7 @@ void Context::retire(std::unique_ptr<Context> c, std::unique_ptr<dom::Document> 
   closeAll(*x.ports);
   x.alive_ = std::make_shared<int>(0);  // what was planned does not happen
   x.cancelFetches();
+  if (x.caches_) x.caches_->end();  // releases the caches while the client is still there
   // A document that is gone keeps its eval policy, as a script of it may still call Function() (HTML: EnsureCSPDoesNotBlockStringCompilation).
   x.evalWhenRetired_ = x.client_->allowsEvalSilently();
   x.client_ = &nullClient();
@@ -273,6 +275,7 @@ Value Context::windowOf(Frame& other) { return &other == frame_.get() ? Value(gl
 void Context::install() {
   prototypes_.resize(kInterfaceCount);
   const bool hasServiceWorkers = client().hasServiceWorkerContainer();
+  const bool hasCaches = client().hasCaches();
   std::vector<Object*> constructors(kInterfaceCount);
   std::unordered_map<std::string_view, std::pair<Object*, Object*>> handlers;
   Object* const global = realm_->global;
@@ -290,7 +293,9 @@ void Context::install() {
     const bool isServiceWorkerOnly = (!hasServiceWorkers && (i.flags & kWithServiceWorkers)) || ((i.flags & kOnlyInServiceWorker) && !isServiceWorker_);
     // What only dedicated workers have, such as Worker and XMLHttpRequest, is not in a service worker.
     const bool isNotInServiceWorker = (i.flags & kNotInServiceWorker) && isServiceWorker_;
-    if (isOtherScope || isServiceWorkerOnly || isNotInServiceWorker || (isWorker_ ? !(i.flags & (kInWorker | kOnlyInWorker)) : (i.flags & kOnlyInWorker) != 0)) {
+    // Where the page is not in a secure context, there is no Cache API at all.
+    const bool isWithoutCaches = (i.flags & kWithCaches) && !hasCaches;
+    if (isOtherScope || isServiceWorkerOnly || isNotInServiceWorker || isWithoutCaches || (isWorker_ ? !(i.flags & (kInWorker | kOnlyInWorker)) : (i.flags & kOnlyInWorker) != 0)) {
       prototypes_[n] = vm_.objectWith(parent);  // for the platform itself
       continue;
     }
@@ -320,6 +325,7 @@ void Context::install() {
       const Member& m = i.members[k];
       if (isWorker_ && m.flags & kNotInWorker) continue;
       if (!hasServiceWorkers && (m.flags & kOnlyWithServiceWorkers)) continue;
+      if (!hasCaches && (m.flags & kOnlyWithCaches)) continue;
       // What cannot be changed would have to be on each object. Only those of the
       // window, of which there is one, are.
       Object* const o = m.flags & kStatic ? statics : i.flags & kGlobal ? global : p;
@@ -476,6 +482,7 @@ void Context::trace(Tracer& t) {
   t.visitAll(selectedControls_);
   watchers_->trace(t);
   if (serviceWorkers_) serviceWorkers_->trace(t);
+  if (caches_) caches_->trace(t);
   for (MessagePort* p : *ports) {
     if (p->isAwaited()) t.visit(p);
   }

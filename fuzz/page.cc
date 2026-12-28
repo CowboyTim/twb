@@ -5,6 +5,7 @@
 
 #include "gfx/frame_check.h"
 #include "base/log.h"
+#include "renderer/cache_router.h"
 #include "renderer/page.h"
 #include "renderer/remote_ports.h"
 
@@ -107,8 +108,10 @@ class Host final : public renderer::PageHost {
   std::deque<uint32_t> fetches, decodes;
   std::vector<ipc::RequestFont> fonts;
   renderer::RemotePorts& remotePorts() override { return ports; }
+  renderer::CacheRouter& cacheRouter() override { return caches; }
   void toBrowser(ipc::RendererToBrowser) override {}
   renderer::RemotePorts ports{poster(), [](ipc::RendererToBrowser) {}};
+  renderer::CacheRouter caches{[](ipc::RendererToBrowser) {}};
   renderer::Page page;
 };
 

@@ -40,9 +40,11 @@ class Scripts;
 class DataTransfer;
 class Editor;
 class MessagePort;
+class CacheClient;
 class ServiceWorkerClient;
 class ServiceWorkers;
 class ServiceWorkerGlobal;
+class Caches;
 struct EditMemory;
 struct PortEnd;
 struct Watchers;
@@ -127,6 +129,7 @@ struct WorkerSetup {
   PolicySet policies, ofOwner;
   std::shared_ptr<PortEnd> end;  // for what is posted to the worker itself, if a page has started it
   bool isShared = false;         // a shared worker: its global scope is SharedWorkerGlobalScope, and pages connect to it
+  bool creatorHasCaches = false; // whether the one that starts a dedicated or nested worker has caches; set by the renderer
   std::shared_ptr<BlobUrls> blobs;
   std::shared_ptr<const void> document = nullptr;  // what the client knows it by, if it was loaded
 };
@@ -370,6 +373,12 @@ class Client {
   virtual bool allowsEval(const std::string& source) = 0;
   // Whether a document may run code from text, with no report: taken when its context is retired, as its policy is then gone.
   virtual bool allowsEvalSilently() { return allowsEval(std::string()); }
+  // The way to the caches; see cache_client.h. Null where `caches` has none: it is there, but all calls fail, if
+  // hasCaches() says so. That is for opaque origins.
+  virtual CacheClient* cacheClient() { return nullptr; }
+  virtual bool hasCaches() { return cacheClient() != nullptr; }
+  // Whether the document is a secure context, where its own address does not say so (about:, blob:). Null: by the address.
+  virtual std::optional<bool> secureContext() { return std::nullopt; }
   // Whether navigator.serviceWorker exists, even where there is no client for it (it throws then).
   virtual bool hasServiceWorkerContainer() { return serviceWorkerClient() != nullptr; }
   virtual bool allowsStyle(dom::Element& e) = 0;  // its attribute
@@ -482,6 +491,8 @@ class Context final : private dom::Observer {
   bool isFullyActive() const;
   // The copy of the service workers that the browser has told this document of. Only where serviceWorkerClient() is not null.
   ServiceWorkers& serviceWorkers();
+  // The Cache API of this context: made the first time it is used. See caches.h.
+  Caches& caches();
   // The worker's side of a service worker, for a context that is one.
   ServiceWorkerGlobal& serviceWorkerGlobal();
   bool isShared() const { return isShared_; }
@@ -846,6 +857,7 @@ class Context final : private dom::Observer {
   // them, so that it outlives them.
   std::shared_ptr<ServiceWorkerClient> ownedServiceClient_;
   std::shared_ptr<ServiceWorkers> serviceWorkers_;  // made the first time it is used, after the VM is set up
+  std::shared_ptr<Caches> caches_;
   std::shared_ptr<ServiceWorkerGlobal> serviceWorkerGlobal_;
 };
 

@@ -246,6 +246,8 @@ void settle(Context& c, BodyObject& b, const Content& body, const BodyObject::Wa
 
 bool isUsable(const BodyObject& b) { return !b.isUsed && !(b.stream && (b.stream->isDisturbed || isLocked(*b.stream))); }
 
+}  // namespace (consume is shared with caches.cc)
+
 Value consume(Context& c, BodyObject& b, BodyObject::Form form) {
   VM& vm = c.vm();
   PromiseObject* p = newPromise(vm);
@@ -280,6 +282,8 @@ Value consume(Context& c, BodyObject& b, BodyObject::Form form) {
   }
   return p;
 }
+
+namespace {
 
 ReadableStream* streamOf(Context& c, BodyObject& b) {
   if (!b.hasBody || b.stream) return b.stream;

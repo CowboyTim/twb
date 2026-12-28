@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "browser/service_worker_state.h"
+#include "storage/body_files.h"
 #include "storage/record_log.h"
 
 namespace twb::browser {
@@ -55,21 +56,21 @@ class ServiceWorkerStore {
 
  private:
   struct Origin {
+    explicit Origin(storage::BodyFiles files) : bodies(std::move(files)) {}
     std::unique_ptr<storage::RecordLog> log;  // not in memory
     bool loaded = false;
     std::map<uint64_t, PersistedRegistration> records;
-    std::map<std::string, std::string> bodies;  // in memory only
+    storage::BodyFiles bodies;
   };
 
   Origin& open(const std::string& origin);
   // Opens the log of the origin, which makes its file if there is none. False if it cannot be opened.
   bool openLog(const std::string& origin, Origin& o);
   // Removes the body files of the origin that no record of `o` names. Done once per origin, at its first use.
-  void removeOrphans(const std::string& origin, const Origin& o);
+  void removeOrphans(const std::string& origin, Origin& o);
   // The origins whose orphans were removed in this run: a clear() of an origin does not make its next use list again.
   std::set<std::string> swept_;
   std::string pathOf(const std::string& origin) const;
-  bool validFile(const std::string& origin, const std::string& file) const;
 
   const std::string directory_;
   std::map<std::string, Origin> origins_;

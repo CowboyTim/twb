@@ -2718,10 +2718,310 @@ class ServiceWorkerTest(unittest.TestCase):
             self.assertTrue(b.state())
 
 
+# The Cache API: pages that use caches of their origin, and the browser restarted, in incognito, cleared, and with
+# workers and frames of their own.
+
+def cache_page(title, script):
+    return f"<title>{title}</title><script>{script}</script>".encode()
+
+
+def tree(directory):
+    """What is in a directory, with the sizes and the times of the files."""
+    out = {}
+    for root, dirs, files in os.walk(directory):
+        for name in dirs + files:
+            path = os.path.join(root, name)
+            st = os.stat(path, follow_symlinks=False)
+            out[os.path.relpath(path, directory)] = (st.st_size, st.st_mtime_ns)
+    return out
+
+
+CACHE_FILES = {
+    "/cache/basic": ("text/html", cache_page("Cache", """
+(async () => {
+  const cache = await caches.open('v1')
+  await cache.put('/item', new Response('hello', {headers: {'Content-Type': 'text/plain', 'X-Mine': 'yes'}}))
+  const hit = await cache.match('/item')
+  console.log('match', hit.status, await hit.text(), hit.headers.get('x-mine'))
+  console.log('has', await caches.has('v1'), await caches.has('v2'))
+  console.log('keys', (await cache.keys()).map(r => new URL(r.url).pathname).join(','))
+  console.log('delete', await cache.delete('/item'), await cache.delete('/item'))
+  console.log('after', await cache.match('/item'))
+  console.log('done')
+})()""")),
+    "/cache/binary": ("text/html", cache_page("Binary", """
+(async () => {
+  const bytes = new Uint8Array(1 << 20)
+  for (let i = 0; i < bytes.length; i++) bytes[i] = (i * 31 + (i >> 8)) & 255
+  const cache = await caches.open('bin')
+  await cache.put('/bin', new Response(bytes, {headers: {'Content-Type': 'application/octet-stream'}}))
+  const back = new Uint8Array(await (await cache.match('/bin')).arrayBuffer())
+  console.log('binary', back.length, back.every((v, i) => v === bytes[i]))
+})()""")),
+    # Writes with ?write, and otherwise only reads.
+    "/cache/keep": ("text/html", cache_page("Keep", """
+(async () => {
+  const cache = await caches.open('keep')
+  if (location.search === '?write') {
+    await cache.put('/kept', new Response('stored before the restart'))
+    console.log('written')
+  } else {
+    const hit = await cache.match('/kept')
+    console.log('kept', hit ? await hit.text() : 'nothing')
+  }
+})()""")),
+    "/cache/other": ("text/html", cache_page("Other", """
+(async () => {
+  console.log('other', await caches.has('keep'), (await caches.keys()).length)
+})()""")),
+    "/cache/inc": ("text/html", cache_page("Incognito", """
+(async () => {
+  const cache = await caches.open('inc')
+  if (location.search === '?write') {
+    await cache.put('/item', new Response('incognito text'))
+    console.log('written')
+  } else {
+    const hit = await cache.match('/item')
+    console.log('read', hit ? await hit.text() : 'nothing')
+  }
+})()""")),
+    "/cache/hold": ("text/html", cache_page("Hold", """
+(async () => {
+  window.old = await caches.open('old')
+  await old.put('/x', new Response('before the clear'))
+  console.log('held')
+  let reported = false
+  setInterval(async () => {
+    if (reported) return
+    try { await old.keys() } catch (e) { reported = true; console.log('old', e.name) }
+  }, 200)
+})()""")),
+    "/cache/after": ("text/html", cache_page("After", """
+(async () => {
+  console.log('after keys', (await caches.keys()).length)
+  const cache = await caches.open('old')
+  console.log('reopened', (await cache.keys()).length)
+})()""")),
+    "/cache/probe": ("text/html", cache_page("Probe", """
+(async () => {
+  console.log('probe', await caches.has('nothing'), (await caches.keys()).length, await caches.match('/nothing'))
+})()""")),
+    "/cache/forty": ("text/html", cache_page("Forty", """
+(async () => {
+  const cache = await caches.open('forty')
+  for (let i = 0; i < 40; i++) await cache.put('/n/' + i, new Response('body ' + i))
+  const keys = await cache.keys()
+  console.log('keys', keys.length, keys.every((r, i) => new URL(r.url).pathname === '/n/' + i))
+  const all = await cache.matchAll()
+  const texts = await Promise.all(all.map(r => r.text()))
+  console.log('all', all.length, texts.every((t, i) => t === 'body ' + i))
+})()""")),
+    "/cache/workers": ("text/html", cache_page("Workers", """
+(async () => {
+  const dedicated = new Worker('/cache/dedicated.js')
+  const shared = new SharedWorker('/cache/shared.js')
+  const dedicatedDone = new Promise(r => { dedicated.onmessage = e => r(e.data) })
+  const sharedDone = new Promise(r => { shared.port.onmessage = e => r(e.data) })
+  await navigator.serviceWorker.register('/cache/sw.js')
+  await navigator.serviceWorker.ready
+  console.log(await dedicatedDone)
+  console.log(await sharedDone)
+  console.log('names', (await caches.keys()).sort().join(' '))
+  const hit = await (await caches.open('sw')).match('/from-sw')
+  console.log('service', await hit.text())
+})()""")),
+    "/cache/dedicated.js": ("text/javascript",
+        b"caches.open('dedicated').then(c => c.put('/d', new Response('d'))).then(() => postMessage('dedicated stored'))"),
+    "/cache/shared.js": ("text/javascript", b"""const stored = caches.open('shared').then(c => c.put('/s', new Response('s')))
+onconnect = e => stored.then(() => e.ports[0].postMessage('shared stored'))"""),
+    "/cache/sw.js": ("text/javascript",
+        b"addEventListener('install', e => e.waitUntil(caches.open('sw').then(c => c.addAll(['/from-sw']))))"),
+    "/from-sw": ("text/plain", b"sw body"),
+    "/cache/blob": ("text/html", cache_page("Blob", """
+const code = "caches.open('blob').then(c => c.put(origin + '/b', new Response('from blob'))).then(() => postMessage('blob stored'))"
+const worker = new Worker(URL.createObjectURL(new Blob([code], {type: 'text/javascript'})))
+worker.onmessage = async e => {
+  console.log(e.data)
+  const hit = await (await caches.open('blob')).match('/b')
+  console.log('blob page', await hit.text())
+}
+addEventListener('message', e => console.log('frame said', e.data))""") + b"""<iframe sandbox="allow-scripts" srcdoc="<script>caches.open('x').then(() => parent.postMessage('opened', '*'), e => parent.postMessage(e.name, '*'))</script>"></iframe>"""),
+    "/cache/insecure": ("text/html", cache_page("Insecure", "console.log('caches', typeof caches)")),
+    "/cache/add": ("text/html", cache_page("Add", """
+(async () => {
+  const cache = await caches.open('add')
+  try { await cache.add('/nothing-here'); console.log('added') } catch (e) { console.log('add rejected', e.name) }
+  console.log('after add', (await cache.keys()).length)
+  const stream = new ReadableStream({start(c) {
+    c.enqueue(new TextEncoder().encode('streamed ')); c.enqueue(new TextEncoder().encode('body')); c.close()
+  }})
+  await cache.put('/stream', new Response(stream))
+  console.log('stream', await (await cache.match('/stream')).text())
+})()""")),
+    "/cache/large": ("text/html", cache_page("Large", """
+(async () => {
+  const cache = await caches.open('large')
+  if (location.search === '?read') {
+    const hit = await cache.match('/large')
+    console.log('read', hit ? (await hit.arrayBuffer()).byteLength : 'absent')
+    return
+  }
+  console.log('started')
+  cache.put('/large', new Response(new Uint8Array(4 << 20)))  // not waited for: the page may go first
+})()""")),
+}
+FILES.update(CACHE_FILES)
+
+
+class CacheTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=cls.server.serve_forever, daemon=True).start()
+        cls.url = f"http://127.0.0.1:{cls.server.server_port}"
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        cls.server.server_close()
+
+    def setUp(self):
+        self.profile = tempfile.TemporaryDirectory()
+        self.addCleanup(self.profile.cleanup)
+
+    def browser(self, *args):
+        return Browser("--headless", "--profile", self.profile.name, *args)
+
+    def caches_dir(self):
+        return os.path.join(self.profile.name, "caches")
+
+    def test_put_match_keys_has_and_delete_from_a_page(self):
+        with self.browser(self.url + "/cache/basic") as b:
+            ordered(b, "loaded .*", "console log match 200 hello yes", "console log has true false",
+                    "console log keys /item", "console log delete true false", "console log after undefined",
+                    "console log done")
+            b.quit()
+
+    def test_a_one_megabyte_binary_body_comes_back_the_same(self):
+        with self.browser(self.url + "/cache/binary") as b:
+            b.expect_all("loaded .*", "console log binary 1048576 true")
+            b.quit()
+
+    def test_the_caches_are_there_after_a_restart_with_the_same_profile(self):
+        with self.browser(self.url + "/cache/keep?write") as b:
+            b.expect_all("loaded .*", "console log written")
+            b.quit()
+        with self.browser(self.url + "/cache/keep") as b:
+            b.expect_all("loaded .*", "console log kept stored before the restart")
+            b.quit()
+
+    def test_two_origins_on_two_ports_do_not_see_each_other(self):
+        other = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=other.serve_forever, daemon=True).start()
+        self.addCleanup(lambda: (other.shutdown(), other.server_close()))
+        with self.browser(self.url + "/cache/keep?write") as b:
+            b.expect_all("loaded .*", "console log written")
+            b.quit()
+        with self.browser(f"http://127.0.0.1:{other.server_port}/cache/other") as b:
+            b.expect_all("loaded .*", "console log other false 0")
+            b.quit()
+
+    def test_incognito_is_shared_by_the_session_and_leaves_no_trace(self):
+        with self.browser(self.url + "/plain") as b:
+            b.expect("loaded .*")
+            b.quit()
+        before = tree(self.profile.name)
+        with Browser("--headless", "--profile", self.profile.name, "--incognito", self.url + "/cache/inc?write") as b:
+            b.expect_all("loaded .*", "console log written")
+            b.send("key ctrl+t")
+            b.expect("loaded twb:newtab")
+            b.send(f"go {self.url}/cache/inc")
+            b.expect_all("loaded .*", "console log read incognito text")
+            b.go(self.url + "/plain")
+            b.send(f"go {self.url}/cache/inc")
+            b.expect_all("loaded .*", "console log read incognito text")
+            b.quit()
+        self.assertEqual(tree(self.profile.name), before)
+
+    def test_clearing_the_site_data_empties_the_caches_and_rejects_old_ones(self):
+        with self.browser(self.url + "/cache/hold") as b:
+            b.expect_all("loaded .*", "console log held")
+            b.send("key ctrl+t")
+            b.expect("loaded twb:newtab")
+            b.send("resize 1024 1100")
+            b.go("twb:settings")
+            b.click(249, 892)
+            b.expect("loaded twb:settings.ask=cookies")
+            b.click(165, 154)
+            b.expect("loaded twb:settings")
+            b.send(f"go {self.url}/cache/after")
+            b.expect_all("loaded .*", "console log after keys 0", "console log reopened 0")
+            b.expect("console log old .+")  # the old cache is refused, by whatever error name the browser gives
+            b.quit()
+
+    def test_probing_makes_no_file_and_reading_an_existing_cache_changes_none(self):
+        with self.browser(self.url + "/cache/probe") as b:
+            b.expect_all("loaded .*", "console log probe false 0 undefined")
+            b.quit()
+        self.assertEqual(os.listdir(self.caches_dir()), [])
+        with self.browser(self.url + "/cache/keep?write") as b:
+            b.expect_all("loaded .*", "console log written")
+            b.quit()
+        before = tree(self.caches_dir())
+        self.assertTrue(before)
+        with self.browser(self.url + "/cache/keep") as b:
+            b.expect_all("loaded .*", "console log kept stored before the restart")
+            b.quit()
+        self.assertEqual(tree(self.caches_dir()), before)
+
+    def test_forty_entries_come_back_in_order_from_keys_and_match_all(self):
+        with self.browser(self.url + "/cache/forty") as b:
+            b.expect_all("loaded .*", "console log keys 40 true", "console log all 40 true")
+            b.quit()
+
+    def test_dedicated_shared_and_service_workers_share_the_caches_of_their_page(self):
+        with self.browser(self.url + "/cache/workers") as b:
+            ordered(b, "loaded .*", "console log dedicated stored", "console log shared stored",
+                    "console log names dedicated shared sw", "console log service sw body")
+            b.quit()
+
+    def test_a_blob_worker_has_caches_and_a_sandboxed_frame_is_refused(self):
+        with self.browser(self.url + "/cache/blob") as b:
+            b.expect_all("loaded .*", "console log blob stored", "console log blob page from blob",
+                         "console log frame said SecurityError")
+            b.quit()
+
+    def test_caches_are_undefined_on_an_insecure_address(self):
+        address = socket.gethostbyname(socket.gethostname())
+        if address.startswith("127."):
+            self.skipTest("no address of this machine that is not loopback")
+        server = ThreadingHTTPServer((address, 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(lambda: (server.shutdown(), server.server_close()))
+        with self.browser(f"http://{address}:{server.server_port}/cache/insecure") as b:
+            b.expect_all("loaded .*", "console log caches undefined")
+
+    def test_add_of_a_404_stores_nothing_and_a_stream_put_works(self):
+        with self.browser(self.url + "/cache/add") as b:
+            ordered(b, "loaded .*", "console log add rejected TypeError", "console log after add 0",
+                    "console log stream streamed body")
+            b.quit()
+
+    def test_reloading_during_a_large_put_leaves_the_entry_whole_or_absent(self):
+        with self.browser(self.url + "/cache/large") as b:
+            b.expect_all("loaded .*", "console log started")
+            b.send("reload")
+            b.expect("console log started")
+            b.go(self.url + "/cache/large?read")
+            b.expect("console log read (absent|4194304)")
+            self.assertTrue(b.state())
+            b.quit()
+
+
 if __name__ == "__main__":
     TWB = sys.argv[1]
     # The test may be in any of the classes below.
-    classes = [BrowserTest, WorkerTest, ServiceWorkerTest]
+    classes = [BrowserTest, WorkerTest, ServiceWorkerTest, CacheTest]
     names = [next(f"{c.__name__}.test_{n}" for c in classes if hasattr(c, f"test_{n}")) for n in sys.argv[2:]] or None
     program = unittest.main(argv=sys.argv[:1], defaultTest=names, exit=False)
     result = program.result

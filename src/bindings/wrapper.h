@@ -27,13 +27,15 @@ struct Member {
   uint8_t flags;
   void (*pairs)(Context&, void* self, js::ValueList& keys, js::ValueList& values);
 };
-enum MemberFlags : uint8_t { kStatic = 1, kUnforgeable = 2, kOnlyIterator = 4, kSetlike = 8, kNotInWorker = 16, kOnlyWithServiceWorkers = 32 };
+enum MemberFlags : uint8_t { kStatic = 1, kUnforgeable = 2, kOnlyIterator = 4, kSetlike = 8, kNotInWorker = 16, kOnlyWithServiceWorkers = 32,
+                            kOnlyWithCaches = 64 };
 struct Constant {
   const char* name;
   double value;
 };
-enum InterfaceFlags : uint8_t { kGlobal = 1, kNoObject = 2, kNamespace = 4, kInWorker = 8, kOnlyInWorker = 16, kWithServiceWorkers = 32, kOnlyInServiceWorker = 64,
-                                 kNotInServiceWorker = 128 };  // a dedicated worker's, which a service worker does not have
+enum InterfaceFlags : uint16_t { kGlobal = 1, kNoObject = 2, kNamespace = 4, kInWorker = 8, kOnlyInWorker = 16, kWithServiceWorkers = 32, kOnlyInServiceWorker = 64,
+                                 kNotInServiceWorker = 128,  // a dedicated worker's, which a service worker does not have
+                                 kWithCaches = 256 };        // where the page has the caches (a secure context)
 struct Interface {
   const char* name;
   uint16_t id, last;  // those derived from it have the numbers between
@@ -44,7 +46,7 @@ struct Interface {
   size_t constantCount;
   js::NativeCode construct;
   uint8_t constructLength;
-  uint8_t flags;
+  uint16_t flags;
 };
 extern const Interface kInterfaces[];
 extern const size_t kInterfaceCount;

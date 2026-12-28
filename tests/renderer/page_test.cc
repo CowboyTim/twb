@@ -18,6 +18,7 @@
 #include "bindings/canvas.h"
 #include "dom/forms.h"
 #include "ipc/serialize.h"
+#include "renderer/cache_router.h"
 #include "renderer/data_url.h"
 #include "renderer/remote_ports.h"
 #include "test.h"
@@ -262,6 +263,8 @@ class Host : public renderer::PageHost {
   void toBrowser(ipc::RendererToBrowser m) override { toBrowserMessages.push_back(std::move(m)); }
   std::vector<ipc::RendererToBrowser> toBrowserMessages;
   renderer::RemotePorts ports{poster(), [this](ipc::RendererToBrowser m) { toBrowser(std::move(m)); }};
+  renderer::CacheRouter caches{[this](ipc::RendererToBrowser m) { toBrowser(std::move(m)); }};
+  renderer::CacheRouter& cacheRouter() override { return caches; }
   Page page;
 };
 
@@ -3911,4 +3914,570 @@ TEST(service_page_sends_a_transferred_buffer_to_its_controller) {
   h.settle();
   EXPECT_EQ(h.said(), "left 0");
   EXPECT(firstSent<ipc::PostToServiceWorker>(h) != nullptr);
+}
+
+
+// ---- The Cache API: the router and the clients of documents, frames and workers ----
+
+namespace {
+
+// The tasks of one thread: a page, or the thread of a worker, which the test runs.
+class TaskQueue {
+ public:
+  void post(std::function<void()> task) {
+    const std::lock_guard lock(mutex_);
+    tasks_.push_back(std::move(task));
+  }
+  // Runs what is queued, and what that queues. False if there was nothing.
+  bool run() {
+    bool any = false;
+    for (;;) {
+      std::function<void()> task;
+      {
+        const std::lock_guard lock(mutex_);
+        if (tasks_.empty()) return any;
+        task = std::move(tasks_.front());
+        tasks_.pop_front();
+      }
+      task();
+      any = true;
+    }
+  }
+
+ private:
+  std::mutex mutex_;
+  std::deque<std::function<void()>> tasks_;
+};
+
+bindings::Poster postTo(TaskQueue& q) {
+  return [&q](std::function<void()> task) { q.post(std::move(task)); };
+}
+
+// The thread of each handler value that has gone, as its destructor saw it.
+std::vector<std::thread::id> gone;
+
+// A value that a handler keeps: when the handler goes, it goes with this.
+struct Probe {
+  ~Probe() { gone.push_back(std::this_thread::get_id()); }
+};
+
+// A router whose browser side is what it has sent. The test is the page thread and the browser. Owner 1 is the rig's.
+struct CacheRig {
+  std::deque<ipc::RendererToBrowser> sent;
+  renderer::CacheRouter router{[this](ipc::RendererToBrowser m) { sent.push_back(std::move(m)); }};
+  TaskQueue page;
+  std::shared_ptr<renderer::CacheHandlers> handlers = std::make_shared<renderer::CacheHandlers>();
+  uint64_t number = 0;
+
+  CacheRig() { router.addOwner(1, "https://example.com", postTo(page), handlers); }
+
+  template <typename T>
+  std::vector<const T*> all() const {
+    std::vector<const T*> out;
+    for (const auto& m : sent) {
+      if (const auto* t = std::get_if<T>(&m)) out.push_back(t);
+    }
+    return out;
+  }
+  // The request number of the last call or put that has been sent.
+  uint32_t lastRequest() const {
+    uint32_t request = 0;
+    for (const auto& m : sent) {
+      if (const auto* c = std::get_if<ipc::CacheCall>(&m)) request = c->request;
+      if (const auto* p = std::get_if<ipc::CachePut>(&m)) request = p->request;
+    }
+    return request;
+  }
+  // A call of owner 1, with its handler kept here.
+  void call(ipc::CacheCall m, bindings::CacheHandler h) {
+    const uint64_t n = ++number;
+    handlers->handlers.emplace(n, std::move(h));
+    router.call(1, std::move(m), n);
+  }
+};
+
+ipc::CacheAnswer answerTo(uint32_t request, ipc::CacheId cache = 0, ipc::CacheError error = ipc::CacheError::None) {
+  return ipc::CacheAnswer{.request = request, .error = error, .value = cache != 0, .cache = cache};
+}
+
+ipc::CacheCall callOf(ipc::CacheOp op) { return ipc::CacheCall{.op = op}; }
+ipc::CacheCall openCall() { return callOf(ipc::CacheOp::Open); }
+
+// The caches of a document with the page thread as its own: calls go straight to the router.
+renderer::CacheClientOf::Ask directAsk(CacheRig& r) {
+  return [&r](std::function<void(renderer::CacheRouter&)> task) { task(r.router); };
+}
+
+// Runs `body` on a thread of its own, as a worker does, with a client whose calls go to the router of the rig. The test is
+// the page thread: it answers what the router sends, as the browser does, until the thread is done. `reply` gives the
+// answer to a call.
+template <typename Body, typename Reply>
+void onWorkerThread(CacheRig& r, Body body, Reply reply) {
+  std::atomic<bool> done{false};
+  std::thread thread([&] {
+    TaskQueue worker;
+    {
+      renderer::CacheClientOf client([&r](std::function<void(renderer::CacheRouter&)> task) {
+        r.page.post([&r, task] { task(r.router); });
+      }, "https://example.com", postTo(worker));
+      body(client, worker);
+    }
+    done = true;
+  });
+  size_t answered = 0;
+  while (!done) {
+    r.page.run();
+    const auto calls = r.all<ipc::CacheCall>();
+    for (; answered < calls.size(); ++answered) r.router.onAnswer(reply(*calls[answered]));
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  thread.join();
+  r.page.run();
+  // The calls that were made when the thread had ended are answered now: the owner is gone, so nothing runs for them.
+  const auto calls = r.all<ipc::CacheCall>();
+  for (; answered < calls.size(); ++answered) r.router.onAnswer(reply(*calls[answered]));
+  r.page.run();
+}
+
+// Runs the worker's own tasks until `done` says so.
+template <typename Done>
+void waitOnWorker(TaskQueue& worker, Done done) {
+  for (int i = 0; i < 20000 && !done(); ++i) {
+    worker.run();
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+}
+
+}  // namespace
+
+// The calls name their origin and their numbers, in order, and the handlers run on the page in order.
+TEST(cache_calls_name_their_origin_and_number_in_order_and_handlers_run_in_order) {
+  CacheRig r;
+  std::vector<std::string> log;
+  r.call(callOf(ipc::CacheOp::Has), {.onAnswer = [&](const ipc::CacheAnswer&) { log.push_back("has"); }});
+  r.call(callOf(ipc::CacheOp::Names), {.onAnswer = [&](const ipc::CacheAnswer&) { log.push_back("names"); }});
+  const auto calls = r.all<ipc::CacheCall>();
+  EXPECT_EQ(calls.size(), size_t{2});
+  if (calls.size() == 2) {
+    EXPECT_EQ(calls[0]->request, 1u);
+    EXPECT_EQ(calls[1]->request, 2u);
+    EXPECT_EQ(calls[0]->origin, std::string("https://example.com"));
+    EXPECT(calls[1]->op == ipc::CacheOp::Names);
+  }
+  r.router.onAnswer(answerTo(1));
+  r.router.onAnswer(answerTo(2));
+  EXPECT(log.empty());  // never during the call
+  r.page.run();
+  EXPECT(log.size() == 2 && log[0] == "has" && log[1] == "names");
+}
+
+// Put: all entries share one number and say how many there are.
+TEST(cache_put_entries_share_one_number_and_count) {
+  CacheRig r;
+  r.router.put(1, std::vector<ipc::CachePut>(3), 1);
+  const auto puts = r.all<ipc::CachePut>();
+  EXPECT_EQ(puts.size(), size_t{3});
+  for (const auto* p : puts) {
+    EXPECT_EQ(p->request, 1u);
+    EXPECT_EQ(p->count, 3u);
+    EXPECT(p->origin == "https://example.com");
+  }
+}
+
+// Forty results come in batches: after each 16 the router asks for more, and every result reaches the handler in order.
+TEST(cache_results_come_in_batches_and_all_are_delivered) {
+  CacheRig r;
+  std::vector<std::string> log;
+  r.call(callOf(ipc::CacheOp::Keys),
+         {.onFound = [&](std::shared_ptr<const ipc::CacheFound> f) { log.push_back("found " + std::to_string(f->request)); },
+          .onAnswer = [&](const ipc::CacheAnswer&) { log.push_back("answer"); }});
+  const uint32_t request = r.lastRequest();
+  for (int i = 0; i < 40; ++i) {
+    r.router.onFound(ipc::CacheFound{.request = request});
+    if (i == 15) EXPECT_EQ(r.all<ipc::MoreCached>().size(), size_t{1});
+  }
+  EXPECT_EQ(r.all<ipc::MoreCached>().size(), size_t{2});
+  r.page.run();
+  EXPECT_EQ(log.size(), size_t{40});
+  r.router.onAnswer(answerTo(request));
+  r.page.run();
+  EXPECT_EQ(log.size(), size_t{41});
+  EXPECT(!log.empty() && log.back() == "answer");
+}
+
+// An owner that has ended: what it has open is released once each, and nothing more comes to it. An Open that is answered
+// later is released as well.
+TEST(cache_owner_that_ended_releases_what_it_has_open_once) {
+  CacheRig r;
+  std::vector<std::string> log;
+  auto handler = [&](std::string name) {
+    return bindings::CacheHandler{.onAnswer = [&log, name](const ipc::CacheAnswer&) { log.push_back(name); }};
+  };
+  r.call(openCall(), handler("a"));
+  r.router.onAnswer(answerTo(r.lastRequest(), 5));
+  r.call(openCall(), handler("b"));
+  r.router.onAnswer(answerTo(r.lastRequest(), 5));
+  r.call(openCall(), handler("c"));  // still pending when the owner ends
+  r.router.endOwner(1);
+  EXPECT_EQ(r.all<ipc::ReleaseCache>().size(), size_t{2});
+  r.router.onAnswer(answerTo(r.lastRequest(), 6));
+  r.router.release(1, 5);  // the owner is gone: nothing more is sent
+  r.router.endOwner(1);
+  r.page.run();
+  const auto releases = r.all<ipc::ReleaseCache>();
+  EXPECT_EQ(releases.size(), size_t{3});
+  size_t of5 = 0, of6 = 0;
+  for (const auto* x : releases) {
+    of5 += x->cache == 5;
+    of6 += x->cache == 6;
+  }
+  EXPECT_EQ(of5, size_t{2});
+  EXPECT_EQ(of6, size_t{1});
+  EXPECT(log.size() == 2 && log[0] == "a" && log[1] == "b");  // only the answers that came before the end
+}
+
+// An open cache that the owner releases itself is sent once, and a second release is nothing.
+TEST(cache_release_of_a_living_owner_is_sent_once_per_open) {
+  CacheRig r;
+  r.call(openCall(), {});
+  r.router.onAnswer(answerTo(r.lastRequest(), 5));
+  r.router.release(1, 5);
+  r.router.release(1, 5);
+  EXPECT_EQ(r.all<ipc::ReleaseCache>().size(), size_t{1});
+  r.router.endOwner(1);
+  EXPECT_EQ(r.all<ipc::ReleaseCache>().size(), size_t{1});
+}
+
+// Results of an owner that has ended are dropped, but the batches still get their MoreCached, or the browser would wait.
+TEST(cache_results_of_an_ended_owner_are_dropped_but_batches_go_on) {
+  CacheRig r;
+  bool ran = false;
+  r.call(callOf(ipc::CacheOp::MatchAll), {.onFound = [&](auto) { ran = true; }, .onAnswer = [&](const ipc::CacheAnswer&) { ran = true; }});
+  const uint32_t request = r.lastRequest();
+  r.router.endOwner(1);
+  for (int i = 0; i < 16; ++i) r.router.onFound(ipc::CacheFound{.request = request});
+  r.router.onAnswer(answerTo(request));
+  r.page.run();
+  EXPECT(!ran);
+  EXPECT_EQ(r.all<ipc::MoreCached>().size(), size_t{1});
+}
+
+// The handler values go on the thread of their owner, when they are answered, when the owner ends with calls open, and
+// when the answer races the end: the router never holds them.
+TEST(cache_handlers_are_destroyed_on_the_owner_thread) {
+  const std::thread::id self = std::this_thread::get_id();
+  gone.clear();
+  {
+    CacheRig r;
+    auto probe = std::make_shared<Probe>();
+    r.call(callOf(ipc::CacheOp::Has), {.onAnswer = [probe](const ipc::CacheAnswer&) {}});
+    probe.reset();
+    r.router.onAnswer(answerTo(r.lastRequest()));
+    r.page.run();
+    EXPECT_EQ(gone.size(), size_t{1});
+    EXPECT(gone.size() == 1 && gone[0] == self);
+  }
+  gone.clear();
+  {
+    CacheRig r;
+    auto ask = directAsk(r);
+    {
+      renderer::CacheClientOf client(ask, "https://example.com", postTo(r.page));
+      auto probe = std::make_shared<Probe>();
+      client.call(openCall(), {.onAnswer = [probe](const ipc::CacheAnswer&) {}});
+    }
+    EXPECT_EQ(gone.size(), size_t{1});
+    EXPECT(gone.size() == 1 && gone[0] == self);
+    const uint32_t request = r.lastRequest();
+    r.router.onAnswer(answerTo(request, 7));  // comes after the end: released, and no handler is run
+    r.page.run();
+    EXPECT_EQ(r.all<ipc::ReleaseCache>().size(), size_t{1});
+  }
+  gone.clear();
+  {
+    // The answer races the end: it is posted before the client ends, and runs after it.
+    CacheRig r;
+    auto ask = directAsk(r);
+    bool ran = false;
+    {
+      renderer::CacheClientOf client(ask, "https://example.com", postTo(r.page));
+      auto probe = std::make_shared<Probe>();
+      client.call(callOf(ipc::CacheOp::Has), {.onAnswer = [probe, &ran](const ipc::CacheAnswer&) { ran = true; }});
+      probe.reset();
+      r.router.onAnswer(answerTo(r.lastRequest()));
+    }
+    r.page.run();
+    EXPECT(!ran);
+    EXPECT_EQ(gone.size(), size_t{1});
+    EXPECT(gone.size() == 1 && gone[0] == self);
+  }
+}
+
+// A worker thread calls the caches through its client: the calls keep their order, and the handlers run on the worker's
+// thread. Nothing is released that was not opened.
+TEST(worker_thread_calls_reach_the_browser_in_order) {
+  CacheRig r;
+  std::vector<std::string> log;  // of the worker's thread only
+  std::thread::id workerId, handlerId;
+  onWorkerThread(
+      r,
+      [&](renderer::CacheClientOf& client, TaskQueue& worker) {
+        workerId = std::this_thread::get_id();
+        auto handler = [&](std::string name) {
+          return bindings::CacheHandler{.onAnswer = [&log, &handlerId, name](const ipc::CacheAnswer&) {
+            log.push_back(name);
+            handlerId = std::this_thread::get_id();
+          }};
+        };
+        client.call(callOf(ipc::CacheOp::Has), handler("first"));
+        client.call(callOf(ipc::CacheOp::Names), handler("second"));
+        waitOnWorker(worker, [&] { return log.size() == 2; });
+      },
+      [](const ipc::CacheCall& c) { return answerTo(c.request); });
+  r.page.run();
+  const auto calls = r.all<ipc::CacheCall>();
+  EXPECT_EQ(calls.size(), size_t{2});
+  EXPECT(log.size() == 2 && log[0] == "first" && log[1] == "second");
+  EXPECT(handlerId == workerId);
+  EXPECT(r.all<ipc::ReleaseCache>().empty());
+}
+
+// A worker that ends with a cache open: the cache is released once, and its last answer does not reach the handler.
+TEST(worker_that_ends_with_a_cache_open_releases_it_once) {
+  CacheRig r;
+  int answers = 0;
+  onWorkerThread(
+      r,
+      [&](renderer::CacheClientOf& client, TaskQueue& worker) {
+        client.call(openCall(), {.onAnswer = [&](const ipc::CacheAnswer&) { ++answers; }});
+        waitOnWorker(worker, [&] { return answers == 1; });
+      },
+      [](const ipc::CacheCall& c) { return answerTo(c.request, 9); });
+  EXPECT_EQ(answers, 1);
+  const auto releases = r.all<ipc::ReleaseCache>();
+  EXPECT_EQ(releases.size(), size_t{1});
+  EXPECT(releases.size() == 1 && releases[0]->cache == 9);
+}
+
+// The handlers of a worker's thread go on that thread: the answered one when it is answered, and the pending one when the
+// worker ends with it open.
+TEST(worker_handlers_are_destroyed_on_the_worker_thread) {
+  CacheRig r;
+  gone.clear();
+  std::thread::id workerId;
+  bool answered = false;
+  onWorkerThread(
+      r,
+      [&](renderer::CacheClientOf& client, TaskQueue& worker) {
+        workerId = std::this_thread::get_id();
+        auto first = std::make_shared<Probe>();
+        auto second = std::make_shared<Probe>();
+        client.call(callOf(ipc::CacheOp::Has), {.onAnswer = [first, &answered](const ipc::CacheAnswer&) { answered = true; }});
+        waitOnWorker(worker, [&] { return answered; });
+        client.call(openCall(), {.onAnswer = [second](const ipc::CacheAnswer&) {}});  // pending when the worker ends
+      },
+      [](const ipc::CacheCall& c) { return answerTo(c.request, 4); });
+  EXPECT_EQ(gone.size(), size_t{2});
+  bool allOnWorker = gone.size() == 2;
+  for (const auto& id : gone) allOnWorker = allOnWorker && id == workerId;
+  EXPECT(allOnWorker);
+  EXPECT_EQ(r.all<ipc::ReleaseCache>().size(), size_t{1});
+}
+
+// ---- Documents, frames and workers through their clients ----
+
+namespace {
+
+// The request number of the first call of the caches that the browser has heard of with this origin, or 0.
+uint32_t callFrom(const Host& h, const std::string& origin) {
+  for (const auto& m : h.toBrowserMessages) {
+    if (const auto* c = std::get_if<ipc::CacheCall>(&m); c && c->origin == origin) return c->request;
+  }
+  return 0;
+}
+
+// Runs the page and its workers until a call of the caches from this origin has been heard of.
+uint32_t waitForCallFrom(Host& h, const std::string& origin) {
+  for (int i = 0; i < 2000; ++i) {
+    h.runPosted();
+    h.settle();
+    if (const uint32_t request = callFrom(h, origin)) return request;
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  return 0;
+}
+
+size_t releasesOf(const Host& h, ipc::CacheId cache) {
+  size_t n = 0;
+  for (const auto& m : h.toBrowserMessages) {
+    if (const auto* r = std::get_if<ipc::ReleaseCache>(&m); r && r->cache == cache) ++n;
+  }
+  return n;
+}
+
+}  // namespace
+
+// A document has caches for its origin when it is secure, has scripts and is of the site of the tab; on http, or without
+// scripts, it has none.
+TEST(document_caches_are_there_only_for_secure_scripted_pages) {
+  ScriptHost h;
+  h.start("https://example.com/dir/page");
+  h.send("<p>x</p>");
+  h.end();
+  h.settle();
+  bindings::Client& client = h.page.context()->client();
+  EXPECT(client.hasCaches());
+  EXPECT(client.cacheClient() != nullptr);
+  bool answered = false;
+  client.cacheClient()->call(callOf(ipc::CacheOp::Has), {.onAnswer = [&](const ipc::CacheAnswer&) { answered = true; }});
+  const uint32_t request = waitForCallFrom(h, "https://example.com");
+  EXPECT_EQ(request, 1u);
+  h.caches.onAnswer(answerTo(request));
+  h.runPosted();
+  EXPECT(answered);
+
+  ScriptHost plain;
+  plain.start("http://example.com/");
+  plain.send("<p>x</p>");
+  plain.end();
+  plain.settle();
+  EXPECT(!plain.page.context()->client().hasCaches());
+  EXPECT(plain.page.context()->client().cacheClient() == nullptr);
+
+  Host noScripts;
+  noScripts.start("https://example.com/");
+  noScripts.send("<p>x</p>");
+  noScripts.end();
+  noScripts.settle();
+  EXPECT(noScripts.page.context() == nullptr);
+}
+
+// A page holds one document: a second response does not replace it, nor its caches.
+TEST(second_response_in_a_page_does_not_replace_its_document_or_caches) {
+  ScriptHost h;
+  h.start("https://example.com/a");
+  h.send("<p>a</p>");
+  h.end();
+  h.settle();
+  auto* before = h.page.context();
+  h.page.context()->client().cacheClient()->call(openCall(), {});
+  h.caches.onAnswer(answerTo(waitForCallFrom(h, "https://example.com"), 5));
+  h.runPosted();
+  h.start("https://example.org/b");
+  h.send("<p>b</p>");
+  h.end();
+  h.settle();
+  EXPECT(before == h.page.context());
+  EXPECT_EQ(releasesOf(h, 5), size_t{0});
+}
+
+// A same-site frame of another origin has its own caches, with its own origin.
+TEST(same_site_frame_has_caches_of_its_own_origin) {
+  Host h({400, 300, 1}, true);
+  h.load("<iframe src=https://sub.example.com/in></iframe>");
+  h.respond(frameFetch(h, "https://sub.example.com/in"), "text/html", "<script>caches.open('x')</script>");
+  h.settle();
+  EXPECT(waitForCallFrom(h, "https://sub.example.com") != 0);
+  EXPECT_EQ(callFrom(h, "https://example.com"), uint32_t{0});
+}
+
+// A sandboxed frame has an opaque origin: its caches are there, but their calls fail, and nothing is sent.
+TEST(sandboxed_frame_has_caches_whose_calls_fail) {
+  Host h({400, 300, 1}, true);
+  h.load("<iframe sandbox=\"allow-scripts\" src=https://sub.example.com/in></iframe>");
+  h.respond(frameFetch(h, "https://sub.example.com/in"), "text/html",
+            "<script>caches.open('x').catch(e => setTimeout(() => console.log(e.name), 0))</script>");
+  EXPECT_EQ(h.hear(1), "SecurityError");
+  EXPECT_EQ(callFrom(h, "null"), uint32_t{0});
+  for (const auto& m : h.toBrowserMessages) EXPECT(!std::holds_alternative<ipc::CacheCall>(m));
+}
+
+// A frame that is removed with a call open: its one open cache is released once, when the answer comes.
+TEST(frame_removed_with_a_call_open_releases_it_once) {
+  Host h({400, 300, 1}, true);
+  h.load("<iframe src=https://example.com/in></iframe>");
+  h.respond(frameFetch(h, "https://example.com/in"), "text/html",
+            "<script>caches.open('x'); setTimeout(() => parent.document.querySelector('iframe').remove(), 0)</script>");
+  h.settle();
+  const uint32_t request = waitForCallFrom(h, "https://example.com");
+  EXPECT(request != 0);
+  EXPECT_EQ(h.removed.size(), size_t{1});
+  h.caches.onAnswer(answerTo(request, 7));
+  h.runPosted();
+  EXPECT_EQ(releasesOf(h, 7), size_t{1});
+}
+
+// A dedicated worker of a secure page: its call goes out with the origin of the page, and ending it with the cache open
+// releases the cache once.
+TEST(worker_caches_open_reaches_the_browser_and_is_released_once_at_the_end) {
+  Host h({400, 300, 1}, true);
+  h.load("<script>var w = new Worker(URL.createObjectURL(new Blob(['caches.open(\"w\").then(() => { postMessage(\"opened\"); close(); })']))); "
+         "w.onmessage = e => console.log(e.data);</script>");
+  const uint32_t request = waitForCallFrom(h, "https://example.com");
+  EXPECT(request != 0);
+  if (request == 0) return;
+  h.caches.onAnswer(answerTo(request, 9));
+  EXPECT_EQ(h.hear(1), "opened");
+  for (int i = 0; i < 2000 && releasesOf(h, 9) == 0; ++i) {
+    h.runPosted();
+    h.settle();
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  h.runPosted();
+  EXPECT_EQ(releasesOf(h, 9), size_t{1});
+}
+
+// A reaction of a promise of the caches runs right after the task that settles it: the page has no timers to wait for.
+TEST(cache_reaction_runs_without_any_other_event) {
+  ScriptHost h;
+  h.start("https://example.com/");
+  h.send("<script>caches.has('x').then(() => console.log('reacted'))</script>");
+  h.end();
+  h.settle();
+  const uint32_t request = waitForCallFrom(h, "https://example.com");
+  EXPECT(request != 0);
+  h.caches.onAnswer(answerTo(request, 0));
+  h.runPosted();
+  EXPECT_EQ(h.said(), "reacted");
+}
+
+// A frame whose reaction removes its own frame: the page is gone when the reaction is over, and nothing runs in it after.
+TEST(frame_whose_reaction_removes_its_own_frame_is_safe) {
+  Host h({400, 300, 1}, true);
+  h.load("<iframe src=https://example.com/in></iframe>");
+  h.respond(frameFetch(h, "https://example.com/in"), "text/html",
+            "<script>caches.has('x').then(() => { parent.document.querySelector('iframe').remove(); console.log('after') })</script>");
+  h.settle();
+  const uint32_t request = waitForCallFrom(h, "https://example.com");
+  EXPECT(request != 0);
+  h.caches.onAnswer(answerTo(request, 0));
+  h.runPosted();
+  h.settle();
+  EXPECT_EQ(h.removed.size(), size_t{1});
+}
+
+
+// An ordinary srcdoc frame of a secure page is a secure context with the origin of its page: its caches are there.
+TEST(srcdoc_frame_of_a_secure_page_has_caches_of_the_inherited_origin) {
+  Host h({400, 300, 1}, true);
+  h.load("<iframe srcdoc=\"<script>console.log(isSecureContext); caches.open('x')</script>\"></iframe>");
+  EXPECT(waitForCallFrom(h, "https://example.com") != 0);
+  EXPECT_EQ(h.said(), "true");
+}
+
+// A sandboxed srcdoc frame has an opaque origin: its caches are there, and their calls fail without a call.
+TEST(sandboxed_srcdoc_frame_has_caches_whose_calls_fail) {
+  Host h({400, 300, 1}, true);
+  h.load("<iframe sandbox=\"allow-scripts\" srcdoc=\"<script>caches.open('x').catch(e => setTimeout(() => console.log(e.name), 0))</script>\"></iframe>");
+  EXPECT_EQ(h.hear(1), "SecurityError");
+  for (const auto& m : h.toBrowserMessages) EXPECT(!std::holds_alternative<ipc::CacheCall>(m));
+}
+
+// A page of http has no caches at all: the name is not there.
+TEST(http_page_has_no_caches) {
+  Host h({400, 300, 1}, true);
+  h.start("http://example.com/");
+  h.send("<script>console.log(typeof caches)</script>");
+  h.end();
+  EXPECT_EQ(h.hear(1), "undefined");
 }

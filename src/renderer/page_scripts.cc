@@ -54,6 +54,7 @@ void Page::startScripts() {
                                                                              .base = &ownBase() == &url_ ? std::nullopt : ownBase(),
                                                                              .sandbox = limits});
   context_->referrer = options_.referrer;
+  retiredCaches_.clear();  // the context that they were made for is gone now
   context_->setState(options_.historyState);
   styles_.setViewport(cssViewport());  // which says whether scripts run
 }

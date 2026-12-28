@@ -109,34 +109,38 @@ RecordLog::~RecordLog() {
   if (file_) ::fdatasync(file_.get());
 }
 
-void RecordLog::put(std::string_view key, std::string_view value) { append(encodeRecord(kPut, key, value)); }
-void RecordLog::erase(std::string_view key) { append(encodeRecord(kErase, key, {})); }
+bool RecordLog::put(std::string_view key, std::string_view value) { return append(encodeRecord(kPut, key, value)); }
+bool RecordLog::erase(std::string_view key) { return append(encodeRecord(kErase, key, {})); }
 
-void RecordLog::append(const std::string& record) {
-  if (!file_) return;
-  if (size_ + record.size() > std::max(kMinCompaction, 2 * compactedSize_)) return compact();
+bool RecordLog::append(const std::string& record) {
+  if (!file_) return false;
+  // A compaction writes the map, which the owner has already changed: the record is in it, or it is not written.
+  if (size_ + record.size() > std::max(kMinCompaction, 2 * compactedSize_)) return compact() && static_cast<bool>(file_);
   if (writeAll(file_.get(), bytesOf(record))) {
     size_ += record.size();
-    return;
+    return true;
   }
   TWB_LOG(Error) << "cannot write " << path_ << ": " << std::strerror(errno);
   // Half a record would make the ones after it unreadable.
   if (::ftruncate(file_.get(), static_cast<off_t>(size_)) != 0) file_.reset();
+  return false;
 }
 
 void RecordLog::sync() {
   if (file_) ::fdatasync(file_.get());
 }
 
-void RecordLog::compact() {
+bool RecordLog::compact() {
   std::string all(kMagic);
   snapshot_([&](std::string_view key, std::string_view value) { all += encodeRecord(kPut, key, value); });
-  if (replaceFile(path_, all)) {
+  const bool replaced = replaceFile(path_, all);
+  if (replaced) {
     file_.reset(::open(path_.c_str(), O_WRONLY | O_APPEND | O_CLOEXEC));
     size_ = all.size();
   }
   // If it failed, do not try again for every change to come.
   compactedSize_ = std::max(size_, all.size());
+  return replaced;
 }
 
 }  // namespace twb::storage

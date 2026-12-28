@@ -11,6 +11,7 @@
 #include "bindings/context.h"
 #include "ipc/messages.h"
 #include "ipc/network_messages.h"
+#include "renderer/cache_router.h"
 
 namespace twb::renderer {
 
@@ -80,6 +81,8 @@ class PageHost {
   virtual bindings::Poster poster() { return {}; }
   // The ports to other processes, for the whole process: its numbers are its own.
   virtual RemotePorts& remotePorts() = 0;
+  // The Cache API of the process, for whatever runs in it; see CacheRouter. Runs on the thread of the page.
+  virtual CacheRouter& cacheRouter() = 0;
   // Sends what has no other way: ConnectWorker, SendToPort, ClosePort, WorkerGone.
   virtual void toBrowser(ipc::RendererToBrowser message) = 0;
 };

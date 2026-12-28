@@ -1,12 +1,11 @@
 #include "browser/service_worker_store.h"
 
-#include <sys/random.h>
-
 #include <algorithm>
 #include <cerrno>
 #include <cstring>
 #include <filesystem>
 #include <system_error>
+#include <unordered_set>
 #include <vector>
 
 #include "base/log.h"
@@ -42,24 +41,6 @@ std::optional<uint64_t> parseKey(std::string_view text) {
     id = id * 10 + digit;
   }
   return id;
-}
-
-// Random hex digits, from the kernel.
-std::string randomHex() {
-  uint8_t bytes[kHexDigits / 2];
-  for (size_t at = 0; at < sizeof bytes;) {
-    const ssize_t n = ::getrandom(bytes + at, sizeof bytes - at, 0);
-    if (n < 0 && errno == EINTR) continue;
-    TWB_CHECK(n > 0);
-    at += static_cast<size_t>(n);
-  }
-  static constexpr char kDigits[] = "0123456789abcdef";
-  std::string hex;
-  for (const uint8_t b : bytes) {
-    hex += kDigits[b >> 4];
-    hex += kDigits[b & 15];
-  }
-  return hex;
 }
 
 // A body file of `base`: "<base>.<32 hex>".
@@ -215,10 +196,6 @@ std::string ServiceWorkerStore::pathOf(const std::string& origin) const {
   return directory_ + "/" + SiteStorage::fileNameFor(origin);
 }
 
-bool ServiceWorkerStore::validFile(const std::string& origin, const std::string& file) const {
-  return !directory_.empty() && isBodyNameOf(baseOf(origin), file);
-}
-
 bool ServiceWorkerStore::openLog(const std::string& origin, Origin& o) {
   o.log = storage::RecordLog::open(
       pathOf(origin),
@@ -244,7 +221,12 @@ bool ServiceWorkerStore::openLog(const std::string& origin, Origin& o) {
 }
 
 ServiceWorkerStore::Origin& ServiceWorkerStore::open(const std::string& origin) {
-  Origin& o = origins_[origin];
+  auto found = origins_.find(origin);
+  if (found == origins_.end()) {
+    // Without a directory, or without a log name, the bodies are in memory.
+    found = origins_.emplace(origin, Origin(storage::BodyFiles(directory_, baseOf(origin)))).first;
+  }
+  Origin& o = found->second;
   if (o.loaded) return o;
   o.loaded = true;
   if (directory_.empty() || SiteStorage::fileNameFor(origin).empty()) return o;
@@ -259,10 +241,7 @@ ServiceWorkerStore::Origin& ServiceWorkerStore::open(const std::string& origin) 
     return o;
   }
   // Versions whose files are missing or of another size are dropped; so are registrations left without a version.
-  const auto fileIsIntact = [&](const std::string& file, uint64_t bytes) {
-    std::error_code error;
-    return validFile(origin, file) && std::filesystem::file_size(directory_ + "/" + file, error) == bytes && !error;
-  };
+  const auto fileIsIntact = [&](const std::string& file, uint64_t bytes) { return o.bodies.size(file) == bytes; };
   const auto versionIsIntact = [&](const Script& s) {
     if (!fileIsIntact(s.file, s.bytes)) return false;
     for (const Import& i : s.imports) {
@@ -290,25 +269,17 @@ ServiceWorkerStore::Origin& ServiceWorkerStore::open(const std::string& origin) 
 // A browser that dies between writing a body and saving its record leaves the body with no record that names it. Such
 // files are removed here, once per origin: the directory is listed only at the first use of an origin, and only if the
 // directory is there at all, so that no page load lists it.
-void ServiceWorkerStore::removeOrphans(const std::string& origin, const Origin& o) {
+void ServiceWorkerStore::removeOrphans(const std::string& origin, Origin& o) {
   if (!swept_.insert(origin).second) return;
-  std::error_code error;
-  if (!std::filesystem::is_directory(directory_, error)) return;
-  std::vector<std::string> named;
+  std::unordered_set<std::string> named;
   for (const auto& [id, r] : o.records) {
     for (const auto* slot : {&r.waiting, &r.active}) {
       if (!*slot) continue;
-      named.push_back((*slot)->file);
-      for (const Import& i : (*slot)->imports) named.push_back(i.file);
+      named.insert((*slot)->file);
+      for (const Import& i : (*slot)->imports) named.insert(i.file);
     }
   }
-  const std::string base = baseOf(origin);
-  for (std::filesystem::directory_iterator it(directory_, error), end; !error && it != end; it.increment(error)) {
-    const std::string name = it->path().filename().string();
-    if (!isBodyNameOf(base, name) || std::find(named.begin(), named.end(), name) != named.end()) continue;
-    std::filesystem::remove(it->path(), error);
-    error.clear();
-  }
+  o.bodies.sweep(named);
 }
 
 std::vector<PersistedRegistration> ServiceWorkerStore::load(const std::string& origin) {
@@ -319,34 +290,11 @@ std::vector<PersistedRegistration> ServiceWorkerStore::load(const std::string& o
 }
 
 std::string ServiceWorkerStore::writeBody(const std::string& origin, std::string_view body) {
-  Origin& o = open(origin);
-  if (directory_.empty() || SiteStorage::fileNameFor(origin).empty()) {
-    std::string name;
-    do {
-      name = randomHex();
-    } while (o.bodies.count(name));
-    o.bodies[name] = std::string(body);
-    return name;
-  }
-  // Only writing creates the directory: asking for something leaves no trace.
-  if (!storage::makeDirectory(directory_)) return "";
-  std::string name;
-  do {
-    name = baseOf(origin) + "." + randomHex();
-  } while (std::filesystem::exists(directory_ + "/" + name));
-  if (!storage::replaceFile(directory_ + "/" + name, body)) return "";
-  return name;
+  return open(origin).bodies.write(body);
 }
 
 std::optional<std::string> ServiceWorkerStore::readBody(const std::string& origin, const std::string& file) {
-  Origin& o = open(origin);
-  if (directory_.empty() || SiteStorage::fileNameFor(origin).empty()) {
-    const auto it = o.bodies.find(file);
-    if (it == o.bodies.end()) return std::nullopt;
-    return it->second;
-  }
-  if (!validFile(origin, file)) return std::nullopt;
-  return storage::readFile(directory_ + "/" + file);
+  return open(origin).bodies.read(file);
 }
 
 void ServiceWorkerStore::removeFiles(const std::string& origin, const std::vector<std::string>& files) {
@@ -354,14 +302,7 @@ void ServiceWorkerStore::removeFiles(const std::string& origin, const std::vecto
   // The records that stopped naming these files must be on disk first: otherwise a crash could bring back a
   // record that names files which are gone.
   if (!files.empty() && o.log) o.log->sync();
-  for (const std::string& file : files) {
-    if (directory_.empty() || SiteStorage::fileNameFor(origin).empty()) {
-      o.bodies.erase(file);
-    } else if (validFile(origin, file)) {
-      std::error_code error;
-      std::filesystem::remove(directory_ + "/" + file, error);
-    }
-  }
+  for (const std::string& file : files) o.bodies.remove(file);
 }
 
 bool ServiceWorkerStore::save(const std::string& origin, const PersistedRegistration& registration) {

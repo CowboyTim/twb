@@ -1,0 +1,26 @@
+// The Cache API. The browser keeps the caches of each origin. Where the page is in a secure context, `caches` is
+// there. For an opaque origin it is there too, but every call rejects with a SecurityError.
+
+[Cpp=EventTarget] interface mixin CacheGlobal {
+  [Exposed=Caches] readonly attribute CacheStorage caches;
+};
+Window includes CacheGlobal;
+WorkerGlobalScope includes CacheGlobal;
+
+[Cpp=Plain, Exposed=Caches] interface CacheStorage {
+  Promise<any> match(any request, optional any options);
+  Promise<boolean> has(any cacheName);
+  Promise<any> open(any cacheName);
+  Promise<boolean> delete(any cacheName);
+  Promise<any> keys();
+};
+
+[Exposed=Caches] interface Cache {
+  Promise<any> match(any request, optional any options);
+  Promise<any> matchAll(optional any request, optional any options);
+  Promise<undefined> add(any request);
+  Promise<undefined> addAll(any requests);
+  Promise<undefined> put(any request, any response);
+  Promise<boolean> delete(any request, optional any options);
+  Promise<any> keys(optional any request, optional any options);
+};

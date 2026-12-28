@@ -3,6 +3,9 @@
 #include <map>
 #include <set>
 
+#include "bindings/cache_client.h"
+#include "bindings/caches.h"
+#include "bindings/cache_details.h"
 #include "bindings/form_util.h"
 #include "bindings/messages.h"
 #include "bindings/service_worker.h"
@@ -61,6 +64,28 @@ struct FakeBrowser final : ServiceWorkerClient {
   }
 };
 
+// The browser side of the Cache API, as the tests make it: each call waits until the test answers it.
+struct FakeCaches final : CacheClient {
+  struct Waiting {
+    ipc::CacheCall call;
+    std::vector<ipc::CachePut> put;  // of a put
+    bool isPut = false;
+    CacheHandler handler;
+  };
+  std::deque<Waiting> waiting;
+  std::vector<ipc::CacheId> released;
+  std::vector<std::string> log;  // "put" or "release", in the order they come
+  void call(ipc::CacheCall m, CacheHandler h) override { waiting.push_back({std::move(m), {}, false, std::move(h)}); }
+  void put(std::vector<ipc::CachePut> e, CacheHandler h) override {
+    log.push_back("put");
+    waiting.push_back({{}, std::move(e), true, std::move(h)});
+  }
+  void release(ipc::CacheId id) override {
+    log.push_back("release");
+    released.push_back(id);
+  }
+};
+
 // A page without a layout, with time that only passes when the tests say so.
 class Fake final : public Client {
  public:
@@ -72,10 +97,11 @@ class Fake final : public Client {
 
   explicit Fake(const std::string& html, std::map<std::string, Answer> files = {}, Context::Settings settings = {},
                 const std::string& address = "https://example.com/dir/page?q=1#part", bool serviceWorkers = false,
-                bool loadLater = false)
+                bool loadLater = false, bool cachesApi = false)
       : answers(std::move(files)) {
     document.url = address;
     withServiceWorkers = serviceWorkers;
+    withCaches = cachesApi;
     context = std::make_unique<Context>(*this, document, *url::Url::parse(document.url), std::move(settings));
     // To find objects that are collected too early.
     if (const char* n = std::getenv("TWB_GC_STRESS")) context->vm().heap().setStress(static_cast<uint32_t>(std::atoi(n)));
@@ -93,6 +119,8 @@ class Fake final : public Client {
     parser.reset();
     // The handles of these hold the VM, so they go before the context does.
     reads.clear();
+    // The calls that wait hold handles of the VM too.
+    cacheBrowser.waiting.clear();
     context.reset();
   }
 
@@ -139,6 +167,25 @@ class Fake final : public Client {
   bool withServiceWorkers = false;
   ServiceWorkerClient* serviceWorkerClient() override {
     return withServiceWorkers && document.url.starts_with("https://") ? &browser : nullptr;
+  }
+
+  // The Cache API: only where the page is secure, and the test says so.
+  bool withCaches = false;
+  FakeCaches cacheBrowser;
+  bool hasCaches() override { return withCaches && document.url.starts_with("https://"); }
+  CacheClient* cacheClient() override { return hasCaches() ? &cacheBrowser : nullptr; }
+  // Answers the oldest call that waits, with what the browser would send, and lets the page run.
+  void answerCache(const ipc::CacheAnswer& a, std::vector<ipc::CacheFound> found = {}) {
+    if (cacheBrowser.waiting.empty()) return;
+    FakeCaches::Waiting w = std::move(cacheBrowser.waiting.front());
+    cacheBrowser.waiting.pop_front();
+    // As the page makes its tasks: in an entry, so that the promises that settle run before it ends.
+    {
+      const Context::Entry entry(*context);
+      for (ipc::CacheFound& f : found) w.handler.onFound(std::make_shared<const ipc::CacheFound>(std::move(f)));
+      w.handler.onAnswer(a);
+    }
+    run();
   }
 
   // The clipboard: writes go to `written`; each read waits in `reads` until the test answers it.
@@ -1971,4 +2018,396 @@ TEST(extendable_message_event_checks_its_ports_and_source) {
   EXPECT_EQ(p->eval("(() => { try { new ExtendableMessageEvent('message', { source: self }); return 'no'; } catch (e) { return e.name; } })()"),
             "TypeError");
   EXPECT_EQ(p->eval("new ExtendableMessageEvent('message', { source: null, ports: [] }).type"), "message");
+}
+
+TEST(cache_details_round_trip) {
+  CacheDetails d;
+  d.type = "opaque";
+  d.url = "https://example.test/a?b";
+  d.statusText = "Fine";
+  d.status = 203;
+  d.redirected = true;
+  d.headers = {{"content-type", "text/plain"}, {"x-a", "1"}};
+  d.mode = "no-cors";
+  d.keepalive = true;
+  const std::string bytes = encodeCacheDetails(d);
+  EXPECT(!bytes.empty());
+  const auto back = decodeCacheDetails(bytes);
+  EXPECT(back.has_value());
+  if (!back) return;
+  EXPECT_EQ(back->type, std::string("opaque"));
+  EXPECT_EQ(back->url, std::string("https://example.test/a?b"));
+  EXPECT_EQ(back->status, uint32_t{203});
+  EXPECT_EQ(back->redirected, true);
+  EXPECT_EQ(back->headers.size(), size_t{2});
+  EXPECT_EQ(back->headers[1].value, std::string("1"));
+  EXPECT_EQ(back->mode, std::string("no-cors"));
+  EXPECT_EQ(back->keepalive, true);
+}
+
+TEST(cache_details_rejects_damage) {
+  const std::string good = encodeCacheDetails(CacheDetails{});
+  EXPECT(decodeCacheDetails(good).has_value());
+  EXPECT_EQ(decodeCacheDetails("").has_value(), false);
+  // Another version, and every cut short, is nothing.
+  std::string other = good;
+  other[0] = 2;
+  EXPECT_EQ(decodeCacheDetails(other).has_value(), false);
+  for (size_t n = 0; n < good.size(); ++n) EXPECT_EQ(decodeCacheDetails(good.substr(0, n)).has_value(), false);
+  // Bytes after the record are not allowed.
+  EXPECT_EQ(decodeCacheDetails(good + "x").has_value(), false);
+  // A status above 999 is refused.
+  CacheDetails big;
+  big.status = 1000;
+  EXPECT_EQ(decodeCacheDetails(encodeCacheDetails(big)).has_value(), false);
+  // Too large a record is nothing, both ways.
+  CacheDetails huge;
+  huge.url.assign(ipc::kMaxCacheHead + 1, 'a');
+  EXPECT_EQ(encodeCacheDetails(huge).empty(), true);
+  EXPECT_EQ(decodeCacheDetails(std::string(ipc::kMaxCacheHead + 1, '\0')).has_value(), false);
+}
+
+TEST(cache_query_round_trip) {
+  ipc::CacheQuery q{.url = "https://example.test/", .method = "GET", .headers = {{"accept", "*/*"}}, .ignoresSearch = true};
+  const auto back = decodeCacheQuery(encodeCacheQuery(q));
+  EXPECT(back.has_value());
+  if (!back) return;
+  EXPECT_EQ(back->url, std::string("https://example.test/"));
+  EXPECT_EQ(back->ignoresSearch, true);
+  EXPECT_EQ(back->ignoresVary, false);
+  EXPECT_EQ(back->headers.size(), size_t{1});
+}
+
+namespace {
+
+// The bytes of a name as the messages carry it.
+std::string utf16Name(const std::u16string& s) { return std::string(reinterpret_cast<const char*>(s.data()), s.size() * sizeof(char16_t)); }
+
+// A list of one value, which is moved in (an initializer list would copy it).
+template <typename T>
+std::vector<T> oneOf(T v) {
+  std::vector<T> out;
+  out.push_back(std::move(v));
+  return out;
+}
+
+// A value as the messages encode it, as bytes.
+template <typename T>
+std::string bytesOfEncoded(const T& v) {
+  const auto bytes = ipc::encode(v);
+  return std::string(bytes.begin(), bytes.end());
+}
+
+}  // namespace
+
+TEST(caches_exist_only_where_the_page_is_secure) {
+  Fake secure("", {}, {}, "https://example.com/", false, false, true);
+  EXPECT_EQ(secure.eval("typeof caches + ' ' + typeof CacheStorage + ' ' + typeof Cache"), "object function function");
+  Fake plain("", {}, {}, "http://example.com/", false, false, true);
+  EXPECT_EQ(plain.eval("typeof caches + ' ' + typeof CacheStorage + ' ' + typeof Cache"), "undefined undefined undefined");
+  Fake off("", {}, {}, "https://example.com/", false, false, false);
+  EXPECT_EQ(off.eval("typeof caches"), "undefined");
+}
+
+TEST(cache_open_names_go_to_the_browser_as_utf16) {
+  Fake p("", {}, {}, "https://example.com/", false, false, true);
+  p.eval("globalThis.out = []; caches.open('a\\uD800').then(c => out.push(c instanceof Cache ? 'cache' : 'other'))");
+  EXPECT_EQ(p.cacheBrowser.waiting.size(), size_t{1});
+  if (p.cacheBrowser.waiting.empty()) return;
+  EXPECT(p.cacheBrowser.waiting[0].call.op == ipc::CacheOp::Open);
+  EXPECT_EQ(p.cacheBrowser.waiting[0].call.name.size(), size_t{1});
+  EXPECT_EQ(p.cacheBrowser.waiting[0].call.name[0].small, utf16Name(std::u16string{u'a', 0xD800}));
+  p.answerCache({.error = ipc::CacheError::None, .cache = 5});
+  EXPECT_EQ(p.eval("out.join()"), "cache");
+  // The object gives its cache back once, when the context ends.
+  p.context->caches().end();
+  p.context->caches().end();
+  EXPECT_EQ(p.cacheBrowser.released.size(), size_t{1});
+  if (!p.cacheBrowser.released.empty()) EXPECT_EQ(p.cacheBrowser.released[0], ipc::CacheId{5});
+}
+
+TEST(cache_storage_has_delete_and_keys_settle_from_the_answer) {
+  Fake p("", {}, {}, "https://example.com/", false, false, true);
+  p.eval("globalThis.out = []; caches.has('x').then(v => out.push('has ' + v)); caches.delete('x').then(v => out.push('del ' + v));"
+         " caches.keys().then(k => out.push('keys ' + k.length + ' ' + k[0] + ' ' + k[0].length))");
+  EXPECT_EQ(p.cacheBrowser.waiting.size(), size_t{3});
+  if (p.cacheBrowser.waiting.size() != 3) return;
+  EXPECT(p.cacheBrowser.waiting[0].call.op == ipc::CacheOp::Has);
+  EXPECT(p.cacheBrowser.waiting[1].call.op == ipc::CacheOp::Delete);
+  EXPECT(p.cacheBrowser.waiting[2].call.op == ipc::CacheOp::Names);
+  p.answerCache({.error = ipc::CacheError::None, .value = true});
+  p.answerCache({.error = ipc::CacheError::None, .value = false});
+  // Names come as a list of UTF-16 strings, each as the messages carry it.
+  const std::vector<std::string> names{utf16Name(u"ab")};
+  p.answerCache({.error = ipc::CacheError::None, .names = ipc::Bytes::of(bytesOfEncoded(names))});
+  EXPECT_EQ(p.eval("out.join('|')"), "has true|del false|keys 1 ab 2");
+}
+
+TEST(cache_errors_become_dom_exceptions) {
+  Fake p("", {}, {}, "https://example.com/", false, false, true);
+  p.eval("globalThis.out = []; caches.open('a').catch(e => out.push(e.name)); caches.open('b').catch(e => out.push(e.name));"
+         " caches.open('c').catch(e => out.push(e.name)); caches.open('d').catch(e => out.push(e.name))");
+  p.answerCache({.error = ipc::CacheError::Quota});
+  p.answerCache({.error = ipc::CacheError::Gone});
+  p.answerCache({.error = ipc::CacheError::Invalid});
+  p.answerCache({.error = ipc::CacheError::Failed});
+  EXPECT_EQ(p.eval("out.join('|')"), "QuotaExceededError|UnknownError|InvalidStateError|UnknownError");
+}
+
+TEST(cache_match_gives_the_response_as_it_was_put) {
+  Fake p("", {}, {}, "https://example.com/", false, false, true);
+  CacheDetails d;
+  d.type = "basic";
+  d.url = "https://example.com/x";
+  d.status = 201;
+  d.statusText = "Made";
+  d.headers = {{"content-type", "text/plain"}};
+  ipc::CachedHead head;
+  head.url = "https://example.com/x";
+  head.method = "GET";
+  head.details = encodeCacheDetails(d);
+  // Each answer takes its own results, as they are moved.
+  const auto makeFound = [&head] {
+    ipc::CacheFound found;
+    found.head = ipc::Bytes::of(bytesOfEncoded(head));
+    found.body.push_back(ipc::Bytes::of("hello"));
+    return found;
+  };
+  p.eval("globalThis.out = []; caches.match('https://example.com/x').then(r => out.push(r.status + ' ' + r.statusText + ' '"
+         " + r.headers.get('content-type') + ' ' + r.type + ' ' + (r.body !== null) + ' ' + r.headers.get('x') + ' ' + r.url))");
+  p.answerCache({.error = ipc::CacheError::None}, oneOf(makeFound()));
+  EXPECT_EQ(p.eval("out.join()"), "201 Made text/plain basic true null https://example.com/x");
+  p.eval("globalThis.text = ''; caches.match('https://example.com/x').then(r => r.text()).then(t => text = t)");
+  p.answerCache({.error = ipc::CacheError::None}, oneOf(makeFound()));
+  p.run();
+  EXPECT_EQ(p.eval("text"), "hello");
+}
+
+TEST(cache_put_sends_the_entry_and_refuses_what_it_must) {
+  Fake p("", {}, {}, "https://example.com/", false, false, true);
+  p.eval("globalThis.c = null; caches.open('a').then(x => c = x)");
+  p.answerCache({.error = ipc::CacheError::None, .cache = 9});
+  p.eval("globalThis.out = []; c.put('https://example.com/x', new Response('hi', {status: 200, headers: {'x-a': '1'}}))"
+         ".then(() => out.push('ok'), e => out.push(e.name))");
+  EXPECT_EQ(p.cacheBrowser.waiting.size(), size_t{1});
+  if (p.cacheBrowser.waiting.empty()) return;
+  EXPECT(p.cacheBrowser.waiting[0].isPut);
+  EXPECT_EQ(p.cacheBrowser.waiting[0].put.size(), size_t{1});
+  if (p.cacheBrowser.waiting[0].put.empty()) return;
+  const ipc::CachePut& e = p.cacheBrowser.waiting[0].put[0];
+  EXPECT_EQ(e.cache, ipc::CacheId{9});
+  EXPECT_EQ(e.count, uint32_t{1});
+  EXPECT_EQ(e.body.size(), size_t{1});
+  if (!e.body.empty()) EXPECT_EQ(e.body[0].small, std::string("hi"));
+  p.answerCache({.error = ipc::CacheError::None});
+  EXPECT_EQ(p.eval("out.join()"), "ok");
+  // Refusals are TypeErrors, and nothing is sent for them.
+  const size_t before = p.cacheBrowser.waiting.size();
+  p.eval("out = []; c.put('https://example.com/x', new Response('a', {status: 206})).catch(e => out.push(e.name));"
+         " c.put('https://example.com/x', new Response('a', {headers: {vary: '*'}})).catch(e => out.push(e.name));"
+         " c.put(new Request('https://example.com/x', {method: 'POST', body: 'a'}), new Response('a')).catch(e => out.push(e.name));"
+         " c.put('ftp://example.com/x', new Response('a')).catch(e => out.push(e.name));"
+         " c.put('https://example.com/x', new Response('a', {headers: {vary: 'accept, *'}})).catch(e => out.push(e.name))");
+  EXPECT_EQ(p.cacheBrowser.waiting.size(), before);
+  EXPECT_EQ(p.eval("out.join('|')"), "TypeError|TypeError|TypeError|TypeError|TypeError");
+}
+
+TEST(cache_put_marks_a_body_used_at_once) {
+  Fake p("", {}, {}, "https://example.com/", false, false, true);
+  p.eval("globalThis.c = null; caches.open('a').then(x => c = x)");
+  p.answerCache({.error = ipc::CacheError::None, .cache = 9});
+  p.eval("globalThis.r = new Response('abc'); globalThis.out = []; c.put('https://example.com/x', r).then(() => out.push('ok'));"
+         " c.put('https://example.com/x', r).catch(e => out.push(e.name))");
+  EXPECT_EQ(p.eval("r.bodyUsed"), "true");
+  p.answerCache({.error = ipc::CacheError::None});
+  EXPECT_EQ(p.eval("out.join('|')"), "TypeError|ok");
+}
+
+TEST(cache_add_fetches_and_puts_one_entry) {
+  Fake p("", {{"https://example.com/a", Fake::Answer{"body-a"}}}, {}, "https://example.com/", false, false, true);
+  p.eval("globalThis.c = null; globalThis.out = []; caches.open('a').then(x => c = x)");
+  p.answerCache({.error = ipc::CacheError::None, .cache = 9});
+  p.eval("c.add('https://example.com/a').then(() => out.push('ok'), e => out.push(e.name))");
+  // Nothing is sent to the browser before the response is read; the evals run what the fetches have settled.
+  for (int k = 0; k < 3; ++k) p.eval("0");
+  EXPECT_EQ(p.cacheBrowser.waiting.size(), size_t{1});
+  if (p.cacheBrowser.waiting.size() != 1) return;
+  EXPECT(p.cacheBrowser.waiting[0].isPut);
+  EXPECT_EQ(p.cacheBrowser.waiting[0].put.size(), size_t{1});
+  if (p.cacheBrowser.waiting[0].put.empty()) return;
+  EXPECT_EQ(p.cacheBrowser.waiting[0].put[0].cache, ipc::CacheId{9});
+  EXPECT_EQ(p.cacheBrowser.waiting[0].put[0].body.size(), size_t{1});
+  if (!p.cacheBrowser.waiting[0].put[0].body.empty()) EXPECT_EQ(p.cacheBrowser.waiting[0].put[0].body[0].small, std::string("body-a"));
+  p.answerCache({.error = ipc::CacheError::None});
+  EXPECT_EQ(p.eval("out.join('|')"), "ok");
+}
+
+TEST(cache_addall_puts_all_together_or_nothing) {
+  Fake p("", {{"https://example.com/a", Fake::Answer{"a"}}, {"https://example.com/b", Fake::Answer{"b"}}}, {}, "https://example.com/",
+         false, false, true);
+  p.eval("globalThis.c = null; globalThis.out = []; caches.open('a').then(x => c = x)");
+  p.answerCache({.error = ipc::CacheError::None, .cache = 9});
+  p.eval("c.addAll(['https://example.com/a', 'https://example.com/b']).then(() => out.push('ok'), e => out.push(e.name))");
+  for (int k = 0; k < 3; ++k) p.eval("0");  // each eval ends the entry, which runs what the fetches have settled
+  // Both requests are put as one call with two entries.
+  EXPECT_EQ(p.cacheBrowser.waiting.size(), size_t{1});
+  if (p.cacheBrowser.waiting.size() != 1) return;
+  EXPECT_EQ(p.cacheBrowser.waiting[0].put.size(), size_t{2});
+  p.answerCache({.error = ipc::CacheError::None});
+  EXPECT_EQ(p.eval("out.join('|')"), "ok");
+}
+
+TEST(cache_addall_puts_nothing_when_one_request_fails) {
+  Fake p("", {{"https://example.com/a", Fake::Answer{"a"}}}, {}, "https://example.com/", false, false, true);
+  p.eval("globalThis.c = null; globalThis.out = []; caches.open('a').then(x => c = x)");
+  p.answerCache({.error = ipc::CacheError::None, .cache = 9});
+  // The second one is a 404, so the whole addAll is a TypeError, and nothing is put.
+  p.eval("c.addAll(['https://example.com/a', 'https://example.com/missing']).then(() => out.push('ok'), e => out.push(e.name))");
+  for (int k = 0; k < 3; ++k) p.eval("0");  // each eval ends the entry, which runs what the fetches have settled
+  EXPECT_EQ(p.cacheBrowser.waiting.size(), size_t{0});
+  EXPECT_EQ(p.eval("out.join('|')"), "TypeError");
+}
+
+TEST(cache_addall_of_nothing_resolves_without_a_call) {
+  Fake p("", {}, {}, "https://example.com/", false, false, true);
+  p.eval("globalThis.c = null; globalThis.out = []; caches.open('a').then(x => c = x)");
+  p.answerCache({.error = ipc::CacheError::None, .cache = 9});
+  const size_t before = p.cacheBrowser.waiting.size();
+  p.eval("c.addAll([]).then(v => out.push('ok ' + v))");
+  EXPECT_EQ(p.cacheBrowser.waiting.size(), before);
+  EXPECT_EQ(p.eval("out.join('|')"), "ok undefined");
+}
+
+TEST(cache_answer_runs_its_reactions_without_another_event) {
+  Fake p("", {}, {}, "https://example.com/", false, false, true);
+  p.eval("globalThis.out = []; caches.has('x').then(v => out.push('has ' + v))");
+  EXPECT_EQ(p.cacheBrowser.waiting.size(), size_t{1});
+  if (p.cacheBrowser.waiting.empty()) return;
+  // The answer alone runs the reaction: nothing else happens after it.
+  CacheHandler h = std::move(p.cacheBrowser.waiting.front().handler);
+  p.cacheBrowser.waiting.pop_front();
+  ipc::CacheAnswer a;
+  a.value = true;
+  h.onAnswer(a);
+  EXPECT_EQ(p.eval("out.join('|')"), "has true");
+}
+
+TEST(cache_put_reads_a_stream_body_and_refuses_a_locked_one) {
+  Fake p("", {}, {}, "https://example.com/", false, false, true);
+  p.eval("globalThis.c = null; globalThis.out = []; caches.open('a').then(x => c = x)");
+  p.answerCache({.error = ipc::CacheError::None, .cache = 9});
+  p.eval("globalThis.s = new ReadableStream({start(k) { k.enqueue(new TextEncoder().encode('st')); k.close(); }});"
+         " c.put('https://example.com/s', new Response(s)).then(() => out.push('ok'), e => out.push(e.name))");
+  for (int k = 0; k < 3; ++k) p.eval("0");
+  EXPECT_EQ(p.cacheBrowser.waiting.size(), size_t{1});
+  if (p.cacheBrowser.waiting.empty()) return;
+  EXPECT(p.cacheBrowser.waiting[0].isPut);
+  if (!p.cacheBrowser.waiting[0].put.empty() && !p.cacheBrowser.waiting[0].put[0].body.empty()) {
+    EXPECT_EQ(p.cacheBrowser.waiting[0].put[0].body[0].small, std::string("st"));
+  }
+  p.answerCache({.error = ipc::CacheError::None});
+  EXPECT_EQ(p.eval("out.join('|')"), "ok");
+  // A locked stream is a TypeError, and nothing is sent.
+  const size_t before = p.cacheBrowser.waiting.size();
+  p.eval("globalThis.s2 = new ReadableStream({}); globalThis.r2 = new Response(s2); r2.body.getReader();"
+         " c.put('https://example.com/s', r2).catch(e => out.push(e.name))");
+  for (int k = 0; k < 3; ++k) p.eval("0");
+  EXPECT_EQ(p.cacheBrowser.waiting.size(), before);
+  EXPECT_EQ(p.eval("out.join('|')"), "ok|TypeError");
+}
+
+TEST(cache_put_of_a_clone_works) {
+  Fake p("", {}, {}, "https://example.com/", false, false, true);
+  p.eval("globalThis.c = null; globalThis.out = []; caches.open('a').then(x => c = x)");
+  p.answerCache({.error = ipc::CacheError::None, .cache = 9});
+  p.eval("globalThis.r = new Response('abc'); c.put('https://example.com/x', r.clone()).then(() => out.push('ok'))");
+  for (int k = 0; k < 3; ++k) p.eval("0");
+  EXPECT_EQ(p.cacheBrowser.waiting.size(), size_t{1});
+  if (p.cacheBrowser.waiting.empty()) return;
+  p.answerCache({.error = ipc::CacheError::None});
+  EXPECT_EQ(p.eval("out.join('|')"), "ok");
+}
+
+TEST(cache_add_keeps_its_cache_until_the_put_is_sent) {
+  Fake p("", {{"https://example.com/a", Fake::Answer{"a"}}}, {}, "https://example.com/", false, false, true);
+  p.eval("globalThis.c = null; caches.open('a').then(x => c = x)");
+  p.answerCache({.error = ipc::CacheError::None, .cache = 9});
+  {
+    // The add is made without running the fetch: the page is only asked to run the script.
+    const Context::Entry entry(*p.context);
+    p.context->vm().runScriptUtf8("c.add('https://example.com/a'); c = null", "test");
+  }
+  // The cache object is collected while its add waits for the fetch. Only the add keeps it now.
+  p.context->vm().heap().collect();
+  EXPECT_EQ(p.cacheBrowser.released.size(), size_t{0});
+  for (int k = 0; k < 3; ++k) p.eval("0");
+  // The put is sent with the cache, and only then is the collected object's cache released.
+  EXPECT_EQ(p.cacheBrowser.waiting.size(), size_t{1});
+  if (!p.cacheBrowser.waiting.empty()) {
+    EXPECT(p.cacheBrowser.waiting[0].isPut);
+    if (!p.cacheBrowser.waiting[0].put.empty()) EXPECT_EQ(p.cacheBrowser.waiting[0].put[0].cache, ipc::CacheId{9});
+  }
+  p.answerCache({.error = ipc::CacheError::None});
+  p.context->vm().heap().collect();
+  p.eval("0");
+  EXPECT_EQ(p.cacheBrowser.released.size(), size_t{1});
+  if (p.cacheBrowser.log.size() == 2) {
+    EXPECT_EQ(p.cacheBrowser.log[0], std::string("put"));
+    EXPECT_EQ(p.cacheBrowser.log[1], std::string("release"));
+  }
+}
+
+TEST(cache_put_keeps_the_fragment_of_the_url) {
+  Fake p("", {}, {}, "https://example.com/", false, false, true);
+  p.eval("globalThis.c = null; caches.open('a').then(x => c = x)");
+  p.answerCache({.error = ipc::CacheError::None, .cache = 9});
+  p.eval("c.put('https://example.com/x#frag', new Response('a'))");
+  for (int k = 0; k < 3; ++k) p.eval("0");
+  EXPECT_EQ(p.cacheBrowser.waiting.size(), size_t{1});
+  if (p.cacheBrowser.waiting.empty() || p.cacheBrowser.waiting[0].put.empty()) return;
+  const auto head = ipc::decode<ipc::CachedHead>(std::span<const uint8_t>(
+      reinterpret_cast<const uint8_t*>(p.cacheBrowser.waiting[0].put[0].head.small.data()), p.cacheBrowser.waiting[0].put[0].head.small.size()));
+  EXPECT(head.has_value());
+  if (head) EXPECT_EQ(head->url, std::string("https://example.com/x#frag"));
+}
+
+TEST(cache_storage_match_sends_cache_name_option) {
+  Fake p("", {}, {}, "https://example.com/", false, false, true);
+  p.eval("caches.match('https://example.com/x', {cacheName: 'a'})");
+  EXPECT_EQ(p.cacheBrowser.waiting.size(), size_t{1});
+  if (p.cacheBrowser.waiting.empty()) return;
+  const auto& call = p.cacheBrowser.waiting[0].call;
+  EXPECT(call.op == ipc::CacheOp::Match);
+  EXPECT_EQ(call.cache, ipc::CacheId{0});
+  EXPECT_EQ(call.name.size(), size_t{1});
+  if (!call.name.empty()) EXPECT_EQ(call.name[0].small, utf16Name(u"a"));
+  // An empty name is still a name.
+  p.eval("caches.match('https://example.com/x', {cacheName: ''})");
+  EXPECT_EQ(p.cacheBrowser.waiting.size(), size_t{2});
+  if (p.cacheBrowser.waiting.size() == 2) {
+    EXPECT_EQ(p.cacheBrowser.waiting[1].call.name.size(), size_t{1});
+    if (!p.cacheBrowser.waiting[1].call.name.empty()) EXPECT_EQ(p.cacheBrowser.waiting[1].call.name[0].small, std::string());
+  }
+  // Without the option, every cache is looked in: no name.
+  p.eval("caches.match('https://example.com/x')");
+  EXPECT_EQ(p.cacheBrowser.waiting.size(), size_t{3});
+  if (p.cacheBrowser.waiting.size() == 3) EXPECT_EQ(p.cacheBrowser.waiting[2].call.name.size(), size_t{0});
+}
+
+TEST(cache_aborted_requests_reject_with_the_reason) {
+  Fake p("", {{"https://example.com/a", Fake::Answer{"a"}}}, {}, "https://example.com/", false, false, true);
+  p.eval("globalThis.c = null; globalThis.out = []; caches.open('a').then(x => c = x)");
+  p.answerCache({.error = ipc::CacheError::None, .cache = 9});
+  // Aborted before the call: put and add reject with AbortError, and nothing is sent.
+  p.eval("const ac = new AbortController(); ac.abort(); const r = new Request('https://example.com/x', {signal: ac.signal});"
+         " c.put(r, new Response('a')).catch(e => out.push('put ' + e.name)); c.add(r).catch(e => out.push('add ' + e.name));");
+  for (int k = 0; k < 3; ++k) p.eval("0");
+  EXPECT_EQ(p.cacheBrowser.waiting.size(), size_t{0});
+  EXPECT_EQ(p.eval("out.join('|')"), "put AbortError|add AbortError");
+  // Aborted right after the call: addAll rejects with the reason, and puts nothing.
+  p.eval("globalThis.ac2 = new AbortController(); const r2 = new Request('https://example.com/a', {signal: ac2.signal});"
+         " c.addAll([r2]).catch(e => out.push('all ' + e.name)); ac2.abort();");
+  for (int k = 0; k < 3; ++k) p.eval("0");
+  EXPECT_EQ(p.cacheBrowser.waiting.size(), size_t{0});
+  EXPECT_EQ(p.eval("out.join('|')"), "put AbortError|add AbortError|all AbortError");
 }

@@ -79,6 +79,8 @@ class WorkerProcesses : private PortSink {
   std::vector<uint32_t> ids() const;
   // The tab that has this page, in this session.
   Tab* tabOf(uint32_t process);
+  // Whether a worker host is of this origin: an opaque one has none.
+  bool ownsOrigin(uint32_t id, const std::string& origin);
   // Sends to a process of this session, or to a page of it. False if there is none.
   bool sendTo(uint32_t process, ipc::BrowserToRenderer m);
   // How many messages wait for the process, or nothing if it is not there.

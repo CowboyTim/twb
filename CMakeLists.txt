@@ -149,6 +149,7 @@ if(TWB_ALL_MODULES)
     src/browser/history.cc
     src/browser/icons.cc src/browser/internal_pages.cc src/browser/profile.cc src/browser/settings.cc
     src/browser/site_storage.cc src/browser/text_field.cc src/browser/ui_text.cc src/browser/worker_ports.cc src/browser/worker_script.cc
+    src/browser/cache_match.cc src/browser/cache_store.cc src/browser/cache_storage.cc src/browser/cache_hosts.cc
     src/browser/service_worker_state.cc src/browser/service_worker_store.cc src/browser/service_workers.cc
     src/browser/service_worker_fetcher.cc src/browser/port_router.cc src/browser/worker_processes.cc src/browser/service_worker_hosts.cc src/browser/session.cc)
   target_link_libraries(twb_browser PUBLIC twb_sandbox twb_font_matcher twb_gfx twb_storage twb_url)
@@ -160,7 +161,7 @@ if(TWB_ALL_MODULES)
     src/browser/window.cc src/browser/worker_hosts.cc)
   target_link_libraries(twb PRIVATE twb_browser twb_files twb_sandbox)
   add_library(twb_page STATIC src/renderer/child_frame.cc src/renderer/data_url.cc src/renderer/font_set.cc
-    src/renderer/image_store.cc src/renderer/svg_file.cc src/renderer/page.cc src/renderer/page_edit.cc src/renderer/page_input.cc src/renderer/page_policy.cc src/renderer/page_scroll.cc src/renderer/page_scripts.cc src/renderer/page_select.cc src/renderer/page_workers.cc src/renderer/page_service_workers.cc src/renderer/service_worker_host.cc src/renderer/remote_ports.cc src/renderer/script_fetch.cc src/renderer/violations.cc src/renderer/worker_thread.cc
+    src/renderer/image_store.cc src/renderer/svg_file.cc src/renderer/page.cc src/renderer/page_edit.cc src/renderer/page_input.cc src/renderer/page_policy.cc src/renderer/page_scroll.cc src/renderer/page_scripts.cc src/renderer/page_select.cc src/renderer/page_workers.cc src/renderer/page_service_workers.cc src/renderer/service_worker_host.cc src/renderer/cache_router.cc src/renderer/remote_ports.cc src/renderer/script_fetch.cc src/renderer/violations.cc src/renderer/worker_thread.cc
     src/renderer/storage_copy.cc src/renderer/text_edit.cc src/renderer/web_fonts.cc)
   target_link_libraries(twb_page PUBLIC twb_bindings twb_css twb_html twb_layout twb_url PRIVATE icu)
   add_executable(twb-renderer src/renderer/main.cc)

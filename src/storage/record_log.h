@@ -34,16 +34,18 @@ class RecordLog {
 
   // Call these after changing the map. Without space on the disk the change is
   // not saved.
-  void put(std::string_view key, std::string_view value);
-  void erase(std::string_view key);
+  // False if the change is not in the file: the disk is full, or the file cannot be written. Then the owner undoes it.
+  bool put(std::string_view key, std::string_view value);
+  bool erase(std::string_view key);
   // Writes the file again now, so that nothing erased is left in it.
-  void compact();
+  // False if the file could not be written again; the old one is kept then.
+  bool compact();
   // Writes the appended records to the disk now (they are only written, not synced, by put() and erase()).
   void sync();
 
  private:
   RecordLog(std::string path, Snapshot snapshot) : path_(std::move(path)), snapshot_(std::move(snapshot)) {}
-  void append(const std::string& record);
+  bool append(const std::string& record);
 
   const std::string path_;
   const Snapshot snapshot_;

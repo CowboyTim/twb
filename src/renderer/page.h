@@ -222,6 +222,10 @@ class Page final : private bindings::Client, private bindings::Frame::Owner, pri
   bool isWorkerHost_ = false;  // an empty page that runs a shared worker, at any address; see startAsHost()
   // Page side of service workers (page_service_workers.cc). Null where the document may not have any.
   std::unique_ptr<bindings::ServiceWorkerClient> serviceClient_;
+  std::unique_ptr<CacheClientOf> cache_;  // of the document; made when it has caches that are not opaque
+  // Clients of documents that have gone: their contexts still release their caches through them, until they are replaced.
+  std::vector<std::unique_ptr<CacheClientOf>> retiredCaches_;
+  void retireCache();
   // Documents of this page that have sent AddServiceClient and wait for ClientAdded, with the time of the wait's end.
   bool waitingForClient_ = false;
   // ---- Host of a service worker; see service_worker_host.cc ----
@@ -239,6 +243,10 @@ class Page final : private bindings::Client, private bindings::Frame::Owner, pri
   // Service workers, added to the page side (page_service_workers.cc): the client of this document, and where it is.
   friend class PageServiceWorkers;
   bindings::ServiceWorkerClient* serviceWorkerClient() override { return serviceClient_.get(); }
+  bindings::CacheClient* cacheClient() override;
+  bool hasCaches() override;
+  std::optional<bool> secureContext() override { return isSecureChain(); }
+  CacheRouter& cacheRouter() override { return host_.cacheRouter(); }
   // Sends AddServiceClient for this document, if it may have service workers, and makes its scripts wait for the answer.
   void startServiceClient();
   // Ends the wait, if there is one: the scripts and the painting go on. Also after the 2 seconds without an answer.

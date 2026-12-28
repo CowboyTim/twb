@@ -568,6 +568,8 @@ class Generator:
                     flags.append("kNotInWorker")
                 if m.ext.get("Exposed") == "ServiceWorker":
                     flags.append("kOnlyWithServiceWorkers")
+                if m.ext.get("Exposed") == "Caches":
+                    flags.append("kOnlyWithCaches")
                 shown = " | ".join(flags) or "0"
                 if m.kind == "constructor":
                     construct = self.constructor(m, i)
@@ -606,7 +608,8 @@ class Generator:
             flags += {"Worker": ["kInWorker"], "DedicatedWorker": ["kInWorker", "kNotInServiceWorker"], "OnlyWorker": ["kOnlyInWorker"],
                       "ServiceWorker": ["kWithServiceWorkers"],
                       "OnlyServiceWorker": ["kOnlyInWorker", "kOnlyInServiceWorker"],
-                      "ServiceWorkerInWorker": ["kWithServiceWorkers", "kInWorker"]}.get(i.ext.get("Exposed"), [])
+                      "ServiceWorkerInWorker": ["kWithServiceWorkers", "kInWorker"],
+                      "Caches": ["kWithCaches", "kInWorker"]}.get(i.ext.get("Exposed"), [])
             i.row = (f"{{{quoted(i.name)}, {i.id}, {i.last}, {parent}, {table}, {len(rows)}, {consts}, {len(constants)}, "
                      f"{construct[0]}, {construct[1]}, {' | '.join(flags) or '0'}}}")
         header = ["// Generated from the IDL files by generate.py.", "#pragma once", "",

@@ -9,6 +9,7 @@
 #include "base/unique_fd.h"
 #include "gfx/display_list.h"
 #include "ipc/bytes.h"
+#include "ipc/cache_messages.h"
 #include "ipc/channel.h"
 #include "ipc/request_body.h"
 #include "ipc/service_worker_messages.h"
@@ -415,7 +416,7 @@ using BrowserToRenderer =
                  StorageMissed, Broadcast, GiveFile, FilesGiven, AskToLeave, Unload, UserAnswered,
                  VisibilityChanged, ClipboardAnswer, StartWorker, WorkerConnected, WorkerFailed, PortMessage, PortClosed,
                  ClientAdded, ControllerChanged, ServiceWorkerAnswer, RegistrationChanged, MessageFromServiceWorker, StartServiceWorker,
-                 StoredImport, ServiceWorkerEvent, ClientsFound>;
+                 StoredImport, ServiceWorkerEvent, ClientsFound, CacheFound, CacheAnswer>;
 
 // The surface shows a frame for this viewport.
 struct Painted {
@@ -565,6 +566,7 @@ using RendererToBrowser =
                  SyncStorage, Broadcast, SaveBytes, AskForFiles, AskUser, MayLeave, Unloaded, AskClipboard, ConnectWorker, SendToPort, ClosePort, WorkerGone,
                  AddServiceClient, RemoveServiceClient, RegisterServiceWorker, UpdateRegistration, Unregister, GetRegistrations, WaitForReady,
                  PostToServiceWorker, ServiceWorkerReady, ServiceWorkerEventDone, KeepImport, SkipWaiting, ClaimClients, FindClients,
-                 PostToClient>;
+                 PostToClient, CacheCall, CachePut, MoreCached,
+                 ReleaseCache>;
 
 }  // namespace twb::ipc
