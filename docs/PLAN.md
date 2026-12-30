@@ -486,6 +486,11 @@ is tested in an emulator, but the measurements on a Raspberry Pi 5 are on hold. 
   `alert()`, `confirm()` and `prompt()`, the events for leaving a page, `navigator.clipboard`, fonts in workers, the
   service workers with their `fetch` events, and the Cache API.
 - On hold: IndexedDB, in a file format of its own and without SQLite.
+- Left: trying the web apps on the list of sites, which is what decides that M7b is done.
+
+The next one is M8, which has not been started. On 2026-12-28, 353,167 tests passed in the 11,058 pages of the Web Platform
+Tests that TWB runs; `tests/wpt/expected.txt` lists what fails. That leaves out the directories of features that TWB does not
+have, and those of service workers, which run with `--service-workers` only.
 
 Each milestone ends with something that runs.
 

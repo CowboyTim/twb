@@ -189,7 +189,7 @@ def main():
     p.add_argument("--verbose", action="store_true")
     p.add_argument("--all", action="store_true", help="show all that fails, whatever expected.txt says")
     p.add_argument("--service-workers", action="store_true",
-                   help="also the tests of service workers, which need the feature (not switched on yet)")
+                   help="also the tests of service workers, whose failures expected.txt does not list")
     args = p.parse_args()
     if not os.path.isdir(WPT):
         print("the Web Platform Tests are missing; run scripts/deps.sh")

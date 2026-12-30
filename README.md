@@ -8,6 +8,8 @@ incognito windows, with history, bookmarks, cookies and a cache. Forms work.
 JavaScript in pages works too, and sites are protected from each other and from scripts
 that someone smuggles in, as their policies demand. Flexbox, grid, tables, web fonts, animations,
 canvas, SVG and animated images work, and many news and reference sites look as they should.
+So do shadow DOM, custom elements, editing in pages, workers, service workers, WebSocket, downloads and uploads.
+Video, sound and IndexedDB are still missing, among others.
 [docs/PLAN.md](docs/PLAN.md) has the design and the milestones.
 
 ## Goals
@@ -38,7 +40,7 @@ ctest --preset debug
 ```
 
 Other presets are `release` (use this one to browse), `clang`, `asan` (sanitizers), `tsan` (which finds
-what threads do to each other; for `page_test`) and `fuzz` (libFuzzer). `scripts/check.sh` builds and tests everything CI does. On Debian 13 and
+what threads do to each other; for the tests of pages, workers and the network) and `fuzz` (libFuzzer). `scripts/check.sh` builds and tests everything CI does. On Debian 13 and
 Raspberry Pi OS 13 (older ones have a CMake that is too old), take `libclang-rt-dev`, without the
 version. With less than 8 GB of memory, build with
 fewer jobs: `cmake --build --preset release -j 2`.
